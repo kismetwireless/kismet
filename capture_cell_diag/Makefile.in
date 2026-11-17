@@ -206,6 +206,19 @@ probe: $(PROBE_BIN)
 $(PROBE_BIN):	$(PROBE_OBJS) $(patsubst %c.o,%c.d,$(PROBE_OBJS))
 		$(CCLD) $(LDFLAGS) -o $(PROBE_BIN) $(PROBE_OBJS)
 
+# Hardware check for a modem's QMI interface over libusb (cell_usbport.h): a
+# CTL GET_VERSION_INFO round trip. Built by `make probe`, not installed.
+QMI_PROBE_BIN = cell_qmi_probe
+ifeq ($(CELL_USBSERIAL),1)
+probe: $(QMI_PROBE_BIN)
+
+$(QMI_PROBE_BIN):	cell_qmi_probe.c cell_usbport.c cell_usbport.h \
+		../usbserial/usbserial.c ../usbserial/usbserial.h ../usbserial/usbserial_qmi.h
+		$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) -DHAVE_CELL_USBSERIAL \
+		    -o $(QMI_PROBE_BIN) cell_qmi_probe.c cell_usbport.c ../usbserial/usbserial.c \
+		    $(LDFLAGS) $(LIBUSBLIBS) $(PTHREAD_LIBS)
+endif
+
 # Standalone unit tests for the module cores (libc only, no Kismet link).
 # diag_clockanchor is the host<->modem-ts64 anchor core: the DIAG_TS_F
 # request, the reply scanner over the live stream and the ClockAnchor record.
@@ -466,7 +479,7 @@ $(TEST_LOGSTREAM_BIN):	diag_logstream.c diag_logstream.h diag_hdlc.c diag_hdlc.h
 clean:
 	@-rm -f $(TEST_NATIVE_BIN) test_diag_native_decode.c.o test_diag_native_inventory.c.o test_diag_native_decode.cpp.o
 	@-rm -f $(MONITOR_BIN)
-	@-rm -f $(PROBE_BIN)
+	@-rm -f $(PROBE_BIN) $(QMI_PROBE_BIN)
 	@-rm -f $(TEST_CLOCKANCHOR_BIN)
 	@-rm -f $(TEST_RAWPKT_BIN)
 	@-rm -f $(REPLAY_NDJSON_BIN)

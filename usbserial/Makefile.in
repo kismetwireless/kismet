@@ -9,13 +9,26 @@ TOOL_BIN = kismet_usbserial
 CFLAGS += $(LIBUSBCFLAGS)
 USBSERIAL_LIBS = @USBSERIAL_LIBS@
 
+# Selftest for the QMI helpers in usbserial_qmi.h (libc only, no libusb or
+# device), built by ./configure --enable-cell-selftest.  Exits non-zero on a
+# failure.
+CELL_SELFTEST = @CELL_SELFTEST@
+TEST_QMI_BIN = test_usbserial_qmi
+
 all: $(TOOL_BIN)
+
+ifeq ($(CELL_SELFTEST),1)
+all: $(TEST_QMI_BIN)
+endif
 
 $(TOOL_BIN):	$(OBJS) $(patsubst %c.o,%c.d,$(OBJS))
 		$(CCLD) $(LDFLAGS) -o $(TOOL_BIN) $(OBJS) $(LIBUSBLIBS) $(USBSERIAL_LIBS) $(PTHREAD_LIBS)
 
+$(TEST_QMI_BIN):	test_usbserial_qmi.c usbserial_qmi.h
+		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_QMI_BIN) test_usbserial_qmi.c
+
 clean:
-	@-rm -f $(TOOL_BIN)
+	@-rm -f $(TOOL_BIN) $(TEST_QMI_BIN)
 	@-rm -f *.o *.d
 
 %.c.o:	%.c

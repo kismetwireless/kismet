@@ -18,7 +18,13 @@
 
 /* Userspace USB serial ports over libusb, for devices whose serial interfaces
  * have no driver on the host, such as Quectel modems on macOS.  Each port is a
- * pair of bulk pipes; there is no baud rate or line discipline to emulate. */
+ * pair of bulk pipes; there is no baud rate or line discipline to emulate.
+ *
+ * A modem's QMI control channel is a port too, with the role "qmi", found
+ * from the interface descriptors (see usbserial_qmi.h).  It is opened only
+ * when named in an interface mask.  It doesn't use the bulk pipes: each frame
+ * written goes as one control request, and each reply arrives as one rx
+ * callback holding one whole QMUX frame. */
 
 #ifndef __USBSERIAL_H__
 #define __USBSERIAL_H__
@@ -128,7 +134,9 @@ const char *usbserial_port_role(usbserial_port_t *port);
 uint8_t usbserial_port_ifnum(usbserial_port_t *port);
 
 /* Queue data for the device; returns the number of bytes queued, which is less
- * than len when the queue is full, or -1 once the device has stopped */
+ * than len when the queue is full, or -1 once the device has stopped.  On a
+ * "qmi" port the queue is split on the QMUX length, so it takes whole frames in
+ * any number of writes; bytes that aren't part of a frame are dropped. */
 ssize_t usbserial_write(usbserial_port_t *port, const uint8_t *data, size_t len);
 
 /* Free space in a port's send queue */
