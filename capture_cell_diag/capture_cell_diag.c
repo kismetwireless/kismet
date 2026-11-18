@@ -2408,6 +2408,33 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
  * position after the vehicle has moved. */
 #define DIAG_GPS_MAX_AGE_S 30
 
+/* GPS epoch (1980-01-06) in Unix seconds. */
+#define DIAG_GPS_EPOCH_UNIX 315964800ULL
+
+/* A DIAG record's ts64 as Unix time: the top 48 bits count 1.25 ms ticks
+ * since the GPS epoch (the low 16 bits are a sub-tick count, ignored here).
+ * It is the modem's clock: on a modem that never got network time it reads
+ * 1980 plus its uptime, and that is still the right clock to order and join
+ * a recording's rows by. */
+static void diag_ts64_to_timeval(uint64_t ts64, struct timeval *tv) {
+    uint64_t ticks = ts64 >> 16;
+    uint64_t us = ticks * 1250ULL;
+    tv->tv_sec = (time_t)(DIAG_GPS_EPOCH_UNIX + us / 1000000ULL);
+    tv->tv_usec = (suseconds_t)(us % 1000000ULL);
+}
+
+/* The time a cell row or event is stamped with. Live: now, as before. Replay:
+ * the record's own ts64, so a replayed recording's rows carry capture time,
+ * not the time the file happened to be read, and the geo-tag cache below ages
+ * in capture time too. A record with no ts64 falls back to now. */
+static void source_time(const local_diag_t *local, uint64_t ts64,
+                        struct timeval *tv) {
+    if (local->replay_path != NULL && ts64 != 0)
+        diag_ts64_to_timeval(ts64, tv);
+    else
+        gettimeofday(tv, NULL);
+}
+
 /* A JSON record from the DIAG reader thread, under rawpkt_emit's per-source
  * loss policy (see there). Live: a full ring drops the record, because
  * waiting would stop this thread reading the port, and the modem's bytes
@@ -2551,17 +2578,20 @@ static struct cf_params_gps *last_gps_params(local_diag_t *local,
 /* 1 when the line reached the ring, 0 when the full ring dropped it, -1 on a
  * send error. */
 static int emit_observation(kis_capture_handler_t *caph, local_diag_t *local,
-                            const char *line) {
+                            const char *line, uint64_t ts64) {
     struct timeval tv;
+    struct timeval wall;
     char errstr[ERRBUF_MAX];
-    gettimeofday(&tv, NULL);
+    source_time(local, ts64, &tv);
+    gettimeofday(&wall, NULL);
 
     struct cf_params_gps gps;
     struct cf_params_gps *gpsp = last_gps_params(local, &tv, &gps);
 
     int r = ring_send_json(caph, local, gpsp, tv, "CellModem", line);
     if (r > 0) {
-        diag_stats_on_obs(&local->stats, tv.tv_sec);
+        /* Health is a property of this run, so it stays on the wall clock. */
+        diag_stats_on_obs(&local->stats, wall.tv_sec);
         announce_ring_drops(caph, local);
     }
     if (r < 0) {
@@ -2589,6 +2619,7 @@ static int emit_observation(kis_capture_handler_t *caph, local_diag_t *local,
 typedef struct {
     kis_capture_handler_t *caph;
     local_diag_t          *local;
+    uint64_t               ts64;    /* the record being handled (source_time) */
 } native_tap_ctx_t;
 
 /* A CellSecurity event (diag_native_security_feed), geo-tagged like an
@@ -2599,7 +2630,7 @@ static void emit_security(void *user, const char *json) {
     struct timeval tv;
     struct cf_params_gps gps;
 
-    gettimeofday(&tv, NULL);
+    source_time(local, ctx->ts64, &tv);
     int r = ring_send_json(ctx->caph, local, last_gps_params(local, &tv, &gps), tv,
                            DIAG_SECURITY_TYPE, json);
     if (r > 0) {
@@ -2724,6 +2755,7 @@ static void native_tap_cb(const diag_log_record_t *rec, void *user) {
     native_tap_ctx_t *ctx = (native_tap_ctx_t *)user;
     local_diag_t *local = ctx->local;
 
+    ctx->ts64 = rec->ts64;
     local->native_tap.records++;
 
     /* The live GSMTAP tap: every eligible code, the ones with no framer
@@ -2760,8 +2792,8 @@ static void native_tap_cb(const diag_log_record_t *rec, void *user) {
              *
              * The native fix carries no timestamp (diag_native_gps_fix_t is
              * valid/lat/lon/alt), so arrival time is used for the staleness
-             * gate. That is right for a live stream; on a replay it makes the
-             * gate measure wall-clock rather than capture time.
+             * gate: now on a live stream, and the record's ts64 on a replay
+             * (source_time), so the gate measures capture time there.
              *
              * That is the CACHE's age. Whether the fix was already stale
              * when it arrived -- a receiver re-serving yesterday's position
@@ -2773,7 +2805,11 @@ static void native_tap_cb(const diag_log_record_t *rec, void *user) {
             local->last_gps.lat = round(fix.lat_deg * 1e6) / 1e6;
             local->last_gps.lon = round(fix.lon_deg * 1e6) / 1e6;
             local->last_gps.alt = (float)(round(fix.alt_m * 10.0) / 10.0);
-            local->last_gps.ts = time(NULL);
+            {
+                struct timeval at;
+                source_time(local, rec->ts64, &at);
+                local->last_gps.ts = at.tv_sec;
+            }
             local->last_gps.valid = 1;
             /* The gps_fix status line (diag_gpsfix.c), from the gate's
              * accepted values -- the unrounded ones -- not the cache's rounded
@@ -2960,7 +2996,7 @@ static void native_tap_cb(const diag_log_record_t *rec, void *user) {
             }
             /* Only a line that reached the ring counts as emitted; a ring
              * drop is counted by emit_observation's stats. */
-            if (emit_observation(ctx->caph, local, jbuf) > 0) {
+            if (emit_observation(ctx->caph, local, jbuf, rec->ts64) > 0) {
                 census_emitted++;
                 local->native_tap.emitted++;
             }

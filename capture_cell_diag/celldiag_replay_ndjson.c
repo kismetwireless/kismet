@@ -36,7 +36,11 @@
  * diag_census line goes there as "census: <canonical JSON>".
  *
  * Usage:
- *   celldiag_replay_ndjson [--timeout S] <kismet_cap_cell_diag> <definition>
+ *   celldiag_replay_ndjson [--timeout S] [--ts] <kismet_cap_cell_diag> <definition>
+ *
+ * --ts adds "ts" (seconds.microseconds) to each row: the packet time the
+ * helper sent, which is the time Kismet stores. Off by default, so the
+ * canonical rows the goldens compare are unchanged.
  *   celldiag_replay_ndjson --canon            (stdin JSON lines -> canonical)
  *   celldiag_replay_ndjson --selftest
  *
@@ -643,6 +647,8 @@ static int mp_get_num(mp_t m, int64_t key, double *out, int *is_float) {
 #define DATAREPORT_FIELD_GPSBLOCK 1
 #define DATAREPORT_FIELD_JSONBLOCK 5
 #define SUB_JSON_FIELD_TYPE 1
+#define SUB_JSON_FIELD_TS_S 2
+#define SUB_JSON_FIELD_TS_US 3
 #define SUB_JSON_FIELD_JSON 4
 #define SUB_GPS_FIELD_LAT 1
 #define SUB_GPS_FIELD_LON 2
@@ -697,6 +703,7 @@ typedef struct {
     int complete;        /* the helper sent a hold marker */
     int incomplete;      /* ...the incomplete one */
     long rows;
+    int with_ts;      /* --ts: add each row's packet time as "ts" */
 } run_t;
 
 /* The helper's fixed hold lines (diag_stats.h), matched whole */
@@ -795,6 +802,19 @@ static void on_packet(run_t *r, const uint8_t *pl, size_t n) {
         r->desync = 1;
         free(line.p);
         return;
+    }
+    if (r->with_ts) {
+        /* The time the helper stamped the packet with: what Kismet stores as
+         * the row's time. Printed exactly, as seconds.microseconds. */
+        double s = 0, us = 0;
+        int sf, uf;
+        char t[48];
+        if (mp_get_num(jb, SUB_JSON_FIELD_TS_S, &s, &sf) == 0 &&
+                mp_get_num(jb, SUB_JSON_FIELD_TS_US, &us, &uf) == 0)
+            snprintf(t, sizeof(t), ",\"ts\":%lld.%06lld", (long long)s, (long long)us);
+        else
+            snprintf(t, sizeof(t), ",\"ts\":null");
+        buf_str(&line, t);
     }
     buf_str(&line, "}\n");
     fwrite(line.p, 1, line.n, stdout);
@@ -905,7 +925,8 @@ static int refuse_fifo_replay(const char *definition) {
     return 1;
 }
 
-static int run_replay(const char *binary, const char *definition, double timeout) {
+static int run_replay(const char *binary, const char *definition, double timeout,
+                      int with_ts) {
     int a[2], b[2];          /* a: driver -> binary; b: binary -> driver */
     if (pipe(a) || pipe(b)) {
         perror("pipe");
@@ -958,6 +979,7 @@ static int run_replay(const char *binary, const char *definition, double timeout
     free(req.p);
 
     run_t r = {0};
+    r.with_ts = with_ts;
     buf_t in = {0};
     double deadline = now_s() + timeout, next_ping = now_s() + 5.0, close_by = 0;
     int timed_out = 1, close_stuck = 0, st = 0, have_st = 0, read_err = 0;
@@ -1203,7 +1225,7 @@ static int selftest(void) {
 
 static int usage(void) {
     fprintf(stderr,
-            "usage: celldiag_replay_ndjson [--timeout S] <kismet_cap_cell_diag> <definition>\n"
+            "usage: celldiag_replay_ndjson [--timeout S] [--ts] <kismet_cap_cell_diag> <definition>\n"
             "       celldiag_replay_ndjson --canon     (JSON lines on stdin -> canonical)\n"
             "       celldiag_replay_ndjson --selftest\n"
             "replay= must name a regular file: a FIFO replay never finishes (it\n"
@@ -1218,13 +1240,21 @@ int main(int argc, char **argv) {
         return selftest();
     if (argc == 2 && strcmp(argv[1], "--canon") == 0)
         return canon_stdin();
-    if (i + 1 < argc && strcmp(argv[i], "--timeout") == 0) {
-        timeout = atof(argv[i + 1]);
-        i += 2;
+    int with_ts = 0;
+    for (;;) {
+        if (i + 1 < argc && strcmp(argv[i], "--timeout") == 0) {
+            timeout = atof(argv[i + 1]);
+            i += 2;
+        } else if (i < argc && strcmp(argv[i], "--ts") == 0) {
+            with_ts = 1;
+            i++;
+        } else {
+            break;
+        }
     }
     if (argc - i != 2 || timeout <= 0)
         return usage();
     if (refuse_fifo_replay(argv[i + 1]))
         return 64;
-    return run_replay(argv[i], argv[i + 1], timeout);
+    return run_replay(argv[i], argv[i + 1], timeout, with_ts);
 }
