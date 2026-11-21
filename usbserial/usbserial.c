@@ -247,37 +247,6 @@ static const char *model_role(const usbserial_model_t *model,
             id->bInterfaceSubClass, id->bInterfaceProtocol);
 }
 
-/* How many of a device's interfaces have a role; a vendor entry's device with none
- * (a Dell keyboard, a Qualcomm part in a mode with no serial function) isn't a
- * modem this can serve, so it isn't listed */
-static int config_roles(const struct libusb_config_descriptor *cd,
-        const usbserial_model_t *model) {
-    int f, n = 0;
-
-    for (f = 0; f < cd->bNumInterfaces; f++) {
-        if (cd->interface[f].num_altsetting >= 1 &&
-                model_role(model, &cd->interface[f].altsetting[0]) != NULL)
-            n++;
-    }
-
-    return n;
-}
-
-static int device_roles(libusb_device *d, const usbserial_model_t *model) {
-    struct libusb_config_descriptor *cd = NULL;
-    int n;
-
-    if (model->roles != NULL)
-        return 1;
-
-    if (libusb_get_active_config_descriptor(d, &cd) != 0)
-        return 0;
-
-    n = config_roles(cd, model);
-    libusb_free_config_descriptor(cd);
-    return n;
-}
-
 /* The QMI interface's number in the active configuration, or -1 */
 static int qmi_ifnum(const usbserial_model_t *model,
         const struct libusb_config_descriptor *cd) {
@@ -327,6 +296,39 @@ static const char *port_role(const usbserial_model_t *model,
         role = "qmi";
 
     return role;
+}
+
+/* How many of a device's interfaces have a role, counted with the same rule the
+ * scan and the open use (port_role), so a QMI control channel counts. A
+ * vendor entry's device with none (a Dell keyboard, a Qualcomm part in a mode with
+ * no serial or control function) isn't a modem this can serve, so it isn't listed */
+static int config_roles(const struct libusb_config_descriptor *cd,
+        const usbserial_model_t *model) {
+    int f, n = 0;
+    int qmi_if = qmi_ifnum(model, cd);
+
+    for (f = 0; f < cd->bNumInterfaces; f++) {
+        if (cd->interface[f].num_altsetting >= 1 &&
+                port_role(model, &cd->interface[f].altsetting[0], qmi_if) != NULL)
+            n++;
+    }
+
+    return n;
+}
+
+static int device_roles(libusb_device *d, const usbserial_model_t *model) {
+    struct libusb_config_descriptor *cd = NULL;
+    int n;
+
+    if (model->roles != NULL)
+        return 1;
+
+    if (libusb_get_active_config_descriptor(d, &cd) != 0)
+        return 0;
+
+    n = config_roles(cd, model);
+    libusb_free_config_descriptor(cd);
+    return n;
 }
 
 int usbserial_list(FILE *out) {
@@ -1522,6 +1524,74 @@ static void check_roles(void) {
             fail = 1;
         } else {
             printf("ok: an interface with no altsetting is skipped\n");
+        }
+    }
+
+    /* A vendor entry's device with only a control channel is served: the count
+     * uses the same rule as the scan, which offers its qmi port */
+    {
+        struct libusb_endpoint_descriptor intr8, bin, bout;
+        struct libusb_endpoint_descriptor qmi_eps[3], edl_eps[2];
+        struct libusb_interface_descriptor alt[2];
+        struct libusb_interface ifs[2];
+        struct libusb_config_descriptor cd;
+        int k;
+
+        memset(&intr8, 0, sizeof(intr8));
+        intr8.bEndpointAddress = 0x81;
+        intr8.bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT;
+        intr8.wMaxPacketSize = 8;
+        memset(&bin, 0, sizeof(bin));
+        bin.bEndpointAddress = 0x82;
+        bin.bmAttributes = LIBUSB_TRANSFER_TYPE_BULK;
+        bin.wMaxPacketSize = 512;
+        bout = bin;
+        bout.bEndpointAddress = 0x02;
+        qmi_eps[0] = intr8;
+        qmi_eps[1] = bin;
+        qmi_eps[2] = bout;
+        edl_eps[0] = bin;
+        edl_eps[1] = bout;
+
+        memset(alt, 0, sizeof(alt));
+        memset(ifs, 0, sizeof(ifs));
+        memset(&cd, 0, sizeof(cd));
+        for (k = 0; k < 2; k++) {
+            alt[k].bInterfaceNumber = (uint8_t) k;
+            ifs[k].altsetting = &alt[k];
+            ifs[k].num_altsetting = 1;
+        }
+        cd.interface = ifs;
+
+        /* An unlisted Telit with only a QMI interface: ff/ff/ff, 8-byte
+         * interrupt-IN and a bulk pair, found by the fallback rule */
+        memset(alt, 0, sizeof(alt));
+        alt[0].bInterfaceClass = 0xff;
+        alt[0].bInterfaceSubClass = 0xff;
+        alt[0].bInterfaceProtocol = 0xff;
+        alt[0].bNumEndpoints = 3;
+        alt[0].endpoint = qmi_eps;
+        cd.bNumInterfaces = 1;
+        k = config_roles(&cd, usbserial_find_model(0x1bc7, 0x9999));
+        if (k != 1) {
+            fprintf(stderr, "FAIL: an unlisted QMI-only Telit has %d served interfaces, "
+                    "want 1\n", k);
+            fail = 1;
+        } else {
+            printf("ok: an unlisted QMI-only device is served, as the scan offers it\n");
+        }
+
+        /* The same triple with only a bulk pair (a Qualcomm part in its download
+         * mode) is still not a modem */
+        alt[0].bNumEndpoints = 2;
+        alt[0].endpoint = edl_eps;
+        k = config_roles(&cd, usbserial_find_model(0x05c6, 0x9008));
+        if (k != 0) {
+            fprintf(stderr, "FAIL: a bulk-only ff/ff/ff part has %d served interfaces, "
+                    "want 0\n", k);
+            fail = 1;
+        } else {
+            printf("ok: a bulk-only ff/ff/ff part is not served\n");
         }
     }
 
