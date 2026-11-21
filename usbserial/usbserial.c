@@ -94,8 +94,6 @@ static const usbserial_model_t models[] = {
 };
 
 #define CDC_SET_CONTROL_LINE_STATE  0x22
-#define CDC_LINE_DTR                0x01
-#define CDC_LINE_RTS                0x02
 
 /* QMI: the largest frame one request carries, and the largest reply fetched */
 #define USBSERIAL_QMI_TX_MAX        USBSERIAL_TX_XFER_SIZE
@@ -1190,12 +1188,12 @@ int usbserial_start(usbserial_dev_t *dev, usbserial_rx_cb_t rx_cb,
     for (i = 0; i < dev->num_ports; i++) {
         usbserial_port_t *port = &dev->ports[i];
 
-        /* Some modems drop QMI requests until DTR is up, and others refuse the
-         * request; neither stops the port */
+        /* DTR alone (see usbserial_open_line_state).  Some modems refuse the
+         * request, which doesn't stop the port */
         if (port->qmi) {
             libusb_control_transfer(dev->handle,
                     LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
-                    CDC_SET_CONTROL_LINE_STATE, CDC_LINE_DTR | CDC_LINE_RTS, port->ifnum,
+                    CDC_SET_CONTROL_LINE_STATE, usbserial_open_line_state(1), port->ifnum,
                     NULL, 0, 1000);
             continue;
         }
@@ -1207,7 +1205,7 @@ int usbserial_start(usbserial_dev_t *dev, usbserial_rx_cb_t rx_cb,
          * answer on the AT ports until it sees DTR */
         r = libusb_control_transfer(dev->handle,
                 LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
-                CDC_SET_CONTROL_LINE_STATE, CDC_LINE_DTR | CDC_LINE_RTS, port->ifnum,
+                CDC_SET_CONTROL_LINE_STATE, usbserial_open_line_state(0), port->ifnum,
                 NULL, 0, 1000);
 
         if (r < 0 && r != LIBUSB_ERROR_PIPE) {

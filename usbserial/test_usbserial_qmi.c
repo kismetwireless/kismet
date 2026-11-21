@@ -316,6 +316,17 @@ static void test_pick(void) {
     CHECK(usbserial_qmi_pick(NULL, 0) < 0, "no interfaces, no pick");
 }
 
+/* The line state each kind of port is opened with */
+static void test_open_line_state(void) {
+    uint16_t qmi = usbserial_open_line_state(1);
+    uint16_t serial = usbserial_open_line_state(0);
+
+    CHECK(qmi & USBSERIAL_CDC_LINE_DTR, "a QMI interface is opened with DTR");
+    CHECK(!(qmi & USBSERIAL_CDC_LINE_RTS), "a QMI interface is opened without RTS");
+    CHECK(qmi == 0x0001, "the QMI line state is exactly 0x0001");
+    CHECK(serial == 0x0003, "a serial port is opened with DTR and RTS");
+}
+
 int main(void) {
     printf("usbserial qmi selftest\n\n");
 
@@ -325,6 +336,7 @@ int main(void) {
     test_fetch();
     test_fetch_timeout();
     test_pick();
+    test_open_line_state();
 
     printf("\n%d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;

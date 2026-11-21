@@ -52,6 +52,21 @@
 #define USBSERIAL_CDC_RESPONSE_AVAILABLE    0x01
 #define USBSERIAL_CDC_NOTIFY_LEN            8
 
+/* SET_CONTROL_LINE_STATE bits */
+#define USBSERIAL_CDC_LINE_DTR              0x01
+#define USBSERIAL_CDC_LINE_RTS              0x02
+
+/* The line state a port is opened with.  A serial port gets DTR and RTS, as a
+ * host serial driver sets them.  A QMI interface gets DTR alone: some modems
+ * drop QMI requests until DTR is up, and some (the Orbic RC400L and Franklin T9
+ * hotspots) never bring their QMI channel up after a cold boot when RTS is
+ * raised with it. */
+static inline uint16_t usbserial_open_line_state(int qmi) {
+    if (qmi)
+        return USBSERIAL_CDC_LINE_DTR;
+    return USBSERIAL_CDC_LINE_DTR | USBSERIAL_CDC_LINE_RTS;
+}
+
 /* The whole frame's length when buf starts with one and holds all of it; 0
  * when it starts with one that isn't all there yet; -1 when it doesn't start
  * with a frame */
