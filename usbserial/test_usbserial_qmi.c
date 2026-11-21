@@ -197,6 +197,49 @@ static void test_fetch(void) {
     CHECK(f.busy == 0 && f.again == 0, "idle and nothing waiting");
 }
 
+/* A fetch the modem announced waits as long as a reply may take; a fetch that
+ * only asks whether more is queued must not hold the default pipe, because a
+ * modem that answers "nothing" by not answering at all would block every
+ * request queued behind it */
+static void test_fetch_timeout(void) {
+    usbserial_qmi_fetch_t f;
+
+    printf("response fetch timeouts\n");
+
+    CHECK(USBSERIAL_QMI_DRAIN_TIMEOUT_MS < USBSERIAL_QMI_FETCH_TIMEOUT_MS,
+            "a drain fetch gives up sooner than an announced one");
+    CHECK(USBSERIAL_QMI_DRAIN_TIMEOUT_MS <= 250,
+            "a drain fetch holds the pipe briefly");
+
+    memset(&f, 0, sizeof(f));
+
+    CHECK(usbserial_qmi_fetch_notify(&f) == 1, "notification starts a fetch");
+    CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_FETCH_TIMEOUT_MS,
+            "the announced fetch waits the full time");
+
+    CHECK(usbserial_qmi_fetch_done(&f, 1) == 1, "a frame fetches again");
+    CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_DRAIN_TIMEOUT_MS,
+            "the fetch after a frame is a drain");
+
+    CHECK(usbserial_qmi_fetch_done(&f, 1) == 1, "another frame");
+    CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_DRAIN_TIMEOUT_MS,
+            "still a drain");
+
+    /* A notification during the drain: once the drain comes back empty, the
+     * fetch made for it was announced */
+    CHECK(usbserial_qmi_fetch_notify(&f) == 0, "notification during the drain waits");
+    CHECK(usbserial_qmi_fetch_done(&f, 0) == 1, "the waiting notification fetches again");
+    CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_FETCH_TIMEOUT_MS,
+            "a fetch for a waiting notification waits the full time");
+
+    CHECK(usbserial_qmi_fetch_done(&f, 0) == 0, "empty ends it");
+
+    /* The next notification after idle is announced again */
+    CHECK(usbserial_qmi_fetch_notify(&f) == 1, "notification after idle");
+    CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_FETCH_TIMEOUT_MS,
+            "a new announced fetch waits the full time");
+}
+
 static void test_pick(void) {
     printf("qmi interface pick\n");
 
@@ -280,6 +323,7 @@ int main(void) {
     test_tx_next();
     test_notify();
     test_fetch();
+    test_fetch_timeout();
     test_pick();
 
     printf("\n%d checks, %d failed\n", g_checks, g_fails);

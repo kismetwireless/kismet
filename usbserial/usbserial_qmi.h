@@ -24,8 +24,11 @@
  * RESPONSE_AVAILABLE notification on the interface's interrupt endpoint, and
  * GET_ENCAPSULATED_RESPONSE fetches it, one frame per transfer.  One
  * notification can stand for several queued frames, so fetching repeats until
- * the modem has none left, which it reports by stalling the request (some may
- * return an empty reply instead).
+ * the modem has none left.  Most modems report that by stalling the request,
+ * some return an empty reply, and some don't answer it at all until a reply is
+ * queued.  Requests and fetches share the default control pipe, so a fetch
+ * that only asks whether more is queued gives up quickly: left waiting on a
+ * modem that doesn't answer, it would hold back every request behind it.
  *
  * A QMUX frame is 0x01, a little-endian u16 length counting every byte after
  * the 0x01, control flags, service and client id, then the service's message.
@@ -141,10 +144,18 @@ static inline usbserial_qmi_notify_t usbserial_qmi_notify_kind(const uint8_t *bu
 /* Fetching replies: at most one GET_ENCAPSULATED_RESPONSE in flight, drained
  * until the modem has nothing left.  A notification that comes while a fetch
  * is in flight is remembered, and costs one more fetch once the drain ends,
- * in case its frame was queued after the empty reply was decided. */
+ * in case its frame was queued after the empty reply was decided.
+ *
+ * A fetch made for a notification is announced, and waits as long as a reply
+ * may take.  The fetch after a frame only asks whether more is queued, and
+ * gives up after the drain timeout. */
+#define USBSERIAL_QMI_FETCH_TIMEOUT_MS  5000
+#define USBSERIAL_QMI_DRAIN_TIMEOUT_MS  100
+
 typedef struct {
     int busy;
     int again;
+    int announced;
 } usbserial_qmi_fetch_t;
 
 /* A RESPONSE_AVAILABLE came in; 1 to start a fetch now */
@@ -155,21 +166,30 @@ static inline int usbserial_qmi_fetch_notify(usbserial_qmi_fetch_t *f) {
     }
 
     f->busy = 1;
+    f->announced = 1;
     return 1;
 }
 
 /* A fetch finished, with a frame or with nothing pending; 1 to fetch again */
 static inline int usbserial_qmi_fetch_done(usbserial_qmi_fetch_t *f, int got_frame) {
-    if (got_frame)
+    if (got_frame) {
+        f->announced = 0;
         return 1;
+    }
 
     if (f->again) {
         f->again = 0;
+        f->announced = 1;
         return 1;
     }
 
     f->busy = 0;
     return 0;
+}
+
+/* How long the next fetch may wait for the modem */
+static inline unsigned int usbserial_qmi_fetch_timeout_ms(const usbserial_qmi_fetch_t *f) {
+    return f->announced ? USBSERIAL_QMI_FETCH_TIMEOUT_MS : USBSERIAL_QMI_DRAIN_TIMEOUT_MS;
 }
 
 /* What picking the QMI interface needs to know about each interface */

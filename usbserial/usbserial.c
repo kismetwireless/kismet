@@ -966,7 +966,7 @@ static void qmi_fetch_locked(usbserial_port_t *port) {
             LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_IN,
             USBSERIAL_CDC_GET_ENCAPSULATED, 0, port->ifnum, USBSERIAL_QMI_RX_MAX);
     libusb_fill_control_transfer(port->fetch, port->dev->handle, port->fetch->buffer,
-            qmi_fetch_complete, port, USBSERIAL_QMI_TIMEOUT_MS);
+            qmi_fetch_complete, port, usbserial_qmi_fetch_timeout_ms(&port->fetch_state));
 
     if (submit_locked(port->dev, port->fetch) == 0)
         port->fetch_busy = 1;
