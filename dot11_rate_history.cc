@@ -58,11 +58,13 @@ namespace {
         return static_cast<uint32_t>(std::min<uint64_t>(r, std::numeric_limits<uint32_t>::max()));
     }
 
+    using stored_bucket = dot11_rate_history::stored_bucket;
+
     // Close slot into a ring whose newest slot is newest, clearing the skipped ones (at most
     // the ring's size); a slot at or before the newest is never written
     template<size_t N>
-    bool ring_close(std::array<dot11_rate_bucket, N>& ring, uint64_t& newest, bool& used,
-            uint64_t slot, const dot11_rate_bucket& b) {
+    bool ring_close(std::array<stored_bucket, N>& ring, uint64_t& newest, bool& used,
+            uint64_t slot, const stored_bucket& b) {
         if (used) {
             if (slot <= newest)
                 return false;
@@ -80,9 +82,28 @@ namespace {
         return true;
     }
 
+    // A frame for slot: in place when the ring holds it, or closed as the new newest slot
+    // when it's after the newest; false when it's older than the ring
+    template<size_t N>
+    bool ring_add(std::array<stored_bucket, N>& ring, uint64_t& newest, bool& used,
+            uint64_t slot, uint32_t kbps, uint32_t key) {
+        if (used && slot <= newest) {
+            if (newest - slot >= N)
+                return false;
+
+            ring[slot % N].add_frame(kbps, key);
+            return true;
+        }
+
+        stored_bucket b;
+        b.add_frame(kbps, key);
+
+        return ring_close(ring, newest, used, slot, b);
+    }
+
     // The N slots ending at end, oldest first
     template<size_t N>
-    void ring_view(const std::array<dot11_rate_bucket, N>& ring, uint64_t newest, bool used,
+    void ring_view(const std::array<stored_bucket, N>& ring, uint64_t newest, bool used,
             uint64_t end, std::array<dot11_rate_bucket, N>& out) {
         out.fill({});
 
@@ -96,7 +117,7 @@ namespace {
             const uint64_t s = end + i - (N - 1);
 
             if (s <= newest && newest - s < N)
-                out[i] = ring[s % N];
+                out[i] = ring[s % N].b;
         }
     }
 }
@@ -231,31 +252,101 @@ dot11_rate_bucket dot11_rate_history::accum::bucket() const {
     return b;
 }
 
-void dot11_rate_history::close_minute(const accum& m) {
-    if (!ring_close(minute_ring, minute_newest, minute_ring_used, m.slot, m.bucket()))
+dot11_rate_history::stored_bucket dot11_rate_history::accum::stored() const {
+    stored_bucket s;
+
+    s.b = bucket();
+
+    // Only when the mean is the exact quotient; a saturated count or sum has none
+    if (frames != 0 && frames == s.b.frames && sum_kbps / frames == s.b.mean_kbps)
+        s.rem_kbps = static_cast<uint32_t>(sum_kbps % frames);
+
+    s.modal_votes = s.b.frames;
+
+    return s;
+}
+
+void dot11_rate_history::stored_bucket::add_frame(uint32_t kbps, uint32_t key) {
+    if (b.frames == 0) {
+        b = {1, kbps, kbps, key};
+        rem_kbps = 0;
+        modal_votes = 1;
+        return;
+    }
+
+    if (key == b.modal) {
+        modal_votes = sat_add32(modal_votes, 1);
+    } else if (modal_votes == 0) {
+        b.modal = key;
+        modal_votes = 1;
+    } else {
+        modal_votes--;
+    }
+
+    b.max_kbps = std::max(b.max_kbps, kbps);
+
+    if (b.frames == std::numeric_limits<uint32_t>::max())
         return;
 
-    if (m.frames == 0)
-        return;
+    // At most 2^32 frames of max_phy_rate_kbps, well inside 64 bits
+    const uint64_t sum = uint64_t{b.mean_kbps} * b.frames + rem_kbps + kbps;
 
-    const uint64_t h = m.slot / (hour_s / minute_s);
+    b.frames++;
+    b.mean_kbps = static_cast<uint32_t>(std::min<uint64_t>(sum / b.frames, b.max_kbps));
+    rem_kbps = static_cast<uint32_t>(sum % b.frames);
+}
 
+dot11_rate_history::accum *dot11_rate_history::hour_for(uint64_t h) {
     if (hour_open && h > hour.slot)
         close_hour();
 
     if (!hour_open) {
+        if (hour_ring_used && h <= hour_newest)
+            return nullptr;
+
         hour = accum{};
         hour.slot = h;
         hour_open = true;
     }
 
-    if (h == hour.slot)
-        hour.merge(m);
+    return h == hour.slot ? &hour : nullptr;
+}
+
+void dot11_rate_history::close_minute(const accum& m) {
+    if (!ring_close(minute_ring, minute_newest, minute_ring_used, m.slot, m.stored()))
+        return;
+
+    if (m.frames == 0)
+        return;
+
+    // The open minutes are never older than the open hour
+    if (auto *a = hour_for(m.slot / (hour_s / minute_s)))
+        a->merge(m);
 }
 
 void dot11_rate_history::close_hour() {
-    ring_close(hour_ring, hour_newest, hour_ring_used, hour.slot, hour.bucket());
+    ring_close(hour_ring, hour_newest, hour_ring_used, hour.slot, hour.stored());
     hour_open = false;
+}
+
+bool dot11_rate_history::add_closed(uint64_t minute, uint32_t kbps, uint32_t key) {
+    constexpr uint64_t per_hour = hour_s / minute_s;
+
+    const uint64_t h = minute / per_hour;
+
+    if (h + (hour_slots - 1) < cur.slot / per_hour)
+        return false;
+
+    if (auto *a = hour_for(h))
+        a->add_frame(kbps, key);
+    else if (!ring_add(hour_ring, hour_newest, hour_ring_used, h, kbps, key))
+        return false;
+
+    // A minute before the minute ring counts only in its hour, as it would in capture order
+    if (minute + (minute_slots - 1) >= cur.slot)
+        ring_add(minute_ring, minute_newest, minute_ring_used, minute, kbps, key);
+
+    return true;
 }
 
 dot11_rate_added dot11_rate_history::add(const dot11_phy_rate& r, int64_t ts, int64_t now) {
@@ -308,12 +399,19 @@ dot11_rate_added dot11_rate_history::add(const dot11_phy_rate& r, int64_t ts, in
     else if (minute == prev.slot)
         a = &prev;
 
+    const auto kbps = std::min(r.rate_kbps, max_phy_rate_kbps);
+
+    // Older than the open minutes, so older than the newest frame too
     if (a == nullptr) {
-        late++;
-        return dot11_rate_added::late;
+        if (!add_closed(minute, kbps, key)) {
+            late++;
+            return dot11_rate_added::late;
+        }
+
+        return dot11_rate_added::counted;
     }
 
-    a->add_frame(std::min(r.rate_kbps, max_phy_rate_kbps), key);
+    a->add_frame(kbps, key);
 
     const bool is_newest = t >= last_time;
     last_time = std::max(last_time, t);

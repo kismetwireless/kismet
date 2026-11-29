@@ -6416,11 +6416,15 @@ void kis_80211_phy::register_rate_history() {
     ids.uplink = reg("uplink", tracker_element_factory<map>(), "data frames sent by the client to its access point");
     ids.downlink = reg("downlink", tracker_element_factory<map>(), "data frames sent by the access point to the client");
     ids.last_time = reg("last_time", tracker_element_factory<u64>(), "capture time of the newest counted frame");
-    ids.minute = reg("minute", tracker_element_factory<map>(), "the last hour, by minute");
-    ids.hour = reg("hour", tracker_element_factory<map>(), "the last day, by hour");
+    ids.minute = reg("minute", tracker_element_factory<map>(),
+            "the last hour, by minute; frames arriving out of order count in their own minute, but the most "
+            "common rate of a minute that took frames after it closed may be approximate");
+    ids.hour = reg("hour", tracker_element_factory<map>(),
+            "the last day, by hour; frames arriving out of order count in their own hour, but the most "
+            "common rate of an hour that took frames after it closed may be approximate");
     ids.late = reg("late", tracker_element_factory<u64>(),
-            "frames dropped for a capture time before the previous minute, such as from a sensor whose "
-            "clock is behind another's");
+            "frames dropped for a capture time in an hour before the last day of hours (about a day before "
+            "the newest counted frame), such as from a sensor whose clock is that far behind another's");
     ids.future = reg("future", tracker_element_factory<u64>(),
             "frames dropped for a capture time more than 5 minutes past the server's clock");
     ids.invalid = reg("invalid", tracker_element_factory<u64>(),

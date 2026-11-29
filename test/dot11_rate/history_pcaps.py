@@ -4,8 +4,9 @@ the per-client history they should give.
 
 <out>/history.pcap: one AP and its clients.  Client A sends HT data to the AP (to a host
 beyond it, to a group address, to client B) and legacy data, and is sent VHT data by the AP
-(also relayed from B); A's null data, retries, probe request, a bad PLCP frame, an unequal
-modulation (unrated) frame, a late frame, frames with capture times at or before 2000-01-01
+(also relayed from B), and one uplink frame out of order that still counts; A's null data,
+retries, probe request, a bad PLCP frame, an unequal modulation (unrated) frame, a frame
+more than a day late, frames with capture times at or before 2000-01-01
 and one far in the future are not counted in the buckets.  A multicast downlink frame, a WDS
 4-address frame, a legacy-only client C, an unrated-only client D and a client E whose HT
 frames all have invalid or future capture times give no history (E takes no cap slot).
@@ -183,9 +184,11 @@ def main():
     for i in range(3):
         add(T0 + 42 + i, ht(40), qos_up(D, WIRED))
 
-    # Minute 2: HT MCS 3 (26 Mbps); then a late frame for minute 0
+    # Minute 2: HT MCS 3 (26 Mbps); then a frame out of order for the closed minute 0, which
+    # counts there, and a late one from three days before, which doesn't count
     add(T0 + 125, ht(3), qos_up(A, WIRED))
     add(T0 + 5, ht(7), qos_up(A, WIRED))
+    add(T0 - 3 * 86400, ht(7), qos_up(A, WIRED))
 
     # Invalid and future capture times
     add(0, ht(7), qos_up(A, WIRED))
@@ -202,17 +205,17 @@ def main():
     m0 = T0 // 60
     m2 = m0 + 2
     h0 = T0 // 3600
-    up_rates = [65000] * 14 + [54000] * 2
+    up_rates = [65000] * 15 + [54000] * 2
     expected = {
         A: {
             "uplink": {
-                "frames": 17, "late": 1, "future": 1, "invalid": 2, "unrated": 3, "last_time": T0 + 125,
+                "frames": 18, "late": 1, "future": 1, "invalid": 2, "unrated": 3, "last_time": T0 + 125,
                 "minute_start": (m2 - 59) * 60, "hour_start": (h0 - 23) * 3600,
-                "minutes": {57: {"frames": 16, "max_kbps": 65000, "mean_kbps": sum(up_rates) // 16,
+                "minutes": {57: {"frames": 17, "max_kbps": 65000, "mean_kbps": sum(up_rates) // 17,
                                  "mode": 2, "mcs": 7, "nss": 1, "bw_mhz": 20, "gi_ns": 800},
                             59: {"frames": 1, "max_kbps": 26000, "mean_kbps": 26000,
                                  "mode": 2, "mcs": 3, "nss": 1, "bw_mhz": 20, "gi_ns": 800}},
-                "hours": {23: {"frames": 17, "max_kbps": 65000, "mean_kbps": (sum(up_rates) + 26000) // 17,
+                "hours": {23: {"frames": 18, "max_kbps": 65000, "mean_kbps": (sum(up_rates) + 26000) // 18,
                                "mode": 2, "mcs": 7, "nss": 1, "bw_mhz": 20}},
             },
             "downlink": {
