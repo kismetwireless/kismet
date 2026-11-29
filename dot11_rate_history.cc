@@ -452,9 +452,20 @@ std::optional<dot11_rate_cap_token> dot11_rate_cap_token::acquire(std::atomic<si
     do {
         if (n >= cap)
             return std::nullopt;
-    } while (!counter.compare_exchange_weak(n, n + 1, std::memory_order_relaxed, std::memory_order_relaxed));
+    } while (!counter.compare_exchange_weak(n, n + 1, std::memory_order_acquire, std::memory_order_relaxed));
 
     return dot11_rate_cap_token{counter};
+}
+
+dot11_rate_added dot11_rate_state::add(dot11_rate_dir dir, const dot11_phy_rate& r, int64_t ts, int64_t now) {
+    auto& h = dir == dot11_rate_dir::uplink ? uplink : downlink;
+
+    const auto added = h.add(r, ts, now);
+
+    if (added == dot11_rate_added::newest)
+        activity->note(h.get_last_time());
+
+    return added;
 }
 
 std::atomic<size_t>& dot11_rate_clients() {

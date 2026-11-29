@@ -984,18 +984,29 @@ protected:
     std::shared_ptr<dot11_tracked_device> dot11_builder;
 
     // Per-client rate history (dot11_rate_history), off by default and with track_device_rrds=false;
-    // clients past the cap get none
+    // clients past the cap get none until the timer frees the least recently active ones
     static constexpr size_t rate_history_default_clients = 5000;
     static constexpr size_t rate_history_max_clients_limit = 1'000'000;
     static constexpr time_t rate_history_cap_log_s = 3600;
+    // Holder list entries per client slot, about 80 bytes each with the spare buffer; above 1
+    // so a full list always prunes to below its reserve
+    static constexpr size_t rate_history_holders_per_client = 2;
+    static_assert(rate_history_holders_per_client >= 2);
 
     bool rate_history = false;
     size_t rate_history_max_clients = rate_history_default_clients;
     int rate_history_timer = -1;
-    // Set by the packet path, logged from the timer
+    // Set by the packet path, logged and reclaimed from the timer
     std::atomic<bool> rate_history_refused{false};
     std::atomic<bool> rate_history_refused_unlogged{false};
+    std::atomic<bool> rate_history_refused_reclaim{false};
     time_t rate_history_last_cap_log = 0;
+    std::atomic<uint64_t> rate_history_evicted{0};
+
+    // Clients holding a history.  Lock order: device lock -> holders mutex (update_rate_history
+    // adds under the device pair lock); the reclaim never holds both.
+    kis_mutex rate_history_holders_mutex;
+    dot11_rate_holders<device_key> rate_history_holders;
 
     struct rate_history_series_ids {
         int start, step, frames, mean_kbps, max_kbps, mode, mcs, nss, bw_mhz, ru_code, gi_ns;
@@ -1005,7 +1016,7 @@ protected:
         int server_time, uplink, downlink;
         int last_time, minute, hour, late, future, invalid, unrated;
         rate_history_series_ids series;
-        int enabled, clients, max_clients, cap_reached;
+        int enabled, clients, max_clients, cap_reached, evicted;
     } rate_history_fields{};
 
     void register_rate_history();
@@ -1016,6 +1027,10 @@ protected:
             const std::shared_ptr<dot11_tracked_device>& clientdot11,
             const std::shared_ptr<kis_packet>& in_pack,
             const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    // After a client was refused a history, frees those of the least recently active clients; from the
+    // timer, holding no device lock
+    void reclaim_rate_history();
 
     std::shared_ptr<tracker_element_map> rate_history_direction(int id, const dot11_rate_history& h);
     std::shared_ptr<tracker_element> rate_history_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);

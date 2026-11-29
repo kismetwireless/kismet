@@ -26,12 +26,17 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "dot11_phy_rate.h"
 #include "macaddr.h"
@@ -349,9 +354,10 @@ private:
         counter{&c} { }
 
     void release() noexcept {
-        // Relaxed: the count guards no other data
+        // Release pairs with acquire(): a reused slot sees the old state's held=false, so a
+        // prune never keeps more live entries than the cap
         if (counter != nullptr)
-            counter->fetch_sub(1, std::memory_order_relaxed);
+            counter->fetch_sub(1, std::memory_order_release);
         counter = nullptr;
     }
 
@@ -361,13 +367,169 @@ private:
 // Clients holding a history, server wide
 std::atomic<size_t>& dot11_rate_clients();
 
+// Capture time of the newest frame a client's history counted in either direction, shared
+// with the list of history holders so the cap can pick the least recently active clients
+// without taking their device locks.  Written under the device lock; held goes false when
+// the history is freed.  Relaxed: a stale value only changes which client is picked, and the
+// device's own state is checked under its lock before it's freed.
+struct dot11_rate_activity {
+    std::atomic<uint64_t> last_time{0};
+    std::atomic<bool> held{true};
+
+    // One writer at a time, the device lock holder
+    void note(uint64_t t) {
+        if (t > last_time.load(std::memory_order_relaxed))
+            last_time.store(t, std::memory_order_relaxed);
+    }
+};
+
 struct dot11_rate_state {
     explicit dot11_rate_state(dot11_rate_cap_token&& t) :
-        token{std::move(t)} { }
+        token{std::move(t)},
+        activity{std::make_shared<dot11_rate_activity>()} { }
+
+    ~dot11_rate_state() {
+        activity->held.store(false, std::memory_order_relaxed);
+    }
+
+    dot11_rate_state(const dot11_rate_state&) = delete;
+    dot11_rate_state& operator=(const dot11_rate_state&) = delete;
+
+    // Counts the frame in dir's history and notes it in activity when it's that direction's
+    // newest; dir is uplink or downlink
+    dot11_rate_added add(dot11_rate_dir dir, const dot11_phy_rate& r, int64_t ts, int64_t now);
 
     dot11_rate_cap_token token;
+    // Never null
+    const std::shared_ptr<dot11_rate_activity> activity;
     dot11_rate_history uplink;
     dot11_rate_history downlink;
+};
+
+namespace dot11_rate_reclaim {
+    // Histories freed per reclaim pass once the cap is hit, as a percentage of the cap: enough
+    // for new clients to get one within a pass or two, few enough that a burst of new clients
+    // doesn't wipe the histories of clients that are still active
+    constexpr size_t batch_pct = 2;
+
+    constexpr size_t batch(size_t cap) {
+        return std::max<size_t>(1, cap / 100 * batch_pct + cap % 100 * batch_pct / 100);
+    }
+
+    // Histories a pass frees: none unless a client was refused one since the last pass (a full
+    // cap with no new clients keeps every history) and every slot is still taken (slots freed
+    // since the refusal, such as by device expiry, go to the refused clients first).  How many
+    // clients wait isn't counted, as that would write per refused frame, so a full cap frees
+    // the batch.
+    constexpr size_t to_free(bool refused, size_t holders, size_t cap) {
+        return refused && holders >= cap ? batch(cap) : 0;
+    }
+
+    static_assert(batch(0) == 1 && batch(3) == 1 && batch(50) == 1 && batch(100) == 2);
+    static_assert(batch(5000) == 100 && batch(1'000'000) == 20'000);
+    static_assert(batch(std::numeric_limits<size_t>::max()) > 0);
+}
+
+// Clients holding a history, keyed by K (the device key), for the cap to free the least
+// recently active ones.  Not thread safe: the owner locks it.  Entries whose history was freed
+// (device removed, or evicted) stay until prune().  Both buffers are reserved for max_entries
+// up front; the owner sizes max_entries above the most histories that can be held at once
+// (twice the cap), so a full list always prunes to below it and neither add() nor prune()
+// allocates.
+template<typename K>
+class dot11_rate_holders {
+public:
+    struct entry {
+        K key;
+        std::shared_ptr<dot11_rate_activity> activity;
+    };
+
+    explicit dot11_rate_holders(size_t max = 0) {
+        set_max(max);
+    }
+
+    dot11_rate_holders(const dot11_rate_holders&) = delete;
+    dot11_rate_holders& operator=(const dot11_rate_holders&) = delete;
+
+    void set_max(size_t max) {
+        max_entries = max;
+        entries.reserve(max);
+        spare.reserve(max);
+    }
+
+    // Always lists the entry.  A full list is pruned first: with at most half its entries held,
+    // that frees at least half, so the prune runs at most once per max_entries / 2 adds
+    // (amortized O(1)).  Only a list holding max_entries live histories, which the owner's
+    // sizing rules out, would grow past its reserve and allocate.
+    void add(const K& key, std::shared_ptr<dot11_rate_activity> a) {
+        if (entries.size() >= max_entries)
+            prune();
+
+        entries.push_back(entry{key, std::move(a)});
+    }
+
+    // Drops entries whose history was freed, keeping the order; returns how many.  Moved into
+    // the spare buffer rather than erased in place, as device_key has no copy assignment of
+    // its own.
+    size_t prune() {
+        const auto before = entries.size();
+
+        if (std::all_of(entries.begin(), entries.end(), held))
+            return 0;
+
+        spare.clear();
+
+        for (auto& e : entries)
+            if (held(e))
+                spare.emplace_back(std::move(e));
+
+        entries.swap(spare);
+        spare.clear();
+
+        return before - entries.size();
+    }
+
+    // Up to n entries that still hold a history, least recently active first; ties in list
+    // order.  Times are copied first, since writers may change them while this sorts.
+    std::vector<entry> oldest(size_t n) const {
+        std::vector<std::pair<uint64_t, size_t>> order;
+        order.reserve(entries.size());
+
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (held(entries[i]))
+                order.emplace_back(entries[i].activity->last_time.load(std::memory_order_relaxed), i);
+        }
+
+        n = std::min(n, order.size());
+
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(n), order.end());
+
+        std::vector<entry> ret;
+        ret.reserve(n);
+
+        for (size_t i = 0; i < n; i++)
+            ret.push_back(entries[order[i].second]);
+
+        return ret;
+    }
+
+    size_t size() const {
+        return entries.size();
+    }
+
+    // Entries that still hold a history
+    size_t live() const {
+        return static_cast<size_t>(std::count_if(entries.begin(), entries.end(), held));
+    }
+
+private:
+    static bool held(const entry& e) {
+        return e.activity != nullptr && e.activity->held.load(std::memory_order_relaxed);
+    }
+
+    size_t max_entries = 0;
+    std::vector<entry> entries;
+    std::vector<entry> spare;
 };
 
 #endif

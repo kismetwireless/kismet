@@ -1,7 +1,9 @@
 /* Tests for the per-client rate history (dot11_rate_history.cc): which frames count in which
  * direction, rate keys, minute and hour rings, open minutes, frames out of order, late,
  * future and invalid capture times, gaps, the modal rate, saturation, folding the open minutes
- * into a view, and the client cap token, including from several threads.  --bench times add().
+ * into a view, and the client cap token, including from several threads; the cap's reclaim:
+ * client activity, the holder list's victim order and bound, and the cap, evict and
+ * reacquire cycle.  --bench times add().
  *
  *   tools/unit.sh <tree> test/dot11_rate/history_test.cc dot11_rate_history.cc --flavor ubsan
  *   tools/unit.sh <tree> test/dot11_rate/history_test.cc dot11_rate_history.cc --flavor tsan
@@ -15,6 +17,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -960,6 +965,432 @@ void test_cap_threads() {
     CHECK_EQ(counter.load(), 0U);
 }
 
+void test_activity() {
+    current_case = "activity";
+
+    std::atomic<size_t> counter{0};
+    auto t = dot11_rate_cap_token::acquire(counter, 1);
+    CHECK(t.has_value());
+    if (!t)
+        return;
+
+    std::shared_ptr<dot11_rate_activity> a;
+
+    {
+        dot11_rate_state st{std::move(*t)};
+        a = st.activity;
+
+        CHECK(a != nullptr);
+        CHECK(a->held.load());
+        CHECK_EQ(a->last_time.load(), 0U);
+
+        CHECK(st.add(dot11_rate_dir::uplink, ht_rate(1, 13000), t0 + 100, now0) == dot11_rate_added::newest);
+        CHECK_EQ(a->last_time.load(), static_cast<uint64_t>(t0 + 100));
+
+        // Older frames in the other direction are that direction's newest, but not the client's
+        CHECK(st.add(dot11_rate_dir::downlink, ht_rate(1, 13000), t0 + 50, now0) == dot11_rate_added::newest);
+        CHECK_EQ(a->last_time.load(), static_cast<uint64_t>(t0 + 100));
+        CHECK(st.add(dot11_rate_dir::downlink, ht_rate(1, 13000), t0 + 200, now0) == dot11_rate_added::newest);
+        CHECK_EQ(a->last_time.load(), static_cast<uint64_t>(t0 + 200));
+
+        // Out of order, refused and unrated frames leave it
+        CHECK(st.add(dot11_rate_dir::uplink, ht_rate(1, 13000), t0 + 60, now0) == dot11_rate_added::counted);
+        CHECK(st.add(dot11_rate_dir::uplink, ht_rate(1, 13000), now0 + 3600, now0) == dot11_rate_added::future);
+        CHECK(st.add(dot11_rate_dir::uplink, ht_rate(1, 13000), hist::min_valid_ts, now0) ==
+                dot11_rate_added::invalid);
+        CHECK(st.add(dot11_rate_dir::uplink, ht_rate(1, 0), t0 + 300, now0) == dot11_rate_added::unrated);
+        CHECK_EQ(a->last_time.load(), static_cast<uint64_t>(t0 + 200));
+
+        CHECK_EQ(st.uplink.view().minutes[59].frames, 2U);
+        CHECK_EQ(counter.load(), 1U);
+    }
+
+    // Freeing the state releases the slot and marks the activity, which outlives it
+    CHECK_EQ(counter.load(), 0U);
+    CHECK(!a->held.load());
+    CHECK_EQ(a->last_time.load(), static_cast<uint64_t>(t0 + 200));
+}
+
+static_assert(dot11_rate_reclaim::batch(1) == 1 && dot11_rate_reclaim::batch(99) == 1 &&
+        dot11_rate_reclaim::batch(149) == 2 && dot11_rate_reclaim::batch(150) == 3);
+
+std::shared_ptr<dot11_rate_activity> activity_at(uint64_t t) {
+    auto a = std::make_shared<dot11_rate_activity>();
+    a->note(t);
+    return a;
+}
+
+std::vector<uint64_t> keys_of(const std::vector<dot11_rate_holders<uint64_t>::entry>& v) {
+    std::vector<uint64_t> r;
+    r.reserve(v.size());
+    for (const auto& e : v)
+        r.push_back(e.key);
+    return r;
+}
+
+void test_holders() {
+    current_case = "holders";
+
+    dot11_rate_holders<uint64_t> h{100};
+
+    CHECK(h.oldest(5).empty());
+    CHECK_EQ(h.prune(), 0U);
+
+    std::vector<std::shared_ptr<dot11_rate_activity>> acts;
+
+    // Keys 0..5 at times 50, 10, 40, 10, 30, 20
+    for (uint64_t t : {50U, 10U, 40U, 10U, 30U, 20U}) {
+        acts.push_back(activity_at(t));
+        h.add(acts.size() - 1, acts.back());
+    }
+
+    CHECK_EQ(h.size(), 6U);
+    CHECK(keys_of(h.oldest(0)).empty());
+    // Oldest first; the tie at 10 in list order
+    CHECK(keys_of(h.oldest(3)) == (std::vector<uint64_t>{1, 3, 5}));
+    CHECK(keys_of(h.oldest(100)) == (std::vector<uint64_t>{1, 3, 5, 4, 2, 0}));
+
+    // Freed histories are never picked and are pruned
+    acts[1]->held = false;
+    acts[5]->held = false;
+    CHECK(keys_of(h.oldest(3)) == (std::vector<uint64_t>{3, 4, 2}));
+    CHECK_EQ(h.size(), 6U);
+    CHECK_EQ(h.prune(), 2U);
+    CHECK_EQ(h.size(), 4U);
+    CHECK(keys_of(h.oldest(10)) == (std::vector<uint64_t>{3, 4, 2, 0}));
+
+    // A client becoming active moves to the back
+    acts[3]->note(60);
+    CHECK(keys_of(h.oldest(1)) == (std::vector<uint64_t>{4}));
+    // note never moves backwards
+    acts[3]->note(5);
+    CHECK_EQ(acts[3]->last_time.load(), 60U);
+
+    // Null activities are dropped, never picked
+    h.add(99, nullptr);
+    CHECK_EQ(h.size(), 5U);
+    CHECK_EQ(h.oldest(10).size(), 4U);
+    CHECK_EQ(h.prune(), 1U);
+}
+
+void test_holders_bound() {
+    current_case = "holders bound";
+
+    constexpr size_t cap = 10;
+    constexpr size_t max_entries = cap * 2;
+
+    dot11_rate_holders<uint64_t> h{max_entries};
+    std::vector<std::shared_ptr<dot11_rate_activity>> live;
+    size_t peak = 0;
+    size_t lost = 0;
+
+    // Clients that get a history and are removed at once, as under device churn, with no
+    // reclaim pass at all: a full list prunes inline, so it never passes its maximum and
+    // every live history stays listed
+    for (uint64_t i = 0; i < 10'000; i++) {
+        auto a = activity_at(i);
+
+        h.add(i, a);
+
+        if (i % 3 == 0) {
+            live.push_back(a);
+            if (live.size() > cap) {
+                live.front()->held = false;
+                live.erase(live.begin());
+            }
+        } else {
+            a->held = false;
+        }
+
+        peak = std::max(peak, h.size());
+        if (h.live() != live.size())
+            lost++;
+    }
+
+    CHECK_EQ(peak, max_entries);
+    CHECK_EQ(lost, 0U);
+    h.prune();
+    CHECK_EQ(h.size(), live.size());
+}
+
+static_assert(dot11_rate_reclaim::to_free(false, 100, 100) == 0);
+static_assert(dot11_rate_reclaim::to_free(true, 99, 100) == 0);
+static_assert(dot11_rate_reclaim::to_free(true, 100, 100) == 2);
+static_assert(dot11_rate_reclaim::to_free(true, 3, 3) == 1);
+
+// The phy's cap, packet path and reclaim pass, without the tracker: clients keyed by number
+// hold a state as a device's rate summary does
+struct cap_model {
+    size_t cap;
+    std::atomic<size_t> counter{0};
+    std::map<uint64_t, std::unique_ptr<dot11_rate_state>> devices;
+    dot11_rate_holders<uint64_t> holders;
+    bool refused = false;
+    uint64_t evicted = 0;
+
+    explicit cap_model(size_t c) :
+        cap{c},
+        holders{c * 2} { }
+
+    // A client's HT frame; false when it was refused a history
+    bool frame(uint64_t client, int64_t ts) {
+        auto& st = devices[client];
+
+        if (st == nullptr) {
+            auto t = dot11_rate_cap_token::acquire(counter, cap);
+
+            if (!t) {
+                refused = true;
+                return false;
+            }
+
+            auto s = std::make_unique<dot11_rate_state>(std::move(*t));
+            holders.add(client, s->activity);
+            st = std::move(s);
+        }
+
+        st->add(dot11_rate_dir::uplink, ht_rate(7, 65000), ts, now0 + 86400);
+        return true;
+    }
+
+    void remove(uint64_t client) {
+        devices.erase(client);
+    }
+
+    // The pass's two halves: picking under the holders lock, then freeing each under its
+    // device lock, which other threads may change in between
+    std::vector<dot11_rate_holders<uint64_t>::entry> pick() {
+        const bool r = std::exchange(refused, false);
+
+        holders.prune();
+
+        const auto n = dot11_rate_reclaim::to_free(r, counter.load(), cap);
+
+        if (n == 0)
+            return {};
+
+        return holders.oldest(n);
+    }
+
+    std::vector<uint64_t> apply(const std::vector<dot11_rate_holders<uint64_t>::entry>& victims) {
+        std::vector<uint64_t> freed;
+
+        for (const auto& v : victims) {
+            auto i = devices.find(v.key);
+
+            if (i == devices.end() || i->second == nullptr || i->second->activity != v.activity)
+                continue;
+
+            i->second.reset();
+            freed.push_back(v.key);
+            evicted++;
+        }
+
+        return freed;
+    }
+
+    std::vector<uint64_t> reclaim() {
+        return apply(pick());
+    }
+
+    bool has(uint64_t client) const {
+        auto i = devices.find(client);
+        return i != devices.end() && i->second != nullptr;
+    }
+};
+
+void test_evict_cycle() {
+    current_case = "evict cycle";
+
+    cap_model m{3};
+
+    // Nothing to do under the cap
+    CHECK(m.frame(1, t0 + 10));
+    CHECK(m.frame(2, t0 + 20));
+    CHECK(m.reclaim().empty());
+
+    CHECK(m.frame(3, t0 + 30));
+    CHECK_EQ(m.counter.load(), 3U);
+
+    // Full, but nobody was refused: every history stays
+    CHECK(m.reclaim().empty());
+    CHECK_EQ(m.counter.load(), 3U);
+    CHECK_EQ(m.evicted, 0U);
+
+    // Full: a fourth client is refused, and the pass frees the least recently active
+    CHECK(!m.frame(4, t0 + 40));
+    CHECK(!m.has(4));
+    CHECK(m.frame(1, t0 + 50));
+    CHECK(m.reclaim() == (std::vector<uint64_t>{2}));
+    CHECK_EQ(m.counter.load(), 2U);
+    CHECK_EQ(m.evicted, 1U);
+
+    // The new client gets the freed slot on its next frame
+    CHECK(m.frame(4, t0 + 60));
+    CHECK(m.has(4));
+    CHECK_EQ(m.counter.load(), 3U);
+
+    // The evicted client comes back with a fresh history once a slot is free
+    CHECK(!m.frame(2, t0 + 70));
+    CHECK(m.reclaim() == (std::vector<uint64_t>{3}));
+    CHECK(m.frame(2, t0 + 80));
+    CHECK(m.has(2));
+    CHECK_EQ(m.devices[2]->uplink.view().minutes[59].frames, 1U);
+    CHECK_EQ(m.devices[2]->activity->last_time.load(), static_cast<uint64_t>(t0 + 80));
+
+    // A removed device's entry is pruned
+    m.remove(1);
+    CHECK_EQ(m.counter.load(), 2U);
+    CHECK(m.frame(1, t0 + 90));
+    CHECK_EQ(m.counter.load(), 3U);
+    m.holders.prune();
+    CHECK_EQ(m.holders.size(), 3U);
+
+    // Holders are 4 (60), 2 (80) and 1 (90).  The device picked is removed and a new one with
+    // the same key gets a history before the pass frees it: the new history stays.
+    CHECK(!m.frame(5, t0 + 95));
+    const auto victims = m.pick();
+    CHECK(keys_of(victims) == (std::vector<uint64_t>{4}));
+    m.remove(4);
+    CHECK(m.frame(4, t0 + 100));
+    CHECK(m.apply(victims).empty());
+    CHECK(m.has(4));
+    CHECK_EQ(m.evicted, 2U);
+
+    // At the cap with no refusal since the last pass, nothing is freed
+    CHECK(m.reclaim().empty());
+    CHECK_EQ(m.evicted, 2U);
+    CHECK_EQ(m.counter.load(), 3U);
+
+    // The next refusal frees the least recently active
+    CHECK(!m.frame(6, t0 + 110));
+    CHECK(m.reclaim() == (std::vector<uint64_t>{2}));
+    CHECK_EQ(m.evicted, 3U);
+    CHECK_EQ(m.counter.load(), 2U);
+
+    // The counter always matches the states held
+    size_t held = 0;
+    for (const auto& d : m.devices)
+        held += d.second != nullptr;
+    CHECK_EQ(m.counter.load(), held);
+
+    m.devices.clear();
+    CHECK_EQ(m.counter.load(), 0U);
+    m.holders.prune();
+    CHECK_EQ(m.holders.size(), 0U);
+}
+
+// Cap 100: a client is refused at t=10, device expiry removes 50 holders before the pass at
+// t=60, and the pass frees nothing, since the refused client gets a freed slot on its next frame
+void test_reclaim_slots_freed() {
+    current_case = "reclaim slots freed";
+
+    cap_model m{100};
+
+    for (uint64_t c = 0; c < 100; c++)
+        CHECK(m.frame(c, t0 + 1));
+
+    CHECK(!m.frame(100, t0 + 10));
+
+    for (uint64_t c = 0; c < 50; c++)
+        m.remove(c);
+
+    CHECK_EQ(m.counter.load(), 50U);
+    CHECK(m.reclaim().empty());
+    CHECK_EQ(m.evicted, 0U);
+    CHECK_EQ(m.counter.load(), 50U);
+    CHECK(m.frame(100, t0 + 61));
+
+    // Full again with a refusal: the pass frees a batch, 2 of 100, oldest first
+    for (uint64_t c = 200; c < 249; c++)
+        CHECK(m.frame(c, t0 + 70));
+
+    CHECK_EQ(m.counter.load(), 100U);
+    CHECK(!m.frame(300, t0 + 80));
+    CHECK(m.reclaim() == (std::vector<uint64_t>{50, 51}));
+    CHECK_EQ(m.evicted, 2U);
+    CHECK_EQ(m.counter.load(), 98U);
+}
+
+// The holder list fills with freed entries between passes: the next new client prunes it
+// inline and gets its history at once, and every live history stays listed
+void test_holders_full() {
+    current_case = "holders full";
+
+    cap_model m{3};
+
+    // 6 entries max; 5 clients come and go before any pass, filling the list
+    for (uint64_t c = 0; c < 6; c++) {
+        CHECK(m.frame(c, t0 + 1));
+        if (c < 5)
+            m.remove(c);
+    }
+
+    CHECK_EQ(m.holders.size(), 6U);
+    CHECK_EQ(m.counter.load(), 1U);
+
+    // The next client prunes the full list inline and gets its history at once, no refusal
+    CHECK(m.frame(10, t0 + 2));
+    CHECK(m.has(10));
+    CHECK(!m.refused);
+    CHECK_EQ(m.holders.size(), 2U);
+    CHECK_EQ(m.holders.live(), 2U);
+    CHECK_EQ(m.counter.load(), 2U);
+}
+
+// Writers note frames while a reader picks victims, as the packet threads and the reclaim
+// timer do; under the tsan flavor this checks the activity atomics
+void test_holders_threads() {
+    current_case = "holders threads";
+
+    constexpr size_t clients = 64;
+    constexpr size_t rounds = 20000;
+
+    std::mutex mutex;
+    dot11_rate_holders<uint64_t> h{clients};
+    std::vector<std::shared_ptr<dot11_rate_activity>> acts;
+
+    for (size_t i = 0; i < clients; i++) {
+        acts.push_back(activity_at(i));
+        h.add(i, acts.back());
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> bad{false};
+
+    std::vector<std::thread> tv;
+
+    for (size_t w = 0; w < 4; w++) {
+        tv.emplace_back([&, w]() {
+            for (size_t r = 0; r < rounds; r++) {
+                // Each writer owns clients w, w + 4, ...
+                for (size_t i = w; i < clients; i += 4)
+                    acts[i]->note(clients + r);
+            }
+        });
+    }
+
+    tv.emplace_back([&]() {
+        while (!stop.load()) {
+            std::lock_guard<std::mutex> lk(mutex);
+            const auto v = h.oldest(8);
+            if (v.size() != 8)
+                bad = true;
+        }
+    });
+
+    for (size_t i = 0; i < 4; i++)
+        tv[i].join();
+
+    stop = true;
+    tv.back().join();
+
+    CHECK(!bad.load());
+
+    for (const auto& a : acts)
+        CHECK_EQ(a->last_time.load(), clients + rounds - 1);
+}
+
 void bench() {
     using clock = std::chrono::steady_clock;
 
@@ -1008,6 +1439,34 @@ void bench() {
         sink += h.view().minutes[59].frames;
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count();
     printf("bench view: %.1f ns per view (%llu)\n", static_cast<double>(ns) / views, (unsigned long long) sink);
+
+    // The timer pass at the 1M client limit: 2M listed, half freed, then the batch picked
+    {
+        constexpr size_t entries = 2'000'000;
+
+        dot11_rate_holders<uint64_t> holders{entries};
+        std::vector<std::shared_ptr<dot11_rate_activity>> acts;
+        acts.reserve(entries);
+
+        for (size_t i = 0; i < entries; i++) {
+            acts.push_back(activity_at(i));
+            holders.add(i, acts.back());
+            if (i % 2)
+                acts.back()->held = false;
+        }
+
+        // The list is full, so this add prunes inline, as the packet path does once per
+        // max_entries / 2 new histories
+        const auto p0 = clock::now();
+        holders.add(entries, activity_at(entries));
+        const auto p1 = clock::now();
+        const auto picked = holders.oldest(dot11_rate_reclaim::batch(entries / 2)).size();
+        const auto p2 = clock::now();
+
+        printf("bench prune: add to a full list of %zu entries (half freed) %.1f ms, now %zu; "
+                "oldest %zu: %.1f ms\n", entries, std::chrono::duration<double, std::milli>(p1 - p0).count(),
+                holders.size(), picked, std::chrono::duration<double, std::milli>(p2 - p1).count());
+    }
 }
 
 }
@@ -1033,6 +1492,13 @@ int main(int argc, char **argv) {
     test_saturation();
     test_cap_token();
     test_cap_threads();
+    test_activity();
+    test_holders();
+    test_holders_bound();
+    test_evict_cycle();
+    test_reclaim_slots_freed();
+    test_holders_full();
+    test_holders_threads();
 
     printf("%d checks, %d failures\n", checks, failures);
 

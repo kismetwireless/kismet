@@ -337,6 +337,8 @@ TEST_DOT11_RATE_HISTORY_FUZZ = test/dot11_rate/history_fuzz
 TEST_DOT11_RATE_HISTORY_FUZZ_O = test/dot11_rate/history_fuzz.cc.o dot11_rate_history.cc.o dot11_phy_rate.cc.o
 TEST_DOT11_RATE_MODEL_FUZZ = test/dot11_rate/model_fuzz
 TEST_DOT11_RATE_MODEL_FUZZ_O = test/dot11_rate/model_fuzz.cc.o dot11_rate_history.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_EVICT_FUZZ = test/dot11_rate/evict_fuzz
+TEST_DOT11_RATE_EVICT_FUZZ_O = test/dot11_rate/evict_fuzz.cc.o dot11_rate_history.cc.o dot11_phy_rate.cc.o
 
 # The wired datasource status record tests; built on request
 TEST_WIRED_STATUS = test/wired_helper/status_test
@@ -657,6 +659,9 @@ $(TEST_DOT11_RATE_HISTORY_FUZZ):	$(TEST_DOT11_RATE_HISTORY_FUZZ_O)
 
 $(TEST_DOT11_RATE_MODEL_FUZZ):	$(TEST_DOT11_RATE_MODEL_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_MODEL_FUZZ) $(TEST_DOT11_RATE_MODEL_FUZZ_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_EVICT_FUZZ):	$(TEST_DOT11_RATE_EVICT_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_EVICT_FUZZ) $(TEST_DOT11_RATE_EVICT_FUZZ_O) $(CXXLIBS)
 
 $(TEST_WIRED_STATUS):	$(TEST_WIRED_STATUS_O)
 	$(LD) $(LDFLAGS) -o $(TEST_WIRED_STATUS) $(TEST_WIRED_STATUS_O) $(CXXLIBS)
@@ -1345,7 +1350,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ)
 	@-rm -f test/dot11_rate/*.o $(TEST_DOT11_RATE) $(TEST_DOT11_RATE_FUZZ) $(TEST_DOT11_RATE_DUMP) \
 		$(TEST_DOT11_RATE_HDR_FUZZ) $(TEST_DOT11_RATE_HISTORY) $(TEST_DOT11_RATE_HISTORY_FUZZ) \
-		$(TEST_DOT11_RATE_MODEL_FUZZ)
+		$(TEST_DOT11_RATE_MODEL_FUZZ) $(TEST_DOT11_RATE_EVICT_FUZZ)
 	@-rm -f test/wired_helper/*.o $(TEST_WIRED_STATUS)
 	@-rm -f test/gpsd_tpv/*.o $(TEST_GPSD_TPV)
 	@-rm -f test/rtl433_json/*.o $(TEST_RTL433_JSON)

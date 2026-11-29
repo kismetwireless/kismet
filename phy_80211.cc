@@ -962,6 +962,10 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
             rate_history_max_clients = n;
         }
 
+        // Every live holder (at most the cap) plus as many freed ones again, so a full list
+        // prunes to half or less
+        rate_history_holders.set_max(rate_history_max_clients * rate_history_holders_per_client);
+
         _MSG_INFO("Keeping a last hour and last day history of Wi-Fi data rates for up to {} clients; "
                 "this uses about 5KB of RAM per client", rate_history_max_clients);
     }
@@ -6340,8 +6344,9 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
     }
 }
 
-// Lock order: device pair lock (held by process_client) -> nothing else; the client cap is a
-// lock-free atomic and the cap message is logged from the timer
+// Lock order: device pair lock (held by process_client) -> holders mutex, taken only when a
+// client gets a history; the client cap is a lock-free atomic, and the cap message and the
+// reclaim run from the timer
 void kis_80211_phy::update_rate_history(const std::shared_ptr<kis_tracked_device_base>& bssiddev,
         const std::shared_ptr<kis_tracked_device_base>& clientdev,
         const std::shared_ptr<dot11_tracked_device>& clientdot11,
@@ -6376,27 +6381,33 @@ void kis_80211_phy::update_rate_history(const std::shared_ptr<kis_tracked_device
         auto token = dot11_rate_cap_token::acquire(dot11_rate_clients(), rate_history_max_clients);
 
         if (!token) {
-            if (!rate_history_refused.load(std::memory_order_relaxed))
-                rate_history_refused.store(true, std::memory_order_relaxed);
-            if (!rate_history_refused_unlogged.load(std::memory_order_relaxed))
-                rate_history_refused_unlogged.store(true, std::memory_order_relaxed);
+            for (auto flag : {&rate_history_refused, &rate_history_refused_unlogged, &rate_history_refused_reclaim}) {
+                if (!flag->load(std::memory_order_relaxed))
+                    flag->store(true, std::memory_order_relaxed);
+            }
             return;
+        }
+
+        auto new_state = std::make_unique<dot11_rate_state>(std::move(*token));
+
+        // A full list prunes inline, at most once per cap new histories
+        {
+            kis_lock_guard<kis_mutex> lk(rate_history_holders_mutex, "dot11 rate history holders add");
+            rate_history_holders.add(clientdev->get_key(), new_state->activity);
         }
 
         auto created = clientdot11->get_rate_summary();
 
-        // The token goes back to the cap if the summary can't be made
+        // The state and its slot go back if the summary can't be made; its entry is pruned
         if (created == nullptr)
             return;
 
-        created->set_state(std::make_unique<dot11_rate_state>(std::move(*token)));
+        created->set_state(std::move(new_state));
         summary = created.get();
         state = summary->get_state();
     }
 
-    auto& history = dir == dot11_rate_dir::uplink ? state->uplink : state->downlink;
-
-    if (history.add(rate, ts, now) == dot11_rate_added::newest)
+    if (state->add(dir, rate, ts, now) == dot11_rate_added::newest)
         summary->set_rate(dir, rate);
 }
 
@@ -6453,6 +6464,9 @@ void kis_80211_phy::register_rate_history() {
     ids.max_clients = reg("max_clients", tracker_element_factory<u64>(), "most clients given a rate history");
     ids.cap_reached = reg("cap_reached", tracker_element_factory<u8>(),
             "a client was refused a rate history because the maximum was reached, since the server started");
+    ids.evicted = reg("evicted", tracker_element_factory<u64>(),
+            "rate histories freed from the least recently active clients to make room for new ones, "
+            "since the server started");
 
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
 
@@ -6595,8 +6609,67 @@ std::shared_ptr<tracker_element> kis_80211_phy::rate_history_status() {
     ret->insert(std::make_shared<tracker_element_uint64>(ids.max_clients, rate_history ? rate_history_max_clients : 0));
     ret->insert(std::make_shared<tracker_element_uint8>(ids.cap_reached,
                 rate_history_refused.load(std::memory_order_relaxed)));
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.evicted,
+                rate_history_evicted.load(std::memory_order_relaxed)));
 
     return ret;
+}
+
+// Lock order: holders mutex alone, then each victim's device lock alone; fetch_device takes the
+// device list lock with neither held
+void kis_80211_phy::reclaim_rate_history() {
+    const bool refused = rate_history_refused_reclaim.exchange(false, std::memory_order_relaxed);
+    const auto cap = rate_history_max_clients;
+
+    std::vector<dot11_rate_holders<device_key>::entry> victims;
+
+    {
+        kis_lock_guard<kis_mutex> lk(rate_history_holders_mutex, "dot11 rate history reclaim");
+
+        rate_history_holders.prune();
+
+        const auto n = dot11_rate_reclaim::to_free(refused, dot11_rate_clients().load(std::memory_order_relaxed), cap);
+
+        if (n == 0)
+            return;
+
+        victims = rate_history_holders.oldest(n);
+    }
+
+    uint64_t evicted = 0;
+
+    for (const auto& v : victims) {
+        auto dev = devicetracker->fetch_device(v.key);
+
+        if (dev == nullptr)
+            continue;
+
+        // Freed after the device lock is released
+        std::unique_ptr<dot11_rate_state> freed;
+
+        {
+            kis_device_lock dlk(dev, false);
+
+            auto dot11 = dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id);
+
+            if (dot11 == nullptr)
+                continue;
+
+            auto summary = dot11->rate_summary_if_any();
+
+            // Only the history this entry was made for; the key may name a newer device
+            if (summary == nullptr || summary->get_state() == nullptr ||
+                    summary->get_state()->activity != v.activity)
+                continue;
+
+            freed = summary->take_state();
+        }
+
+        evicted++;
+    }
+
+    if (evicted != 0)
+        rate_history_evicted.fetch_add(evicted, std::memory_order_relaxed);
 }
 
 void kis_80211_phy::process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
@@ -7380,15 +7453,18 @@ int kis_80211_phy::timetracker_event(int eventid) {
         devicetracker->do_device_work(worker);
     }
 
+    if (eventid == rate_history_timer)
+        reclaim_rate_history();
+
     if (eventid == rate_history_timer && rate_history_refused_unlogged.load(std::memory_order_relaxed)) {
         const auto now = static_cast<time_t>(Globalreg::globalreg->last_tv_sec);
 
         if (rate_history_last_cap_log == 0 || now - rate_history_last_cap_log >= rate_history_cap_log_s) {
             rate_history_refused_unlogged.store(false, std::memory_order_relaxed);
             rate_history_last_cap_log = now;
-            _MSG_INFO("Wi-Fi rate history (dot11_rate_history) is keeping its maximum of {} clients; "
-                    "new clients get no history until others expire.  Raise "
-                    "dot11_rate_history_max_clients to keep more.", rate_history_max_clients);
+            _MSG_INFO("Wi-Fi rate history (dot11_rate_history) reached its maximum of {} clients; "
+                    "expiring the histories of the least recently active clients so new clients "
+                    "get one.  Raise dot11_rate_history_max_clients to keep more.", rate_history_max_clients);
         }
     }
 
