@@ -1414,9 +1414,11 @@ public:
         }
     }
 
-    // Not copied by clones; holds the client's cap slot until the device is removed
+    // Not copied by clones; holds the client's cap slot until the device is removed or the
+    // cap frees it (take_state), keeping the newest rates above.  Under the device lock.
     dot11_rate_state *get_state() const { return state.get(); }
     void set_state(std::unique_ptr<dot11_rate_state> s) { state = std::move(s); }
+    std::unique_ptr<dot11_rate_state> take_state() { return std::move(state); }
 
 protected:
     virtual void register_fields() override {

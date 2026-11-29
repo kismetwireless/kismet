@@ -15,7 +15,11 @@ frames all have invalid or future capture times give no history (E takes no cap 
 <out>/clients.pcap (with --clients N): N clients each sending HT data to the AP, for the
 client cap and memory tests.
 
-    python3 -I test/dot11_rate/history_pcaps.py <out dir> [--clients N]
+<out>/rotate.pcap (with --rotate N): N clients that each send HT data for 30 s, one starting
+every 25 s, for a realtime replay with a small dot11_rate_history_max_clients: the cap frees
+the histories of the clients that went quiet so newer ones get one.
+
+    python3 -I test/dot11_rate/history_pcaps.py <out dir> [--clients N] [--rotate N]
 """
 
 import json
@@ -41,6 +45,11 @@ WDS_TA = "02:00:00:00:00:aa"
 WDS_RA = "02:00:00:00:00:ab"
 BCAST = "ff:ff:ff:ff:ff:ff"
 MCAST = "03:00:00:00:00:fb"
+
+# --rotate: client n starts n * ROTATE_STEP_S seconds after the first and sends for
+# ROTATE_ACTIVE_S seconds
+ROTATE_STEP_S = 25
+ROTATE_ACTIVE_S = 30
 
 LAYOUT = {1: (1, 1), 2: (1, 1), 3: (2, 4), 5: (1, 1), 14: (2, 2), 19: (1, 3), 21: (2, 12)}
 
@@ -134,8 +143,16 @@ def write_pcap(path, packets):
 def main():
     out = sys.argv[1]
     n_clients = 0
-    if len(sys.argv) > 3 and sys.argv[2] == "--clients":
-        n_clients = int(sys.argv[3])
+    n_rotate = 0
+    args = sys.argv[2:]
+    while len(args) >= 2:
+        if args[0] == "--clients":
+            n_clients = int(args[1])
+        elif args[0] == "--rotate":
+            n_rotate = int(args[1])
+        else:
+            sys.exit("history_pcaps: unknown option %s" % args[0])
+        args = args[2:]
     os.makedirs(out, exist_ok=True)
 
     p = []
@@ -247,6 +264,17 @@ def main():
                 cp.append((T0 + 3600 + i, ht(5) + qos_up(cm, WIRED)))
                 cp.append((T0 + 3600 + i, vht(4, 1) + qos_down(cm, WIRED)))
         write_pcap(os.path.join(out, "clients.pcap"), cp)
+
+    if n_rotate:
+        rp = []
+        for c in range(n_rotate):
+            cm = "06:01:00:00:00:%02x" % (c & 0xff)
+            start = T0 + 7200 + c * ROTATE_STEP_S
+            for t in range(start, start + ROTATE_ACTIVE_S, 2):
+                rp.append((t, ht(5) + qos_up(cm, WIRED)))
+                rp.append((t, vht(4, 1) + qos_down(cm, WIRED)))
+        rp.sort(key=lambda e: e[0])
+        write_pcap(os.path.join(out, "rotate.pcap"), rp)
 
     print("history_pcaps: %d frames%s" % (len(p), ", %d clients" % n_clients if n_clients else ""))
 
