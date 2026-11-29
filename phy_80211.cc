@@ -940,6 +940,32 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     max_device_ssids =
         Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_max_device_ssids", 128);
 
+    rate_history =
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_rate_history", false);
+
+    if (rate_history && devicetracker->get_ram_no_rrd()) {
+        _MSG_INFO("Not keeping Wi-Fi client rate history (dot11_rate_history) because device history "
+                "is turned off (track_device_rrds=false)");
+        rate_history = false;
+    }
+
+    if (rate_history) {
+        const size_t n =
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_rate_history_max_clients",
+                    rate_history_default_clients);
+
+        if (n < 1 || n > rate_history_max_clients_limit) {
+            _MSG_ERROR("dot11_rate_history_max_clients must be between 1 and {}; using {}",
+                    rate_history_max_clients_limit, rate_history_default_clients);
+            rate_history_max_clients = rate_history_default_clients;
+        } else {
+            rate_history_max_clients = n;
+        }
+
+        _MSG_INFO("Keeping a last hour and last day history of Wi-Fi data rates for up to {} clients; "
+                "this uses about 5KB of RAM per client", rate_history_max_clients);
+    }
+
     karma_detect =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_karma_detect", true);
 
@@ -1289,6 +1315,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
                 }));
 
+    register_rate_history();
 }
 
 kis_80211_phy::~kis_80211_phy() {
@@ -1299,6 +1326,7 @@ kis_80211_phy::~kis_80211_phy() {
     packetchain->remove_handler(&packet_dot11_content_filter, CHAINPOS_LOGGING);
 
     timetracker->remove_timer(device_idle_timer);
+    timetracker->remove_timer(rate_history_timer);
 }
 
 // Whether the packet's frequency should set the device channel: a valid one that differs
@@ -6198,6 +6226,9 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
             client_record->inc_datasize_retry(dot11info->datasize);
         }
 
+        if (rate_history)
+            update_rate_history(bssiddev, clientdev, clientdot11, in_pack, dot11info);
+
         if (pack_datainfo != NULL) {
             if (pack_datainfo->proto == proto_eap && pack_datainfo->auxstring != "") {
                 client_record->set_eap_identity(pack_datainfo->auxstring);
@@ -6307,6 +6338,261 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
         bssiddot11->get_associated_client_map()->insert(clientdev->get_macaddr(),
                 clientdev->get_tracker_key());
     }
+}
+
+// Lock order: device pair lock (held by process_client) -> nothing else; the client cap is a
+// lock-free atomic and the cap message is logged from the timer
+void kis_80211_phy::update_rate_history(const std::shared_ptr<kis_tracked_device_base>& bssiddev,
+        const std::shared_ptr<kis_tracked_device_base>& clientdev,
+        const std::shared_ptr<dot11_tracked_device>& clientdot11,
+        const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info) {
+    dot11_rate_frame f;
+    f.distrib = dot11info->distrib;
+    f.type = dot11info->type;
+    f.subtype = dot11info->subtype;
+    f.retry = dot11info->retry != 0;
+    f.source = dot11info->source_mac;
+    f.dest = dot11info->dest_mac;
+    f.bssid = dot11info->bssid_mac;
+
+    const auto dir = dot11_rate_direction(f, clientdev->get_macaddr(), bssiddev->get_macaddr());
+
+    if (dir == dot11_rate_dir::none)
+        return;
+
+    const auto& rate = in_pack->signal_info.phy_rate;
+    const int64_t ts = in_pack->ts.tv_sec;
+    const int64_t now = Globalreg::globalreg->last_tv_sec;
+
+    auto summary = clientdot11->rate_summary_if_any();
+    auto state = summary != nullptr ? summary->get_state() : nullptr;
+
+    if (state == nullptr) {
+        // A frame add() would refuse never takes a cap slot
+        if (!dot11_rate_allocates(rate) || !dot11_rate_history::time_ok(ts, now))
+            return;
+
+        auto token = dot11_rate_cap_token::acquire(dot11_rate_clients(), rate_history_max_clients);
+
+        if (!token) {
+            if (!rate_history_refused.load(std::memory_order_relaxed))
+                rate_history_refused.store(true, std::memory_order_relaxed);
+            if (!rate_history_refused_unlogged.load(std::memory_order_relaxed))
+                rate_history_refused_unlogged.store(true, std::memory_order_relaxed);
+            return;
+        }
+
+        auto created = clientdot11->get_rate_summary();
+
+        // The token goes back to the cap if the summary can't be made
+        if (created == nullptr)
+            return;
+
+        created->set_state(std::make_unique<dot11_rate_state>(std::move(*token)));
+        summary = created.get();
+        state = summary->get_state();
+    }
+
+    auto& history = dir == dot11_rate_dir::uplink ? state->uplink : state->downlink;
+
+    if (history.add(rate, ts, now) == dot11_rate_added::newest)
+        summary->set_rate(dir, rate);
+}
+
+void kis_80211_phy::register_rate_history() {
+    auto reg = [this](const std::string& name, auto builder, const std::string& desc) {
+        return entrytracker->register_field("dot11.rate_history." + name, std::move(builder), desc);
+    };
+
+    using u8 = tracker_element_uint8;
+    using u64 = tracker_element_uint64;
+    using map = tracker_element_map;
+    using vec = tracker_element_vector_double;
+
+    auto& ids = rate_history_fields;
+
+    ids.server_time = reg("server_time", tracker_element_factory<u64>(), "server time of the request");
+    ids.uplink = reg("uplink", tracker_element_factory<map>(), "data frames sent by the client to its access point");
+    ids.downlink = reg("downlink", tracker_element_factory<map>(), "data frames sent by the access point to the client");
+    ids.last_time = reg("last_time", tracker_element_factory<u64>(), "capture time of the newest counted frame");
+    ids.minute = reg("minute", tracker_element_factory<map>(), "the last hour, by minute");
+    ids.hour = reg("hour", tracker_element_factory<map>(), "the last day, by hour");
+    ids.late = reg("late", tracker_element_factory<u64>(),
+            "frames dropped for a capture time before the previous minute, such as from a sensor whose "
+            "clock is behind another's");
+    ids.future = reg("future", tracker_element_factory<u64>(),
+            "frames dropped for a capture time more than 5 minutes past the server's clock");
+    ids.invalid = reg("invalid", tracker_element_factory<u64>(),
+            "frames dropped for a capture time at or before 2000-01-01");
+    ids.unrated = reg("unrated", tracker_element_factory<u64>(),
+            "frames with no computable rate (unknown or reserved MCS, more than one user)");
+
+    auto& s = ids.series;
+    s.start = reg("start", tracker_element_factory<u64>(), "capture time of the first bucket");
+    s.step = reg("step", tracker_element_factory<u64>(), "seconds per bucket");
+    s.frames = reg("frames", tracker_element_factory<vec>(), "frames per bucket, oldest first");
+    s.mean_kbps = reg("mean_kbps", tracker_element_factory<vec>(), "mean PHY rate (kbps) per bucket");
+    s.max_kbps = reg("max_kbps", tracker_element_factory<vec>(), "highest PHY rate (kbps) per bucket");
+    s.mode = reg("mode", tracker_element_factory<vec>(),
+            "most common PHY per bucket: 0 none, 1 legacy, 2 HT, 3 VHT, 4 HE, 5 EHT, 6 S1G");
+    s.mcs = reg("mcs", tracker_element_factory<vec>(), "MCS of the most common rate per bucket");
+    s.nss = reg("nss", tracker_element_factory<vec>(), "spatial streams of the most common rate per bucket");
+    s.bw_mhz = reg("bw_mhz", tracker_element_factory<vec>(),
+            "channel width (MHz) of the most common rate per bucket, 0 unknown");
+    s.ru_code = reg("ru_code", tracker_element_factory<vec>(),
+            "HE / EHT resource unit of the most common rate per bucket, 0 the whole channel");
+    s.gi_ns = reg("gi_ns", tracker_element_factory<vec>(), "guard interval (ns) of the most common rate per bucket");
+
+    ids.enabled = reg("enabled", tracker_element_factory<u8>(), "client rate history is turned on");
+    ids.clients = reg("clients", tracker_element_factory<u64>(), "clients with a rate history");
+    ids.max_clients = reg("max_clients", tracker_element_factory<u64>(), "most clients given a rate history");
+    ids.cap_reached = reg("cap_reached", tracker_element_factory<u8>(),
+            "a client was refused a rate history because the maximum was reached, since the server started");
+
+    auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
+
+    httpd->register_route("/phy/phy80211/by-key/:key/rate_history", {"GET", "POST"}, httpd->RO_ROLE, {},
+            std::make_shared<kis_net_web_tracked_endpoint>(
+                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    return rate_history_endpoint(con);
+                }));
+
+    httpd->register_route("/phy/phy80211/rate_history/status", {"GET", "POST"}, httpd->RO_ROLE, {},
+            std::make_shared<kis_net_web_tracked_endpoint>(
+                [this](std::shared_ptr<kis_net_beast_httpd_connection>) {
+                    return rate_history_status();
+                }));
+
+    if (rate_history)
+        rate_history_timer = timetracker->register_timer(SERVER_TIMESLICES_SEC * 60, NULL, 1, this);
+}
+
+std::shared_ptr<tracker_element_map> kis_80211_phy::rate_history_direction(int id, const dot11_rate_history& h) {
+    const auto& ids = rate_history_fields;
+    const auto& s = ids.series;
+
+    auto ret = std::make_shared<tracker_element_map>(id);
+
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.last_time, h.get_last_time()));
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.late, h.get_late()));
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.future, h.get_future()));
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.invalid, h.get_invalid()));
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.unrated, h.get_unrated()));
+
+    const auto v = h.view();
+
+    auto series = [&](int sid, uint64_t start, uint64_t step, const auto& buckets) {
+        auto m = std::make_shared<tracker_element_map>(sid);
+
+        m->insert(std::make_shared<tracker_element_uint64>(s.start, start));
+        m->insert(std::make_shared<tracker_element_uint64>(s.step, step));
+
+        auto frames = std::make_shared<tracker_element_vector_double>(s.frames);
+        auto mean = std::make_shared<tracker_element_vector_double>(s.mean_kbps);
+        auto max = std::make_shared<tracker_element_vector_double>(s.max_kbps);
+        auto mode = std::make_shared<tracker_element_vector_double>(s.mode);
+        auto mcs = std::make_shared<tracker_element_vector_double>(s.mcs);
+        auto nss = std::make_shared<tracker_element_vector_double>(s.nss);
+        auto bw = std::make_shared<tracker_element_vector_double>(s.bw_mhz);
+        auto ru = std::make_shared<tracker_element_vector_double>(s.ru_code);
+        auto gi = std::make_shared<tracker_element_vector_double>(s.gi_ns);
+
+        for (auto& e : {frames, mean, max, mode, mcs, nss, bw, ru, gi})
+            e->reserve(buckets.size());
+
+        for (const auto& b : buckets) {
+            // Empty buckets are all 0
+            const auto r = b.frames != 0 ? dot11_rate_unkey(b.modal) : dot11_phy_rate{};
+
+            frames->push_back(b.frames);
+            mean->push_back(b.mean_kbps);
+            max->push_back(b.max_kbps);
+            mode->push_back(static_cast<double>(r.mode));
+            mcs->push_back(r.mcs);
+            nss->push_back(r.nss);
+            bw->push_back(r.bw_mhz);
+            ru->push_back(static_cast<double>(r.ru_code));
+            gi->push_back(r.mode == dot11_phy_mode::none ? 0 : dot11_gi_ns(r.mode, r.gi_code));
+        }
+
+        for (auto& e : {frames, mean, max, mode, mcs, nss, bw, ru, gi})
+            m->insert(e);
+
+        ret->insert(m);
+    };
+
+    series(ids.minute, v.minute_start, dot11_rate_history::minute_s, v.minutes);
+    series(ids.hour, v.hour_start, dot11_rate_history::hour_s, v.hours);
+
+    return ret;
+}
+
+std::shared_ptr<tracker_element> kis_80211_phy::rate_history_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+    auto ret = std::make_shared<tracker_element_map>();
+
+    const auto key = [&con]() -> std::optional<device_key> {
+        try {
+            return string_to_n<device_key>(con->uri_params()[":key"]);
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }();
+
+    if (!key || key->get_error()) {
+        con->set_status(400);
+        return ret;
+    }
+
+    auto dev = devicetracker->fetch_device(*key);
+
+    if (dev == nullptr) {
+        con->set_status(404);
+        return ret;
+    }
+
+    // Copied under the device's shared lock; the views are built after releasing it
+    dot11_rate_history uplink, downlink;
+
+    {
+        kis_device_lock dlk(dev, true);
+
+        auto dot11 = dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id);
+
+        if (dot11 == nullptr)
+            return ret;
+
+        const auto summary = dot11->rate_summary_if_any();
+        const auto state = summary != nullptr ? summary->get_state() : nullptr;
+
+        if (state == nullptr)
+            return ret;
+
+        uplink = state->uplink;
+        downlink = state->downlink;
+    }
+
+    ret->insert(std::make_shared<tracker_element_uint64>(rate_history_fields.server_time,
+                static_cast<uint64_t>(Globalreg::globalreg->last_tv_sec)));
+    ret->insert(rate_history_direction(rate_history_fields.uplink, uplink));
+    ret->insert(rate_history_direction(rate_history_fields.downlink, downlink));
+
+    return ret;
+}
+
+std::shared_ptr<tracker_element> kis_80211_phy::rate_history_status() {
+    const auto& ids = rate_history_fields;
+
+    auto ret = std::make_shared<tracker_element_map>();
+
+    ret->insert(std::make_shared<tracker_element_uint8>(ids.enabled, rate_history));
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.clients,
+                dot11_rate_clients().load(std::memory_order_relaxed)));
+    ret->insert(std::make_shared<tracker_element_uint64>(ids.max_clients, rate_history ? rate_history_max_clients : 0));
+    ret->insert(std::make_shared<tracker_element_uint8>(ids.cap_reached,
+                rate_history_refused.load(std::memory_order_relaxed)));
+
+    return ret;
 }
 
 void kis_80211_phy::process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
@@ -7088,6 +7374,18 @@ int kis_80211_phy::timetracker_event(int eventid) {
         phy80211_devicetracker_expire_worker worker(device_idle_expiration,
                 device_idle_min_packets, dot11_device_entry_id);
         devicetracker->do_device_work(worker);
+    }
+
+    if (eventid == rate_history_timer && rate_history_refused_unlogged.load(std::memory_order_relaxed)) {
+        const auto now = static_cast<time_t>(Globalreg::globalreg->last_tv_sec);
+
+        if (rate_history_last_cap_log == 0 || now - rate_history_last_cap_log >= rate_history_cap_log_s) {
+            rate_history_refused_unlogged.store(false, std::memory_order_relaxed);
+            rate_history_last_cap_log = now;
+            _MSG_INFO("Wi-Fi rate history (dot11_rate_history) is keeping its maximum of {} clients; "
+                    "new clients get no history until others expire.  Raise "
+                    "dot11_rate_history_max_clients to keep more.", rate_history_max_clients);
+        }
     }
 
     // Loop

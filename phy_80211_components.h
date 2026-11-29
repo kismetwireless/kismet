@@ -44,6 +44,7 @@
 #endif
 
 #include "devicetracker_component.h"
+#include "dot11_rate_history.h"
 #include "phy_80211_karma.h"
 #include "entrytracker.h"
 #include "globalregistry.h"
@@ -1353,6 +1354,134 @@ struct dot11_ctrl_peers {
     }
 };
 
+// The newest counted uplink and downlink rate of a client with a rate history (by capture
+// time); the history itself is served by /phy/phy80211/by-key/:key/rate_history
+class dot11_tracked_rate_summary : public tracker_component {
+public:
+    dot11_tracked_rate_summary() :
+        tracker_component() {
+        register_fields();
+        reserve_fields(NULL);
+    }
+
+    dot11_tracked_rate_summary(int in_id) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(NULL);
+    }
+
+    dot11_tracked_rate_summary(int in_id, std::shared_ptr<tracker_element_map> e) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(e);
+    }
+
+    dot11_tracked_rate_summary(const dot11_tracked_rate_summary *p) :
+        tracker_component{p} {
+        __ImportField(uplink_kbps, p);
+        __ImportField(uplink_mode, p);
+        __ImportField(uplink_mcs, p);
+        __ImportField(uplink_nss, p);
+        __ImportField(uplink_bw_mhz, p);
+        __ImportField(downlink_kbps, p);
+        __ImportField(downlink_mode, p);
+        __ImportField(downlink_mcs, p);
+        __ImportField(downlink_nss, p);
+        __ImportField(downlink_bw_mhz, p);
+
+        reserve_fields(nullptr);
+    }
+
+    virtual uint32_t get_signature() const override {
+        return adler32_checksum("dot11_tracked_rate_summary");
+    }
+
+    virtual std::shared_ptr<tracker_element> clone_type() noexcept override {
+        using this_t = typename std::remove_pointer<decltype(this)>::type;
+        auto r = std::make_shared<this_t>(this);
+        r->set_id(this->get_id());
+        return r;
+    }
+
+    // Only the fields that changed, checked against a local copy so an unchanged rate doesn't
+    // touch the tracked elements
+    void set_rate(dot11_rate_dir dir, const dot11_phy_rate& r) {
+        if (dir == dot11_rate_dir::uplink) {
+            set_changed(last_uplink, r, uplink_kbps, uplink_mode, uplink_mcs, uplink_nss, uplink_bw_mhz);
+        } else if (dir == dot11_rate_dir::downlink) {
+            set_changed(last_downlink, r, downlink_kbps, downlink_mode, downlink_mcs, downlink_nss,
+                    downlink_bw_mhz);
+        }
+    }
+
+    // Not copied by clones; holds the client's cap slot until the device is removed
+    dot11_rate_state *get_state() const { return state.get(); }
+    void set_state(std::unique_ptr<dot11_rate_state> s) { state = std::move(s); }
+
+protected:
+    virtual void register_fields() override {
+        constexpr auto modes = "0 none, 1 legacy, 2 HT, 3 VHT, 4 HE, 5 EHT, 6 S1G";
+
+        register_field("dot11.rate_summary.uplink_kbps",
+                "PHY rate (kbps) of the newest counted data frame sent by the client", &uplink_kbps);
+        register_field("dot11.rate_summary.uplink_mode",
+                fmt::format("PHY of the newest counted data frame sent by the client: {}", modes), &uplink_mode);
+        register_field("dot11.rate_summary.uplink_mcs",
+                "MCS of the newest counted data frame sent by the client", &uplink_mcs);
+        register_field("dot11.rate_summary.uplink_nss",
+                "spatial streams of the newest counted data frame sent by the client", &uplink_nss);
+        register_field("dot11.rate_summary.uplink_bw_mhz",
+                "channel width (MHz) of the newest counted data frame sent by the client, 0 unknown",
+                &uplink_bw_mhz);
+        register_field("dot11.rate_summary.downlink_kbps",
+                "PHY rate (kbps) of the newest counted data frame sent to the client", &downlink_kbps);
+        register_field("dot11.rate_summary.downlink_mode",
+                fmt::format("PHY of the newest counted data frame sent to the client: {}", modes), &downlink_mode);
+        register_field("dot11.rate_summary.downlink_mcs",
+                "MCS of the newest counted data frame sent to the client", &downlink_mcs);
+        register_field("dot11.rate_summary.downlink_nss",
+                "spatial streams of the newest counted data frame sent to the client", &downlink_nss);
+        register_field("dot11.rate_summary.downlink_bw_mhz",
+                "channel width (MHz) of the newest counted data frame sent to the client, 0 unknown",
+                &downlink_bw_mhz);
+    }
+
+    static void set_changed(dot11_phy_rate& last, const dot11_phy_rate& r,
+            const std::shared_ptr<tracker_element_uint32>& kbps,
+            const std::shared_ptr<tracker_element_uint8>& mode,
+            const std::shared_ptr<tracker_element_uint8>& mcs,
+            const std::shared_ptr<tracker_element_uint8>& nss,
+            const std::shared_ptr<tracker_element_uint16>& bw_mhz) {
+        if (r.rate_kbps != last.rate_kbps)
+            kbps->set(r.rate_kbps);
+        if (r.mode != last.mode)
+            mode->set(static_cast<uint8_t>(r.mode));
+        if (r.mcs != last.mcs)
+            mcs->set(r.mcs);
+        if (r.nss != last.nss)
+            nss->set(r.nss);
+        if (r.bw_mhz != last.bw_mhz)
+            bw_mhz->set(r.bw_mhz);
+        last = r;
+    }
+
+    // What the tracked fields hold; they start at 0, as an all-zero rate does
+    dot11_phy_rate last_uplink{};
+    dot11_phy_rate last_downlink{};
+    std::unique_ptr<dot11_rate_state> state;
+
+    std::shared_ptr<tracker_element_uint32> uplink_kbps;
+    std::shared_ptr<tracker_element_uint8> uplink_mode;
+    std::shared_ptr<tracker_element_uint8> uplink_mcs;
+    std::shared_ptr<tracker_element_uint8> uplink_nss;
+    std::shared_ptr<tracker_element_uint16> uplink_bw_mhz;
+    std::shared_ptr<tracker_element_uint32> downlink_kbps;
+    std::shared_ptr<tracker_element_uint8> downlink_mode;
+    std::shared_ptr<tracker_element_uint8> downlink_mcs;
+    std::shared_ptr<tracker_element_uint8> downlink_nss;
+    std::shared_ptr<tracker_element_uint16> downlink_bw_mhz;
+};
+
 // Bitset of top-level device types for easy sorting/browsing
 #define DOT11_DEVICE_TYPE_UNKNOWN           0
 // This device has beaconed
@@ -1719,6 +1848,7 @@ public:
             __ImportId(ctrl_only_stations_last_id, p);
 
             __ImportId(karma_id, p);
+            __ImportId(rate_summary_id, p);
 
             reserve_fields(nullptr);
         }
@@ -1896,6 +2026,11 @@ public:
     // Karma detection state, allocated with the first unbeaconed SSID; caller holds the
     // device lock
     __ProxyDynamicTrackable(karma, dot11_tracked_karma, karma, karma_id);
+
+    // Rate history of a client and its summary, allocated together with the first rated HT
+    // or later data frame (dot11_rate_history=true); caller holds the device lock
+    __ProxyDynamicTrackable(rate_summary, dot11_tracked_rate_summary, rate_summary, rate_summary_id);
+    dot11_tracked_rate_summary *rate_summary_if_any() const { return rate_summary.get(); }
 
     std::shared_ptr<dot11_advertised_ssid> get_last_adv_ssid() {
         return last_adv_ssid;
@@ -2175,6 +2310,11 @@ protected:
         karma_id =
             register_dynamic_field("dot11.device.karma",
                     "karma / mana access point detection", &karma);
+
+        rate_summary_id =
+            register_dynamic_field("dot11.device.rate_summary",
+                    "newest PHY rates of the client's data frames, with dot11_rate_history enabled",
+                    &rate_summary);
     }
 
     virtual void reserve_fields(std::shared_ptr<tracker_element_map> e) override {
@@ -2375,8 +2515,12 @@ protected:
     std::shared_ptr<tracker_element_uint64> ctrl_only_stations_last;
     uint16_t ctrl_only_stations_last_id;
     uint16_t karma_id;
+    // Next to the other ids, in their padding
+    uint16_t rate_summary_id = 0;
 
     std::shared_ptr<dot11_tracked_karma> karma;
+
+    std::shared_ptr<dot11_tracked_rate_summary> rate_summary;
 };
 
 #endif

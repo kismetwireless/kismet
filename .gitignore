@@ -55,6 +55,9 @@ test/dot11_rate/rate_test
 test/dot11_rate/decode_fuzz
 test/dot11_rate/rate_dump
 test/dot11_rate/hdr_fuzz
+test/dot11_rate/history_test
+test/dot11_rate/history_fuzz
+test/dot11_rate/model_fuzz
 test/wired_helper/wired_test
 test/wired_helper/priv_test
 test/wired_helper/ifup_test
