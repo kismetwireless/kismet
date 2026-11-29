@@ -982,6 +982,44 @@ protected:
     device_display_type devtype_device;
 
     std::shared_ptr<dot11_tracked_device> dot11_builder;
+
+    // Per-client rate history (dot11_rate_history), off by default and with track_device_rrds=false;
+    // clients past the cap get none
+    static constexpr size_t rate_history_default_clients = 5000;
+    static constexpr size_t rate_history_max_clients_limit = 1'000'000;
+    static constexpr time_t rate_history_cap_log_s = 3600;
+
+    bool rate_history = false;
+    size_t rate_history_max_clients = rate_history_default_clients;
+    int rate_history_timer = -1;
+    // Set by the packet path, logged from the timer
+    std::atomic<bool> rate_history_refused{false};
+    std::atomic<bool> rate_history_refused_unlogged{false};
+    time_t rate_history_last_cap_log = 0;
+
+    struct rate_history_series_ids {
+        int start, step, frames, mean_kbps, max_kbps, mode, mcs, nss, bw_mhz, ru_code, gi_ns;
+    };
+
+    struct rate_history_ids {
+        int server_time, uplink, downlink;
+        int last_time, minute, hour, late, future, invalid, unrated;
+        rate_history_series_ids series;
+        int enabled, clients, max_clients, cap_reached;
+    } rate_history_fields{};
+
+    void register_rate_history();
+
+    // Counts a data frame in the client's history; under the device pair lock of process_client
+    void update_rate_history(const std::shared_ptr<kis_tracked_device_base>& bssiddev,
+            const std::shared_ptr<kis_tracked_device_base>& clientdev,
+            const std::shared_ptr<dot11_tracked_device>& clientdot11,
+            const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    std::shared_ptr<tracker_element_map> rate_history_direction(int id, const dot11_rate_history& h);
+    std::shared_ptr<tracker_element> rate_history_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);
+    std::shared_ptr<tracker_element> rate_history_status();
 };
 
 struct pcapng_phy80211_accept_ftor {
