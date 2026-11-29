@@ -20,7 +20,9 @@
 // such as charts.series(i).  A line with axis: 'right' is scaled on its own,
 // against an axis on the right (labelled with its unit), for two measures
 // with different units on one graph; fmt on a line formats its readout (and
-// a right line's axis labels), and fill on a line overrides the graph's.
+// a right line's axis labels), fill on a line overrides the graph's, and
+// step: true on a line holds each value across its slot, for settings that
+// change in steps (an MCS index) rather than readings.
 //
 // type: 'mirror' draws two bar series back to back, the first above the
 // axis and the second below it, such as packets sent and received:
@@ -230,7 +232,8 @@ export function historyGraph({ type = 'bar', unit = '', height = '7rem', min = n
         } else {
             // The line's pieces: one between readings with joinGaps, else one per
             // run of neighbouring readings
-            const segments = (vals, y) => {
+            // A stepped line holds each value across its whole slot
+            const segments = (vals, y, steps) => {
                 const out = [];
                 let cur = null;
                 vals.forEach((v, i) => {
@@ -241,13 +244,16 @@ export function historyGraph({ type = 'bar', unit = '', height = '7rem', min = n
                     }
                     if (!cur)
                         out.push(cur = []);
-                    cur.push([px(i), y(v)]);
+                    if (steps)
+                        cur.push([px(i) - step / 2, y(v)], [px(i) + step / 2, y(v)]);
+                    else
+                        cur.push([px(i), y(v)]);
                 });
                 return out;
             };
 
-            const drawLine = (vals, y, shade = fill) => {
-                const segs = segments(vals, y);
+            const drawLine = (vals, y, shade = fill, steps = false) => {
+                const segs = segments(vals, y, steps);
                 if (shade) {
                     const floor = y(bottom);
                     ctx.globalAlpha = 0.2;
@@ -282,7 +288,7 @@ export function historyGraph({ type = 'bar', unit = '', height = '7rem', min = n
                     const c = resolve(l.color) || color;
                     ctx.strokeStyle = c;
                     ctx.fillStyle = c;
-                    drawLine(l.values, yOf(l), l.fill ?? fill);
+                    drawLine(l.values, yOf(l), l.fill ?? fill, l.step);
                 }
             } else {
                 drawLine(values, y);
