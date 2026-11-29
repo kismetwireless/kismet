@@ -3,10 +3,13 @@
 import { registerChannelPicker, wifiChannel, wifiSpan } from './dot11_channels.js';
 import { registerInsights } from './dot11_insights.js';
 import { registerAirspace } from './dot11_airspace.js';
+import { rateText, summaryText, linkParts } from './dot11_rates.js';
+import { rateHistoryView } from './dot11_ratehistory.js';
 
 const phy = 'IEEE802.11';
 const base = 'kismet.device.base';
 const beacon = 'dot11.device/dot11.device.last_beaconed_ssid_record';
+const rateSummary = 'dot11.device/dot11.device.rate_summary';
 
 // The Wi-Fi channel number at a frequency in kHz, or null if it isn't the
 // centre of a Wi-Fi channel
@@ -242,6 +245,42 @@ export function register(kismet) {
         filterKind: 'text',
         render: (row) => (typeof row.beacon_info === 'string' ? row.beacon_info : ''),
     });
+
+    // The newest counted rate each way, for clients with a rate history
+    // (dot11_rate_history); devices without one have 0
+    const rs = 'dot11.rate_summary';
+    const rateColumn = (dir, title, priority, what) => {
+        const f = (k) => `${rateSummary}/${rs}.${dir}_${k}`;
+        const n = (row, k) => row[`${rs}.${dir}_${k}`];
+        const rated = (row) => n(row, 'kbps') > 0 && n(row, 'mode') > 0;
+        const columns = [
+            { id: 'rate', title: `${title} rate`, width: '7.5em', key: 'kbps',
+                description: `PHY rate of the newest counted data frame ${what}`,
+                render: (row) => rateText(n(row, 'kbps')),
+                tooltip: (row) => linkParts(n(row, 'mode'), n(row, 'mcs'), n(row, 'nss'), n(row, 'bw_mhz')) },
+            { id: 'mcs', title: `${title} MCS`, width: '7em', key: 'mcs',
+                description: `PHY and MCS of the newest counted data frame ${what}`,
+                render: (row) => linkParts(n(row, 'mode'), n(row, 'mcs')) },
+            { id: 'nss', title: `${title} NSS`, width: '6em', key: 'nss',
+                description: `Spatial streams of the newest counted data frame ${what}`,
+                render: (row) => (n(row, 'mode') > 1 && n(row, 'nss') > 0 ? String(n(row, 'nss')) : '') },
+            { id: 'width', title: `${title} width`, width: '7em', key: 'bw_mhz',
+                description: `Channel width of the newest counted data frame ${what}`,
+                render: (row) => (n(row, 'bw_mhz') > 0 ? `${n(row, 'bw_mhz')} MHz` : '') },
+        ];
+        columns.forEach((c, i) => ui.deviceColumns.add({
+            id: `wifi_${dir}_${c.id}`, title: c.title, priority: priority + i, group: 'Wi-Fi link rates', width: c.width,
+            align: c.id === 'mcs' ? 'left' : 'right', description: c.description,
+            fields: ['kbps', 'mode', 'mcs', 'nss', 'bw_mhz'].map((k) => f(k)),
+            sortField: f(c.key),
+            filterKind: 'number',
+            filterPresent: f('kbps'),
+            render: (row) => (rated(row) ? c.render(row) : ''),
+            tooltip: c.tooltip ? (row) => (rated(row) ? c.tooltip(row) : '') : undefined,
+        }));
+    };
+    rateColumn('uplink', 'Uplink', 120, 'sent by the client');
+    rateColumn('downlink', 'Downlink', 124, 'sent to the client');
 
     registerDetails(kismet);
 }
@@ -1061,6 +1100,37 @@ function registerDetails(kismet) {
                         help: 'How much data this device has sent.' },
                     { title: 'Retried data', field: `${d}/${d}.datasize_retry`, format: format.size,
                         help: 'How much data was sent again after being lost.' },
+                ],
+            },
+
+            {
+                id: 'link_rates', group: 'Link rates',
+                show: (dev) => hasKeys(api.field(dev, rateSummary)),
+                help: 'The PHY rate a client\'s data frames were sent at: the speed of the radio link, not how much data ' +
+                    'got through.  Uplink is what the client sent; downlink is what its access point sent to it.  The ' +
+                    'graphs show the mean and highest rate and the most common MCS, spatial streams and channel width of ' +
+                    'each minute or hour.  Counted: unicast data frames that aren\'t retries and have a rate in the ' +
+                    'capture header.  Times are capture times, so the hour or day shown ends at the client\'s newest ' +
+                    'counted frame, which may be long ago for a client that went quiet or a replayed capture.  Kismet ' +
+                    'keeps this only with dot11_rate_history=true, for at most dot11_rate_history_max_clients clients.',
+                fields: [
+                    { id: 'rate_uplink', title: 'Newest uplink', value: (dev) => summaryText(api.field(dev, rateSummary), 'uplink'),
+                        empty: muted('None yet'), hideEmpty: true,
+                        help: 'The rate of the newest counted data frame the client sent.' },
+                    { id: 'rate_downlink', title: 'Newest downlink', value: (dev) => summaryText(api.field(dev, rateSummary), 'downlink'),
+                        empty: muted('None yet'), hideEmpty: true,
+                        help: 'The rate of the newest counted data frame sent to the client.' },
+                    {
+                        id: 'rate_history', wide: true,
+                        value: (dev) => dev[`${base}.key`],
+                        draw: (cell, key, _rec, state) => {
+                            if (!state.view && key) {
+                                state.view = rateHistoryView(kismet, key);
+                                cell.replaceChildren(state.view.node);
+                            }
+                            state.view?.poke();
+                        },
+                    },
                 ],
             },
 

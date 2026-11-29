@@ -777,6 +777,10 @@ tr.highlighted .bar-graph { fill: currentColor; }
 .timeline-axis { display: grid; grid-template-columns: minmax(0, 11rem) minmax(50%, 1fr); gap: 0.5rem; font-size: 0.78em; margin-top: 0.15rem; }
 .timeline-axis-ends { display: flex; justify-content: space-between; gap: 0.5rem; white-space: nowrap; }
 .timeline-note { font-size: 0.82em; }
+.rate-history-dir { margin-top: 0.5rem; }
+.rate-history-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5em; font-weight: 600; }
+.rate-history-title .muted { font-weight: normal; font-size: 0.85em; }
+.rate-history-caption, .rate-history-note { font-size: 0.82em; margin: 0.1rem 0; }
 .related-newest { margin: 0.1rem 0 0.4rem; }
 .related-newest .icon { margin-left: 0.3em; }
 .timeline-mark {
