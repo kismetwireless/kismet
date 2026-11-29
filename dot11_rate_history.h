@@ -21,7 +21,8 @@
 
 // Per-client history of the PHY rates of data frames, uplink (sent by the client to its AP)
 // and downlink (sent by the AP to the client): the last hour by minute and the last day by
-// hour, keyed by capture time.  Fixed size, no allocation after construction.
+// hour, keyed by capture time.  Frames may arrive in any order within the last day (packet
+// threads and sensors reorder them).  Fixed size, no allocation after construction.
 
 #include "config.h"
 
@@ -170,7 +171,7 @@ enum class dot11_rate_added : uint8_t {
     // Counted, and the newest frame so far by capture time
     newest,
     counted,
-    // Before the previous open minute
+    // Before the hour ring: more than hour_slots - 1 hours before the newest frame's hour
     late,
     // More than future_slack_s past wall time
     future,
@@ -213,7 +214,10 @@ public:
 
     // ts is the capture time, now the server's wall time (0 or invalid skips the future check).
     // Any rated frame counts, legacy ones included; only creating a history needs HT or later
-    // (dot11_rate_allocates).
+    // (dot11_rate_allocates).  Frames out of order count as they would in capture order: in
+    // their minute while it's in the minute ring, and in their hour while it's in the hour
+    // ring, with exact frames, mean and max.  The most common rate of a bucket that was
+    // already closed is a majority vote (stored_bucket), so it may be approximate.
     dot11_rate_added add(const dot11_phy_rate& r, int64_t ts, int64_t now);
 
     struct view_t {
@@ -249,6 +253,18 @@ public:
         uint32_t top() const;
     };
 
+    // A closed bucket, with the remainder of its rate sum over its frames so later frames keep
+    // the mean exact, and a Boyer-Moore vote count for its most common rate: a bucket that
+    // closed with frames keeps its rate unless later frames outnumber them, and one that
+    // closed empty reports any strict majority of its later frames
+    struct stored_bucket {
+        dot11_rate_bucket b;
+        uint32_t rem_kbps = 0;
+        uint32_t modal_votes = 0;
+
+        void add_frame(uint32_t kbps, uint32_t key);
+    };
+
     struct accum {
         uint64_t slot = 0;
         uint64_t frames = 0;
@@ -261,16 +277,22 @@ public:
         // A closed minute into an hour
         void merge(const accum& m);
         dot11_rate_bucket bucket() const;
+        stored_bucket stored() const;
     };
 
 private:
     void close_minute(const accum& m);
     void close_hour();
+    // The open hour for hour h, closing the open one and opening h when h is newer; nullptr
+    // when h is already closed into the hour ring
+    accum *hour_for(uint64_t h);
+    // A frame older than the open minutes; false when its hour is before the hour ring
+    bool add_closed(uint64_t minute, uint32_t kbps, uint32_t key);
 
-    std::array<dot11_rate_bucket, minute_slots> minute_ring{};
-    std::array<dot11_rate_bucket, hour_slots> hour_ring{};
+    std::array<stored_bucket, minute_slots> minute_ring{};
+    std::array<stored_bucket, hour_slots> hour_ring{};
 
-    // Open minutes: cur and the one before it, which takes frames arriving a little late
+    // Open minutes: cur and the one before it; older minutes in the ring take frames too
     accum cur;
     accum prev;
     accum hour;
@@ -293,7 +315,7 @@ private:
 
 // Copied freely by readers; holds no ownership
 static_assert(std::is_trivially_copyable_v<dot11_rate_history>);
-static_assert(sizeof(dot11_rate_history) <= 1792);
+static_assert(sizeof(dot11_rate_history) <= 2400);
 
 // One count of the process-wide number of clients with a history.  Acquire refuses at the
 // cap; the count is released once, when the token holding it is destroyed.

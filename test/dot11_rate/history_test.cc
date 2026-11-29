@@ -1,12 +1,13 @@
 /* Tests for the per-client rate history (dot11_rate_history.cc): which frames count in which
- * direction, rate keys, minute and hour rings, open minutes, late, future and invalid capture
- * times, gaps, the modal rate, saturation, folding the open minutes into a view, and the
- * client cap token, including from several threads.  --bench times add().
+ * direction, rate keys, minute and hour rings, open minutes, frames out of order, late,
+ * future and invalid capture times, gaps, the modal rate, saturation, folding the open minutes
+ * into a view, and the client cap token, including from several threads.  --bench times add().
  *
  *   tools/unit.sh <tree> test/dot11_rate/history_test.cc dot11_rate_history.cc --flavor ubsan
  *   tools/unit.sh <tree> test/dot11_rate/history_test.cc dot11_rate_history.cc --flavor tsan
  */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -15,8 +16,10 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "dot11_rate_history.h"
@@ -322,17 +325,19 @@ void test_roll_and_open_minutes() {
     CHECK_EQ(v.hours[23].frames, 3U);
     CHECK_EQ(v.hours[23].max_kbps, 26000U);
 
-    // A frame for the previous minute still counts there; one for the minute before is late
+    // A frame for the previous minute still counts there, and one for a closed minute in it
     current_case = "open minutes";
     CHECK(h.add(ht_rate(4, 39000), t0 + 61, now0) == dot11_rate_added::counted);
-    CHECK(h.add(ht_rate(4, 39000), t0 + 59, now0) == dot11_rate_added::late);
-    CHECK_EQ(h.get_late(), 1U);
+    CHECK(h.add(ht_rate(4, 39000), t0 + 59, now0) == dot11_rate_added::counted);
+    CHECK_EQ(h.get_late(), 0U);
 
     v = h.view();
     CHECK_EQ(v.minutes[58].frames, 2U);
     CHECK_EQ(v.minutes[58].max_kbps, 39000U);
-    CHECK_EQ(v.minutes[57].frames, 1U);
-    CHECK_EQ(v.hours[23].frames, 4U);
+    CHECK_EQ(v.minutes[57].frames, 2U);
+    CHECK_EQ(v.minutes[57].max_kbps, 39000U);
+    CHECK_EQ(v.minutes[57].mean_kbps, (13000U + 39000) / 2);
+    CHECK_EQ(v.hours[23].frames, 5U);
 
     // The last time is the newest counted, not the last added
     CHECK_EQ(h.get_last_time(), static_cast<uint64_t>(t0 + 120));
@@ -426,6 +431,210 @@ void test_gaps_and_hours() {
     }
 }
 
+// Packet threads hand one client's frames over out of order, minutes apart on a fast replay
+void test_reorder() {
+    current_case = "reorder window";
+
+    // Newest first: every minute of the ring counts; older minutes count only in their hour,
+    // back to the first hour of the hour ring, and before that they're late
+    hist h;
+    for (int m = 59; m >= 0; m--)
+        CHECK(h.add(ht_rate(1, 13000), t0 + m * 60 + 1, now0) ==
+                (m == 59 ? dot11_rate_added::newest : dot11_rate_added::counted));
+    CHECK(h.add(ht_rate(2, 19500), t0 - 1, now0) == dot11_rate_added::counted);
+    CHECK(h.add(ht_rate(3, 26000), t0 - 23 * 3600, now0) == dot11_rate_added::counted);
+    CHECK(h.add(ht_rate(3, 26000), t0 - 23 * 3600 - 1, now0) == dot11_rate_added::late);
+    CHECK(h.add(ht_rate(3, 26000), t0 - 30 * 86400, now0) == dot11_rate_added::late);
+    CHECK_EQ(h.get_late(), 2U);
+    CHECK_EQ(h.get_last_time(), static_cast<uint64_t>(t0 + 59 * 60 + 1));
+
+    auto v = h.view();
+    for (const auto& b : v.minutes) {
+        CHECK_EQ(b.frames, 1U);
+        CHECK_EQ(b.modal, dot11_rate_key(ht_rate(1, 0)));
+    }
+    CHECK_EQ(v.hours[23].frames, 60U);
+    CHECK_EQ(v.hours[22].frames, 1U);
+    CHECK_EQ(v.hours[22].modal, dot11_rate_key(ht_rate(2, 0)));
+    CHECK_EQ(v.hours[0].frames, 1U);
+    CHECK_EQ(v.hours[0].max_kbps, 26000U);
+    unsigned int total = 0;
+    for (const auto& b : v.hours)
+        total += b.frames;
+    CHECK_EQ(total, 62U);
+
+    // Late frames keep a closed minute's frames, mean and max exact (1001 + 1002 + 1003
+    // averages 1002 only with the remainder of the first two kept); the open hour takes them
+    current_case = "reorder closed minute";
+    hist h2;
+    h2.add(ht_rate(1, 1001), t0 + 1, now0);
+    h2.add(ht_rate(2, 1002), t0 + 2, now0);
+    h2.add(ht_rate(7, 5000), t0 + 5 * 60, now0);
+    const auto closed_modal = h2.view().minutes[54].modal;
+    CHECK(h2.add(ht_rate(3, 1003), t0 + 3, now0) == dot11_rate_added::counted);
+    v = h2.view();
+    CHECK_EQ(v.minutes[54].frames, 3U);
+    CHECK_EQ(v.minutes[54].mean_kbps, 1002U);
+    CHECK_EQ(v.minutes[54].max_kbps, 1003U);
+    // The most common rate of an already closed minute isn't recounted
+    CHECK_EQ(v.minutes[54].modal, closed_modal);
+    CHECK_EQ(v.hours[23].frames, 4U);
+    CHECK_EQ(v.hours[23].mean_kbps, (1001U + 1002 + 1003 + 5000) / 4);
+    CHECK_EQ(v.hours[23].max_kbps, 5000U);
+
+    // An empty closed minute takes the late frame's rate
+    CHECK(h2.add(ht_rate(4, 2000), t0 + 2 * 60, now0) == dot11_rate_added::counted);
+    v = h2.view();
+    CHECK_EQ(v.minutes[56].frames, 1U);
+    CHECK_EQ(v.minutes[56].modal, dot11_rate_key(ht_rate(4, 0)));
+    CHECK_EQ(v.hours[23].frames, 5U);
+
+    // A closed hour in the ring: two frames in minute 50 of hour 0, closed by minute 70's
+    current_case = "reorder closed hour";
+    hist h3;
+    h3.add(ht_rate(1, 1001), t0 + 50 * 60, now0);
+    h3.add(ht_rate(1, 1002), t0 + 50 * 60, now0);
+    h3.add(ht_rate(5, 5000), t0 + 70 * 60, now0);
+    h3.add(ht_rate(5, 5000), t0 + 72 * 60, now0);
+    CHECK(h3.add(ht_rate(2, 1003), t0 + 55 * 60, now0) == dot11_rate_added::counted);
+    v = h3.view();
+    CHECK_EQ(v.minutes[59 - (72 - 55)].frames, 1U);
+    CHECK_EQ(v.minutes[59 - (72 - 50)].frames, 2U);
+    CHECK_EQ(v.hours[22].frames, 3U);
+    CHECK_EQ(v.hours[22].mean_kbps, 1002U);
+    CHECK_EQ(v.hours[22].max_kbps, 1003U);
+    CHECK_EQ(v.hours[22].modal, dot11_rate_key(ht_rate(1, 0)));
+    CHECK_EQ(v.hours[23].frames, 2U);
+
+    // A late frame for a skipped minute in an hour newer than the open one: it closes the
+    // open hour, and the minutes closed after it keep the skipped ones empty
+    current_case = "reorder skipped minute";
+    hist h4;
+    h4.add(ht_rate(1, 1000), t0 + 50 * 60, now0);
+    h4.add(ht_rate(5, 5000), t0 + 90 * 60, now0);
+    CHECK(h4.add(ht_rate(3, 3000), t0 + 70 * 60, now0) == dot11_rate_added::counted);
+    CHECK(h4.add(ht_rate(2, 2000), t0 + 55 * 60, now0) == dot11_rate_added::counted);
+    h4.add(ht_rate(5, 5000), t0 + 92 * 60, now0);
+    v = h4.view();
+    total = 0;
+    for (const auto& b : v.minutes)
+        total += b.frames;
+    CHECK_EQ(total, 5U);
+    for (int m : {50, 55, 70, 90, 92})
+        CHECK_EQ(v.minutes[59 - (92 - m)].frames, 1U);
+    CHECK_EQ(v.minutes[59 - (92 - 70)].max_kbps, 3000U);
+    CHECK_EQ(v.hours[22].frames, 2U);
+    CHECK_EQ(v.hours[22].max_kbps, 2000U);
+    CHECK_EQ(v.hours[23].frames, 3U);
+    CHECK_EQ(v.hours[23].mean_kbps, (3000U + 5000 + 5000) / 3);
+
+    // Before any minute has closed
+    current_case = "reorder first minutes";
+    hist h5;
+    h5.add(ht_rate(1, 1000), t0 + 10 * 60, now0);
+    CHECK(h5.add(ht_rate(2, 2000), t0 + 3 * 60, now0) == dot11_rate_added::counted);
+    h5.add(ht_rate(1, 1000), t0 + 11 * 60, now0);
+    h5.add(ht_rate(1, 1000), t0 + 12 * 60, now0);
+    v = h5.view();
+    total = 0;
+    for (const auto& b : v.minutes)
+        total += b.frames;
+    CHECK_EQ(total, 4U);
+    CHECK_EQ(v.minutes[59 - 9].frames, 1U);
+    CHECK_EQ(v.minutes[59 - 9].max_kbps, 2000U);
+    CHECK_EQ(v.hours[23].frames, 4U);
+    CHECK_EQ(v.hours[23].max_kbps, 2000U);
+
+    // A bucket that closed empty reports the majority of its late frames, not the first one:
+    // hour 2 is a gap in the hour ring when its frames (1 MCS 0, then 50 MCS 7) come after
+    // hour 5's, and minute 5 a skipped minute
+    current_case = "reorder modal majority";
+    for (int order = 0; order < 2; order++) {
+        hist hm;
+        auto hour2 = [&hm] {
+            hm.add(ht_rate(0, 6500), t0 + 2 * 3600 + 10, now0);
+            for (int i = 0; i < 50; i++)
+                hm.add(ht_rate(7, 65000), t0 + 2 * 3600 + 20 + i, now0);
+        };
+        hm.add(ht_rate(7, 65000), t0 + 1 * 3600 + 5, now0);
+        if (order == 0)
+            hour2();
+        hm.add(ht_rate(7, 65000), t0 + 4 * 3600 + 5, now0);
+        hm.add(ht_rate(7, 65000), t0 + 5 * 3600 + 5, now0);
+        if (order == 1)
+            hour2();
+        v = hm.view();
+        CHECK_EQ(v.hours[20].frames, 51U);
+        CHECK_EQ(v.hours[20].modal, dot11_rate_key(ht_rate(7, 0)));
+    }
+
+    hist h6;
+    for (int i = 0; i < 3; i++)
+        h6.add(ht_rate(1, 13000), t0 + 1, now0);
+    h6.add(ht_rate(1, 13000), t0 + 10 * 60, now0);
+    h6.add(ht_rate(0, 6500), t0 + 5 * 60, now0);
+    for (int i = 0; i < 5; i++)
+        h6.add(ht_rate(7, 65000), t0 + 5 * 60 + 1, now0);
+    // Minute 0 closed with 3 MCS 1: it keeps that rate until later frames outnumber them
+    for (int i = 0; i < 3; i++)
+        h6.add(ht_rate(7, 65000), t0 + 2, now0);
+    v = h6.view();
+    CHECK_EQ(v.minutes[59 - 5].frames, 6U);
+    CHECK_EQ(v.minutes[59 - 5].modal, dot11_rate_key(ht_rate(7, 0)));
+    CHECK_EQ(v.minutes[59 - 10].modal, dot11_rate_key(ht_rate(1, 0)));
+    h6.add(ht_rate(7, 65000), t0 + 2, now0);
+    v = h6.view();
+    CHECK_EQ(v.minutes[59 - 10].frames, 7U);
+    CHECK_EQ(v.minutes[59 - 10].modal, dot11_rate_key(ht_rate(7, 0)));
+
+    // Any order gives the same frames, means and maxes as capture order: frames over 3 hours
+    // (all counted) or 40 hours (the late ones are outside the day shown), fully shuffled
+    current_case = "reorder equivalence";
+    std::mt19937 rng(11);
+    for (int round = 0; round < 40; round++) {
+        const int64_t span = round % 2 ? 40 * 3600 : 3 * 3600;
+        std::vector<std::pair<int64_t, dot11_phy_rate>> frames;
+        for (int i = 0; i < 3000; i++)
+            frames.emplace_back(t0 + static_cast<int64_t>(rng() % span),
+                    ht_rate(static_cast<uint8_t>(rng() % 8), 1000 + rng() % 100000));
+        std::sort(frames.begin(), frames.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        hist sorted;
+        for (const auto& f : frames)
+            sorted.add(f.second, f.first, now0);
+
+        std::shuffle(frames.begin(), frames.end(), rng);
+
+        hist shuffled;
+        for (const auto& f : frames)
+            shuffled.add(f.second, f.first, now0);
+
+        CHECK_EQ(sorted.get_late(), 0U);
+        if (span <= 24 * 3600)
+            CHECK_EQ(shuffled.get_late(), 0U);
+        CHECK_EQ(shuffled.get_last_time(), sorted.get_last_time());
+
+        const auto a = sorted.view();
+        const auto b = shuffled.view();
+        CHECK_EQ(a.minute_start, b.minute_start);
+        CHECK_EQ(a.hour_start, b.hour_start);
+        for (size_t i = 0; i < hist::minute_slots; i++) {
+            CHECK_EQ(a.minutes[i].frames, b.minutes[i].frames);
+            CHECK_EQ(a.minutes[i].mean_kbps, b.minutes[i].mean_kbps);
+            CHECK_EQ(a.minutes[i].max_kbps, b.minutes[i].max_kbps);
+        }
+        uint64_t hour_frames = 0;
+        for (size_t i = 0; i < hist::hour_slots; i++) {
+            CHECK_EQ(a.hours[i].frames, b.hours[i].frames);
+            CHECK_EQ(a.hours[i].mean_kbps, b.hours[i].mean_kbps);
+            CHECK_EQ(a.hours[i].max_kbps, b.hours[i].max_kbps);
+            hour_frames += b.hours[i].frames;
+        }
+        if (span <= 24 * 3600)
+            CHECK_EQ(hour_frames, frames.size());
+    }
+}
+
 void test_times() {
     current_case = "times";
 
@@ -460,14 +669,24 @@ void test_times() {
     // The history never goes back to an older time
     CHECK(h3.add(ht_rate(1, 13000), t0, 0) == dot11_rate_added::late);
 
-    // A late sensor's frames are dropped, a valid one's still recorded after
+    // Frames from a sensor two hours behind count only in their hour, from one more than the
+    // hour ring behind they're dropped, and a valid one's still recorded after
     hist h4;
-    h4.add(ht_rate(1, 13000), t0 + 600, now0);
-    for (int i = 0; i < 10; i++)
-        CHECK(h4.add(ht_rate(1, 13000), t0 + i, now0) == dot11_rate_added::late);
-    CHECK(h4.add(ht_rate(1, 13000), t0 + 601, now0) == dot11_rate_added::newest);
+    h4.add(ht_rate(1, 13000), t0 + 7200, now0);
+    for (int i = 0; i < 10; i++) {
+        CHECK(h4.add(ht_rate(1, 13000), t0 + i, now0) == dot11_rate_added::counted);
+        CHECK(h4.add(ht_rate(1, 13000), t0 - 86400 + i, now0) == dot11_rate_added::late);
+    }
+    CHECK(h4.add(ht_rate(1, 13000), t0 + 7201, now0) == dot11_rate_added::newest);
     CHECK_EQ(h4.get_late(), 10U);
-    CHECK_EQ(h4.view().minutes[59].frames, 2U);
+    const auto v4 = h4.view();
+    unsigned int minute_frames = 0;
+    for (const auto& b : v4.minutes)
+        minute_frames += b.frames;
+    CHECK_EQ(minute_frames, 2U);
+    CHECK_EQ(v4.minutes[59].frames, 2U);
+    CHECK_EQ(v4.hours[23].frames, 2U);
+    CHECK_EQ(v4.hours[21].frames, 10U);
 }
 
 void test_unrated_and_legacy() {
@@ -765,6 +984,19 @@ void bench() {
             printf("bench: empty\n");
     }
 
+    // Every other frame half an hour behind, into a closed minute and its hour
+    {
+        hist h;
+        const auto start = clock::now();
+
+        for (int i = 0; i < n; i++)
+            h.add(ht_rate(7, 65000), t0 + 3600 + i / 2000 - (i % 2 ? 1800 : 0), now0 + n);
+
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count();
+        printf("bench reordered: %.2f ns per add (%d adds, every other one 30 minutes late, late %llu)\n",
+                static_cast<double>(ns) / n, n, (unsigned long long) h.get_late());
+    }
+
     hist h;
     for (int i = 0; i < 1000; i++)
         h.add(ht_rate(static_cast<uint8_t>(i % 8), 65000), t0 + i * 37, now0 + 86400);
@@ -794,6 +1026,7 @@ int main(int argc, char **argv) {
     test_roll_and_open_minutes();
     test_fold_equals_closed();
     test_gaps_and_hours();
+    test_reorder();
     test_times();
     test_unrated_and_legacy();
     test_modal();

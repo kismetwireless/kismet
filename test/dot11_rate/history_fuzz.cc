@@ -91,6 +91,9 @@ void check(const dot11_rate_history& h, uint64_t adds, uint64_t counted) {
 
     if (m > counted || hr > counted)
         fail("buckets hold more frames than were counted");
+    // The minutes shown are the last hour or two of the day shown, out of order frames too
+    if (m > hr)
+        fail("minutes hold frames their hours don't");
     if (counted + h.get_late() + h.get_future() + h.get_invalid() + h.get_unrated() != adds)
         fail("adds not counted exactly once");
     if (counted != 0 && (v.minute_start == 0 || v.hour_start == 0 || v.minutes[59].frames == 0))
@@ -155,7 +158,8 @@ int main(int argc, char **argv) {
         for (auto& b : buf)
             b = static_cast<uint8_t>(rng());
 
-        // Mostly a valid wall time, rates in range, and small forward and backward steps
+        // Mostly a valid wall time, rates in range, small forward and backward steps and some
+        // up to an hour or a day and a half back, as packet threads reorder a fast replay
         if (rng() % 4) {
             const int64_t now = 1767225600 + 86400;
             memcpy(buf.data(), &now, 8);
@@ -163,7 +167,9 @@ int main(int argc, char **argv) {
                 buf[off] %= 7;
                 buf[off + 11] = 0;
                 buf[off + 12] &= 0x7f;
-                const int32_t step = static_cast<int32_t>(rng() % 400) - 100;
+                const auto back = rng() % 4 == 0 ? 130000u : 3700u;
+                const int32_t step = rng() % 8 == 0 ? -static_cast<int32_t>(rng() % back) :
+                    static_cast<int32_t>(rng() % 400) - 100;
                 memcpy(&buf[off + 13], &step, 4);
             }
         }
