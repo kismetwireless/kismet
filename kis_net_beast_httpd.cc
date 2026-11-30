@@ -2560,12 +2560,14 @@ bool kis_net_beast_httpd_connection::start() {
         using serve_result = kis_net_beast_httpd::serve_result;
 
         auto served = serve_result::not_found;
-        if (verb_ == boost::beast::http::verb::get || verb_ == boost::beast::http::verb::head)
+
+        // Static files and the fallback content are GET/HEAD only; other methods 404
+        if (verb_ == boost::beast::http::verb::get || verb_ == boost::beast::http::verb::head) {
             served = httpd->serve_file(shared_from_this());
 
-        // Fallback to trying to serve the fallback content
-        if (served == serve_result::not_found && httpd->redirect_unknown())
-            served = httpd->serve_file(shared_from_this(), httpd->redirect_unknown_target());
+            if (served == serve_result::not_found && httpd->redirect_unknown())
+                served = httpd->serve_file(shared_from_this(), httpd->redirect_unknown_target());
+        }
 
         if (served == serve_result::failed)
             return do_close();
