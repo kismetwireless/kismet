@@ -1141,7 +1141,7 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
         if (in_pack->original == nullptr)
             return 1;
 
-        auto opi = in_pack->original->fetch<ethernet_packinfo>(ephy->pack_comp_ethernet);
+        auto opi = in_pack->original->fetch_locked<ethernet_packinfo>(ephy->pack_comp_ethernet);
         if (opi == nullptr || !opi->parsed)
             return 1;
 
