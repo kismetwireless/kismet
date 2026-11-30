@@ -284,6 +284,11 @@ TEST_HTTPD_ABORT = test/httpd_abort/abort_test
 TEST_HTTPD_ABORT_O = \
 	test/httpd_abort/abort_test.cc.o util.cc.o
 
+# The per-address limit on failed web login passwords; built on request
+TEST_HTTPD_LOGIN_LIMIT = test/httpd_login_limit/login_limit_test
+TEST_HTTPD_LOGIN_LIMIT_O = \
+	test/httpd_login_limit/login_limit_test.cc.o kis_net_login_limit.cc.o
+
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
 TEST_EXTERNAL_POLICY_O = \
@@ -374,7 +379,7 @@ TEST_DATASOURCE_PROBED = test/datasource_probed/probed_test
 TEST_DATASOURCE_PROBED_O = \
 	test/datasource_probed/probed_test.cc.o \
 	entrytracker.cc.o globalregistry.cc.o trackedelement.cc.o trackedcomponent.cc.o \
-	censor.cc.o eventbus.cc.o json_adapter.cc.o kis_net_beast_httpd.cc.o \
+	censor.cc.o eventbus.cc.o json_adapter.cc.o kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o \
 	util.cc.o alertracker.cc.o configfile.cc.o json_adapter_v2.cc.o kis_httpd_ssl.cc.o \
 	devicetracker.cc.o gpstracker.cc.o packet.cc.o packetchain.cc.o trackedelement_workers.cc.o \
 	trackedlocation.cc.o crc32.cc.o device_rules.cc.o devicetracker_component.cc.o \
@@ -498,7 +503,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	datasource_sniffle_ble.cc.o \
 	datasource_lorapipe.cc.o \
 	datasource_wired.cc.o \
-	kis_net_beast_httpd.cc.o kis_httpd_registry.cc.o kis_httpd_ssl.cc.o \
+	kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o kis_httpd_registry.cc.o kis_httpd_ssl.cc.o \
 	system_monitor.cc.o environment.cc.o environment_report.cc.o \
 	gpstracker.cc.o kis_gps.cc.o gpsnmea_v3.cc.o gpsubx_v1.cc.o gpssirf_v1.cc.o gpsframer_v1.cc.o gpsserial_v3.cc.o gpstcp_v2.cc.o \
 	gpsgpsd_v3.cc.o gpsfake.cc.o gpsweb.cc.o gpsmeta.cc.o gpscellmodem.cc.o \
@@ -614,6 +619,9 @@ $(TEST_UTIL_UTF8):	$(TEST_UTIL_UTF8_O)
 
 $(TEST_HTTPD_ABORT):	$(TEST_HTTPD_ABORT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ABORT) $(TEST_HTTPD_ABORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_HTTPD_LOGIN_LIMIT):	$(TEST_HTTPD_LOGIN_LIMIT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_LIMIT) $(TEST_HTTPD_LOGIN_LIMIT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
@@ -1351,6 +1359,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
 	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)
+	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ)

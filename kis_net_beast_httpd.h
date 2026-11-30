@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <future>
 #include <list>
@@ -47,6 +48,7 @@
 #include "future_chainbuf.h"
 #include "globalregistry.h"
 #include "kis_mutex.h"
+#include "kis_net_login_limit.h"
 #include "json_adapter_v2.h"
 #include "trackedelement.h"
 
@@ -175,6 +177,13 @@ public:
     std::shared_ptr<kis_net_beast_auth> check_auth_token(const boost::beast::string_view& token);
     std::shared_ptr<kis_net_beast_auth> check_jwt_token(const boost::beast::string_view& token);
     bool check_admin_login(const std::string& username, const std::string& password);
+
+    // A web login password from a client address, with failures limited per address
+    // (httpd_login_max_failures).  While the address is locked out the password isn't
+    // checked at all, and retry_after is set to the time left.
+    enum class password_login : uint8_t { valid, invalid, locked_out };
+    password_login check_password_login(const std::string& addr, const std::string& username,
+            const std::string& password, std::chrono::seconds& retry_after);
 
     // Why a web login username or password can't be stored and read back unchanged, or
     // empty when it can
@@ -372,6 +381,20 @@ protected:
     kis_mutex admin_login_mutex;
     std::string admin_username, admin_password;
     bool global_login_config;
+
+    // Failed passwords per client address.  Lock order: login_limit_mutex, then
+    // admin_login_mutex; held across the check so parallel guesses from one address can't
+    // all slip in before its lockout starts.  Never held across I/O, logging or alerts.
+    kis_mutex login_limit_mutex;
+    login_failure_limit login_limit_;
+    // Lockouts logged in the current minute, and those over the cap not logged
+    static constexpr unsigned int login_lockout_logs_per_min = 10;
+    std::chrono::steady_clock::time_point login_lockout_log_minute_{};
+    unsigned int login_lockout_logged_{0};
+    unsigned int login_lockout_unlogged_{0};
+    int login_lockout_alert_ref_{-1};
+
+    bool admin_login_configured();
 
     // Encryption token for JWT
     std::string jwt_auth_key;
@@ -583,6 +606,8 @@ protected:
     // Login data
     bool login_valid_;
     std::string login_role_;
+    // Set when a password came from a client address that's locked out
+    std::chrono::seconds login_retry_after_{0};
 
     kis_net_beast_httpd::http_var_map_t http_variables_;
     nlohmann::json json_;
