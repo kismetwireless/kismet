@@ -1287,12 +1287,18 @@ btdb:
 	@echo "Generating kismet_bluetooth_manuf.txt.gz and kismet_bluetooth_ids.txt.gz"
 	@$(PYTHON) tools/create_bt_db.py
 
+# Every boost header kismet includes, as bcp modules or paths; bcp adds their dependencies
+BOOST_SRC = ../boost/
+BOOST_BCP = asio beast json boost/optional.hpp boost/algorithm/string.hpp boost/version.hpp
+
 boostbits:
-	@echo "Scanning boost deps in ASIO"
-	@mv boost boost-old
+	@echo "Copying boost headers and their dependencies from $(BOOST_SRC)"
+	@if test -e boost-old -o -e boost-raw; then echo "Remove boost-old and boost-raw first"; exit 1; fi
 	@mkdir boost-raw
-	@bcp --boost=../boost/ beast asio boost-raw
+	@bcp --boost=$(BOOST_SRC) $(BOOST_BCP) boost-raw
+	@mv boost boost-old
 	@mv boost-raw/boost boost
+	@echo "Previous headers are in boost-old"
 
 # Release YYYY-MM-Rn from master, or another release from its kismet-YYYY-MM branch;
 # see tools/release.sh
