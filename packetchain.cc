@@ -740,14 +740,19 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
 
         // Borrow the original's decoded components so the duplicate isn't decoded again.
         // Everything the duplicate already has came from its own capture (raw frame,
-        // signal, checksum, source) and is kept, so it's logged as it was captured.
-        for (unsigned int i = 0; i < MAX_PACKET_COMPONENTS; i++) {
-            const auto& cp = orig->content_vec[i];
+        // signal, checksum, source) and is kept, so it's logged as it was captured.  The
+        // original's other duplicates insert into it under its content lock.
+        {
+            std::lock_guard<std::mutex> clk(orig->content_mutex);
 
-            if (cp == nullptr || cp->unique() || packet->content_vec[i] != nullptr)
-                continue;
+            for (unsigned int i = 0; i < MAX_PACKET_COMPONENTS; i++) {
+                const auto& cp = orig->content_vec[i];
 
-            packet->content_vec[i] = cp;
+                if (cp == nullptr || cp->unique() || packet->content_vec[i] != nullptr)
+                    continue;
+
+                packet->content_vec[i] = cp;
+            }
         }
 
         // Merge the signal levels

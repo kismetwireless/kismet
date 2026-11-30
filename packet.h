@@ -29,6 +29,7 @@
 #endif
 
 #include <algorithm>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -502,6 +503,20 @@ public:
         return content_vec[index];
     }
 
+    // Reads a component of a packet another thread may still insert into: an original,
+    // after its own chain, from a duplicate's thread
+    std::shared_ptr<packet_component> fetch_locked(const unsigned int index) const {
+        if (index >= MAX_PACKET_COMPONENTS)
+            return nullptr;
+
+        std::lock_guard<std::mutex> lk(content_mutex);
+        return content_vec[index];
+    }
+
+    template<class T>
+    std::shared_ptr<T> fetch_locked(const unsigned int index) const {
+        return std::static_pointer_cast<T>(fetch_locked(index));
+    }
 
     template<class T>
     std::shared_ptr<T> fetch() const {
@@ -553,8 +568,14 @@ public:
     // The source this packet came from, set before it's visible to the dedupe scan
     const void *dedupe_source;
 
-    // Packet lock
+    // Packet lock: held for the packet's whole chain, and by dedupe while it compares a
+    // duplicate with it
     kis_mutex mutex;
+
+    // Leaf lock for content_vec once other threads can reach it.  A packet's own thread reads
+    // and writes its components unlocked during its chain; after the chain, its duplicates'
+    // inserts and the dedupe borrow of its components take this.  Nothing is locked under it.
+    mutable std::mutex content_mutex;
 };
 
 
