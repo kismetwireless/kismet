@@ -31,6 +31,7 @@
 #include <limits>
 #include <random>
 #include <sstream>
+#include <utility>
 
 #include <ftw.h>
 #include <sys/socket.h>
@@ -115,6 +116,7 @@ kis_net_beast_httpd::kis_net_beast_httpd(boost::asio::ip::tcp::endpoint& endpoin
     route_mutex.set_name("kis_net_beast_httpd route vector");
     auth_mutex.set_name("kis_net_beast_httpd auth");
     conn_mutex.set_name("kis_net_beast_httpd connections");
+    login_limit_mutex.set_name("kis_net_beast_httpd login limit");
     static_dir_mutex.set_name("kis_net_beast_httpd static dirs");
 
     // Reported by fetch_port() and fetch_using_ssl(), for the server announcement and the console
@@ -273,6 +275,31 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
     ws_max_queue_ =
         static_cast<size_t>(Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_websocket_max_queue_mb",
                     ws_max_queue_ / (1024 * 1024))) * 1024 * 1024;
+
+    {
+        login_failure_limit::settings ls;
+        auto conf_seconds = [](const std::string& key, std::chrono::seconds dfl) {
+            return std::chrono::seconds{Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>(key,
+                    static_cast<unsigned int>(dfl.count()))};
+        };
+
+        ls.max_failures =
+            Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_login_max_failures",
+                    ls.max_failures);
+        ls.window = conf_seconds("httpd_login_failure_window", ls.window);
+        ls.lockout = conf_seconds("httpd_login_lockout", ls.lockout);
+        ls.max_lockout = conf_seconds("httpd_login_max_lockout", ls.max_lockout);
+
+        auto alert_ref =
+            alertracker->activate_configured_alert("LOGINLOCKOUT", "SYSTEM", kis_alert_severity::high,
+                    "Too many wrong web login passwords came from one address, so passwords from it "
+                    "are refused for a while (httpd_login_max_failures).  Someone may be guessing "
+                    "the Kismet password.");
+
+        kis_lock_guard<kis_mutex> lk(login_limit_mutex, "httpd login limit config");
+        login_limit_.configure(ls);
+        login_lockout_alert_ref_ = alert_ref;
+    }
 
     https_proxy_ = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd_https_proxy", false);
     public_url_ = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_public_url", "");
@@ -1166,6 +1193,87 @@ bool kis_net_beast_httpd::check_admin_login(const std::string& username, const s
     const bool user_ok = !compare(username, admin_username);
     const bool pass_ok = !compare(password, admin_password);
     return user_ok & pass_ok;
+}
+
+bool kis_net_beast_httpd::admin_login_configured() {
+    kis_lock_guard<kis_mutex> lk(admin_login_mutex, "httpd admin_login_configured");
+    return admin_password != "";
+}
+
+kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(const std::string& addr,
+        const std::string& username, const std::string& password, std::chrono::seconds& retry_after) {
+    retry_after = std::chrono::seconds{0};
+
+    // With no login set there's nothing to guess, and first-run setup stays open (ACCESS-006)
+    if (!admin_login_configured())
+        return check_admin_login(username, password) ? password_login::valid : password_login::invalid;
+
+    // An IPv6 client is counted by its /64
+    const auto key = login_failure_limit::addr_key(addr);
+    std::optional<login_failure_limit::lockout> lockout;
+    unsigned int unlogged = 0;
+    bool log_lockout = false;
+    int alert_ref = -1;
+
+    {
+        kis_lock_guard<kis_mutex> lk(login_limit_mutex, "httpd check_password_login");
+
+        if (!login_limit_.enabled())
+            return check_admin_login(username, password) ? password_login::valid : password_login::invalid;
+
+        const auto now = login_failure_limit::clock::now();
+
+        retry_after = login_limit_.locked_for(key, now);
+        if (retry_after.count() > 0)
+            return password_login::locked_out;
+
+        if (check_admin_login(username, password)) {
+            login_limit_.succeeded(key, now);
+            return password_login::valid;
+        }
+
+        lockout = login_limit_.failed(key, now);
+
+        if (lockout.has_value()) {
+            alert_ref = login_lockout_alert_ref_;
+
+            if (now - login_lockout_log_minute_ >= std::chrono::minutes{1}) {
+                login_lockout_log_minute_ = now;
+                login_lockout_logged_ = 0;
+            }
+
+            if (login_lockout_logged_ < login_lockout_logs_per_min) {
+                login_lockout_logged_++;
+                log_lockout = true;
+                unlogged = std::exchange(login_lockout_unlogged_, 0);
+            } else {
+                login_lockout_unlogged_++;
+            }
+        }
+    }
+
+    // Never the username or password tried
+    if (lockout.has_value()) {
+        if (log_lockout) {
+            if (unlogged > 0)
+                _MSG_ERROR("Refusing web login passwords from {} for {} seconds after {} wrong passwords "
+                        "(httpd_login_max_failures); {} more lockout(s) were not logged", censor::ip(key),
+                        lockout->length.count(), lockout->failures, unlogged);
+            else
+                _MSG_ERROR("Refusing web login passwords from {} for {} seconds after {} wrong passwords "
+                        "(httpd_login_max_failures)", censor::ip(key), lockout->length.count(), lockout->failures);
+        }
+
+        auto alertracker = Globalreg::fetch_global_as<alert_tracker>();
+        if (alertracker != nullptr && alert_ref >= 0)
+            alertracker->raise_alert(alert_ref, nullptr, mac_addr{}, mac_addr{},
+                    mac_addr{}, mac_addr{}, "",
+                    censor::format("Refusing web login passwords from {} for {} seconds after {} wrong "
+                        "passwords (httpd_login_max_failures)", censor::ip(key), lockout->length.count(),
+                        lockout->failures));
+    }
+
+    return password_login::invalid;
 }
 
 // Split on the raw text and decode each name and value after, so an encoded & or = stays
@@ -2234,7 +2342,8 @@ void kis_net_beast_httpd_connection::check_login(
                         auto pass = auth_data.substr(cp + 1, auth_data.length());
 
                         // Basic auth *always* grants us the login role and overrides a session check
-                        login_valid_ = httpd->check_admin_login(user, pass);
+                        login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()), user, pass,
+                                login_retry_after_) == kis_net_beast_httpd::password_login::valid;
 
                         if (login_valid_) {
                             login_role_ = kis_net_beast_httpd::LOGON_ROLE;
@@ -2251,7 +2360,8 @@ void kis_net_beast_httpd_connection::check_login(
             auto uri_pass_k = http_variables_.find("password");
 
             if (uri_user_k != http_variables_.end() && uri_pass_k != http_variables_.end()) {
-                login_valid_ = httpd->check_admin_login(uri_user_k->second, uri_pass_k->second);
+                login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()), uri_user_k->second,
+                        uri_pass_k->second, login_retry_after_) == kis_net_beast_httpd::password_login::valid;
 
                 if (login_valid_) {
                     login_role_ = kis_net_beast_httpd::LOGON_ROLE;
@@ -2357,6 +2467,28 @@ bool kis_net_beast_httpd_connection::start() {
                     route->match_role(login_valid_, login_role_))
                 body_limit = route->body_limit();
         }
+    }
+
+    // A password from a locked out address wasn't checked; refuse it without reading the body
+    if (login_retry_after_.count() > 0) {
+        boost::beast::http::response<boost::beast::http::string_body>
+            res{boost::beast::http::status::too_many_requests, hdr.version()};
+
+        res.set(boost::beast::http::field::server, "Kismet");
+        res.set(boost::beast::http::field::content_type, "text/html");
+        res.set(boost::beast::http::field::connection, "close");
+        res.set(boost::beast::http::field::retry_after, fmt::format("{}", login_retry_after_.count()));
+        res.body() = std::string("<html><head><title>429 Too many login failures</title></head><body>"
+                "<h1>429 Too many login failures</h1><br><p>Too many wrong passwords came from this "
+                "address; try again later.</p></body></html>\n");
+        res.prepare_payload();
+
+        append_cors_headers(res);
+
+        // Closed either way, so a write error changes nothing
+        write_timeout(res);
+
+        return do_close();
     }
 
     // A chunked body is checked against the limit as it's read, but a Content-Length only
