@@ -1,6 +1,7 @@
 /* Tests for stopping http responses whose client went away, and for the limit on large
  * lists built at once (issue 774): socket_peer_closed, future_chainbuf wait_for and
- * cancel, concurrency_limit, and the connection's once-only close callback.
+ * cancel, draining a chainbuf its producer has completed, concurrency_limit, and the
+ * connection's once-only close callback.
  *
  *   make test/httpd_abort/abort_test && test/httpd_abort/abort_test
  */
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <functional>
 #include <ostream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -236,7 +238,7 @@ static void test_wait_for() {
         bool threw = false;
 
         try {
-            while (cb.size() || cb.running()) {
+            while (future_chainbuf_pending(cb)) {
                 char *d;
                 auto sz = cb.get(&d);
                 if (sz) {
@@ -252,6 +254,79 @@ static void test_wait_for() {
         t.join();
         CHECK(!threw);
         CHECK(got == n_writes);
+    }
+}
+
+// A chainbuf whose producer writes its whole small body and completes right after the
+// consumer's Nth call on it, so every point in the consumer loop can be hit in turn
+// without relying on thread timing
+struct stepped_chainbuf {
+    future_chainbuf cb;
+    std::string body;
+    size_t fire_at = 0;
+    size_t calls = 0;
+
+    void step() {
+        if (++calls != fire_at)
+            return;
+        std::ostream os(&cb);
+        os << body;
+        cb.complete();
+    }
+
+    bool running() { bool r = cb.running(); step(); return r; }
+    size_t size() { size_t s = cb.size(); step(); return s; }
+    size_t get(char **d) { size_t s = cb.get(d); step(); return s; }
+    void consume(size_t sz) { cb.consume(sz); step(); }
+    size_t wait_for(std::chrono::milliseconds t) { size_t s = cb.wait_for(t); step(); return s; }
+};
+
+// The httpd chunked writer loop, with its loop check passed in
+template <typename pending_t>
+static std::string drain(stepped_chainbuf& sb, pending_t pending) {
+    std::string out;
+
+    while (pending(sb)) {
+        if (sb.size()) {
+            char *d;
+            auto sz = sb.get(&d);
+            out.append(d, sz);
+            sb.consume(sz);
+        }
+
+        while (sb.wait_for(0ms) == 0 && sb.running())
+            ;
+    }
+
+    return out;
+}
+
+static void test_drain_order() {
+    const std::string body = "{\"kismet.system.status\": 1}";
+
+    // The producer finishing between any two of the consumer's calls loses nothing
+    for (size_t n = 1; n <= 12; n++) {
+        stepped_chainbuf sb;
+        sb.body = body;
+        sb.fire_at = n;
+
+        auto out = drain(sb, [](stepped_chainbuf& b) { return future_chainbuf_pending(b); });
+        if (out != body)
+            fprintf(stderr, "drain order: producer done after call %zu, got %zu of %zu bytes\n",
+                    n, out.size(), body.size());
+        CHECK(out == body);
+    }
+
+    {
+        // Reading size() before running() loses the body when the producer finishes
+        // between the two reads (T-196, an http 200 with an empty body)
+        stepped_chainbuf sb;
+        sb.body = body;
+        sb.fire_at = 1;
+
+        auto out = drain(sb, [](stepped_chainbuf& b) { return b.size() || b.running(); });
+        CHECK(out.empty());
+        CHECK(sb.cb.size() == body.size());
     }
 }
 
@@ -544,6 +619,7 @@ static void test_closure_once() {
 int main() {
     test_peer_closed();
     test_wait_for();
+    test_drain_order();
     test_cancel_stream();
     test_limit();
     test_closure_once();
