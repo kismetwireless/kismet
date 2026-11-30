@@ -950,16 +950,21 @@ void kis_net_beast_httpd::handle_connection(const boost::system::error_code& ec,
 
                     slot->attach(tcp_socket.socket().native_handle());
 
+                    boost::beast::flat_buffer read_buffer;
+
                     while (tcp_socket.socket().is_open()) {
                         // Associate the socket
-                        auto conn =
-                            std::make_shared<kis_net_beast_httpd_connection>(tcp_socket, shared_from_this());
+                        auto conn = std::make_shared<kis_net_beast_httpd_connection>(tcp_socket,
+                                read_buffer, shared_from_this());
 
                         // Run the connection
                         auto retain = conn->start();
 
                         if (retain == false)
                             break;
+
+                        // An idle keep-alive socket holds only the pipelined bytes, if any
+                        read_buffer.shrink_to_fit();
                     }
 
                     try {
@@ -1048,12 +1053,16 @@ void kis_net_beast_httpd::handle_ssl_connection(const boost::system::error_code&
                         return;
                     }
 
+                    boost::beast::flat_buffer read_buffer;
+
                     while (boost::beast::get_lowest_layer(*tls).socket().is_open()) {
-                        auto conn =
-                            std::make_shared<kis_net_beast_httpd_connection>(*tls, shared_from_this());
+                        auto conn = std::make_shared<kis_net_beast_httpd_connection>(*tls,
+                                read_buffer, shared_from_this());
 
                         if (conn->start() == false)
                             break;
+
+                        read_buffer.shrink_to_fit();
                     }
 
                     try {
@@ -2045,20 +2054,22 @@ void kis_net_beast_httpd::strip_uri_prefix(boost::beast::string_view& uri_view) 
 
 
 kis_net_beast_httpd_connection::kis_net_beast_httpd_connection(boost::beast::tcp_stream& socket,
-        std::shared_ptr<kis_net_beast_httpd> httpd) :
+        boost::beast::flat_buffer& read_buffer, std::shared_ptr<kis_net_beast_httpd> httpd) :
     httpd{httpd},
     stream_{socket},
     tls_{nullptr},
+    buffer{read_buffer},
     login_valid_{false},
     first_response_write{false} {
         Globalreg::n_tracked_http_connections.fetch_add(1, std::memory_order_relaxed);
     }
 
 kis_net_beast_httpd_connection::kis_net_beast_httpd_connection(tls_stream_t& socket,
-        std::shared_ptr<kis_net_beast_httpd> httpd) :
+        boost::beast::flat_buffer& read_buffer, std::shared_ptr<kis_net_beast_httpd> httpd) :
     httpd{httpd},
     stream_{socket.next_layer()},
     tls_{&socket},
+    buffer{read_buffer},
     login_valid_{false},
     first_response_write{false} {
         Globalreg::n_tracked_http_connections.fetch_add(1, std::memory_order_relaxed);

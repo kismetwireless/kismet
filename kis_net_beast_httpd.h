@@ -389,10 +389,12 @@ public:
 
     using tls_stream_t = boost::asio::ssl::stream<boost::beast::tcp_stream>;
 
+    // The read buffer belongs to the socket, so a pipelined request read with the one before
+    // it is still there for the next connection on that socket
     kis_net_beast_httpd_connection(boost::beast::tcp_stream& stream,
-            std::shared_ptr<kis_net_beast_httpd> httpd);
+            boost::beast::flat_buffer& read_buffer, std::shared_ptr<kis_net_beast_httpd> httpd);
     kis_net_beast_httpd_connection(tls_stream_t& stream,
-            std::shared_ptr<kis_net_beast_httpd> httpd);
+            boost::beast::flat_buffer& read_buffer, std::shared_ptr<kis_net_beast_httpd> httpd);
     virtual ~kis_net_beast_httpd_connection();
 
     using uri_param_t = std::unordered_map<std::string, std::string>;
@@ -562,7 +564,7 @@ protected:
 
     boost::beast::tcp_stream& stream_;
     tls_stream_t *tls_;
-    boost::beast::flat_buffer buffer;
+    boost::beast::flat_buffer& buffer;
 
     boost::optional<boost::beast::http::request_parser<boost::beast::http::string_body>> parser_;
     boost::beast::http::request<boost::beast::http::string_body> request_;
