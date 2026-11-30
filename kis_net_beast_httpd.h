@@ -218,8 +218,13 @@ public:
     const bool& allow_cors() { return allow_cors_; }
     const std::string& allowed_cors_referrer() { return allowed_cors_referrer_; }
 
-    bool serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con);
-    bool serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con, std::string filepath);
+    // failed: the response was cut short (a write error, or the file read failing mid-body),
+    // so the connection must be closed
+    enum class serve_result : uint8_t { not_found, served, failed };
+
+    [[nodiscard]] serve_result serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con);
+    [[nodiscard]] serve_result serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con,
+            std::string filepath);
 
     void strip_uri_prefix(boost::beast::string_view& uri_view);
 
