@@ -1946,7 +1946,7 @@ bool kis_net_beast_httpd::static_file_exists(const std::string& uri) {
     return false;
 }
 
-bool kis_net_beast_httpd::serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con,
+kis_net_beast_httpd::serve_result kis_net_beast_httpd::serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con,
                                      std::string uri) {
     boost::beast::error_code ec;
 
@@ -1983,11 +1983,10 @@ bool kis_net_beast_httpd::serve_file(std::shared_ptr<kis_net_beast_httpd_connect
 
             res.content_length(size);
 
-            ec = {};
+            if (con->write_timeout(res))
+                return serve_result::failed;
 
-            ec = con->write_timeout(res);
-
-            return true;
+            return serve_result::served;
         }
 
         boost::beast::http::response<boost::beast::http::file_body> res{std::piecewise_construct,
@@ -1997,17 +1996,18 @@ bool kis_net_beast_httpd::serve_file(std::shared_ptr<kis_net_beast_httpd_connect
         con->append_common_headers(res, uri);
         res.content_length(size);
 
-        ec = {};
+        // A file that shrinks or fails to read mid-body leaves the socket healthy but short of
+        // the promised Content-Length
+        if (con->write_timeout(res))
+            return serve_result::failed;
 
-        ec = con->write_timeout(res);
-
-        return true;
+        return serve_result::served;
     }
 
-    return false;
+    return serve_result::not_found;
 }
 
-bool kis_net_beast_httpd::serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+kis_net_beast_httpd::serve_result kis_net_beast_httpd::serve_file(std::shared_ptr<kis_net_beast_httpd_connection> con) {
 
     std::string uri;
     auto encoding_pos = con->uri().find_first_of("?");
@@ -2557,16 +2557,21 @@ bool kis_net_beast_httpd_connection::start() {
             return true;
         }
     } else if (route == nullptr) {
-        bool file_served = false;
+        using serve_result = kis_net_beast_httpd::serve_result;
+
+        auto served = serve_result::not_found;
         if (verb_ == boost::beast::http::verb::get || verb_ == boost::beast::http::verb::head)
-            file_served = httpd->serve_file(shared_from_this());
+            served = httpd->serve_file(shared_from_this());
 
         // Fallback to trying to serve the fallback content
-        if (!file_served && httpd->redirect_unknown())
-            file_served = httpd->serve_file(shared_from_this(), httpd->redirect_unknown_target());
+        if (served == serve_result::not_found && httpd->redirect_unknown())
+            served = httpd->serve_file(shared_from_this(), httpd->redirect_unknown_target());
+
+        if (served == serve_result::failed)
+            return do_close();
 
         // If we still didn't serve content, 404
-        if (!file_served) {
+        if (served == serve_result::not_found) {
             boost::beast::http::response<boost::beast::http::string_body>
                 res{boost::beast::http::status::not_found, request_.version()};
 
