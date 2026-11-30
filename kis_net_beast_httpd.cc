@@ -2662,7 +2662,7 @@ bool kis_net_beast_httpd_connection::start() {
     generator_ft.wait();
 
     boost::system::error_code error;
-    while (response_stream_.size() || response_stream_.running()) {
+    while (future_chainbuf_pending(response_stream_)) {
         auto sz = response_stream_.size();
 
         if (sz) {
@@ -2707,7 +2707,8 @@ bool kis_net_beast_httpd_connection::start() {
         // this will instantly return, otherwise it will stall waiting for it to be
         // populated.  A large response can take seconds to build before its first byte,
         // and with nothing to write a client that gave up is never noticed, so look for it
-        // while waiting; the generator sees the cancel and stops.
+        // while waiting; the generator sees the cancel and stops.  Leaving it because the
+        // generator completed goes back to the check above, which drains what it left.
         while (response_stream_.wait_for(peer_check_interval) == 0 && response_stream_.running()) {
             if (socket_peer_closed(stream_.socket().native_handle())) {
                 response_stream_.cancel();

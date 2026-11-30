@@ -500,5 +500,15 @@ protected:
 
 };
 
+// True while a consumer has more to read: the producer is still running, or it left data
+// buffered when it completed.  running() has to be read first: complete() comes after the
+// producer's last write, so once running() reads false all of it shows in size().  Reading
+// size() first can see 0, then the producer writes and completes, and running() reads false
+// with the data still buffered.  A template so tests can step a producer between the reads.
+template <typename chainbuf_t>
+inline bool future_chainbuf_pending(chainbuf_t& buf) {
+    return buf.running() || buf.size() > 0;
+}
+
 
 #endif /* ifndef FUTURE_CHAINBUF_H */
