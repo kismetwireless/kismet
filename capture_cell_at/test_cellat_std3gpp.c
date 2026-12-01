@@ -279,6 +279,21 @@ int main(void) {
 #undef REFUSED
 #undef TRANSIENT
 #undef KEPT
+
+    printf("== open: a modem with no vendor command opens on a kept registration verb ==\n");
+    /* Shapes a test command answers with (TS 27.007); not captures. */
+    check(stdat_reg_test_kept(22, "\r\n+CEREG: (0-2)\r\n\r\nOK\r\n"),
+          "+CEREG: (0-2) + OK -> kept, the open goes ahead");
+    check(stdat_reg_test_kept(6, "\r\nOK\r\n"), "bare OK -> kept");
+    check(!stdat_reg_test_kept(9, "\r\nERROR\r\n"), "ERROR -> not kept");
+    check(!stdat_reg_test_kept(22, "\r\n+CME ERROR: 4\r\n"), "CME 4 -> not kept");
+    check(!stdat_reg_test_kept(22, "\r\n+CME ERROR: 14\r\n"),
+          "transient CME 14 -> not kept (the open fails and is retried)");
+    check(!stdat_reg_test_kept(0, ""), "timeout -> not kept");
+    check(!stdat_reg_test_kept(-1, "\r\nOK\r\n"),
+          "serial error with stale OK text -> not kept");
+    check(!stdat_reg_test_kept(14, "\r\n+CEREG: (0-2)\r\n"),
+          "no terminal line (cut off) -> not kept");
     {
         /* CESQ (4) busy on round 1, refused on round 2; the rest answer OK. */
         stdat_generic_t g;
@@ -348,6 +363,13 @@ int main(void) {
         check(cops >= 0 && STDAT_GENERIC_TEST[cops] == NULL,
               "AT+COPS? is never probed (AT+COPS=? is the PLMN scan)");
         check(probed == STDAT_GENERIC_N - 1, "every other generic verb is probed");
+        /* the registration verbs the open asks for come first, in the order
+         * parse_generic_serving takes them */
+        check(STDAT_GENERIC_REG_N == 3 &&
+              streq(STDAT_GENERIC_TEST[0], "AT+C5GREG=?") &&
+              streq(STDAT_GENERIC_TEST[1], "AT+CEREG=?") &&
+              streq(STDAT_GENERIC_TEST[2], "AT+CREG=?"),
+              "registration test forms are generic verbs 0..2");
         check(streq(STDAT_GENERIC_READ[4], "AT+CESQ") && streq(STDAT_GENERIC_READ[5], "AT+CSQ"),
               "read order matches parse_generic_serving's cesq, csq arguments");
     }

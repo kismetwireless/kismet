@@ -529,6 +529,20 @@ static void stdat_generic_round_done(stdat_generic_t *g) {
         g->probed = 1;
 }
 
+/* The registration verbs, STDAT_GENERIC_READ[0 .. STDAT_GENERIC_REG_N-1]: the
+ * only reads parse_generic_serving() takes a cell identity from. */
+#define STDAT_GENERIC_REG_N 3
+
+/* 1 when a registration verb's test form (STDAT_GENERIC_TEST[i], i below
+ * STDAT_GENERIC_REG_N) says the modem has the verb. n is at_command's return.
+ * A modem with no vendor survey command still opens on the generic poll when
+ * any one of them is kept; one that refuses all three has nothing the poll
+ * could place, and is refused. A transient answer is not a yes: the open
+ * fails and is retried, rather than opening on a verb that may not exist. */
+static int stdat_reg_test_kept(int n, const char *resp) {
+    return n > 0 && stdat_test_classify(resp) == STDAT_TEST_KEPT;
+}
+
 /* --- Generic 3GPP serving-cell merge ---
  * The fallback for a modem with NO engineering command (no QENG/RFSTS/CPSI/...).
  * Merges the standard reads into ONE serving observation: cell identity + RAT
