@@ -943,7 +943,7 @@ binsuidinstall: $(DATASOURCE_BINS)
 	@if test "$(BUILD_CAPTURE_USBWIFI)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_USBWIFI) $(BIN)/`basename $(CAPTURE_USBWIFI)` && \
 		mkdir -p $(SHARE)/firmware/mediatek && \
-		for f in mediatek rtw88 mt7662.bin mt7662_rom_patch.bin; do \
+		for f in mediatek rtw88 rtw89 mt7662.bin mt7662_rom_patch.bin; do \
 			cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/$$f $(SHARE)/firmware/ || exit 1; \
 		done ; \
 	fi;
@@ -1120,7 +1120,7 @@ commoninstall: $(INSTBINS)
 	@if test "$(BUILD_CAPTURE_USBWIFI)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_USBWIFI) $(BIN)/`basename $(CAPTURE_USBWIFI)` && \
 		mkdir -p $(SHARE)/firmware/mediatek && \
-		for f in mediatek rtw88 mt7662.bin mt7662_rom_patch.bin; do \
+		for f in mediatek rtw88 rtw89 mt7662.bin mt7662_rom_patch.bin; do \
 			cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/$$f $(SHARE)/firmware/ || exit 1; \
 		done ; \
 	fi;

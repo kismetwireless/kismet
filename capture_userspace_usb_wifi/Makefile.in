@@ -22,6 +22,7 @@ OWN_CFLAGS = $(KC_CFLAGS) -Wall -Wextra @USBWIFI_WNOCFLAGS@ \
 MODNAME = mt76
 DRV_CFLAGS = $(KC_CFLAGS) -w -I$(V)/drivers/mt76 -DKBUILD_MODNAME='"$(MODNAME)"'
 RTW88_CFLAGS = $(KC_CFLAGS) -w -I$(V)/drivers/rtw88 -DKBUILD_MODNAME='"$(MODNAME)"'
+RTW89_CFLAGS = $(KC_CFLAGS) -w -I$(V)/drivers/rtw89 -DKBUILD_MODNAME='"$(MODNAME)"'
 
 # The capture binary uses Kismet's headers, not kcompat's
 CAP_CFLAGS = $(CFLAGS) -MMD -MP -I.. -DFIRMWAREDIR=\"$(FIRMWAREDIR)\"
@@ -37,6 +38,7 @@ MAC80211_OBJS = \
 	$(V)/mac80211/rx.o \
 	$(V)/mac80211/tx.o \
 	$(V)/mac80211/cfg80211.o \
+	$(V)/mac80211/wiphy_work.o \
 	$(V)/kcompat/upstream/radiotap.o
 
 MT76_OBJS = \
@@ -133,6 +135,31 @@ RTW88_OBJS = \
 	$(V)/drivers/rtw88/rtw8723d_table.o \
 	$(V)/drivers/rtw88/rtw8723du.o
 
+# rtw89 USB: core, USB transport and the 8922A (RTL8912AU/RTL8922AU); no PCI, debugfs, LEDs or WoWLAN
+RTW89_OBJS = \
+	$(V)/drivers/rtw89/core.o \
+	$(V)/drivers/rtw89/mac80211.o \
+	$(V)/drivers/rtw89/mac.o \
+	$(V)/drivers/rtw89/mac_be.o \
+	$(V)/drivers/rtw89/phy.o \
+	$(V)/drivers/rtw89/phy_be.o \
+	$(V)/drivers/rtw89/fw.o \
+	$(V)/drivers/rtw89/cam.o \
+	$(V)/drivers/rtw89/efuse.o \
+	$(V)/drivers/rtw89/efuse_be.o \
+	$(V)/drivers/rtw89/regd.o \
+	$(V)/drivers/rtw89/sar.o \
+	$(V)/drivers/rtw89/coex.o \
+	$(V)/drivers/rtw89/ps.o \
+	$(V)/drivers/rtw89/chan.o \
+	$(V)/drivers/rtw89/ser.o \
+	$(V)/drivers/rtw89/acpi.o \
+	$(V)/drivers/rtw89/util.o \
+	$(V)/drivers/rtw89/usb.o \
+	$(V)/drivers/rtw89/rtw8922a.o \
+	$(V)/drivers/rtw89/rtw8922a_rfk.o \
+	$(V)/drivers/rtw89/rtw8922au.o
+
 # Morse Micro MM8108 802.11ah
 MM8108_OBJS = \
 	$(V)/drivers/mm8108/mm8108.o \
@@ -177,7 +204,7 @@ TOOL_CFLAGS = -DUWIFI_HWSIM
 endif
 
 CORE_OBJS = $(KCOMPAT_OBJS) $(MAC80211_OBJS) $(COMMON_OBJS)
-WIFI_OBJS = $(MT76_OBJS) $(RTW88_OBJS) $(GLUE_OBJS) $(KISMET_OBJS)
+WIFI_OBJS = $(MT76_OBJS) $(RTW88_OBJS) $(RTW89_OBJS) $(GLUE_OBJS) $(KISMET_OBJS)
 ALL_OBJS = $(CORE_OBJS) $(WIFI_OBJS) $(MM8108_OBJS) $(HWSIM_OBJS) capture_usbwifi.o $(V)/tools/uwifi.o
 
 # Drivers register from constructors, so the whole archives are linked
@@ -238,12 +265,17 @@ $(V)/drivers/rtw88/rtw8822bu.o: MODNAME = rtw8822bu
 $(V)/drivers/rtw88/rtw8822cu.o: MODNAME = rtw8822cu
 $(V)/drivers/rtw88/rtw8821cu.o: MODNAME = rtw8821cu
 $(V)/drivers/rtw88/rtw8723du.o: MODNAME = rtw8723du
+$(V)/drivers/rtw89/%.o: MODNAME = rtw89
+$(V)/drivers/rtw89/rtw8922au.o: MODNAME = rtw8922au
 
 $(V)/drivers/mt76/%.o: $(V)/drivers/mt76/%.c
 	$(CC) $(DRV_CFLAGS) -c $< -o $@
 
 $(V)/drivers/rtw88/%.o: $(V)/drivers/rtw88/%.c
 	$(CC) $(RTW88_CFLAGS) -c $< -o $@
+
+$(V)/drivers/rtw89/%.o: $(V)/drivers/rtw89/%.c
+	$(CC) $(RTW89_CFLAGS) -c $< -o $@
 
 $(V)/kcompat/upstream/%.o: $(V)/kcompat/upstream/%.c
 	$(CC) $(KC_CFLAGS) -w -c $< -o $@

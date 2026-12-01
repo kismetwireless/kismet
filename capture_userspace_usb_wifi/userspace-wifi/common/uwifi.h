@@ -53,6 +53,10 @@ void uwifi_set_firmware_choice(const char *firmware, const char *boardfile);
 /* Regulatory country for drivers that fix it when firmware loads (mm8108), where the adapter
  * doesn't lock its own; NULL for the driver's default.  Set before opening an adapter. */
 void uwifi_set_country_choice(const char *alpha2);
+/* Lets rtw89 switch an adapter running at USB 2 to USB 3.  The switch re-enumerates the
+ * adapter, so the open that switches fails; it stays at USB 3 until unplugged.  Off by
+ * default.  Set before opening an adapter. */
+void uwifi_set_usb3_switch(bool enable);
 
 /* Sends driver log messages to cb instead of stderr */
 void uwifi_set_log_cb(void (*cb)(void *ctx, int level, const char *msg), void *ctx);
@@ -66,6 +70,13 @@ int uwifi_list(struct uwifi_dev_info **list, size_t *n);
  * can't be opened until they're replugged; ifname holds only the driver prefix, such as
  * "rtw8814a".  Free with free(). */
 int uwifi_list_unconfigured(struct uwifi_dev_info **list, size_t *n);
+/* Lists adapters showing their Windows driver install CD instead of their Wi-Fi interface;
+ * driver holds the chip vendor and ifname is empty.  Free with free(). */
+int uwifi_list_installers(struct uwifi_dev_info **list, size_t *n);
+/* Ejects an install CD listed by uwifi_list_installers(), so the adapter re-enumerates
+ * as its Wi-Fi interface a few seconds later.  -EACCES when the host's storage driver won't
+ * let go of it (macOS, unless run as root). */
+int uwifi_eject_installer(const struct uwifi_dev_info *info);
 
 /* Opens the index-th supported adapter, loading firmware; NULL on failure */
 struct uwifi_dev *uwifi_open(size_t index, unsigned int timeout_ms);
