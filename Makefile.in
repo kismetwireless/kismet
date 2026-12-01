@@ -182,6 +182,8 @@ BUILD_CAPTURE_HAK5_COCONUT = @BUILD_CAPTURE_HAK5_COCONUT@
 
 CAPTURE_USBWIFI = capture_userspace_usb_wifi/kismet_cap_usbwifi
 BUILD_CAPTURE_USBWIFI = @BUILD_CAPTURE_USBWIFI@
+# Not a data source: switches adapters out of their driver install CD; built with usbwifi
+USBWIFI_MODESWITCH = capture_userspace_usb_wifi/kismet_cap_usbwifi_modeswitch
 
 CAPTURE_MM8108 = capture_morse_mm8108_usb_halow/kismet_cap_mm8108_halow
 BUILD_CAPTURE_MM8108 = @BUILD_CAPTURE_MM8108@
@@ -942,6 +944,7 @@ binsuidinstall: $(DATASOURCE_BINS)
 
 	@if test "$(BUILD_CAPTURE_USBWIFI)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_USBWIFI) $(BIN)/`basename $(CAPTURE_USBWIFI)` && \
+		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(USBWIFI_MODESWITCH) $(BIN)/`basename $(USBWIFI_MODESWITCH)` && \
 		mkdir -p $(SHARE)/firmware/mediatek && \
 		for f in mediatek rtw88 rtw89 mt7662.bin mt7662_rom_patch.bin; do \
 			cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/$$f $(SHARE)/firmware/ || exit 1; \
@@ -1119,6 +1122,7 @@ commoninstall: $(INSTBINS)
 
 	@if test "$(BUILD_CAPTURE_USBWIFI)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_USBWIFI) $(BIN)/`basename $(CAPTURE_USBWIFI)` && \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(USBWIFI_MODESWITCH) $(BIN)/`basename $(USBWIFI_MODESWITCH)` && \
 		mkdir -p $(SHARE)/firmware/mediatek && \
 		for f in mediatek rtw88 rtw89 mt7662.bin mt7662_rom_patch.bin; do \
 			cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/$$f $(SHARE)/firmware/ || exit 1; \

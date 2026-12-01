@@ -195,6 +195,10 @@ LIBS = $(LIB) $(LIB_WIFI) $(LIB_MM8108)
 MONITOR_BIN = kismet_cap_usbwifi
 TOOL = $(V)/uwifi
 
+# Ejects adapter driver install CDs; needs only the core, no drivers
+MODESWITCH_BIN = kismet_cap_usbwifi_modeswitch
+MODESWITCH_OBJS = usbwifi_modeswitch.o modeswitch_select.o
+
 # The tool can present the adapter as a Linux Wi-Fi device through mac80211_hwsim
 ifeq ($(shell uname -s),Linux)
 HWSIM_OBJS = \
@@ -205,7 +209,8 @@ endif
 
 CORE_OBJS = $(KCOMPAT_OBJS) $(MAC80211_OBJS) $(COMMON_OBJS)
 WIFI_OBJS = $(MT76_OBJS) $(RTW88_OBJS) $(RTW89_OBJS) $(GLUE_OBJS) $(KISMET_OBJS)
-ALL_OBJS = $(CORE_OBJS) $(WIFI_OBJS) $(MM8108_OBJS) $(HWSIM_OBJS) capture_usbwifi.o $(V)/tools/uwifi.o
+ALL_OBJS = $(CORE_OBJS) $(WIFI_OBJS) $(MM8108_OBJS) $(HWSIM_OBJS) capture_usbwifi.o $(V)/tools/uwifi.o \
+	$(MODESWITCH_OBJS)
 
 # Drivers register from constructors, so the whole archives are linked
 ifeq ($(shell uname -s),Darwin)
@@ -214,7 +219,7 @@ else
 whole_archive = -Wl,--whole-archive $(1) -Wl,--no-whole-archive -Wl,--gc-sections
 endif
 
-all: $(MONITOR_BIN) $(TOOL)
+all: $(MONITOR_BIN) $(MODESWITCH_BIN) $(TOOL)
 
 libs: $(LIBS)
 
@@ -233,6 +238,11 @@ $(LIB_MM8108): $(MM8108_OBJS)
 $(MONITOR_BIN): capture_usbwifi.o $(LIB) $(LIB_WIFI) ../libkismetdatasource.a
 	$(CC) $(LDFLAGS) -pthread -o $@ capture_usbwifi.o $(call whole_archive,$(LIB) $(LIB_WIFI)) \
 		../libkismetdatasource.a $(LIBUSBLIBS) $(FIRMWARELIBS) $(DATASOURCE_LIBS) -lm
+
+# The core as a plain archive, so no driver is linked
+$(MODESWITCH_BIN): $(MODESWITCH_OBJS) $(LIB) ../libkismetdatasource.a
+	$(CC) $(LDFLAGS) -pthread -o $@ $(MODESWITCH_OBJS) $(LIB) ../libkismetdatasource.a \
+		$(LIBUSBLIBS) $(FIRMWARELIBS) -lm
 
 # Only the firmware file reader comes from the datasource library
 $(TOOL): $(V)/tools/uwifi.o $(HWSIM_OBJS) $(LIBS) ../libkismetdatasource.a
@@ -284,7 +294,7 @@ $(V)/kcompat/upstream/%.o: $(V)/kcompat/upstream/%.c
 	$(CC) $(OWN_CFLAGS) -c $< -o $@
 
 clean:
-	@-rm -f $(MONITOR_BIN) $(TOOL) $(LIBS) $(ALL_OBJS) $(ALL_OBJS:.o=.d)
+	@-rm -f $(MONITOR_BIN) $(MODESWITCH_BIN) $(TOOL) $(LIBS) $(ALL_OBJS) $(ALL_OBJS:.o=.d)
 
 .PHONY: all libs clean
 
