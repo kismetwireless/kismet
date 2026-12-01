@@ -411,6 +411,14 @@ static int nibble_digit(unsigned int n, char *c) {
     return 1;
 }
 
+/* MCC 000 is not a country code (E.212 assigns none in 0xx but the 001 test
+ * network).  Firmware fills the PLMN with zeros when it has none to report --
+ * a modem with no SIM, camped NR-SA, answers PLMN 000000 beside a real TAC
+ * and cell id -- so a 000 MCC is no PLMN, not a network called 000. */
+static int mcc_is_filler(const char *mcc) {
+    return mcc[0] == '0' && mcc[1] == '0' && mcc[2] == '0';
+}
+
 int qmi_bcd_plmn(const uint8_t b[3], char mcc[4], char mnc[4]) {
     char m1, m2, m3, n1, n2, n3 = 0;
 
@@ -418,6 +426,9 @@ int qmi_bcd_plmn(const uint8_t b[3], char mcc[4], char mnc[4]) {
     if (!nibble_digit(b[0] & 0x0F, &m1) || !nibble_digit(b[0] >> 4, &m2) ||
         !nibble_digit(b[1] & 0x0F, &m3) || !nibble_digit(b[2] & 0x0F, &n1) ||
         !nibble_digit(b[2] >> 4, &n2))
+        return 0;
+
+    if (m1 == '0' && m2 == '0' && m3 == '0')
         return 0;
 
     if ((b[1] >> 4) != 0x0F && !nibble_digit(b[1] >> 4, &n3))
@@ -685,7 +696,8 @@ static void sysinfo_block(const uint8_t *v, size_t vl, qmi_sysinfo_rat_t *out) {
         out->cell_id = rd32(v + 12);
     }
     if (v[19] && (!ascii_digits(v + 20, 3, out->mcc, 3) ||
-                  !ascii_digits(v + 23, 3, out->mnc, 2))) {
+                  !ascii_digits(v + 23, 3, out->mnc, 2) ||
+                  mcc_is_filler(out->mcc))) {
         out->mcc[0] = '\0';
         out->mnc[0] = '\0';
     }
