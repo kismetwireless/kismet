@@ -5516,7 +5516,7 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
 
                 pthread_mutex_lock(&(caph->out_ringbuf_lock));
 
-                peeked_sz = kis_simple_ringbuf_peek_zc(caph->out_ringbuf, (void **) &peek_buf, 0);
+                peeked_sz = kis_simple_ringbuf_peek_contiguous(caph->out_ringbuf, (void **) &peek_buf);
 
                 /* Don't know how we'd get here... */
                 if (peeked_sz == 0) {

@@ -541,6 +541,14 @@ size_t kis_simple_ringbuf_peek_zc(kis_simple_ringbuf_t *ringbuf, void **ptr, siz
     return 0;
 }
 
+size_t kis_simple_ringbuf_peek_contiguous(kis_simple_ringbuf_t *ringbuf, void **ptr) {
+#ifdef USE_MMAP_RBUF
+    return kis_simple_ringbuf_peek_zc(ringbuf, ptr, 0);
+#else
+    return kis_simple_ringbuf_peek_zc(ringbuf, ptr, ringbuf->buffer_sz - ringbuf->start_pos);
+#endif
+}
+
 void kis_simple_ringbuf_peek_free(kis_simple_ringbuf_t *ringbuf, void *ptr) {
     /* Release of a peek that returned 0; with a peek still open, the caller
      * peeked twice */
