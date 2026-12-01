@@ -184,7 +184,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     packetchain->register_handler(&phydot11_packethook_wep, this, CHAINPOS_DECRYPT, -100);
     packetchain->register_handler(&phydot11_packethook_dot11, this, CHAINPOS_LLCDISSECT, -100);
     // After the DLT decapsulation handlers, before the packet is handed to a thread
-    packetchain->register_handler(&phydot11_packethook_assign, this, CHAINPOS_POSTCAP, 100);
+    packetchain->register_handler(&phydot11_packethook_assign, this, CHAINPOS_POSTCAP, 100,
+            packet_chain::postcap_bytes::preserves_radiotap);
 
     // If we haven't registered packet components yet, do so.  We have to
     // co-exist with the old tracker core for some time

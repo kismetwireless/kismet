@@ -36,7 +36,7 @@
 #include "gpstracker.h"
 
 kis_dlt_ppi::kis_dlt_ppi() :
-    kis_dlt_handler() {
+    kis_dlt_handler(packet_chain::postcap_bytes::preserves_radiotap) {
 
         dlt_name = "PPI";
         dlt = DLT_PPI;

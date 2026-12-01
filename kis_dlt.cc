@@ -26,6 +26,9 @@
 #include "kis_dlt.h"
 
 kis_dlt_handler::kis_dlt_handler() :
+    kis_dlt_handler(packet_chain::postcap_bytes::may_change) { }
+
+kis_dlt_handler::kis_dlt_handler(packet_chain::postcap_bytes frame_access) :
     lifetime_global(), 
     dlt_name {"UNASSIGNED"},
     dlt {-1} {
@@ -37,7 +40,7 @@ kis_dlt_handler::kis_dlt_handler() :
         packetchain->register_handler([](void *auxdata, const std::shared_ptr<kis_packet>& p) -> int {
                 auto dlthandler = reinterpret_cast<kis_dlt_handler *>(auxdata);
                 return dlthandler->handle_packet(p);
-            }, this, CHAINPOS_POSTCAP, 0);
+            }, this, CHAINPOS_POSTCAP, 0, frame_access);
 
 	pack_comp_linkframe =
 		packetchain->register_packet_component("LINKFRAME");

@@ -36,6 +36,7 @@ public:
 	virtual std::string fetch_dlt_name() { return dlt_name; }
 
 protected:
+    explicit kis_dlt_handler(packet_chain::postcap_bytes frame_access);
 	virtual int handle_packet(const std::shared_ptr<kis_packet>& in_pack) = 0;
 
 	std::string dlt_name;

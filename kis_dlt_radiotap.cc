@@ -49,6 +49,7 @@
 #endif
 
 #include "kis_dlt_radiotap.h"
+#include "crc32.h"
 
 #include "dot11_phy_rate.h"
 #include "kis_datasource.h"
@@ -68,14 +69,12 @@
 #endif
 
 kis_dlt_radiotap::kis_dlt_radiotap() :
-    kis_dlt_handler() {
+    kis_dlt_handler(packet_chain::postcap_bytes::preserves_radiotap) {
 
     dlt_name = "Radiotap";
     dlt = DLT_IEEE802_11_RADIO;
 
     _MSG("Registering support for DLT_RADIOTAP packet header decoding", MSGFLAG_INFO);
-
-    crc32_init_table_80211(crc32_table);
 }
 
 #define IEEE80211_CHAN_700 0x0001
@@ -434,67 +433,19 @@ int kis_dlt_radiotap::handle_packet(const std::shared_ptr<kis_packet>& in_pack) 
     // Radiotap only encapsulates wireless so we can do our own fcs algo locally;
     // if we have an unknown FCS, and FCS bytes available, we should do a full
     // checksum
-    if (datasrc != nullptr &&
-            datasrc->ref_source != nullptr &&
-            !in_pack->crc_ok &&
-            fcs_data != 0) {
-        // Compare it and flag the packet
-        uint32_t calc_crc =
-            crc32_le_80211(crc32_table, decapchunk->data(), decapchunk->length());
-        uint32_t flipped_crc = kis_swap32(calc_crc);
-
-        in_pack->crc_ok = true;
-        if (fcs_data == calc_crc || fcs_data == flipped_crc) {
-            in_pack->checksum_valid = true;
-        } else {
-            in_pack->checksum_valid = false;
-        }
-    }
+    if (datasrc != nullptr && datasrc->ref_source != nullptr)
+        validate_fcs(*in_pack, *decapchunk, fcs_data);
 
     return 1;
 }
 
-// Taken from the BBN USRP 802.11 encoding code
-unsigned int kis_dlt_radiotap::update_crc32_80211(unsigned int crc, const char *data,
-        int len, unsigned int poly) {
-    int i, j;
-    unsigned short ch;
+void kis_dlt_radiotap::validate_fcs(kis_packet& packet, std::string_view frame, uint32_t fcs) {
+    if (packet.crc_ok || fcs == 0)
+        return;
 
-    for ( i = 0; i < len; ++i) {
-        ch = data[i];
-        for (j = 0; j < 8; ++j) {
-            if ((crc ^ ch) & 0x0001) {
-                crc = (crc >> 1) ^ poly;
-            } else {
-                crc = (crc >> 1);
-            }
-            ch >>= 1;
-        }
-    }
-    return crc;
-}
-
-void kis_dlt_radiotap::crc32_init_table_80211(unsigned int *crc32_table) {
-    int i;
-    char c;
-
-    for (i = 0; i < 256; ++i) {
-        c = i;
-        crc32_table[i] = update_crc32_80211(0, &c, 1, IEEE_802_3_CRC32_POLY);
-    }
-}
-
-unsigned int kis_dlt_radiotap::crc32_le_80211(unsigned int *crc32_table,
-        const char *buf, int len) {
-    int i;
-    unsigned int crc = 0xFFFFFFFF;
-
-    for (i = 0; i < len; ++i) {
-        crc = (crc >> 8) ^ crc32_table[(crc ^ buf[i]) & 0xFF];
-    }
-
-    crc ^= 0xFFFFFFFF;
-
-    return crc;
+    const auto crc = crc32_fast(frame.data(), frame.size());
+    packet_chain::record_radiotap_crc(packet, frame, crc);
+    packet.crc_ok = true;
+    packet.checksum_valid = fcs == crc || fcs == kis_swap32(crc);
 }
 

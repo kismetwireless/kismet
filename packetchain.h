@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <map>
@@ -232,19 +233,26 @@ public:
     // Inject a packet into the chain
     int process_packet(std::shared_ptr<kis_packet> in_pack);
 
+    static void record_radiotap_crc(const kis_packet& packet, std::string_view frame, uint32_t crc);
+
     // Callback and information
     typedef int (*pc_callback)(CHAINCALL_PARMS);
-    typedef struct {
+    // Opt in only if the callback leaves radiotap frame bytes unchanged.
+    enum class postcap_bytes : uint8_t { may_change, preserves_radiotap };
+    struct pc_link {
         int priority;
 
 		packet_chain::pc_callback callback;
 
         void *auxdata;
 		int id;
-    } pc_link;
+        postcap_bytes frame_access = postcap_bytes::may_change;
+    };
 
     // Register a callback, aux data, a chain to put it in, and the priority
     int register_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio);
+    int register_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio,
+            postcap_bytes frame_access);
     int remove_handler(pc_callback in_cb, int in_chain);
 	int remove_handler(int in_id, int in_chain);
 
@@ -266,8 +274,8 @@ public:
 
 protected:
     void packet_queue_processor(packet_fifo *packet_queue);
+    static void set_frame_hash(kis_packet& packet, std::string_view frame);
 
-    // Common function for both insertion methods
     int register_int_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio);
 
     int next_componentid, next_handlerid;
@@ -280,6 +288,7 @@ protected:
     // snapshot they are using, so a removed link stays valid until they are done with it.
     struct pc_chains {
         uint64_t generation = 0;
+        bool preserves_radiotap = true;
 
         std::vector<pc_link> postcap;
         std::vector<pc_link> llcdissect;
@@ -288,6 +297,9 @@ protected:
         std::vector<pc_link> classifier;
         std::vector<pc_link> tracker;
         std::vector<pc_link> logging;
+
+        void update_postcap_access();
+        void run_postcap(const std::shared_ptr<kis_packet>& packet) const;
     };
 
     using pc_chains_ptr = std::shared_ptr<const pc_chains>;

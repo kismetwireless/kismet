@@ -59,6 +59,13 @@ namespace {
     // Chain snapshots held by the current thread (more than one if packets are injected from
     // inside a handler)
     thread_local std::vector<const void *> thread_held_chains;
+
+    struct frame_crc {
+        const kis_packet *packet = nullptr;
+        std::string_view frame;
+        uint32_t crc = 0;
+    };
+    thread_local frame_crc postcap_crc;
 }
 
 void packet_chain::pc_chains_ref::set(pc_chains_ptr in_chains) {
@@ -471,6 +478,12 @@ static void report_handler_error(const char *what) {
         _MSG_ERROR("A packet handler failed: {}", what);
 }
 
+void packet_chain::set_frame_hash(kis_packet& packet, std::string_view frame) {
+    if (packet.hash_frame.data() != frame.data() || packet.hash_frame.size() != frame.size())
+        packet.hash = crc32_fast(frame.data(), frame.size());
+    packet.hash_frame = frame;
+}
+
 void packet_chain::packet_queue_processor(packet_fifo *packet_queue) {
     std::deque<std::shared_ptr<kis_packet>> batch;
 
@@ -510,8 +523,7 @@ void packet_chain::packet_queue_processor(packet_fifo *packet_queue) {
             const auto& chunk = packet->fetch<kis_datachunk>(pack_comp_decap, pack_comp_linkframe);
 
             if (chunk != nullptr && chunk->data() != nullptr && chunk->length() != 0) {
-                packet->hash = crc32_fast(chunk->data(), chunk->length(), 0);
-                packet->hash_frame = std::string_view(chunk->data(), chunk->length());
+                set_frame_hash(*packet, *chunk);
                 dedupe_packet(packet);
             }
 
@@ -814,6 +826,28 @@ namespace {
     }
 }
 
+void packet_chain::record_radiotap_crc(const kis_packet& packet, std::string_view frame, uint32_t crc) {
+    postcap_crc = {&packet, frame, crc};
+}
+
+void packet_chain::pc_chains::run_postcap(const std::shared_ptr<kis_packet>& packet) const {
+    // A nested injection can discard this observation; the worker then recalculates it.
+    postcap_crc = {};
+    for (const auto& link : postcap) {
+        if (link.callback != nullptr)
+            link.callback(link.auxdata, packet);
+    }
+    // A plugin may have rewritten bytes in place, even if the frame still has the
+    // same address and length. Only reuse FCS work across a known read-only chain.
+    if (preserves_radiotap && postcap_crc.packet == packet.get()) {
+        packet->hash_frame = postcap_crc.frame;
+        packet->hash = postcap_crc.crc;
+    } else {
+        packet->hash_frame = {};
+    }
+    postcap_crc = {};
+}
+
 int packet_chain::process_packet(std::shared_ptr<kis_packet> in_pack) {
     if (in_pack == nullptr)
         return 1;
@@ -829,10 +863,7 @@ int packet_chain::process_packet(std::shared_ptr<kis_packet> in_pack) {
         pc_chains_ref cur_chains;
         cur_chains.set(fetch_chains());
 
-        for (const auto& pcl : cur_chains->postcap) {
-            if (pcl.callback != nullptr)
-                pcl.callback(pcl.auxdata, in_pack);
-        }
+        cur_chains->run_postcap(in_pack);
     }
 
     // Packets with an assignment id go to a consistent thread.  Others are assigned from
@@ -962,8 +993,14 @@ std::vector<packet_chain::pc_link> *packet_chain::select_chain(pc_chains *in_cha
     }
 }
 
+void packet_chain::pc_chains::update_postcap_access() {
+    preserves_radiotap = std::all_of(postcap.begin(), postcap.end(),
+            [](const pc_link& link) { return link.frame_access == postcap_bytes::preserves_radiotap; });
+}
+
 void packet_chain::publish_chains(std::shared_ptr<pc_chains> in_chains) {
     in_chains->generation = chains->generation + 1;
+    in_chains->update_postcap_access();
 
     std::weak_ptr<const pc_chains> old_chains = chains;
 
@@ -980,8 +1017,9 @@ void packet_chain::publish_chains(std::shared_ptr<pc_chains> in_chains) {
         retired_chains.push_back(old_chains);
 }
 
-int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio) {
-    kis_lock_guard<kis_shared_mutex> lk(packetchain_mutex, "register_int_handler");
+int packet_chain::register_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio,
+        postcap_bytes frame_access) {
+    kis_lock_guard<kis_shared_mutex> lk(packetchain_mutex, "register_handler");
 
     auto new_chains = std::make_shared<pc_chains>(*chains);
     auto chain = select_chain(new_chains.get(), in_chain);
@@ -996,6 +1034,7 @@ int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_c
     link.callback = in_cb;
     link.auxdata = in_aux;
     link.id = next_handlerid++;
+    link.frame_access = frame_access;
 
     chain->push_back(link);
     std::stable_sort(chain->begin(), chain->end(), SortLinkPriority());
@@ -1007,6 +1046,10 @@ int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_c
 
 int packet_chain::register_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio) {
     return register_int_handler(in_cb, in_aux, in_chain, in_prio);
+}
+
+int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio) {
+    return register_handler(in_cb, in_aux, in_chain, in_prio, postcap_bytes::may_change);
 }
 
 int packet_chain::remove_int_handler(const std::function<bool (const pc_link&)>& in_match, int in_chain) {
