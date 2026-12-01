@@ -4936,23 +4936,29 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
         case LWS_CALLBACK_CLIENT_ESTABLISHED:
             caph->lwsestablished = 1;
             cf_send_newsource(caph, caph->lwsuuid);
-            break;
+            /* Request a write for anything queued before the handshake, even if
+             * its wake was already handled. */
+            /* fall through */
         case LWS_CALLBACK_EVENT_WAIT_CANCELLED:
             /* Other threads queue messages and wake the service loop; only this thread
              * may ask for a writeable callback */
             pthread_mutex_lock(&caph->out_ringbuf_lock);
-            caph->lwswake = 0;
-            if (caph->lwsring != NULL && caph->lwsclientwsi != NULL &&
-                    lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL)
-                lws_callback_on_writable(caph->lwsclientwsi);
+            /* The writeable callback keeps scheduling itself until the queue empties. */
+            caph->lwswake = caph->lwsestablished && caph->lwsring != NULL &&
+                    caph->lwsclientwsi != NULL &&
+                    lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL;
+            if (caph->lwswake && lws_callback_on_writable(caph->lwsclientwsi) < 0)
+                caph->lwswake = 0;
             pthread_mutex_unlock(&caph->out_ringbuf_lock);
             break;
         case LWS_CALLBACK_CLIENT_WRITEABLE:
             pthread_mutex_lock(&caph->out_ringbuf_lock);
 
             wmsg = (struct cf_ws_msg *) lws_ring_get_element(caph->lwsring, &caph->lwstail);
-            if (wmsg == NULL)
+            if (wmsg == NULL) {
+                caph->lwswake = 0;
                 goto skip;
+            }
 
             m = lws_write(wsi, (unsigned char *) wmsg->payload + LWS_PRE,
                     wmsg->len, LWS_WRITE_BINARY);
@@ -4967,8 +4973,12 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
 
             lws_ring_consume_single_tail(caph->lwsring, &caph->lwstail, 1);
 
-            if (lws_ring_get_element(caph->lwsring, &caph->lwstail)) {
-                lws_callback_on_writable(wsi);
+            /* A writeable callback is already chained while messages remain.
+             * The next producer only needs to wake an idle service loop. */
+            caph->lwswake = lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL;
+            if (caph->lwswake) {
+                if (lws_callback_on_writable(wsi) < 0)
+                    caph->lwswake = 0;
             } else if (caph->spindown) {
                 /* If we have no more packets and we're spinning down, finish */
                 caph->shutdown = 1;
