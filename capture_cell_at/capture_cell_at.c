@@ -73,6 +73,11 @@
       live firmware 29.22.06.
       Commands: AT+GTCCINFO? (serving + neighbour cells; cellat_gtccinfo.inc)
 
+    Fibocom L850-GL / L860-GL / Intel XMM7360 (LTE):
+      Row layout from the Fibocom L8-Family AT Commands User Manual V2.0.2
+      (10.1.24), checked on live firmware 18500.5001.00.02.24.09.
+      Commands: AT+XMCI=1 (serving + neighbour cells; cellat_xmci.inc)
+
     Common 3GPP commands (all vendors, per 3GPP TS 27.007):
       AT, ATE0, AT+CGMI, AT+CGMM, AT+CGMR, AT+CGSN, AT+COPS=?
 */
@@ -195,6 +200,7 @@ typedef struct {
     int has_qcrsrp;    /* Orbic/QC AT$QCRSRP? */
     int has_cpsi;      /* SIMCom AT+CPSI? */
     int has_gtccinfo;  /* Fibocom AT+GTCCINFO? (MediaTek FM350-GL) */
+    int has_xmci;      /* Intel XMM AT+XMCI=1 (Fibocom L850-GL / L860-GL) */
 
     /* The last unrecognised +QENG neighbour RAT token reported for this
      * modem. A token normalize_rat() does not know is a firmware surprise
@@ -595,7 +601,7 @@ static void obs_mark(const local_cell_t *local, obs_exchange_t *ref,
 
 /* True when this modem exposes no vendor engineering command --
  * neither a serving/neighbour one (QENG/RFSTS/SERVINFO/GSTATUS/SCELLINFO/CPSI/
- * GTCCINFO)
+ * GTCCINFO/XMCI)
  * nor a full-scan one (QSCAN/CSURVC). Such a modem falls back to the standard
  * 3GPP reads: parse_generic_serving() for the serving poll, AT+COPS=? for the
  * full scan. A modem with a vendor command but no full-scan command (Sierra,
@@ -604,7 +610,8 @@ static void obs_mark(const local_cell_t *local, obs_exchange_t *ref,
 static int cellat_no_vendor_cmd(const local_cell_t *local) {
     return !local->has_qeng && !local->has_rfsts && !local->has_servinfo &&
            !local->has_gstatus && !local->has_scellinfo && !local->has_cpsi &&
-           !local->has_gtccinfo && !local->has_qscan && !local->has_csurvc;
+           !local->has_gtccinfo && !local->has_xmci && !local->has_qscan &&
+           !local->has_csurvc;
 }
 
 /* Issue AT+CCLK? and emit a ClockAnchor row pairing the host clock with
@@ -773,6 +780,7 @@ static void cellat_stats_emit(local_cell_t *local, const char *state) {
 #include "cellat_qeng.inc"
 #include "cellat_cpsi.inc"
 #include "cellat_gtccinfo.inc"
+#include "cellat_xmci.inc"
 #include "cellat_rfsts.inc"
 #include "cellat_tacfix.inc"
 /* AT+QSCAN=3,1 full-band-scan decode core. Must follow cellat_qeng.inc:
@@ -893,7 +901,7 @@ static enum modem_vendor vendor_from_cgmi(const char *resp) {
  * open would refuse it. */
 static const char *const kUnknownVendorSurveyCmds[] = {
     "AT+QENG=\"servingcell\"", "AT#RFSTS", "AT!GSTATUS?", "AT+CPSI?",
-    "AT^SCELLINFO", "AT$QCRSRP?", "AT+GTCCINFO?",
+    "AT^SCELLINFO", "AT$QCRSRP?", "AT+GTCCINFO?", "AT+XMCI=1",
 };
 
 /* The registration test forms the open tries when no vendor survey command
@@ -1039,12 +1047,17 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
          * its own command set, and probing every modem would slow --list. */
         if (vendor == VENDOR_UNKNOWN && imei_buf[0])
             g_probe_no_survey = survey_all_refused(fd);
-        /* Fibocom's branch has one survey command; a unit that refuses it
-         * (a Dell-locked FM101-GL, an Intel L8x0) can never open. */
+        /* Fibocom's branch has two survey commands: +GTCCINFO? on the
+         * MediaTek and Qualcomm parts, +XMCI on the Intel L8x0. A unit that
+         * refuses both (a Dell-locked FM101-GL) can never open. */
         else if (vendor == VENDOR_FIBOCOM && imei_buf[0]) {
             n = at_command(fd, "AT+GTCCINFO?", resp, sizeof(resp), 1500);
-            g_probe_no_survey = n > 0 && strstr(resp, "ERROR") != NULL &&
-                                !generic_reg_kept(fd);
+            g_probe_no_survey = n > 0 && strstr(resp, "ERROR") != NULL;
+            if (g_probe_no_survey) {
+                n = at_command(fd, "AT+XMCI=1", resp, sizeof(resp), 1500);
+                g_probe_no_survey = n > 0 && strstr(resp, "ERROR") != NULL &&
+                                    !generic_reg_kept(fd);
+            }
         }
     }
 
@@ -1114,10 +1127,10 @@ static const char *vendor_probed_cmds(enum modem_vendor v) {
         case VENDOR_SIERRA:  return "AT!GSTATUS?";
         case VENDOR_SIMCOM:  return "AT+CPSI?";
         case VENDOR_ORBIC:   return "AT^SCELLINFO, AT$QCRSRP?";
-        case VENDOR_FIBOCOM: return "AT+GTCCINFO?";
+        case VENDOR_FIBOCOM: return "AT+GTCCINFO?, AT+XMCI=1";
         default:             return "AT+QENG=\"servingcell\", AT#RFSTS, "
                                     "AT!GSTATUS?, AT+CPSI?, AT^SCELLINFO, "
-                                    "AT$QCRSRP?, AT+GTCCINFO?";
+                                    "AT$QCRSRP?, AT+GTCCINFO?, AT+XMCI=1";
     }
 }
 
@@ -3659,6 +3672,15 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         if (n > 0 && (strstr(resp, "+GTCCINFO:") || at_response_ok(resp)))
             local->has_gtccinfo = 1;
 
+        /* The Intel L8x0 answers +CGMI "Fibocom" too, but has no +GTCCINFO?:
+         * its measured-cell verb is the XMM AT+XMCI. A unit with nothing
+         * measured answers a bare OK, which is still the capability. */
+        if (!local->has_gtccinfo) {
+            n = at_command_t(local, "AT+XMCI=1", resp, sizeof(resp), 5000);
+            if (n > 0 && (strstr(resp, "+XMCI:") || at_response_ok(resp)))
+                local->has_xmci = 1;
+        }
+
         char model_resp[256];
         n = at_command_t(local, "AT+CGMM", model_resp, sizeof(model_resp), 3000);
         if (n > 0) {
@@ -3749,11 +3771,23 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 local->vendor = VENDOR_FIBOCOM;
             }
         }
+
+        /* Intel XMM AT+XMCI, for an XMM module sold under another name. Only
+         * a measured row counts here: an unknown modem's bare OK proves
+         * nothing about the verb. The vendor is left as detected, since the
+         * verb is Intel's, not Fibocom's. */
+        if (!local->has_qeng && !local->has_rfsts && !local->has_gstatus &&
+            !local->has_cpsi && !local->has_scellinfo && !local->has_qcrsrp &&
+            !local->has_gtccinfo) {
+            n = at_command_t(local, "AT+XMCI=1", resp, sizeof(resp), 5000);
+            if (n > 0 && strstr(resp, "+XMCI:"))
+                local->has_xmci = 1;
+        }
     }
 
     if (!local->has_qeng && !local->has_rfsts && !local->has_servinfo &&
         !local->has_gstatus && !local->has_scellinfo && !local->has_qcrsrp &&
-        !local->has_cpsi && !local->has_gtccinfo) {
+        !local->has_cpsi && !local->has_gtccinfo && !local->has_xmci) {
         /* No vendor survey command. The generic 3GPP poll (cellat_no_vendor_cmd)
          * still surveys a modem that has a registration verb, so ask for one
          * before refusing. Without this the open depended on the vendor
@@ -4801,6 +4835,12 @@ void capture_thread(kis_capture_handler_t *caph) {
                 n = at_command_t(local, "AT+GTCCINFO?", resp, sizeof(resp), 5000);
                 if (n > 0)
                     obs_count = parse_gtccinfo(resp, json_obs, MAX_OBS_PER_RESP);
+            } else if (local->has_xmci) {
+                /* Intel XMM. One reply carries the serving cell and the
+                 * measured neighbours, one "+XMCI:" row each. */
+                n = at_command_t(local, "AT+XMCI=1", resp, sizeof(resp), 5000);
+                if (n > 0)
+                    obs_count = parse_xmci(resp, json_obs, MAX_OBS_PER_RESP);
             } else {
                 /* Generic 3GPP fallback: no vendor engineering
                  * command was detected on this modem. Gather the standard
@@ -4845,6 +4885,7 @@ void capture_thread(kis_capture_handler_t *caph) {
                 local->has_scellinfo ? "AT^SCELLINFO" :
                 local->has_cpsi      ? "AT+CPSI?" :
                 local->has_gtccinfo  ? "AT+GTCCINFO?" :
+                local->has_xmci      ? "AT+XMCI=1" :
                 used_generic         ? "3gpp-generic" : "at";
 
             for (int i = 0; i < obs_count; i++) {
