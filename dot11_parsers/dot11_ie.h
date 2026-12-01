@@ -29,6 +29,7 @@
  */
 
 #include <string>
+#include <string_view>
 #include <memory>
 #include <list>
 #include <unordered_map>
@@ -45,6 +46,7 @@ public:
     void parse(std::shared_ptr<kaitai::kstream> p_io);
     void parse(kaitai::kstream& p_io);
     void parse(const std::string& data);
+    void parse_bytes(std::string_view data);
 
     const std::list<dot11_ie_tag>& tags() const {
         return m_tags;
@@ -69,6 +71,8 @@ protected:
 
 public:
     class dot11_ie_tag {
+        friend class dot11_ie;
+
     public:
         dot11_ie_tag() { }
 
