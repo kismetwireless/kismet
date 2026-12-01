@@ -40,6 +40,7 @@ compressed linux-firmware.
     ./uwifi inject -c 6 -n 100 -i 20                  # broadcast probe requests
     ./uwifi inject -c 6 -a 00:11:22:33:44:55 -R 24    # unicast, at 24 Mbps, counting ACKs
     ./uwifi inject -c 36 -r frames.pcap               # replay an 802.11 or radiotap pcap
+    sudo ./uwifi eject                                # switch an adapter out of its install CD
 
 Channels use Kismet's notation (`6`, `6HT40+`, `36VHT80`); 6GHz channels take a `6g:`
 prefix.  Firmware is searched in `--fw-dir`, `./firmware`, the install firmware directory,
@@ -47,6 +48,12 @@ Kismet's share directory, then on Linux the system firmware directories in the k
 search order (`firmware_class.path`, `/lib/firmware/updates`, `/lib/firmware`).  On Linux, run as root or give the user
 access to the USB device; only the Wi-Fi interface is detached from the kernel driver,
 which rebinds when `uwifi` exits.
+
+Some adapters, such as Realtek's RTL8811CU, RTL8812BU and RTL8912AU, first show up as a
+Windows driver install CD (`0bda:1a2b`).  `uwifi list` notes them, and `uwifi eject` sends
+the SCSI eject that switches them to their Wi-Fi interface, as usb_modeswitch does.  The
+host's storage driver has to let go of the CD first, which macOS only allows as root.
+The adapter stays switched until it loses power.
 
 ## Transmit
 
@@ -164,7 +171,16 @@ name:
 | mt7925u | Linux v7.3-rc7 mt76 | MediaTek MT7925 (0e8d:7925, 0e8d:6639), Netgear A8500 (0846:9050) and A9000 (0846:9072) |
 | mt76x2u | Linux v7.3-rc7 mt76 | MediaTek MT7612U / MT7632U, such as the ALFA AWUS036ACM |
 | rtw88 USB | Linux v7.3-rc7 rtw88 plus two lwfinger/rtw88 fixes | RTL8812AU/8811AU, RTL8821AU, RTL8814AU, RTL8812BU/8822BU, RTL8812CU/8822CU, RTL8811CU/8821CU, RTL8723DU |
+| rtw89 USB | Linux v7.3-rc7 rtw89 | RTL8912AU/RTL8922AU (8922A, such as 0bda:8912); 6GHz needs a country (`-C US`), as the driver blocks it under the world domain. Runs at USB 2 unless switched: one open with `--usb3` (`uwifi_set_usb3_switch()` in the library) switches it to USB 3 and fails, and it then stays at 5Gbps until unplugged |
 | mm8108 | Kismet's libmm8108 (from morse_driver), with mac80211 glue | Morse Micro MM8108 802.11ah (325b:8100) |
+
+## SDR
+
+`make SDR=1` adds I/Q capture from MediaTek USB adapters as an SDR receiver: the `usbsdr`
+tool, a SoapySDR module and a GNU Radio block (see [SDR.md](SDR.md)).  The MT7921AU I/Q
+stream is the work of the [Mtk79ICAP](https://github.com/MtkWifiRev/Mtk79ICAP) project
+by the MtkWifiRev contributors: its mt76 driver with ICAP streaming, its IQB2 stream decoder
+and its firmware patch are used here under their licenses (credits in SDR.md).
 
 
 ## Adding a driver

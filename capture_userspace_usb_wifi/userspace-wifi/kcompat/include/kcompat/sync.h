@@ -160,6 +160,20 @@ static inline void refcount_set(refcount_t *r, int n) { atomic_set(&r->refs, n);
 static inline unsigned int refcount_read(const refcount_t *r) { return atomic_read(&r->refs); }
 static inline void refcount_inc(refcount_t *r) { atomic_inc(&r->refs); }
 static inline bool refcount_dec_and_test(refcount_t *r) { return atomic_dec_and_test(&r->refs); }
+static inline bool refcount_inc_not_zero(refcount_t *r) { return atomic_inc_not_zero(&r->refs); }
+
+struct kref {
+    refcount_t refcount;
+};
+static inline void kref_init(struct kref *k) { refcount_set(&k->refcount, 1); }
+static inline void kref_get(struct kref *k) { refcount_inc(&k->refcount); }
+static inline int kref_put(struct kref *k, void (*release)(struct kref *k)) {
+    if (refcount_dec_and_test(&k->refcount)) {
+        release(k);
+        return 1;
+    }
+    return 0;
+}
 
 /* RCU */
 struct rcu_head {

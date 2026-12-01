@@ -39,6 +39,7 @@
 /* Long options without a short form */
 #define OPT_FIRMWARE 256
 #define OPT_BOARDFILE 257
+#define OPT_USB3 258
 
 struct hop_stats {
     struct uwifi_chan chan;
@@ -83,14 +84,15 @@ static u64 now_ms(void) {
 static void usage(const char *argv0) {
     fprintf(stderr,
 #ifdef UWIFI_HWSIM
-            "Usage: %s [options] list|info|capture|inject|hwsim\n"
+            "Usage: %s [options] list|info|capture|inject|eject|hwsim\n"
 #else
-            "Usage: %s [options] list|info|capture|inject\n"
+            "Usage: %s [options] list|info|capture|inject|eject\n"
 #endif
             "  list                  list supported USB Wi-Fi adapters\n"
             "  info                  load firmware and show bands, channels, rates and widths\n"
             "  capture               monitor mode with channel hopping\n"
             "  inject                transmit frames on one channel (-c), counting ACKs\n"
+            "  eject                 switch adapters showing their driver install CD to Wi-Fi\n"
 #ifdef UWIFI_HWSIM
             "  hwsim                 run the adapter as a Linux Wi-Fi device through mac80211_hwsim\n"
 #endif
@@ -102,10 +104,12 @@ static void usage(const char *argv0) {
             "  -p, --probe-channels  with info: tune every channel and width and report results\n"
             "  -c, --channels LIST   channels to hop, e.g. 1,6,11,36VHT80,6g:37HE80\n"
             "  -b, --bands LIST      bands to hop, from 2,5,6 (default all)\n"
-            "  -W, --widths LIST     widths to hop, from 20,40,80,160 (default 20)\n"
+            "  -W, --widths LIST     widths to hop, from 20,40,80,160,320 (default 20)\n"
             "  -t, --dwell MS        time per channel (default %d)\n"
             "  -T, --duration S      stop after S seconds\n"
             "  -w, --pcap FILE       write radiotap pcap; '-' for stdout\n"
+            "      --usb3            rtw89: switch an adapter running at USB 2 to USB 3; that open\n"
+            "                        fails, and the adapter reappears at USB 3 until unplugged\n"
             "  -C, --country CC      regulatory country to report to the driver; mm8108: the\n"
             "                        region to boot with, unless the adapter locks its own\n"
             "  -v, --verbose         driver debug logging\n"
@@ -123,6 +127,21 @@ static void usage(const char *argv0) {
 #endif
             ,
             argv0, DEFAULT_DWELL_MS);
+}
+
+/* Adapters still showing their driver install CD can't be listed or opened until ejected */
+static void note_installers(void) {
+    struct uwifi_dev_info *list;
+    size_t n;
+
+    if (uwifi_list_installers(&list, &n) < 0)
+        return;
+
+    for (size_t i = 0; i < n; i++)
+        fprintf(stderr, "note: %s adapter %04x:%04x at USB %s is showing its driver install CD; "
+                "run 'uwifi eject' to switch it to Wi-Fi\n", list[i].driver, list[i].vid, list[i].pid,
+                list[i].path);
+    free(list);
 }
 
 static int cmd_list(void) {
@@ -155,7 +174,65 @@ static int cmd_list(void) {
         free(list);
     }
 
+    note_installers();
+
     return 0;
+}
+
+static int cmd_eject(void) {
+    struct uwifi_dev_info *list;
+    size_t n, ejected = 0, before = 0;
+    int r;
+
+    if ((r = uwifi_list_installers(&list, &n)) < 0) {
+        fprintf(stderr, "could not list USB devices: %d\n", r);
+        return 1;
+    }
+
+    if (n == 0) {
+        fprintf(out, "No adapter install CDs found\n");
+        free(list);
+        return 0;
+    }
+
+    struct uwifi_dev_info *adapters;
+    if (uwifi_list(&adapters, &before) == 0)
+        free(adapters);
+
+    for (size_t i = 0; i < n; i++) {
+        if ((r = uwifi_eject_installer(&list[i])) == 0) {
+            fprintf(out, "Ejected the %s install CD at USB %s\n", list[i].driver, list[i].path);
+            ejected++;
+        } else if (r == -EACCES) {
+            fprintf(stderr, "could not eject the %s install CD at USB %s: the host's storage driver "
+                    "holds it; run as root\n", list[i].driver, list[i].path);
+            break;
+        } else {
+            fprintf(stderr, "could not eject the %s install CD at USB %s: %d\n", list[i].driver,
+                    list[i].path, r);
+            break;
+        }
+    }
+
+    free(list);
+
+    if (ejected == 0)
+        return 1;
+
+    /* The adapters re-enumerate as their Wi-Fi interface after a few seconds */
+    for (int t = 0; t < 100; t++) {
+        size_t now = 0;
+
+        msleep(100);
+        if (uwifi_list(&adapters, &now) == 0)
+            free(adapters);
+        if (now >= before + ejected)
+            break;
+    }
+
+    fprintf(out, "\n");
+    cmd_list();
+    return ejected == n ? 0 : 1;
 }
 
 static void rx_frame(void *ctx, struct ieee80211_hw *hw, const struct ieee80211_rx_status *status,
@@ -189,6 +266,7 @@ static unsigned int parse_widths(const char *s) {
         else if (w == 40) m |= 1u << NL80211_CHAN_WIDTH_40;
         else if (w == 80) m |= 1u << NL80211_CHAN_WIDTH_80;
         else if (w == 160) m |= 1u << NL80211_CHAN_WIDTH_160;
+        else if (w == 320) m |= 1u << NL80211_CHAN_WIDTH_320;
     }
     return m;
 }
@@ -516,6 +594,7 @@ int main(int argc, char *argv[]) {
         { "name", required_argument, NULL, 'N' },
         { "firmware", required_argument, NULL, OPT_FIRMWARE },
         { "boardfile", required_argument, NULL, OPT_BOARDFILE },
+        { "usb3", no_argument, NULL, OPT_USB3 },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -530,6 +609,7 @@ int main(int argc, char *argv[]) {
     size_t index = 0;
     bool probe = false;
     int verbose = 0, opt, ret = 1;
+    bool usb3 = false;
     struct capture cap = { 0 };
     struct uwifi_dev *dev;
 
@@ -554,6 +634,7 @@ int main(int argc, char *argv[]) {
             case 'N': name = optarg; break;
             case OPT_FIRMWARE: fw_name = optarg; break;
             case OPT_BOARDFILE: bcf_name = optarg; break;
+            case OPT_USB3: usb3 = true; break;
             default:
                 usage(argv[0]);
                 return opt == 'h' ? 0 : 1;
@@ -586,6 +667,7 @@ int main(int argc, char *argv[]) {
     }
     uwifi_set_firmware_choice(fw_name, bcf_name);
     uwifi_set_country_choice(country);
+    uwifi_set_usb3_switch(usb3);
 
     if (uwifi_init(paths, n_paths, verbose ? 7 : 4) < 0) {
         fprintf(stderr, "could not initialize USB\n");
@@ -594,6 +676,9 @@ int main(int argc, char *argv[]) {
 
     if (strcmp(cmd, "list") == 0)
         return cmd_list();
+
+    if (strcmp(cmd, "eject") == 0)
+        return cmd_eject();
 
     if (strcmp(cmd, "info") != 0 && strcmp(cmd, "capture") != 0 && strcmp(cmd, "inject") != 0
 #ifdef UWIFI_HWSIM
@@ -610,6 +695,7 @@ int main(int argc, char *argv[]) {
     fprintf(out, "Opening adapter %zu and loading firmware...\n", index);
     if ((dev = uwifi_open(index, OPEN_TIMEOUT_MS)) == NULL) {
         fprintf(stderr, "could not open adapter %zu\n", index);
+        note_installers();
         return 1;
     }
 
@@ -666,7 +752,7 @@ int main(int argc, char *argv[]) {
 
     if (probe) {
         widths = (1u << NL80211_CHAN_WIDTH_20) | (1u << NL80211_CHAN_WIDTH_40) | (1u << NL80211_CHAN_WIDTH_80) |
-            (1u << NL80211_CHAN_WIDTH_160);
+            (1u << NL80211_CHAN_WIDTH_160) | (1u << NL80211_CHAN_WIDTH_320);
         dwell_ms = PROBE_DWELL_MS;
         channels = NULL;
     }

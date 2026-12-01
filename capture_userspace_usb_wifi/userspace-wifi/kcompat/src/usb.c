@@ -23,9 +23,16 @@
 #include <kcompat/kcompat.h>
 #include <kcompat/host.h>
 
+/* No scatter-gather unless the host turns it on; drivers then use linear buffers */
+static unsigned int kc_usb_sg_tablesize;
+
+void kc_usb_set_sg(unsigned int tablesize) {
+    kc_usb_sg_tablesize = tablesize;
+}
+
 static libusb_context *kc_usb_ctx;
 static pthread_t kc_usb_thread;
-static volatile bool kc_usb_running;
+static bool kc_usb_running;
 static struct usb_driver *kc_usb_drivers;
 
 static void kc_usb_mark_gone(struct usb_device *dev) {
@@ -72,7 +79,7 @@ static void *kc_usb_event_thread(void *arg) {
     kc_current();
     snprintf(current->comm, sizeof(current->comm), "usb-events");
 
-    while (kc_usb_running) {
+    while (__atomic_load_n(&kc_usb_running, __ATOMIC_ACQUIRE)) {
         struct timeval tv = { 0, 100000 };
         libusb_handle_events_timeout_completed(kc_usb_ctx, &tv, NULL);
     }
@@ -92,7 +99,7 @@ int kc_usb_init(void) {
     if ((r = libusb_init(&kc_usb_ctx)) < 0)
         return kc_usb_errno(r);
 
-    kc_usb_running = true;
+    __atomic_store_n(&kc_usb_running, true, __ATOMIC_RELEASE);
     if (pthread_create(&kc_usb_thread, NULL, kc_usb_event_thread, NULL) != 0) {
         libusb_exit(kc_usb_ctx);
         kc_usb_ctx = NULL;
@@ -106,7 +113,7 @@ void kc_usb_exit(void) {
     if (kc_usb_ctx == NULL)
         return;
 
-    kc_usb_running = false;
+    __atomic_store_n(&kc_usb_running, false, __ATOMIC_RELEASE);
     libusb_interrupt_event_handler(kc_usb_ctx);
     pthread_join(kc_usb_thread, NULL);
     libusb_exit(kc_usb_ctx);
@@ -303,6 +310,118 @@ int kc_usb_find_devices(struct kc_usb_probe_entry **list) {
     return found;
 }
 
+int kc_usb_find_ids(const struct usb_device_id *ids, struct kc_usb_probe_entry **list) {
+    libusb_device **devs;
+    ssize_t n;
+    int found = 0;
+
+    *list = NULL;
+
+    if (kc_usb_ctx == NULL)
+        return -ENODEV;
+
+    if ((n = libusb_get_device_list(kc_usb_ctx, &devs)) < 0)
+        return kc_usb_errno((int) n);
+
+    for (ssize_t i = 0; i < n; i++) {
+        struct libusb_device_descriptor d;
+        struct libusb_config_descriptor *cfg = NULL;
+        const struct usb_device_id *match = NULL;
+        int k;
+
+        if (libusb_get_device_descriptor(devs[i], &d) < 0 ||
+                libusb_get_active_config_descriptor(devs[i], &cfg) < 0)
+            continue;
+
+        for (k = 0; k < cfg->bNumInterfaces && match == NULL; k++) {
+            if (cfg->interface[k].num_altsetting == 0)
+                continue;
+            for (const struct usb_device_id *id = ids; id->match_flags != 0 && match == NULL; id++)
+                if (kc_usb_id_match(id, &d, &cfg->interface[k].altsetting[0]))
+                    match = id;
+        }
+
+        libusb_free_config_descriptor(cfg);
+
+        if (match == NULL)
+            continue;
+
+        struct kc_usb_probe_entry *e = calloc(1, sizeof(*e));
+        if (e == NULL)
+            break;
+
+        kc_usb_fill_entry(e, devs[i], &d);
+        e->id = match;
+        e->intf_index = k - 1;
+        e->next = *list;
+        *list = e;
+        found++;
+    }
+
+    libusb_free_device_list(devs, 1);
+    return found;
+}
+
+int kc_usb_storage_eject(const struct kc_usb_probe_entry *entry) {
+    struct libusb_config_descriptor *cfg;
+    libusb_device_handle *h;
+    u8 ep_out = 0, ep_in = 0;
+    int intf = entry->intf_index, ifnum = -1, r, n;
+
+    if ((r = libusb_get_active_config_descriptor(entry->dev, &cfg)) < 0)
+        return kc_usb_errno(r);
+
+    /* intf_index is the position in the config; claiming takes the interface's own number */
+    if (intf >= 0 && intf < cfg->bNumInterfaces && cfg->interface[intf].num_altsetting > 0) {
+        const struct libusb_interface_descriptor *id = &cfg->interface[intf].altsetting[0];
+
+        ifnum = id->bInterfaceNumber;
+
+        for (int i = 0; i < id->bNumEndpoints; i++) {
+            const struct libusb_endpoint_descriptor *ep = &id->endpoint[i];
+
+            if ((ep->bmAttributes & USB_ENDPOINT_XFERTYPE_MASK) != USB_ENDPOINT_XFER_BULK)
+                continue;
+            if (ep->bEndpointAddress & USB_DIR_IN)
+                ep_in = ep->bEndpointAddress;
+            else
+                ep_out = ep->bEndpointAddress;
+        }
+    }
+
+    libusb_free_config_descriptor(cfg);
+
+    if (ep_out == 0)
+        return -ENOENT;
+
+    if ((r = libusb_open(entry->dev, &h)) < 0)
+        return kc_usb_errno(r);
+
+    libusb_set_auto_detach_kernel_driver(h, 1);
+
+    if ((r = libusb_claim_interface(h, ifnum)) == 0) {
+        /* Bulk-only command block: START STOP UNIT with LoEj set and Start clear */
+        u8 cbw[31] = { 'U', 'S', 'B', 'C', 0x01, 0x00, 0x00, 0x00 };
+
+        cbw[14] = 6;
+        cbw[15] = 0x1b;
+        cbw[19] = 0x02;
+
+        r = libusb_bulk_transfer(h, ep_out, cbw, sizeof(cbw), &n, 2000);
+
+        /* The device may leave the bus before it sends the status, so its result is ignored */
+        if (r == 0 && ep_in) {
+            u8 csw[13];
+            libusb_bulk_transfer(h, ep_in, csw, sizeof(csw), &n, 2000);
+        }
+
+        libusb_release_interface(h, ifnum);
+    }
+
+    libusb_close(h);
+    return r < 0 ? kc_usb_errno(r) : 0;
+}
+
 void kc_usb_free_probe(struct kc_usb_probe_entry *list) {
     while (list) {
         struct kc_usb_probe_entry *next = list->next;
@@ -401,8 +520,9 @@ int kc_usb_probe_device(const struct kc_usb_probe_entry *entry, struct usb_inter
     udev->state = USB_STATE_CONFIGURED;
     snprintf(udev->devpath, sizeof(udev->devpath), "%s", entry->path);
     udev->bus = &udev->kc_bus;
-    /* No scatter-gather; drivers use linear buffers */
-    udev->kc_bus.sg_tablesize = 0;
+    /* Scatter-gather, when the host asks for it, goes through a linear bounce buffer */
+    udev->kc_bus.sg_tablesize = kc_usb_sg_tablesize;
+    udev->kc_bus.no_sg_constraint = kc_usb_sg_tablesize > 0;
     kc_device_init(&udev->dev, NULL, entry->path);
     INIT_WORK(&udev->kc_reset_work, kc_usb_reset_work);
 
@@ -662,6 +782,9 @@ static void kc_urb_release(struct urb *urb) {
 
     if (urb->transfer_flags & URB_FREE_BUFFER)
         free(urb->transfer_buffer);
+    free(urb->kc_bounce);
+    urb->kc_bounce = NULL;
+    urb->kc_bounce_len = 0;
 
     if (urb->kc_allocated) {
         pthread_mutex_destroy(&urb->kc_lock);
@@ -724,11 +847,49 @@ static int kc_urb_status(const struct libusb_transfer *x, const struct urb *urb)
     }
 }
 
+/* Between an sg transfer's scatterlist and its bounce buffer */
+static void kc_urb_scatter(struct urb *urb) {
+    struct scatterlist *sg = urb->sg;
+    size_t done = 0;
+
+    for (int i = 0; i < urb->num_sgs && sg != NULL && done < urb->actual_length; i++, sg = sg_next(sg)) {
+        size_t n = sg->length < urb->actual_length - done ? sg->length : urb->actual_length - done;
+
+        memcpy(sg_virt(sg), urb->kc_bounce + done, n);
+        done += n;
+    }
+}
+
+static int kc_urb_gather(struct urb *urb) {
+    struct scatterlist *sg = urb->sg;
+    size_t done = 0, len = urb->transfer_buffer_length;
+
+    if (urb->kc_bounce_len < len) {
+        u8 *b = realloc(urb->kc_bounce, len);
+
+        if (b == NULL)
+            return -ENOMEM;
+        urb->kc_bounce = b;
+        urb->kc_bounce_len = len;
+    }
+    if (usb_pipein(urb->pipe))
+        return 0;
+    for (int i = 0; i < urb->num_sgs && sg != NULL && done < len; i++, sg = sg_next(sg)) {
+        size_t n = sg->length < len - done ? sg->length : len - done;
+
+        memcpy(urb->kc_bounce + done, sg_virt(sg), n);
+        done += n;
+    }
+    return 0;
+}
+
 static void LIBUSB_CALL kc_urb_complete(struct libusb_transfer *x) {
     struct urb *urb = x->user_data;
 
     urb->actual_length = (u32) x->actual_length;
     urb->status = kc_urb_status(x, urb);
+    if (urb->num_sgs && usb_pipein(urb->pipe))
+        kc_urb_scatter(urb);
 
     if (x->status == LIBUSB_TRANSFER_NO_DEVICE)
         kc_usb_mark_gone(urb->dev);
@@ -737,6 +898,8 @@ static void LIBUSB_CALL kc_urb_complete(struct libusb_transfer *x) {
     urb->kc_active = false;
     urb->kc_in_cb = true;
     pthread_mutex_unlock(&urb->kc_lock);
+
+    usb_unanchor_urb(urb);
 
     if (urb->complete)
         urb->complete(urb);
@@ -764,9 +927,6 @@ int usb_submit_urb(struct urb *urb, gfp_t flags) {
     if (dev->kc_gone)
         return -ENODEV;
 
-    /* Scatter-gather isn't offered */
-    if (urb->num_sgs)
-        return -EINVAL;
 
     if (urb->kc_xfer == NULL && (urb->kc_xfer = libusb_alloc_transfer(0)) == NULL)
         return -ENOMEM;
@@ -783,12 +943,22 @@ int usb_submit_urb(struct urb *urb, gfp_t flags) {
         return -EBUSY;
     }
 
+    void *buf = urb->transfer_buffer;
+
+    if (urb->num_sgs) {
+        if ((r = kc_urb_gather(urb)) < 0) {
+            pthread_mutex_unlock(&urb->kc_lock);
+            return r;
+        }
+        buf = urb->kc_bounce;
+    }
+
     if (usb_pipetype(urb->pipe) == PIPE_INTERRUPT)
         libusb_fill_interrupt_transfer(urb->kc_xfer, dev->kc_handle, kc_pipe_ep(urb->pipe),
-                urb->transfer_buffer, (int) urb->transfer_buffer_length, kc_urb_complete, urb, 0);
+                buf, (int) urb->transfer_buffer_length, kc_urb_complete, urb, 0);
     else
         libusb_fill_bulk_transfer(urb->kc_xfer, dev->kc_handle, kc_pipe_ep(urb->pipe),
-                urb->transfer_buffer, (int) urb->transfer_buffer_length, kc_urb_complete, urb, 0);
+                buf, (int) urb->transfer_buffer_length, kc_urb_complete, urb, 0);
 
     urb->kc_xfer->flags = (urb->transfer_flags & URB_ZERO_PACKET) ? LIBUSB_TRANSFER_ADD_ZERO_PACKET : 0;
     urb->status = -EINPROGRESS;
@@ -862,4 +1032,61 @@ void usb_unpoison_urb(struct urb *urb) {
     if (urb->kc_reject > 0)
         urb->kc_reject--;
     pthread_mutex_unlock(&urb->kc_lock);
+}
+
+void init_usb_anchor(struct usb_anchor *anchor) {
+    INIT_LIST_HEAD(&anchor->urb_list);
+    pthread_mutex_init(&anchor->lock, NULL);
+}
+
+void usb_anchor_urb(struct urb *urb, struct usb_anchor *anchor) {
+    usb_get_urb(urb);
+    pthread_mutex_lock(&anchor->lock);
+    list_add_tail(&urb->anchor_list, &anchor->urb_list);
+    urb->anchor = anchor;
+    pthread_mutex_unlock(&anchor->lock);
+}
+
+void usb_unanchor_urb(struct urb *urb) {
+    struct usb_anchor *anchor;
+
+    if (urb == NULL || (anchor = __atomic_load_n(&urb->anchor, __ATOMIC_ACQUIRE)) == NULL)
+        return;
+
+    pthread_mutex_lock(&anchor->lock);
+    /* Completion and the driver can race to unanchor; only one drops the reference */
+    bool mine = urb->anchor == anchor;
+    if (mine) {
+        list_del(&urb->anchor_list);
+        urb->anchor = NULL;
+    }
+    pthread_mutex_unlock(&anchor->lock);
+
+    if (mine)
+        usb_free_urb(urb);
+}
+
+void usb_kill_anchored_urbs(struct usb_anchor *anchor) {
+    pthread_mutex_lock(&anchor->lock);
+    while (!list_empty(&anchor->urb_list)) {
+        struct urb *urb = list_entry(anchor->urb_list.prev, struct urb, anchor_list);
+        usb_get_urb(urb);
+        pthread_mutex_unlock(&anchor->lock);
+
+        usb_kill_urb(urb);
+        /* Killing completes an outstanding URB, which unanchors it; one that wasn't
+         * submitted is taken off here */
+        usb_unanchor_urb(urb);
+        usb_free_urb(urb);
+
+        pthread_mutex_lock(&anchor->lock);
+    }
+    pthread_mutex_unlock(&anchor->lock);
+}
+
+bool usb_anchor_empty(struct usb_anchor *anchor) {
+    pthread_mutex_lock(&anchor->lock);
+    bool empty = list_empty(&anchor->urb_list);
+    pthread_mutex_unlock(&anchor->lock);
+    return empty;
 }

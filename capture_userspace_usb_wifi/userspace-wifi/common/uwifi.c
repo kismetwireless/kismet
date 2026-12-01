@@ -77,6 +77,10 @@ void uwifi_set_country_choice(const char *alpha2) {
     kc_set_country_choice(alpha2);
 }
 
+void uwifi_set_usb3_switch(bool enable) {
+    kc_set_usb3_switch(enable);
+}
+
 static const char *uwifi_speed_name(int speed) {
     switch (speed) {
         case USB_SPEED_LOW:
@@ -128,15 +132,29 @@ static void uwifi_fill_info(struct kc_usb_probe_entry **arr, size_t index, struc
     info->speed = uwifi_speed_name(e->speed);
 }
 
+/* Adapter install CDs, which an eject switches to the Wi-Fi interface; driver_info names the
+ * vendor */
+static const struct usb_device_id uwifi_installer_ids[] = {
+    /* Realtek: RTL8811CU/8821CU, RTL8812BU/8822BU, RTL8912AU and others */
+    { USB_DEVICE_AND_INTERFACE_INFO(0x0bda, 0x1a2b, USB_CLASS_MASS_STORAGE, 0x06, 0x50),
+        .driver_info = (kernel_ulong_t) "Realtek" },
+    {}
+};
+
+static int uwifi_find_installers(struct kc_usb_probe_entry **list) {
+    return kc_usb_find_ids(uwifi_installer_ids, list);
+}
+
 /* Devices in bus order, so indexes are stable between calls */
-static int uwifi_find(struct kc_usb_probe_entry ***arr, size_t *n, struct kc_usb_probe_entry **list) {
+static int uwifi_find(struct kc_usb_probe_entry ***arr, size_t *n, struct kc_usb_probe_entry **list,
+        int (*find)(struct kc_usb_probe_entry **)) {
     struct kc_usb_probe_entry *e;
     int r;
 
     *arr = NULL;
     *n = 0;
 
-    if ((r = kc_usb_find_devices(list)) < 0)
+    if ((r = find(list)) < 0)
         return r;
 
     if (r == 0)
@@ -168,7 +186,7 @@ int uwifi_list(struct uwifi_dev_info **list, size_t *n) {
     *list = NULL;
     *n = 0;
 
-    if ((r = uwifi_find(&arr, n, &probe)) < 0)
+    if ((r = uwifi_find(&arr, n, &probe, kc_usb_find_devices)) < 0)
         return r;
 
     if (*n == 0)
@@ -194,7 +212,7 @@ struct uwifi_dev *uwifi_open(size_t index, unsigned int timeout_ms) {
     size_t n;
     int r;
 
-    if (uwifi_find(&arr, &n, &probe) < 0)
+    if (uwifi_find(&arr, &n, &probe, kc_usb_find_devices) < 0)
         return NULL;
 
     if (index >= n) {
@@ -265,6 +283,59 @@ int uwifi_list_unconfigured(struct uwifi_dev_info **list, size_t *n) {
 
     kc_usb_free_probe(probe);
     return 0;
+}
+
+int uwifi_list_installers(struct uwifi_dev_info **list, size_t *n) {
+    struct kc_usb_probe_entry **arr, *probe = NULL;
+    int r;
+
+    *list = NULL;
+    *n = 0;
+
+    if ((r = uwifi_find(&arr, n, &probe, uwifi_find_installers)) < 0)
+        return r;
+
+    if (*n == 0)
+        return 0;
+
+    if ((*list = calloc(*n, sizeof(**list))) == NULL) {
+        free(arr);
+        kc_usb_free_probe(probe);
+        return -ENOMEM;
+    }
+
+    for (size_t i = 0; i < *n; i++) {
+        const struct kc_usb_probe_entry *e = arr[i];
+        struct uwifi_dev_info *info = &(*list)[i];
+
+        snprintf(info->driver, sizeof(info->driver), "%s", (const char *) e->id->driver_info);
+        info->vid = e->vid;
+        info->pid = e->pid;
+        info->bus = e->bus;
+        info->address = e->address;
+        snprintf(info->path, sizeof(info->path), "%s", e->path);
+        info->speed = uwifi_speed_name(e->speed);
+    }
+
+    free(arr);
+    kc_usb_free_probe(probe);
+    return 0;
+}
+
+int uwifi_eject_installer(const struct uwifi_dev_info *info) {
+    struct kc_usb_probe_entry *probe = NULL, *e;
+    int r;
+
+    if ((r = uwifi_find_installers(&probe)) < 0)
+        return r;
+
+    r = -ENODEV;
+    for (e = probe; e != NULL; e = e->next)
+        if (e->bus == info->bus && e->address == info->address)
+            r = kc_usb_storage_eject(e);
+
+    kc_usb_free_probe(probe);
+    return r;
 }
 
 int uwifi_find_ifname(const char *ifname, struct uwifi_dev_info *info) {
@@ -372,6 +443,11 @@ static bool uwifi_width_ok(const struct ieee80211_supported_band *sband, enum nl
             if (sband->band == NL80211_BAND_6GHZ)
                 return he_w & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
             return false;
+        case NL80211_CHAN_WIDTH_320: {
+            const struct ieee80211_sta_eht_cap *eht = ieee80211_get_eht_iftype_cap(sband, NL80211_IFTYPE_STATION);
+            return sband->band == NL80211_BAND_6GHZ && eht &&
+                (eht->eht_cap_elem.phy_cap_info[0] & IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ);
+        }
         default:
             return false;
     }
@@ -405,8 +481,9 @@ void uwifi_print_caps(struct uwifi_dev *dev, FILE *out) {
     static const int he_mcs[] = { 7, 9, 11 };
     static const enum nl80211_chan_width widths[] = {
         NL80211_CHAN_WIDTH_20, NL80211_CHAN_WIDTH_40, NL80211_CHAN_WIDTH_80, NL80211_CHAN_WIDTH_160,
+        NL80211_CHAN_WIDTH_320,
     };
-    static const char *wnames[] = { "20", "40", "80", "160" };
+    static const char *wnames[] = { "20", "40", "80", "160", "320" };
 
     fprintf(out, "Adapter:   %s (%04x:%04x) on USB %s at %s, driver %s\n", uwifi_product(dev),
             dev->info.vid, dev->info.pid, dev->info.path, dev->info.speed, dev->info.driver);
@@ -532,6 +609,7 @@ static int uwifi_make_chan(struct uwifi_dev *dev, enum nl80211_band band, int ch
         case 40: w = NL80211_CHAN_WIDTH_40; break;
         case 80: w = NL80211_CHAN_WIDTH_80; break;
         case 160: w = NL80211_CHAN_WIDTH_160; break;
+        case 320: w = NL80211_CHAN_WIDTH_320; break;
         default: return -EINVAL;
     }
 
@@ -572,8 +650,8 @@ static int uwifi_make_chan(struct uwifi_dev *dev, enum nl80211_band band, int ch
     else if (width_mhz == 40)
         snprintf(out->name, sizeof(out->name), "%s%dHT40%c", pfx, ch, center > ch ? '+' : '-');
     else
-        snprintf(out->name, sizeof(out->name), "%s%d%s%d", pfx, ch, band == NL80211_BAND_6GHZ ? "HE" : "VHT",
-                width_mhz);
+        snprintf(out->name, sizeof(out->name), "%s%d%s%d", pfx, ch,
+                width_mhz == 320 ? "EHT" : band == NL80211_BAND_6GHZ ? "HE" : "VHT", width_mhz);
 
     return 0;
 }
@@ -622,6 +700,8 @@ int uwifi_parse_chan(struct uwifi_dev *dev, const char *spec, struct uwifi_chan 
         width = 80;
     } else if (strcasecmp(end, "VHT160") == 0 || strcasecmp(end, "HE160") == 0) {
         width = 160;
+    } else if (strcasecmp(end, "EHT320") == 0) {
+        width = 320;
     } else {
         return -EINVAL;
     }
@@ -631,9 +711,10 @@ int uwifi_parse_chan(struct uwifi_dev *dev, const char *spec, struct uwifi_chan 
 
 int uwifi_hop_list(struct uwifi_dev *dev, unsigned int bands, unsigned int widths, struct uwifi_chan **list,
         size_t *n) {
-    static const int wmhz[] = { 20, 40, 80, 160 };
+    static const int wmhz[] = { 20, 40, 80, 160, 320 };
     static const enum nl80211_chan_width wenum[] = {
         NL80211_CHAN_WIDTH_20, NL80211_CHAN_WIDTH_40, NL80211_CHAN_WIDTH_80, NL80211_CHAN_WIDTH_160,
+        NL80211_CHAN_WIDTH_320,
     };
     size_t cap = 64;
 

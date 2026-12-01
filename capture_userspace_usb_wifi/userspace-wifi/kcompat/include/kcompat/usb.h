@@ -50,6 +50,7 @@ struct libusb_transfer;
 #define USB_ENDPOINT_XFER_ISOC 1
 #define USB_ENDPOINT_XFER_BULK 2
 #define USB_ENDPOINT_XFER_INT 3
+#define USB_CLASS_MASS_STORAGE 0x08
 #define USB_CLASS_VENDOR_SPEC 0xff
 
 #define URB_SHORT_NOT_OK 0x0001
@@ -164,6 +165,12 @@ struct usb_device {
 struct urb;
 typedef void (*usb_complete_t)(struct urb *);
 
+/* A list of submitted URBs, so they can be killed together */
+struct usb_anchor {
+    struct list_head urb_list;
+    pthread_mutex_t lock;
+};
+
 struct urb {
     struct usb_device *dev;
     unsigned int pipe;
@@ -179,6 +186,8 @@ struct urb {
     int interval;
     void *context;
     usb_complete_t complete;
+    struct usb_anchor *anchor;
+    struct list_head anchor_list;
     /* kcompat */
     struct libusb_transfer *kc_xfer;
     pthread_mutex_t kc_lock;
@@ -192,6 +201,9 @@ struct urb {
     /* References, as the kernel's kref: the caller's, plus one while submitted */
     int kc_refs;
     bool kc_allocated;
+    /* Linear buffer standing in for the scatterlist of an sg transfer */
+    u8 *kc_bounce;
+    size_t kc_bounce_len;
 };
 
 struct usb_device_id {
@@ -331,6 +343,13 @@ int usb_unlink_urb(struct urb *urb);
 void usb_kill_urb(struct urb *urb);
 void usb_poison_urb(struct urb *urb);
 void usb_unpoison_urb(struct urb *urb);
+/* Anchored URBs hold a reference and leave the anchor as they complete, before the
+ * completion handler runs */
+void init_usb_anchor(struct usb_anchor *anchor);
+void usb_anchor_urb(struct urb *urb, struct usb_anchor *anchor);
+void usb_unanchor_urb(struct urb *urb);
+void usb_kill_anchored_urbs(struct usb_anchor *anchor);
+bool usb_anchor_empty(struct usb_anchor *anchor);
 static inline void usb_fill_bulk_urb(struct urb *urb, struct usb_device *dev, unsigned int pipe,
         void *buf, int len, usb_complete_t complete, void *context) {
     urb->dev = dev; urb->pipe = pipe; urb->transfer_buffer = buf;
@@ -365,6 +384,13 @@ int kc_usb_find_devices(struct kc_usb_probe_entry **list);
  * because enumeration failed; no driver can use them until they're replugged or reset.
  * Entries have no id and an intf_index of -1. */
 int kc_usb_find_unconfigured(struct kc_usb_probe_entry **list);
+/* Lists devices with an interface matching the ID table, whether or not a driver claims them.
+ * Entries have no driver; intf_index is the matched interface. */
+int kc_usb_find_ids(const struct usb_device_id *ids, struct kc_usb_probe_entry **list);
+/* Sends a SCSI eject to the entry's bulk-only mass storage interface, detaching the host's
+ * storage driver first: how usb_modeswitch switches an adapter out of its driver install CD.
+ * -EACCES when the host won't release the interface (macOS, unless run as root). */
+int kc_usb_storage_eject(const struct kc_usb_probe_entry *entry);
 void kc_usb_free_probe(struct kc_usb_probe_entry *list);
 /* Opens the device and calls the driver's probe */
 int kc_usb_probe_device(const struct kc_usb_probe_entry *entry, struct usb_interface **intf);

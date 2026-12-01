@@ -1,5 +1,7 @@
 Vendored from https://github.com/kismetwireless/userspace-wifi
-Commit a47adfc (Merge branch 'mm8108-boardfile-msg')
+Commit e726717 (Merge branch 'usb-eject-fixes')
 
 An unmodified copy of the upstream tree; make changes upstream and vendor them again.
 Kismet's glue (capture_usbwifi.c, common/uwifi_kismet.*, Makefile.in) lives outside it.
+Kismet builds the Wi-Fi and MM8108 drivers only; the SDR code (sdr/, soapy/, gnuradio/,
+drivers/mt76_icap) is carried but not built.
