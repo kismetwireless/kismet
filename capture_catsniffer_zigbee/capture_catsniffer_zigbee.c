@@ -15,6 +15,7 @@
 
 #include "../capture_framework.h"
 #include "../config.h"
+#include "../device_open.h"
 #include "catsniffer_zigbee.h"
 
 #if defined(__linux__)
@@ -717,16 +718,21 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    /* open for r/w but no tty */
-    localcatsniffer->fd = open(device, O_RDWR | O_NOCTTY);
+    localcatsniffer->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (localcatsniffer->fd < 0) {
-        snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s", localcatsniffer->name, strerror(errno));
+        snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s", localcatsniffer->name, errstr);
         free(device);
         return -1;
     }
 
     free(device);
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", localcatsniffer->name);
+        goto close_fail;
+    }
 
     tcgetattr(localcatsniffer->fd, &localcatsniffer->oldtio);
     bzero(&localcatsniffer->newtio, sizeof(localcatsniffer->newtio));
@@ -1078,6 +1084,13 @@ int main(int argc, char *argv[]) {
     cf_handler_remote_capture(caph);
     cf_jail_filesystem(caph);
     cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
+
     cf_handler_loop(caph);
 
     return 0;

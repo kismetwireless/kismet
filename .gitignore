@@ -45,6 +45,7 @@ test/capture_framework/data_encoding_test
 test/capture_framework/cfgreq_fuzz
 test/firmware_file/fw_privilege_test
 test/serial_baud/baud_test
+test/device_open/device_open_test
 test/ethernet/l3_parse_test
 test/ethernet/flow_history_test
 test/ethernet/flow_rates_test

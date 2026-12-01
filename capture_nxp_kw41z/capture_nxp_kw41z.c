@@ -33,6 +33,7 @@
 #include "nxp_kw41z.h"
 
 #include "../capture_framework.h"
+#include "../device_open.h"
 
 #ifndef CRTSCTS
 #define CRTSCTS 020000000000 /*should be defined but isn't with the C99*/
@@ -535,12 +536,20 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     }
 
     pthread_mutex_lock(&(localnxp->serial_mutex));
-    /* open for r/w but no tty */
-    localnxp->fd = open(device, O_RDWR | O_NOCTTY);
+    localnxp->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (localnxp->fd < 0) {
         snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s",
-                localnxp->name, strerror(errno));
+                localnxp->name, errstr);
+        pthread_mutex_unlock(&(localnxp->serial_mutex));
+        return -1;
+    }
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", localnxp->name);
+        close(localnxp->fd);
+        localnxp->fd = -1;
         pthread_mutex_unlock(&(localnxp->serial_mutex));
         return -1;
     }
@@ -564,7 +573,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     /* flush and set up */
     tcflush(localnxp->fd, TCIFLUSH);
-    tcsetattr(localnxp->fd, TCSANOW, &localnxp->newtio);
+    if (tcsetattr(localnxp->fd, TCSANOW, &localnxp->newtio) < 0) {
+        snprintf(msg, STATUS_MAX, "%s tcsetattr failed - %s", localnxp->name, strerror(errno));
+        close(localnxp->fd);
+        localnxp->fd = -1;
+        pthread_mutex_unlock(&(localnxp->serial_mutex));
+        return -1;
+    }
 
     pthread_mutex_unlock(&(localnxp->serial_mutex));
    
@@ -796,6 +811,12 @@ int main(int argc, char *argv[]) {
 
     /* Strip our privs */
     cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 

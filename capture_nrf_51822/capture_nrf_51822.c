@@ -12,6 +12,7 @@
 
 #include "../capture_framework.h"
 #include "../config.h"
+#include "../device_open.h"
 #include "nrf_51822.h"
 
 #define BUFFER_SIZE 256
@@ -379,18 +380,26 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
 	pthread_mutex_lock(&localnrf->serial_mutex);
 
-    /* open for r/w but no tty */
-    localnrf->fd = open(device, O_RDWR | O_NOCTTY);
+    localnrf->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (localnrf->fd < 0) {
         snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s",
-            localnrf->name, strerror(errno));
+            localnrf->name, errstr);
         pthread_mutex_unlock(&(localnrf->serial_mutex));
         free(device);
         return -1;
     }
 
     free(device);
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", localnrf->name);
+        close(localnrf->fd);
+        localnrf->fd = -1;
+        pthread_mutex_unlock(&(localnrf->serial_mutex));
+        return -1;
+    }
 
     tcgetattr(localnrf->fd, &localnrf->oldtio); /* save current serial port settings */
 	localnrf->newtio = localnrf->oldtio;
@@ -619,6 +628,12 @@ int main(int argc, char *argv[]) {
 
     /* Strip our privs */
     cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 
