@@ -1668,7 +1668,7 @@ static bool check_b193_rssi(void) {
  * step from the decode legs (which check() already pins) -- a serializer bug and
  * a decode bug cannot mask each other. */
 
-#define SER_IMEI  "000000000000000"
+#define SER_IMEI  "000000000000001"
 #define SER_CA    1719873600.5
 #define SER_LT    60345938315396ULL
 
@@ -1701,7 +1701,7 @@ static bool check_serialize(void) {
     b193s.has_rsrq = true; b193s.rsrq = -11.25;
     ok &= check_serialize_one("b193_serving",  &b193s,
         "{\"rat\":\"LTE\",\"pci\":1,\"earfcn\":5230,\"prov\":{\"src\":\"diag\","
-        "\"origin\":\"0xB193\",\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"origin\":\"0xB193\",\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"rsrp\":-105.5625,\"rsrq\":-11.25,"
         "\"observation_type\":\"serving\",\"is_serving\":true,\"band\":13,\"duplex\":\"FDD\"}");
 
@@ -1712,7 +1712,7 @@ static bool check_serialize(void) {
     b193r.earfcn = 100;  /* synthetic channel, not b193s's */
     ok &= check_serialize_one("b193_serving_rssi", &b193r,
         "{\"rat\":\"LTE\",\"pci\":1,\"earfcn\":100,\"prov\":{\"src\":\"diag\","
-        "\"origin\":\"0xB193\",\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"origin\":\"0xB193\",\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"rsrp\":-105.5625,\"rsrq\":-11.25,\"rssi\":-70.81,"
         "\"observation_type\":\"serving\",\"is_serving\":true,\"band\":1,\"duplex\":\"FDD\"}");
 
@@ -1727,7 +1727,7 @@ static bool check_serialize(void) {
     b193n.tac = 1234; b193n.cell_id = 173696769;
     ok &= check_serialize_one("b193_enriched_norsrp", &b193n,
         "{\"rat\":\"LTE\",\"pci\":16,\"earfcn\":66500,\"prov\":{\"src\":\"diag\","
-        "\"origin\":\"0xB193\",\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"origin\":\"0xB193\",\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"observation_type\":\"observation\","
         "\"is_serving\":false,\"mcc\":\"001\",\"mnc\":\"003\",\"tac\":1234,"
         "\"cell_id\":173696769,\"band\":66,\"duplex\":\"FDD\"}");
@@ -1744,7 +1744,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("512f_si3_mnc2", &gsm2,
         "{\"rat\":\"GSM\",\"mcc\":\"001\",\"mnc\":\"01\",\"lac\":4660,\"tac\":4660,"
         "\"cell_id\":22136,\"observation_type\":\"observation\",\"is_serving\":false,"
-        "\"prov\":{\"src\":\"diag\",\"origin\":\"0x512F\",\"imei\":\"000000000000000\","
+        "\"prov\":{\"src\":\"diag\",\"origin\":\"0x512F\",\"imei\":\"000000000000001\","
         "\"captured_at\":1719873600.5,\"log_tick\":60345938315396}}");
     diag_native_obs_t gsm3 = gsm2;
     strcpy(gsm3.mcc, "234"); strcpy(gsm3.mnc, "015");
@@ -1752,7 +1752,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("512f_si3_mnc3", &gsm3,
         "{\"rat\":\"GSM\",\"mcc\":\"234\",\"mnc\":\"015\",\"lac\":1,\"tac\":1,"
         "\"cell_id\":65535,\"observation_type\":\"observation\",\"is_serving\":false,"
-        "\"prov\":{\"src\":\"diag\",\"origin\":\"0x512F\",\"imei\":\"000000000000000\","
+        "\"prov\":{\"src\":\"diag\",\"origin\":\"0x512F\",\"imei\":\"000000000000001\","
         "\"captured_at\":1719873600.5,\"log_tick\":60345938315396}}");
 
     /* 0xB192 with identity: prov after is_serving, then enrich (mnc keeps its
@@ -1767,7 +1767,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b192_enriched", &b192,
         "{\"rat\":\"LTE\",\"pci\":42,\"earfcn\":2050,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB192\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"mcc\":\"001\",\"mnc\":\"01\",\"tac\":5,"
         "\"cell_id\":7,\"band\":4,\"duplex\":\"FDD\"}");
 
@@ -1784,7 +1784,7 @@ static bool check_serialize(void) {
         "{\"rat\":\"LTE\",\"pci\":7,\"earfcn\":2050,\"mcc\":\"001\",\"mnc\":\"002\","
         "\"tac\":23130,\"cell_id\":173694465,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB0C0\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"band\":4,\"duplex\":\"FDD\"}");
 
     /* 0xB0C0 MeasurementReport neighbour: its own key order -- prov
@@ -1800,7 +1800,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b0c0_meas_neighbour", &b0c0n,
         "{\"rat\":\"LTE\",\"pci\":15,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB0C0\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"earfcn\":66600,\"rsrp\":-99.0,\"rsrq\":-14.0,\"band\":66,\"duplex\":\"FDD\"}");
 
     /* ...and a cgi-Info neighbour whose measId did not map: NO earfcn key at
@@ -1816,7 +1816,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b0c0_meas_neighbour_cgi_no_earfcn", &b0c0c,
         "{\"rat\":\"LTE\",\"pci\":17,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB0C0\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"rsrp\":-101.0,\"mcc\":\"001\",\"mnc\":\"01\","
         "\"tac\":4660,\"cell_id\":11259361}");
 
@@ -1830,7 +1830,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b195_rsrp_integer", &b195,
         "{\"rat\":\"LTE\",\"pci\":100,\"earfcn\":900,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB195\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"rsrp\":-114.0,\"band\":2,\"duplex\":\"FDD\"}");
 
     /* 0xB17F: prov after is_serving, then rsrp/rsrq/rssi, then enriched
@@ -1849,7 +1849,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b17f_enriched_rssi", &b17f,
         "{\"rat\":\"LTE\",\"pci\":16,\"earfcn\":2000,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB17F\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"rsrp\":-100.875,\"rsrq\":-10.5,"
         "\"rssi\":-70.25,\"mcc\":\"001\",\"mnc\":\"001\",\"tac\":4660,"
         "\"cell_id\":11259361,\"band\":4,\"duplex\":\"FDD\"}");
@@ -1862,7 +1862,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b192_band29_sdl", &sdl,
         "{\"rat\":\"LTE\",\"pci\":3,\"earfcn\":9700,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB192\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"band\":29,\"duplex\":\"SDL\"}");
     diag_native_obs_t hole;
     memset(&hole, 0, sizeof(hole));
@@ -1870,7 +1870,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b192_band0_omitted", &hole,
         "{\"rat\":\"LTE\",\"pci\":3,\"earfcn\":5000,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB192\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396}}");
 
     /* 0xB97F NR serving, rsrp+rsrq present, rat "NR". */
@@ -1883,7 +1883,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b97f_nr_serving", &b97f,
         "{\"rat\":\"NR\",\"pci\":500,\"earfcn\":650000,\"observation_type\":\"serving\","
         "\"is_serving\":true,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB97F\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"rsrp\":-95.9375,\"rsrq\":-8.0}");
 
     /* 0xB821 NR SIB1: identity-only, no signal, not serving. The same branch
@@ -1899,7 +1899,7 @@ static bool check_serialize(void) {
     ok &= check_serialize_one("b821_nr_sib1_identity", &b821i,
         "{\"rat\":\"NR\",\"pci\":7,\"earfcn\":100,\"observation_type\":\"observation\","
         "\"is_serving\":false,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB821\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"mcc\":\"001\",\"mnc\":\"01\",\"tac\":4660,"
         "\"cell_id\":11259361}");
 
@@ -1976,7 +1976,7 @@ static bool check_cell_config_and_beams(void) {
     }
     ok &= check_serialize_one("b193_cell_config_b66", &o,
         "{\"rat\":\"LTE\",\"pci\":9,\"earfcn\":66436,\"prov\":{\"src\":\"diag\","
-        "\"origin\":\"0xB193\",\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"origin\":\"0xB193\",\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"observation_type\":\"serving\","
         "\"is_serving\":true,\"band\":66,\"duplex\":\"FDD\",\"bandwidth_rb\":100,"
         "\"bandwidth\":20,\"tx_antennas\":2}");
@@ -2011,7 +2011,7 @@ static bool check_cell_config_and_beams(void) {
     ok &= check_serialize_one("b97f_beams_ssb", &b,
         "{\"rat\":\"NR\",\"pci\":5,\"earfcn\":524190,\"observation_type\":\"serving\","
         "\"is_serving\":true,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB97F\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"rsrp\":-108.5078125,\"rsrq\":-15.296875,"
         "\"beams\":[{\"ssb_index\":4,\"rsrp_a\":-84.1640625,\"rsrp_b\":-86.1796875,"
         "\"rsrq_a\":-43.0,\"rsrq_b\":-16.2265625}],\"serving_ssb_index\":4,"
@@ -2217,7 +2217,7 @@ static bool check_nr_cell_config(void) {
     ok &= check_serialize_one("b821_nr_cell_config_no_band", &m,
         "{\"rat\":\"NR\",\"pci\":7,\"earfcn\":632064,\"observation_type\":\"serving\","
         "\"is_serving\":true,\"prov\":{\"src\":\"diag\",\"origin\":\"0xB821\","
-        "\"imei\":\"000000000000000\",\"captured_at\":1719873600.5,"
+        "\"imei\":\"000000000000001\",\"captured_at\":1719873600.5,"
         "\"log_tick\":60345938315396},\"sinr\":12.5,\"scs\":30,\"carrier_scs\":30,"
         "\"bandwidth_rb\":273,\"bandwidth\":100}");
 
@@ -2284,7 +2284,7 @@ static void sec_collect(void *ctx, const char *json) {
 static int sec_feed(diag_native_security_t *st, uint16_t code, const uint8_t *p, size_t n) {
     sec_count = 0;
     memset(sec_lines, 0, sizeof(sec_lines));
-    return diag_native_security_feed(st, code, p, n, "000000000000000", 1.5, 7,
+    return diag_native_security_feed(st, code, p, n, "000000000000001", 1.5, 7,
                                      sec_collect, NULL);
 }
 
