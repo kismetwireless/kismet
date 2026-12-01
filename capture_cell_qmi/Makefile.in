@@ -24,7 +24,7 @@ $(MONITOR_BIN):	$(MONITOR_OBJS) $(patsubst %c.o,%c.d,$(MONITOR_OBJS)) ../libkism
 		$(CCLD) $(LDFLAGS) -o $(MONITOR_BIN) $(MONITOR_OBJS) ../libkismetdatasource.a $(DATASOURCE_LIBS)
 
 cell_discover.c.o:	../capture_cell_diag/cell_discover.c ../capture_cell_diag/cell_discover.h
-		$(CC) $(CFLAGS) $(CPPFLAGS) -c ../capture_cell_diag/cell_discover.c -o $@ -MMD -MP -MF $(@:.o=.d)
+		$(CC) $(CFLAGS) $(CPPFLAGS) -c ../capture_cell_diag/cell_discover.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 cell_discover.c.d:	../capture_cell_diag/cell_discover.c
 		$(CC) -MM $(CFLAGS) $(CPPFLAGS) ../capture_cell_diag/cell_discover.c | \
@@ -58,7 +58,7 @@ clean:
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.d:	%.c
 	$(CC) -MM $(CFLAGS) $(CPPFLAGS) $*.c | sed -e "s/\.o/\.c.o/" > $*.c.d

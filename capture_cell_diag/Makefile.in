@@ -173,7 +173,7 @@ all: $(MONITOR_BIN) $(PROBE_BIN) $(LOGSTREAM_DUMP_BIN)
 # has two recipes writing one .d. A missing usbserial.c.d counts as updated via
 # the empty %.c.d rule, which forces the .o to rebuild and write it.
 usbserial.c.o:	../usbserial/usbserial.c ../usbserial/usbserial.h usbserial.c.d
-		$(CC) $(CFLAGS) $(CPPFLAGS) -c ../usbserial/usbserial.c -o $@ -MMD -MP -MF $(@:.o=.d)
+		$(CC) $(CFLAGS) $(CPPFLAGS) -c ../usbserial/usbserial.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 # The C++ depfiles are listed HERE, beside the C ones, and that placement is the
 # working part. Making %.cpp.d a prerequisite of the %.cpp.o pattern rule
@@ -525,18 +525,18 @@ clean:
 %.cpp.d: ;
 
 %.cpp.o : %.cpp %.cpp.d
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DIAGSPEC_INC) -I.. -c $< -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DIAGSPEC_INC) -I.. -c $< -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.cc.d: ;
 
 %.cc.o : %.cc %.cc.d
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DIAGSPEC_INC) -I.. -c $< -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DIAGSPEC_INC) -I.. -c $< -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 .PRECIOUS: %.cpp.d %.cc.d
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.d: ;
 

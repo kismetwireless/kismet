@@ -21,11 +21,11 @@ clean:
 	@-rm -f *.d
 
 ais_demod.c.o: $(AIS_DIR)/ais_demod.c ais_demod.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) -I$(AIS_DIR) -c $(AIS_DIR)/ais_demod.c -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I$(AIS_DIR) -c $(AIS_DIR)/ais_demod.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBRTLCFLAGS) -I$(AIS_DIR) -c $*.c -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBRTLCFLAGS) -I$(AIS_DIR) -c $*.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 # Only the object rules write depfiles (-MMD); a missing .d forces the rebuild
 %.c.d: ;
