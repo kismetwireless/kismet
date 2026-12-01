@@ -167,6 +167,11 @@ packet_chain::packet_chain() {
     packet_processed_rrd =
         std::make_shared<kis_tracked_rrd<>>(packet_processed_rrd_id);
 
+    packet_rate_rrd->defer_same_second_rollups();
+    packet_peak_rrd->defer_same_second_rollups();
+    packet_queue_rrd->defer_same_second_rollups();
+    packet_processed_rrd->defer_same_second_rollups();
+
     packet_stats_map =
         std::make_shared<tracker_element_map>();
     packet_stats_map->insert(packet_peak_rrd);

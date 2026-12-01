@@ -48,6 +48,7 @@ test/ethernet/l3_parse_test
 test/ethernet/flow_history_test
 test/ethernet/flow_rates_test
 test/ethernet/flow_rrd_test
+test/rrd/rollup_test
 test/entity/graph_test
 test/entity/graph_fuzz
 test/entity/view_walk_test
