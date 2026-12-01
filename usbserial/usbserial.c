@@ -58,8 +58,20 @@ static const usbserial_role_t fibocom_fm350_roles[] = {
     { 0, NULL },
 };
 
+/* Orbic RC400L hotspot (05c6:f622, MDM9207) in its rndis,diag,serial,adb,rmnet
+ * composition: if00 and if01 are RNDIS, if02 is DIAG (ff/ff/ff), if03 to if05
+ * answer AT (ff/00/00), if06 is ADB and if07 is QMI / RmNet (ff/ff/ff again, so
+ * the descriptors can't tell it from DIAG). Only the first AT port is claimed.
+ * DIAG is silent while a program on the hotspot itself holds the diag channel. */
+static const usbserial_role_t orbic_rc400l_roles[] = {
+    { 2, "diag" },
+    { 3, "at" },
+    { 0, NULL },
+};
+
 static const usbserial_model_t models[] = {
     { 0x1bc7, 0x1040, "Telit LM960A18", telit_lm960_roles },
+    { 0x05c6, 0xf622, "Orbic RC400L", orbic_rc400l_roles },
     { 0x0e8d, 0x7127, "Fibocom FM350-GL", fibocom_fm350_roles },
     { 0x2c7c, 0x0121, "Quectel EC21", quectel_roles },
     { 0x2c7c, 0x0125, "Quectel EC25 / EG25-G", quectel_roles },
@@ -1186,6 +1198,14 @@ static void check_roles(void) {
     check_role("FM350-GL if06 is at", 0x0e8d, 0x7127, 6, 0xff, 0x00, 0x00, "at");
     check_role("LM960A18 if00 is diag from its map", 0x1bc7, 0x1040, 0, 0xff, 0xff, 0xff,
             "diag");
+    check_role("RC400L if02 is diag from its map", 0x05c6, 0xf622, 2, 0xff, 0xff, 0xff,
+            "diag");
+    check_role("RC400L if03 is at from its map", 0x05c6, 0xf622, 3, 0xff, 0x00, 0x00,
+            "at");
+    check_role("RC400L if07 (QMI) has no role, though ff/ff/ff like its DIAG", 0x05c6,
+            0xf622, 7, 0xff, 0xff, 0xff, NULL);
+    check_role("another 05c6 product still gets no role for ff/ff/ff", 0x05c6, 0x9999, 2,
+            0xff, 0xff, 0xff, NULL);
 
     /* An unlisted model of an admitted vendor: roles from the descriptor triple */
     check_role("unlisted Quectel ff/ff/30 is diag", 0x2c7c, 0x0122, 0, 0xff, 0xff, 0x30,
