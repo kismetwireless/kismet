@@ -352,16 +352,22 @@ $(SELFTEST_BINS) $(TEST_USBSERIAL_BIN): CPPFLAGS += -DCELL_SELFTEST
 DIAGSPEC_HDRS = $(wildcard ../diagspec/enrichment/cpp/*.h ../diagspec/generated/cpp/*.h)
 $(TEST_NATIVE_BIN):	test_diag_native_decode.c diag_native_decode.cpp diag_native_decode.h \
 			diag_inventory.c diag_inventory.h \
+			diag_logstream.c diag_logstream.h diag_hdlc.c diag_hdlc.h \
 			$(DIAGSPEC_SRCS) $(DIAGSPEC_HDRS)
 		$(CC) $(CFLAGS) $(CPPFLAGS) -c test_diag_native_decode.c \
 		    -o test_diag_native_decode.c.o
 		$(CC) $(CFLAGS) $(CPPFLAGS) -c diag_inventory.c \
 		    -o test_diag_native_inventory.c.o
+		$(CC) $(CFLAGS) $(CPPFLAGS) -c diag_logstream.c \
+		    -o test_diag_native_logstream.c.o
+		$(CC) $(CFLAGS) $(CPPFLAGS) -c diag_hdlc.c \
+		    -o test_diag_native_hdlc.c.o
 		$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DIAGSPEC_INC) -c diag_native_decode.cpp \
 		    -o test_diag_native_decode.cpp.o
 		$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DIAGSPEC_INC) -I.. \
 		    -o $(TEST_NATIVE_BIN) test_diag_native_decode.c.o \
 		    test_diag_native_inventory.c.o \
+		    test_diag_native_logstream.c.o test_diag_native_hdlc.c.o \
 		    test_diag_native_decode.cpp.o $(DIAGSPEC_SRCS) $(LDFLAGS) -lm
 
 $(TEST_HDLC_BIN):	diag_hdlc.c diag_hdlc.h

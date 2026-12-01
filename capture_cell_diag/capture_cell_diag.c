@@ -2744,11 +2744,10 @@ static void native_tap_cb(const diag_log_record_t *rec, void *user) {
 
         diag_native_gps_fix_t fix;
         /* Judged against, then folded into, this source's freshness
-         * reference. The record's own DIAG timestamp arms the frozen-clock
-         * span arm. */
-        int g = diag_native_decode_gps_fix_at(local->native_gnss_tracker,
-                                              rec->log_code, rec->ts64,
-                                              rec->payload, rec->payload_len,
+         * reference. The record goes over whole, so its own DIAG timestamp
+         * arms the frozen-clock span arm (test_diag_native_decode drives the
+         * same call from wire bytes). */
+        int g = diag_native_decode_gps_record(local->native_gnss_tracker, rec,
                                               &fix);
         /* g < 0 cannot happen here (has_gps_leg was true). Counting an
          * unexpected -1 as declined rather than asserting keeps a future

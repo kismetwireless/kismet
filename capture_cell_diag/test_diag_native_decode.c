@@ -44,7 +44,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "diag_hdlc.h"
 #include "diag_inventory.h"
+#include "diag_logstream.h"
 #include "diag_native_decode.h"
 
 typedef struct {
@@ -1121,6 +1123,144 @@ static bool check_gnss_frozen_clock(void) {
     if (ok)
         printf("  ok   gnss frozen clock (count arm 8, span arm > 3 s, bound, reset, "
                "clockless, untimed, name)\n");
+    return ok;
+}
+
+/* The capture source's tap, replayed from wire bytes (#8413). Three copies of
+ * one GNSS clock go out as HDLC LOG_F frames, through diag_logstream, into
+ * diag_native_decode_gps_record() -- the call native_tap_cb makes with each
+ * record. Three is below the count arm's 8, so only the span arm can refuse
+ * the third copy, and only if the frame's ts64 survives every hand-off. The
+ * same stream stamped 0 is the control: nothing is refused. Fed in 1000-byte
+ * reads, so frames straddle feeds as they do on a live port. */
+#define TAP_MAX 8
+
+typedef struct {
+    diag_native_gnss_tracker_t *t;
+    int n;
+    int reason[TAP_MAX];
+    uint64_t ts[TAP_MAX];
+} tap_replay_t;
+
+static void tap_replay_cb(const diag_log_record_t *rec, void *user) {
+    tap_replay_t *r = (tap_replay_t *) user;
+    diag_native_gps_fix_t fix;
+    if (r->n >= TAP_MAX)
+        return;
+    int rc = diag_native_decode_gps_record(r->t, rec, &fix);
+    r->ts[r->n] = rec->ts64;
+    r->reason[r->n++] = rc < 0 ? -1 : (int) fix.decline_reason;
+}
+
+/* One 0x1476 LOG_F frame on the wire, payload frozen_fixture(), stamped `ts`:
+ * escape(body || crc16_le(body)) || 0x7E. Framed here rather than with
+ * diag_hdlc_build(), which is the command builder and caps a body at 1 KiB. */
+static size_t tap_frame(uint64_t ts, uint8_t *wire, size_t cap) {
+    const size_t plen = 2477, total = 16 + plen;
+    uint8_t *payload = frozen_fixture(2430, 40000000u);
+    uint8_t *body = (uint8_t *) calloc(1, total + 2);
+    size_t n = 0;
+    if (payload != NULL && body != NULL && cap >= 2 * (total + 2) + 1) {
+        body[0] = 0x10;                                   /* LOG_F */
+        put_u16(body, 2, (uint16_t) (total - 4));         /* outer_len */
+        put_u16(body, 4, (uint16_t) (total - 4));         /* inner_len */
+        put_u16(body, 6, 0x1476);
+        for (int i = 0; i < 8; i++)
+            body[8 + i] = (uint8_t) (ts >> (8 * i));
+        memcpy(body + 16, payload, plen);
+        put_u16(body, total, diag_hdlc_crc16(body, total));
+        for (size_t i = 0; i < total + 2; i++) {
+            if (body[i] == 0x7E || body[i] == 0x7D) {
+                wire[n++] = 0x7D;
+                wire[n++] = (uint8_t) (body[i] ^ 0x20);
+            } else {
+                wire[n++] = body[i];
+            }
+        }
+        wire[n++] = 0x7E;
+    }
+    free(payload);
+    free(body);
+    return n;
+}
+
+static bool tap_replay(const char *what, const uint64_t *ts, int n,
+                       tap_replay_t *r) {
+    static diag_logstream_t s;            /* 64 KiB of buffers: not on the stack */
+    const size_t cap = 8192;
+    uint8_t *wire = (uint8_t *) malloc(cap * (size_t) n);
+    size_t len = 0;
+    if (wire == NULL)
+        return false;
+    for (int i = 0; i < n; i++) {
+        size_t w = tap_frame(ts[i], wire + len, cap);
+        if (w == 0) {
+            printf("  FAIL tap replay: %s: frame %d did not build\n", what, i);
+            free(wire);
+            return false;
+        }
+        len += w;
+    }
+    diag_logstream_init(&s);
+    for (size_t off = 0; off < len; off += 1000)
+        diag_logstream_feed(&s, wire + off, len - off < 1000 ? len - off : 1000,
+                            tap_replay_cb, r);
+    diag_logstream_flush(&s, tap_replay_cb, r);
+    free(wire);
+    if (r->n != n) {
+        printf("  FAIL tap replay: %s: %d records reached the tap, want %d\n",
+               what, r->n, n);
+        return false;
+    }
+    return true;
+}
+
+static bool check_gnss_tap_replay(void) {
+    bool ok = true;
+    const int NONE = DIAG_NATIVE_GPS_DECLINE_NONE;
+    const int FROZEN = DIAG_NATIVE_GPS_DECLINE_FROZEN;
+    const uint64_t timed[3] = {FZ_T0, FZ_T0 + FZ_SEC * 5 / 2, FZ_T0 + FZ_SEC * 7 / 2};
+    const uint64_t untimed[3] = {0, 0, 0};
+    tap_replay_t r;
+
+    memset(&r, 0, sizeof(r));
+    r.t = diag_native_gnss_tracker_new(diag_native_gnss_default_max_fix_age_ms());
+    if (r.t == NULL || !tap_replay("timed", timed, 3, &r)) {
+        diag_native_gnss_tracker_free(r.t);
+        return false;
+    }
+    for (int i = 0; i < 3; i++)
+        if (r.ts[i] != timed[i]) {
+            printf("  FAIL tap replay: record %d reached the tap with ts64 %llu, "
+                   "want %llu\n", i, (unsigned long long) r.ts[i],
+                   (unsigned long long) timed[i]);
+            ok = false;
+        }
+    ok &= fz_expect("tap replay: first copy", r.reason[0], NONE);
+    ok &= fz_expect("tap replay: copy at +2.5 s", r.reason[1], NONE);
+    ok &= fz_expect("tap replay: copy at +3.5 s (span arm)", r.reason[2], FROZEN);
+    diag_native_gnss_tracker_free(r.t);
+
+    memset(&r, 0, sizeof(r));
+    r.t = diag_native_gnss_tracker_new(diag_native_gnss_default_max_fix_age_ms());
+    if (r.t == NULL || !tap_replay("untimed", untimed, 3, &r)) {
+        diag_native_gnss_tracker_free(r.t);
+        return false;
+    }
+    for (int i = 0; i < 3; i++)
+        ok &= fz_expect("tap replay control: untimed copy", r.reason[i], NONE);
+    diag_native_gnss_tracker_free(r.t);
+
+    diag_native_gps_fix_t fix;
+    fix.decline_reason = DIAG_NATIVE_GPS_DECLINE_STALE;
+    if (diag_native_decode_gps_record(NULL, NULL, &fix) != -1 ||
+            fix.decline_reason != DIAG_NATIVE_GPS_DECLINE_STALE) {
+        printf("  FAIL tap replay: a NULL record must return -1, out_fix untouched\n");
+        ok = false;
+    }
+    if (ok)
+        printf("  ok   gnss tap replay (wire -> logstream -> gps_record: span arm "
+               "from the frame's ts64, untimed control, NULL)\n");
     return ok;
 }
 
@@ -2612,6 +2752,7 @@ int main(void) {
     ok &= check_gnss_decline_gated();
     ok &= check_gnss_tracker_contract();
     ok &= check_gnss_frozen_clock();
+    ok &= check_gnss_tap_replay();
     ok &= check_sib1_map_contract();
     ok &= check_lte_meas_neighbours();
     ok &= check_b0c0_gated();

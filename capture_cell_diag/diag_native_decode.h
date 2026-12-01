@@ -47,6 +47,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "diag_logstream.h"   /* diag_log_record_t */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -351,6 +353,14 @@ int diag_native_decode_gps_fix(diag_native_gnss_tracker_t *tracker,
 int diag_native_decode_gps_fix_at(diag_native_gnss_tracker_t *tracker,
         uint16_t log_code, uint64_t log_time, const uint8_t *payload,
         size_t payload_len, diag_native_gps_fix_t *out_fix);
+
+/* diag_native_decode_gps_fix_at() on one diag_logstream record: its log code,
+ * its LOG_F ts64 and its payload. A capture source's tap hands the record over
+ * whole, so the record's own timestamp reaches the frozen-clock span arm by
+ * construction, and a selftest that feeds wire bytes through diag_logstream
+ * covers the same hand-off. A NULL rec returns -1 with out_fix untouched. */
+int diag_native_decode_gps_record(diag_native_gnss_tracker_t *tracker,
+        const diag_log_record_t *rec, diag_native_gps_fix_t *out_fix);
 
 /* True iff log_code has a native GNSS leg. */
 bool diag_native_has_gps_leg(uint16_t log_code);
