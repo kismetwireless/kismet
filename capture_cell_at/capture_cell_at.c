@@ -896,11 +896,29 @@ static const char *const kUnknownVendorSurveyCmds[] = {
     "AT^SCELLINFO", "AT$QCRSRP?", "AT+GTCCINFO?",
 };
 
+/* The registration test forms the open tries when no vendor survey command
+ * answered, as one string for the messages. Keep in step with
+ * STDAT_GENERIC_TEST[0 .. STDAT_GENERIC_REG_N-1]. */
+#define GENERIC_REG_TESTS "AT+C5GREG=?, AT+CEREG=?, AT+CREG=?"
+
+/* 1 when the modem on `fd` keeps a registration verb (stdat_reg_test_kept), so
+ * a modem with no vendor survey command can still open on the generic poll. */
+static int generic_reg_kept(int fd) {
+    char resp[256];
+    for (int i = 0; i < STDAT_GENERIC_REG_N; i++) {
+        int n = at_command(fd, STDAT_GENERIC_TEST[i], resp, sizeof(resp), 1500);
+        if (stdat_reg_test_kept(n, resp))
+            return 1;
+    }
+    return 0;
+}
+
 /* 1 when the modem on `fd` explicitly REFUSED (ERROR / +CME ERROR) every
- * survey command an unknown-vendor open tries; 0 when any one was accepted,
- * or went unanswered, since silence proves nothing. A short timeout per
- * command keeps --list inside Kismet's list deadline: a modem that answered
- * AT, +CGMR and +CGSN at once answers ERROR at once too. */
+ * survey command an unknown-vendor open tries AND has no registration verb
+ * for the generic poll; 0 when any one was accepted, or went unanswered,
+ * since silence proves nothing. A short timeout per command keeps --list
+ * inside Kismet's list deadline: a modem that answered AT, +CGMR and +CGSN at
+ * once answers ERROR at once too. */
 static int survey_all_refused(int fd) {
     char resp[1024];
     for (size_t i = 0; i < sizeof(kUnknownVendorSurveyCmds) /
@@ -910,7 +928,7 @@ static int survey_all_refused(int fd) {
         if (n <= 0 || strstr(resp, "ERROR") == NULL)
             return 0;
     }
-    return 1;
+    return !generic_reg_kept(fd);
 }
 
 /*
@@ -1025,7 +1043,8 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
          * (a Dell-locked FM101-GL, an Intel L8x0) can never open. */
         else if (vendor == VENDOR_FIBOCOM && imei_buf[0]) {
             n = at_command(fd, "AT+GTCCINFO?", resp, sizeof(resp), 1500);
-            g_probe_no_survey = n > 0 && strstr(resp, "ERROR") != NULL;
+            g_probe_no_survey = n > 0 && strstr(resp, "ERROR") != NULL &&
+                                !generic_reg_kept(fd);
         }
     }
 
@@ -2589,8 +2608,9 @@ static int list_modem_cb(const char *port, const char *fw,
         else
             snprintf(label, sizeof(label), "%s IMEI:%s", fw, imei);
         fprintf(stderr, "cellat: skip %s: %s refused every cell survey command "
-                "(%s), so a cellat source could not open it\n", port, label,
-                vendor_probed_cmds(VENDOR_UNKNOWN));
+                "(%s) and every registration test form (%s), so a cellat "
+                "source could not open it\n", port, label,
+                vendor_probed_cmds(VENDOR_UNKNOWN), GENERIC_REG_TESTS);
         return 0;
     }
 
@@ -3734,20 +3754,42 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if (!local->has_qeng && !local->has_rfsts && !local->has_servinfo &&
         !local->has_gstatus && !local->has_scellinfo && !local->has_qcrsrp &&
         !local->has_cpsi && !local->has_gtccinfo) {
-        /* This refusal is why a capability gap is not silent: rather than
-         * open and sit at zero observations forever, open_callback fails here
-         * with a named message. It names the vendor the modem gave and the
-         * probes that were tried, so the operator has a next step rather than
-         * a bare "no known commands". */
-        snprintf(msg, STATUS_MAX,
-                 "Modem on %s does not support any known cell survey command. "
-                 "Vendor detected: %s. Probed: %s — all refused. "
-                 "Firmware string: '%s'",
-                 device_path, vendor_name(local->vendor),
-                 vendor_probed_cmds(local->vendor), fw_buf);
-        identvouch_withdraw(device_path);   /* no longer held */
-        serial_close(&local->serial_fd);
-        return -1;
+        /* No vendor survey command. The generic 3GPP poll (cellat_no_vendor_cmd)
+         * still surveys a modem that has a registration verb, so ask for one
+         * before refusing. Without this the open depended on the vendor
+         * probes' replies of the moment: an unregistered or NR-SA-only modem
+         * whose AT$QCRSRP? answers only while it sees LTE cells was refused,
+         * re-opened every 5 s, and re-sent every vendor probe each time. */
+        int generic_reg = 0;
+        for (int i = 0; i < STDAT_GENERIC_REG_N && !generic_reg; i++) {
+            int n = at_command_t(local, STDAT_GENERIC_TEST[i], resp,
+                                 sizeof(resp), 3000);
+            generic_reg = stdat_reg_test_kept(n, resp);
+        }
+        if (!generic_reg) {
+            /* This refusal is why a capability gap is not silent: rather than
+             * open and sit at zero observations forever, open_callback fails
+             * here with a named message. It names the vendor the modem gave
+             * and the probes that were tried, so the operator has a next step
+             * rather than a bare "no known commands". */
+            snprintf(msg, STATUS_MAX,
+                     "Modem on %s does not support any known cell survey command. "
+                     "Vendor detected: %s. Probed: %s, %s — all refused. "
+                     "Firmware string: '%s'",
+                     device_path, vendor_name(local->vendor),
+                     vendor_probed_cmds(local->vendor), GENERIC_REG_TESTS, fw_buf);
+            identvouch_withdraw(device_path);   /* no longer held */
+            serial_close(&local->serial_fd);
+            return -1;
+        }
+        snprintf(buf, STATUS_MAX,
+                 "Modem on %s answered none of %s (vendor detected: %s); "
+                 "surveying it with the generic 3GPP poll "
+                 "(AT+C5GREG?/AT+CEREG?/AT+CREG?, AT+COPS?, AT+CESQ/AT+CSQ). "
+                 "A cell is placed only while the modem is registered.",
+                 device_path, vendor_probed_cmds(local->vendor),
+                 vendor_name(local->vendor));
+        cf_send_message(caph, buf, MSGFLAG_INFO);
     }
 
     /* Disable echo */
