@@ -571,7 +571,9 @@ protected:
         auto future = promise->get_future();
 
         try {
-            boost::asio::post(stream_.get_executor(), [this, &sr, promise]() {
+            // Named and moved into post(): gcc 15 flags the inline closure's shared_ptr copy as
+            // maybe-uninitialized (false positive)
+            auto handler = [this, &sr, promise]() {
                 try {
                     if (timeout_cleared_)
                         stream_.expires_never();
@@ -586,7 +588,8 @@ protected:
                 } catch (...) {
                     promise->set_exception(std::current_exception());
                 }
-            });
+            };
+            boost::asio::post(stream_.get_executor(), std::move(handler));
 
             return future.get();
         } catch (const std::exception&) {
