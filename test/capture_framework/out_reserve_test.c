@@ -182,6 +182,34 @@ static long find_pong(uint32_t seqno) {
     return -1;
 }
 
+#ifdef HAVE_LIBWEBSOCKETS
+static void check_ws_ownership(kis_capture_handler_t *caph) {
+    uint8_t raw[sizeof(kismet_external_frame_v3_t) + 1];
+    cf_frame_metadata *first, *second;
+
+    first = cf_prepare_packet(caph, KIS_EXTERNAL_V3_CMD_PONG, 8001, 0, 1);
+    CHECK(first != NULL);
+    if (first == NULL)
+        return;
+
+    second = cf_prepare_packet(caph, KIS_EXTERNAL_V3_CMD_PONG, 8002, 0, 1);
+    CHECK(second != NULL);
+    if (second != NULL) {
+        second->frame->data[0] = 0x80;
+        CHECK(cf_commit_packet(caph, second, 1) == 1);
+    }
+    cf_cancel_packet(caph, first);
+
+    frame_header(raw, KIS_EXTERNAL_V3_CMD_PONG, 8003, 1);
+    raw[sizeof(kismet_external_frame_v3_t)] = 0x80;
+    CHECK(cf_send_raw_bytes(caph, raw, sizeof(raw)) == 1);
+    memset(raw, 0, sizeof(raw));
+
+    drain(caph);
+    CHECK(n_frames == 2 && find_pong(8002) == 0 && find_pong(8003) == 1);
+}
+#endif
+
 static void run(const char *name) {
     kis_capture_handler_t *caph = cf_handler_init("outreserve");
     size_t n_data, n_msg, n_reply, i;
@@ -256,6 +284,8 @@ static void run(const char *name) {
     CHECK(n_frames == 1 && find_pong(7005) == 0);
 
 #ifdef HAVE_LIBWEBSOCKETS
+    if (is_ws)
+        check_ws_ownership(caph);
     if (caph->lwsring != NULL) {
         lws_ring_destroy(caph->lwsring);
         caph->lwsring = NULL;
