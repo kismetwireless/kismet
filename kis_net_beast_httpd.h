@@ -545,6 +545,15 @@ public:
 protected:
     static constexpr unsigned int write_timeout_sec = 30;
 
+    // start()'s writes, built in kis_net_beast_httpd_write.cc so the plain and TLS write
+    // paths compile apart from the rest of the connection
+    using string_response_t = boost::beast::http::response<boost::beast::http::string_body>;
+    using chunked_serializer_t =
+        boost::beast::http::response_serializer<boost::beast::http::buffer_body, boost::beast::http::fields>;
+    boost::beast::error_code write_string_response(string_response_t& res);
+    boost::beast::error_code write_chunked(chunked_serializer_t& sr);
+    boost::beast::error_code write_chunked_header(chunked_serializer_t& sr);
+
     // How often a connection waiting on its generator checks that the client is still there
     static constexpr std::chrono::milliseconds peer_check_interval{100};
 

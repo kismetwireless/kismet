@@ -792,7 +792,7 @@ bool kis_net_beast_httpd_connection::start() {
         append_cors_headers(res);
 
         // Closed either way, so a write error changes nothing
-        write_timeout(res);
+        write_string_response(res);
 
         return do_close();
     }
@@ -817,7 +817,7 @@ bool kis_net_beast_httpd_connection::start() {
         append_cors_headers(res);
 
         boost::system::error_code error;
-        error = write_timeout(res);
+        error = write_string_response(res);
 
         return do_close();
     }
@@ -841,7 +841,7 @@ bool kis_net_beast_httpd_connection::start() {
             boost::beast::http::fields> sr{response};
 
         boost::system::error_code error;
-        error = write_header_timeout(sr);
+        error = write_chunked_header(sr);
 
         if (error)
             return do_close();
@@ -851,7 +851,7 @@ bool kis_net_beast_httpd_connection::start() {
         response.body().size = 0;
         response.body().more = false;
 
-        error = write_timeout(sr);
+        error = write_chunked(sr);
 
         if (error || client_req_close)
             return do_close();
@@ -880,7 +880,7 @@ bool kis_net_beast_httpd_connection::start() {
 
             boost::system::error_code error;
 
-            error = write_timeout(res);
+            error = write_string_response(res);
 
             return do_close();
         }
@@ -900,7 +900,7 @@ bool kis_net_beast_httpd_connection::start() {
 
             boost::system::error_code error;
 
-            error = write_timeout(res);
+            error = write_string_response(res);
 
             return do_close();
         }
@@ -922,7 +922,7 @@ bool kis_net_beast_httpd_connection::start() {
 
             boost::system::error_code error;
 
-            error = write_timeout(res);
+            error = write_string_response(res);
 
             return do_close();
         }
@@ -954,7 +954,7 @@ bool kis_net_beast_httpd_connection::start() {
 
             boost::system::error_code error;
 
-            error = write_timeout(res);
+            error = write_string_response(res);
 
             if (error || client_req_close)
                 return do_close();
@@ -987,7 +987,7 @@ bool kis_net_beast_httpd_connection::start() {
 
             boost::system::error_code error;
 
-            error = write_timeout(res);
+            error = write_string_response(res);
 
             if (error || client_req_close)
                 return do_close();
@@ -1028,7 +1028,7 @@ bool kis_net_beast_httpd_connection::start() {
 
             boost::system::error_code error;
 
-            error = write_timeout(res);
+            error = write_string_response(res);
 
             if (error || client_req_close)
                 return do_close();
@@ -1124,7 +1124,7 @@ bool kis_net_beast_httpd_connection::start() {
         if (sz) {
             // Write the headers once we have body content
             if (!first_response_write) {
-                error = write_header_timeout(sr);
+                error = write_chunked_header(sr);
 
                 if (error) {
                     // _MSG_ERROR("(DEBUG) {} {} - Error writing headers - {}", verb_, uri_, error.message());
@@ -1142,7 +1142,7 @@ bool kis_net_beast_httpd_connection::start() {
             response.body().size = chunk_sz;
             response.body().more = true;
 
-            error = write_timeout(sr);
+            error = write_chunked(sr);
 
             response_stream_.consume(chunk_sz);
 
@@ -1180,7 +1180,7 @@ bool kis_net_beast_httpd_connection::start() {
     response.body().size = 0;
     response.body().more = false;
 
-    error = write_timeout(sr);
+    error = write_chunked(sr);
 
     if (error) {
         // _MSG_INFO("(DEBUG) {} {} - Error writing conclusion of stream: {}", verb_, uri_, error.message());
