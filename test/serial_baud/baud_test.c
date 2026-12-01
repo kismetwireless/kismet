@@ -18,7 +18,7 @@
  * an error (-1, not "not my device"), close the device and leak nothing (LSan
  * in the asan flavor), and the probe must free its strings on success too.
  *
- *   F="--set framework --libs -llzma -lwebsockets -lutil"
+ *   F="--src device_open.c --set framework --libs -llzma -lwebsockets -lutil"
  *   tools/unit.sh <tree> test/serial_baud/baud_test.c $F --cflags "-DBAUD_FREAKLABS" --flavor asan
  *   tools/unit.sh <tree> test/serial_baud/baud_test.c $F --cflags "-DBAUD_RADVIEW" --flavor asan
  *   tools/unit.sh <tree> test/serial_baud/baud_test.c $F --cflags "-DBAUD_SNIFFLE" --flavor asan

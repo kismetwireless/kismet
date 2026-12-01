@@ -43,6 +43,7 @@
 
 #include "../capture_framework.h"
 #include "../config.h"
+#include "../device_open.h"
 #include "../simple_ringbuf_c.h"
 
 #include "serial_radview.h"
@@ -318,11 +319,20 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    localrad->fd = open(device, O_RDWR | O_NOCTTY);
+    localrad->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (localrad->fd < 0) {
         snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s",
-            localrad->name, strerror(errno));
+            localrad->name, errstr);
+        free(device);
+        return -1;
+    }
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", localrad->name);
+        close(localrad->fd);
+        localrad->fd = -1;
         free(device);
         return -1;
     }
@@ -565,6 +575,12 @@ int main(int argc, char *argv[]) {
 
     /* Strip our privs */
     cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 
