@@ -741,6 +741,9 @@ $(TOOL_KISMET_DISCOVERY): 	$(TOOL_KISMET_DISCOVERY_O) $(patsubst %c.o,%c.d,$(TOO
 $(DATASOURCE_COMMON_A):	mpack/mpack.c.o $(DATASOURCE_COMMON_C_O)
 	$(AR) rcs $(DATASOURCE_COMMON_A) $(DATASOURCE_COMMON_C_O)
 
+test/capture_framework/data_encoding_test: test/capture_framework/data_encoding_test.c.o $(DATASOURCE_COMMON_A)
+	$(CC) $(LDFLAGS) -o $@ $^ $(DATASOURCE_LIBS)
+
 $(CAPTURE_PCAPFILE):	$(DATASOURCE_COMMON_A) $(CAPTURE_PCAPFILE_O)
 	$(CC) $(LDFLAGS) -o $(CAPTURE_PCAPFILE) $(CAPTURE_PCAPFILE_O) $(DATASOURCE_COMMON_A) $(PCAPLIBS) $(DATASOURCE_LIBS)
 
@@ -1337,6 +1340,7 @@ depclean:
 	@-rm -f test/entity/*.d
 	@-rm -f test/gpsd_tpv/*.d
 	@-rm -f test/rtl433_json/*.d
+	@-rm -f test/capture_framework/data_encoding_test.c.d
 	@-rm -f protobuf_cpp/*.d
 
 clean: all-plugins-clean depclean
@@ -1415,6 +1419,7 @@ clean: all-plugins-clean depclean
 	@(cd capture_lorapipe && make clean)
 
 	@-rm -f $(DATASOURCE_COMMON_A)
+	@-rm -f test/capture_framework/data_encoding_test.c.o test/capture_framework/data_encoding_test
 	@-rm -f protobuf_cpp/*.pb.*
 
 distclean: clean
@@ -1499,6 +1504,7 @@ include $(wildcard $(patsubst %.o,%.d,$(TEST_DATASOURCE_PROBED_O)))
 include $(wildcard $(patsubst %.o,%.d,$(TEST_HTTPD_LOGIN_CONF_O)))
 include $(wildcard $(patsubst %.o,%.d,$(TEST_ENVIRONMENT_O)))
 include $(wildcard $(patsubst %.o,%.d,$(TEST_RTL433_JSON_O)))
+include $(wildcard test/capture_framework/data_encoding_test.c.d)
 include $(wildcard $(patsubst %c.o,%c.d,$(DATASOURCE_COMMON_C_O)))
 ifneq ($(BUILD_CAPTURE_PCAPFILE)x, "x")
 	include $(wildcard $(patsubst %c.o,%c.d,$(CAPTURE_PCAPFILE_O)))
