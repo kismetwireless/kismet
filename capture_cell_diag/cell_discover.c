@@ -198,6 +198,23 @@ int cell_diagport_scan_scope(const char *diagport, char *usbdev, size_t usbdevsz
     return cell_tty_usb_location(diagport, usbdev, usbdevsz, NULL);
 }
 
+cell_scan_scope_t cell_identify_scan_scope(cell_name_kind_t name_kind,
+                                           const char *name_val,
+                                           const char *diagport,
+                                           char *usbdev, size_t usbdevsz) {
+    if (usbdev == NULL || usbdevsz == 0)
+        return CELL_SCAN_SCOPE_HOST;
+    usbdev[0] = '\0';
+    if (name_kind == CELL_NAME_USB && cell_name_usbdev_ok(name_val) &&
+        strlen(name_val) < usbdevsz) {
+        snprintf(usbdev, usbdevsz, "%s", name_val);
+        return CELL_SCAN_SCOPE_NAME;
+    }
+    if (cell_diagport_scan_scope(diagport, usbdev, usbdevsz))
+        return CELL_SCAN_SCOPE_DIAGPORT;
+    return CELL_SCAN_SCOPE_HOST;
+}
+
 int cell_usb_matches(const char *usbdev, const char *want) {
     if (usbdev == NULL || want == NULL || *usbdev == '\0' || *want == '\0')
         return 0;
@@ -973,6 +990,34 @@ static void test_usb_location(void) {
     snprintf(scope, sizeof(scope), "stale");
     check(!cell_diagport_scan_scope("/dev/ttyUSB2", scope, 3) && scope[0] == '\0',
           "short buffer: host-wide scan, not a truncated id");
+
+    /* The DIAG-open identify scan of a celldiag-usb<port> source stays on that
+     * device even with no diagport= (#8424: it walked the whole host) */
+    snprintf(scope, sizeof(scope), "stale");
+    check(cell_identify_scan_scope(CELL_NAME_USB, "1-5.1", "", scope,
+                                   sizeof(scope)) == CELL_SCAN_SCOPE_NAME &&
+          strcmp(scope, "1-5.1") == 0, "usb name, no diagport: scan scoped to 1-5.1");
+    check(cell_identify_scan_scope(CELL_NAME_USB, "2-4.3", "usb:1-9:0", scope,
+                                   sizeof(scope)) == CELL_SCAN_SCOPE_NAME &&
+          strcmp(scope, "2-4.3") == 0, "usb name, libusb diagport: scan scoped to the name");
+    check(cell_identify_scan_scope(CELL_NAME_USB, "1-5.1", "/dev/ttyACM0", scope,
+                                   sizeof(scope)) == CELL_SCAN_SCOPE_NAME &&
+          strcmp(scope, "1-5.1") == 0, "usb name wins over a diagport on another device");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "1-5.1", "/dev/ttyACM0", scope,
+                                   sizeof(scope)) == CELL_SCAN_SCOPE_DIAGPORT &&
+          strcmp(scope, "3-2") == 0, "imei name: diagport scope only");
+    snprintf(scope, sizeof(scope), "stale");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "", "", scope,
+                                   sizeof(scope)) == CELL_SCAN_SCOPE_HOST &&
+          scope[0] == '\0', "imei name, no diagport: host-wide scan");
+    snprintf(scope, sizeof(scope), "stale");
+    check(cell_identify_scan_scope(CELL_NAME_USB, "../1-5", "", scope,
+                                   sizeof(scope)) == CELL_SCAN_SCOPE_HOST &&
+          scope[0] == '\0', "malformed usb name: no scope from it");
+    snprintf(scope, sizeof(scope), "stale");
+    check(cell_identify_scan_scope(CELL_NAME_USB, "1-5.1", "", scope, 4) ==
+          CELL_SCAN_SCOPE_HOST && scope[0] == '\0',
+          "short buffer: no truncated usb name");
     cell_discover_set_root("");
 }
 
