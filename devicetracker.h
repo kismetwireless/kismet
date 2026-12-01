@@ -344,6 +344,9 @@ public:
 
     virtual void new_view_device(std::shared_ptr<kis_tracked_device_base> in_device);
     virtual void update_view_device(std::shared_ptr<kis_tracked_device_base> in_device);
+    // Packet tracking adds seen-by records through inc_seenby_count. Other callers
+    // may have changed the map directly and use update_view_device to recheck all views.
+    void update_packet_views(const std::shared_ptr<kis_tracked_device_base>& device);
     virtual void remove_view_device(std::shared_ptr<kis_tracked_device_base> in_device);
 
     // Get phy views
@@ -528,20 +531,28 @@ protected:
 
     // Copy of view_vec rebuilt whenever it changes, so per-packet view updates can walk
     // the views without holding a lock that would order before device locks
-    using view_snapshot_t = std::shared_ptr<const std::vector<std::shared_ptr<tracker_element>>>;
+    using view_list = std::vector<std::shared_ptr<tracker_element>>;
+    using view_snapshot_t = std::shared_ptr<const view_list>;
     kis_mutex view_snapshot_mutex;
     view_snapshot_t view_snapshot;
+    view_snapshot_t regular_view_snapshot;
 
-    view_snapshot_t get_view_snapshot() {
+    view_snapshot_t get_view_snapshot(bool include_seenby = true) {
         kis_lock_guard<kis_mutex> lk(view_snapshot_mutex, "device_tracker view snapshot");
-        return view_snapshot;
+        return include_seenby ? view_snapshot : regular_view_snapshot;
     }
 
     // Caller holds the device list lock
     void rebuild_view_snapshot() {
-        auto v = std::make_shared<std::vector<std::shared_ptr<tracker_element>>>(view_vec->begin(), view_vec->end());
+        auto v = std::make_shared<view_list>(view_vec->begin(), view_vec->end());
+        auto regular = std::make_shared<view_list>();
+        for (const auto& i : *v) {
+            if (!static_cast<device_tracker_view *>(i.get())->source_membership_only)
+                regular->push_back(i);
+        }
         kis_lock_guard<kis_mutex> lk(view_snapshot_mutex, "device_tracker view snapshot");
         view_snapshot = v;
+        regular_view_snapshot = regular;
     }
 
     std::shared_ptr<kis_tracked_device_base> update_common_device_impl(
