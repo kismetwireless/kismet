@@ -31,6 +31,7 @@
 #include <iostream>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <optional>
 
@@ -107,6 +108,32 @@ static bool airmax_decrypt_verify(T& ie, const mac_addr& src, const mac_addr& ds
 
     return try_key(broadcast);
 }
+
+// Supported Rates and Extended Supported Rates use the high bit to mark a basic rate.
+static constexpr auto supported_rate_labels = [] {
+    std::array<std::array<const char *, 2>, 128> labels{};
+    labels[0x02] = {"1", "1B"};
+    labels[0x03] = {"1.5", "1.5B"};
+    labels[0x04] = {"2", "2B"};
+    labels[0x05] = {"2.5", "2.5B"};
+    labels[0x06] = {"3", "3B"};
+    labels[0x09] = {"4.5", "4.5B"};
+    labels[0x0b] = {"5.5", "5.5B"};
+    labels[0x0c] = {"6", "6B"};
+    labels[0x12] = {"9", "9B"};
+    labels[0x16] = {"11", "11B"};
+    labels[0x18] = {"12", "12B"};
+    labels[0x1b] = {"13.5", "13.5B"};
+    labels[0x24] = {"18", "18B"};
+    labels[0x2c] = {"22", "22B"};
+    labels[0x30] = {"24", "24B"};
+    labels[0x36] = {"27", "27B"};
+    labels[0x42] = {"33", "33B"};
+    labels[0x48] = {"36", "36B"};
+    labels[0x60] = {"48", "48B"};
+    labels[0x6c] = {"54", "54B"};
+    return labels;
+}();
 
 // For 802.11n MCS calculations
 const int CH20GI800 = 0;
@@ -2066,7 +2093,6 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                     hash(ie_tag.tag_data()));
         }
 
-        std::vector<std::string> basicrates;
         std::vector<std::string> mcsrates;
         bool rsn_invalid = false;
 
@@ -2110,150 +2136,18 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                     return -1;
                 }
 
-                basicrates.clear();
-
+                packinfo->basic_rates.clear();
+                packinfo->basic_rates.reserve(ie_tag.tag_data().size());
                 for (uint8_t r : ie_tag.tag_data()) {
-                    std::string rate;
-
-                    switch (r) {
-                        case 0x02:
-                            rate = "1";
-                            break;
-                        case 0x03:
-                            rate = "1.5";
-                            break;
-                        case 0x04:
-                            rate = "2";
-                            break;
-                        case 0x05:
-                            rate = "2.5";
-                            break;
-                        case 0x06:
-                            rate = "3";
-                            break;
-                        case 0x09:
-                            rate = "4.5";
-                            break;
-                        case 0x0B:
-                            rate = "5.5";
-                            break;
-                        case 0x0C:
-                            rate = "6";
-                            break;
-                        case 0x12:
-                            rate = "9";
-                            break;
-                        case 0x16:
-                            rate = "11";
-                            break;
-                        case 0x18:
-                            rate = "12";
-                            break;
-                        case 0x1B:
-                            rate = "13.5";
-                            break;
-                        case 0x24:
-                            rate = "18";
-                            break;
-                        case 0x2C:
-                            rate = "22";
-                            break;
-                        case 0x30:
-                            rate = "24";
-                            break;
-                        case 0x36:
-                            rate = "27";
-                            break;
-                        case 0x42:
-                            rate = "33";
-                            break;
-                        case 0x48:
-                            rate = "36";
-                            break;
-                        case 0x60:
-                            rate = "48";
-                            break;
-                        case 0x6C:
-                            rate = "54";
-                            break;
-                        case 0x82:
-                            rate = "1B";
-                            break;
-                        case 0x83:
-                            rate = "1.5B";
-                            break;
-                        case 0x84:
-                            rate = "2B";
-                            break;
-                        case 0x85:
-                            rate = "2.5B";
-                            break;
-                        case 0x86:
-                            rate = "3B";
-                            break;
-                        case 0x89:
-                            rate = "4.5B";
-                            break;
-                        case 0x8B:
-                            rate = "5.5B";
-                            break;
-                        case 0x8C:
-                            rate = "6B";
-                            break;
-                        case 0x92:
-                            rate = "9B";
-                            break;
-                        case 0x96:
-                            rate = "11B";
-                            break;
-                        case 0x98:
-                            rate = "12B";
-                            break;
-                        case 0x9B:
-                            rate = "13.5B";
-                            break;
-                        case 0xA4:
-                            rate = "18B";
-                            break;
-                        case 0xAC:
-                            rate = "22B";
-                            break;
-                        case 0xB0:
-                            rate = "24B";
-                            break;
-                        case 0xB6:
-                            rate = "27B";
-                            break;
-                        case 0xC2:
-                            rate = "33B";
-                            break;
-                        case 0xC8:
-                            rate = "36B";
-                            break;
-                        case 0xE0:
-                            rate = "48B";
-                            break;
-                        case 0xEC:
-                            rate = "54B";
-                            break;
-                        case 0xFF:
-                            rate = "HT";
-                            break;
-                        default:
-                            rate = "UNK";
-                            break;
+                    const auto half_mbps = r & 0x7f;
+                    const auto label = supported_rate_labels[half_mbps][r >> 7];
+                    if (label != nullptr) {
+                        packinfo->basic_rates.emplace_back(label);
+                        packinfo->maxrate = std::max(packinfo->maxrate, half_mbps * 0.5);
+                    } else {
+                        packinfo->basic_rates.emplace_back(r == 0xff ? "HT" : "UNK");
                     }
-
-                    double m;
-                    if (sscanf(rate.c_str(), "%lf", &m) == 1) {
-                        if (packinfo->maxrate < m)
-                            packinfo->maxrate = m;
-                    }
-
-                    basicrates.push_back(rate);
                 }
-
-                packinfo->basic_rates = basicrates;
                 break;
             case 3:
                 if (ie_tag.tag_len() > 1) {
