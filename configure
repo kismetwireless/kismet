@@ -822,6 +822,7 @@ SHELL'
 ac_subst_files=''
 ac_user_opts='
 enable_option_checking
+enable_optimization
 enable_homebrew
 enable_mutex_name_debug
 enable_capture_tools_only
@@ -858,7 +859,6 @@ enable_cell_selftest
 enable_mosquitto
 enable_lmsensors
 with_suidgroup
-enable_optimization
 enable_asan
 enable_tsan
 enable_year2038
@@ -1527,6 +1527,7 @@ Optional Features:
   --disable-option-checking  ignore unrecognized --enable/--with options
   --disable-FEATURE       do not include FEATURE (same as --enable-FEATURE=no)
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
+  --disable-optimization        disable -Ox gcc optimization
   --enable-homebrew       Automatically enable detecting libraries from
                           homebrew on macOS
   --disable-mutex-name-debug
@@ -1578,7 +1579,6 @@ Optional Features:
   --enable-cell-selftest  Build the cellular capture selftests
   --disable-mosquitto     Disable MQTT support
   --disable-lmsensors     Disable lmsensors support
-  --disable-optimization        disable -Ox gcc optimization
   --enable-asan           enable ASAN address debugging
   --enable-tsan           enable thread-sanitizer debugging
   --enable-year2038       support timestamps after 2038
@@ -3120,6 +3120,10 @@ IFS=$ac_save_IFS
 case $host_os in *\ *) host_os=`printf '%s\n' "$host_os" | sed 's/ /-/g'`;; esac
 
 
+
+# The user's own flags, before AC_PROG_CC/AC_PROG_CXX add their "-g -O2" default
+kis_user_cflags="$CFLAGS"
+kis_user_cxxflags="$CXXFLAGS"
 
 # Checks for programs.
 
@@ -7739,8 +7743,50 @@ ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
 
 
 
-CXXFLAGS="$CXXFLAGS -O3"
-CFLAGS="$CFLAGS -O3"
+# -O3 by default; an optimization level in the user's own CFLAGS/CXXFLAGS (-O0, -O1, -O2,
+# -Os, -Og, -Oz, -Ofast) is kept as given.  Flags are checked a word at a time, so a
+# linker option such as -Wl,-O1 doesn't count.
+kis_has_olevel() {
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+kis_strip_olevel() {
+    kis_flags=""
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) ;;
+            *) kis_flags="$kis_flags $kis_flag" ;;
+        esac
+    done
+    printf '%s\n' "$kis_flags"
+}
+
+# Check whether --enable-optimization was given.
+if test ${enable_optimization+y}
+then :
+  enableval=$enable_optimization; case "${enableval}" in
+	  no) wantopto=no ;;
+	   *) wantopto=yes ;;
+	 esac
+else case e in #(
+  e) wantopto=yes
+ ;;
+esac
+fi
+
+if test "$wantopto" != "yes"; then
+    CPPFLAGS=`kis_strip_olevel "$CPPFLAGS"`
+    CFLAGS=`kis_strip_olevel "$CFLAGS"`
+    CXXFLAGS=`kis_strip_olevel "$CXXFLAGS"`
+else
+    kis_has_olevel "$kis_user_cxxflags" || CXXFLAGS="$CXXFLAGS -O3"
+    kis_has_olevel "$kis_user_cflags" || CFLAGS="$CFLAGS -O3"
+fi
 
 
 ac_config_headers="$ac_config_headers config.h"
@@ -13840,24 +13886,6 @@ fi
 
 printf '%s\n' "#define HAVE_GPS 1" >>confdefs.h
 
-
-# Check whether --enable-optimization was given.
-if test ${enable_optimization+y}
-then :
-  enableval=$enable_optimization; case "${enableval}" in
-	  no) wantopto=no ;;
-	   *) wantopto=yes ;;
-	 esac
-else case e in #(
-  e) wantopto=yes
- ;;
-esac
-fi
-
-if test "$wantopto" != "yes"; then
-	CPPFLAGS=`echo $CPPFLAGS | sed -e 's/-O.//g'`
-	CXXFLAGS=`echo $CXXFLAGS | sed -e 's/-O.//g'`
-fi
 
 # Check whether --enable-asan was given.
 if test ${enable_asan+y}
