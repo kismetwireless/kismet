@@ -201,6 +201,11 @@ public:
     int dispatch_frames();
 
     void handle_read_error(const boost::system::error_code& ec);
+
+private:
+    void dispatch_read(bool newly_read);
+    // Returns 1 when another read is needed, 0 when paused, or -1 on error.
+    int dispatch_frames(bool allow_pause);
 };
 
 class kis_external_ipc : public kis_external_io {
