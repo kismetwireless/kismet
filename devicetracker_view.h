@@ -114,8 +114,13 @@ public:
 
     __ProxyGet(view_id, std::string, std::string, view_id);
     __ProxyGet(view_description, std::string, std::string, view_description);
-    __ProxyGet(list_sz, uint64_t, uint64_t, list_sz);
     __ProxyGet(view_indexed, uint8_t, bool, view_indexed);
+
+    // set_present writes the size under the view lock
+    uint64_t get_list_sz() {
+        kis_view_lock vlk(view_mutex, true);
+        return get_tracker_value<uint64_t>(list_sz);
+    }
 
     virtual void pre_serialize() override;
     virtual void post_serialize() override;
@@ -160,6 +165,7 @@ public:
 
     // Set view to non-indexed so the UI knows not to show it in the primary list
     virtual void set_indexed(bool indexed) {
+        kis_view_lock vlk(view_mutex, false);
         view_indexed->set(indexed);
     }
 
@@ -187,7 +193,8 @@ protected:
     new_device_cb new_cb;
     updated_device_cb update_cb;
 
-    // Protects device_list, device_presence_map, and list_sz
+    // Protects device_list, device_presence_map, list_sz and view_indexed; serializing the
+    // view holds it shared (pre_serialize)
     kis_shared_mutex view_mutex;
 
     // Index into each device's view membership bits; views past the device capacity use
