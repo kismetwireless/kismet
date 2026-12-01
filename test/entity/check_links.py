@@ -25,6 +25,31 @@ def strict(body):
         raise ValueError("non-finite " + c)
     return json.loads(body.decode("utf-8", errors="strict"), object_pairs_hook=no_dupes, parse_constant=no_const)
 
+def check_source_views(a):
+    # The replay has distinct wired and Wi-Fi sources. Compare each enabled source
+    # view to the per-device seen-by records after both helpers have drained.
+    views = a.get("/devices/views/all_views.json")
+    ids = [v["kismet.devices.view.id"] for v in views]
+    sources = [v for v in ids if v.startswith("seenby-")]
+    if not sources:
+        return
+
+    all_devices = a.get("/devices/views/all/last-time/0/devices.json")
+    expected = {}
+    for dev in all_devices:
+        for seen in dev.get("kismet.device.base.seenby", []):
+            source = seen["kismet.common.seenby.uuid"].lower()
+            expected.setdefault(source, set()).add(dev["kismet.device.base.key"])
+
+    report(len(expected) >= 2, "seen-by records include both replay sources")
+    report(set(expected).issubset(v[7:].lower() for v in sources),
+           "each observed source has a view")
+    for view in sources:
+        devices = a.get("/devices/views/%s/last-time/0/devices.json" % view)
+        keys = [dev["kismet.device.base.key"] for dev in devices]
+        report(len(keys) == len(set(keys)) and set(keys) == expected.get(view[7:].lower(), set()),
+               "source view membership matches seen-by records")
+
 class api:
     def __init__(self, url, creds):
         self.url = url
@@ -53,6 +78,7 @@ def main():
         sys.exit("usage: check_links.py url creds manifest.json")
     url, creds, manifest = sys.argv[1:4]
     a = api(url, creds)
+    check_source_views(a)
     with open(manifest) as f:
         man = json.load(f)
 

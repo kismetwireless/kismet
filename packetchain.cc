@@ -44,6 +44,7 @@
 #include "packetchain.h"
 
 #include "crc32.h"
+#include <random>
 
 class SortLinkPriority {
 public:
@@ -59,6 +60,13 @@ namespace {
     // Chain snapshots held by the current thread (more than one if packets are injected from
     // inside a handler)
     thread_local std::vector<const void *> thread_held_chains;
+
+    struct frame_crc {
+        const kis_packet *packet = nullptr;
+        std::string_view frame;
+        uint32_t crc = 0;
+    };
+    thread_local frame_crc postcap_crc;
 }
 
 void packet_chain::pc_chains_ref::set(pc_chains_ptr in_chains) {
@@ -159,6 +167,11 @@ packet_chain::packet_chain() {
                 "processed packet rrd");
     packet_processed_rrd =
         std::make_shared<kis_tracked_rrd<>>(packet_processed_rrd_id);
+
+    packet_rate_rrd->defer_same_second_rollups();
+    packet_peak_rrd->defer_same_second_rollups();
+    packet_queue_rrd->defer_same_second_rollups();
+    packet_processed_rrd->defer_same_second_rollups();
 
     packet_stats_map =
         std::make_shared<tracker_element_map>();
@@ -385,6 +398,10 @@ void packet_chain::start_processing() {
     }
 
     dedupe_windows = std::make_unique<dedupe_window[]>(n_packet_threads);
+    std::random_device rd;
+    const uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    for (size_t i = 0; i < n_packet_threads; ++i)
+        dedupe_windows[i].bucket_seed = seed;
     dedupe_window_count.store(n_packet_threads, std::memory_order_release);
 
     packet_threads = std::make_unique<std::unique_ptr<packet_thread>[]>(n_packet_threads);
@@ -471,6 +488,12 @@ static void report_handler_error(const char *what) {
         _MSG_ERROR("A packet handler failed: {}", what);
 }
 
+void packet_chain::set_frame_hash(kis_packet& packet, std::string_view frame) {
+    if (packet.hash_frame.data() != frame.data() || packet.hash_frame.size() != frame.size())
+        packet.hash = crc32_fast(frame.data(), frame.size());
+    packet.hash_frame = frame;
+}
+
 void packet_chain::packet_queue_processor(packet_fifo *packet_queue) {
     std::deque<std::shared_ptr<kis_packet>> batch;
 
@@ -510,8 +533,7 @@ void packet_chain::packet_queue_processor(packet_fifo *packet_queue) {
             const auto& chunk = packet->fetch<kis_datachunk>(pack_comp_decap, pack_comp_linkframe);
 
             if (chunk != nullptr && chunk->data() != nullptr && chunk->length() != 0) {
-                packet->hash = crc32_fast(chunk->data(), chunk->length(), 0);
-                packet->hash_frame = std::string_view(chunk->data(), chunk->length());
+                set_frame_hash(*packet, *chunk);
                 dedupe_packet(packet);
             }
 
@@ -613,10 +635,7 @@ void packet_chain::dedupe_sweep() {
 
                 if (window.arrival_no[i] + dedupe_list_sz < cut_no ||
                         window.pkt[i]->arrival_us + dedupe_max_age_us < cut_us) {
-                    dropped.push_back(std::move(window.pkt[i]));
-                    window.pkt[i] = nullptr;
-                    window.hash[i] = 0;
-                    window.arrival_no[i] = 0;
+                    dropped.push_back(window.remove_slot(i));
                 }
             }
         }
@@ -668,23 +687,7 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
     {
         std::lock_guard<std::mutex> lk(window.mutex);
 
-        // Threads run at different points in the stream, so an identical packet which
-        // arrived later may already be in the window; match it either way
-        for (size_t i = 0; i < dedupe_list_sz; i++) {
-            if (window.hash[i] != packet->hash || window.pkt[i] == nullptr)
-                continue;
-
-            // Our own source's packets, originals or duplicates, already list it
-            if (source != nullptr && window.pkt[i]->dedupe_source == source)
-                continue;
-
-            const auto a = window.arrival_no[i];
-            const auto dist = a > packet->arrival_no ? a - packet->arrival_no : packet->arrival_no - a;
-
-            if (dist <= dedupe_list_sz &&
-                    arrival_distance_us(*window.pkt[i], *packet) <= dedupe_max_age_us)
-                candidates.push_back(window.pkt[i]);
-        }
+        window.find_candidates(*packet, candidates);
 
         for (const auto& p : window.pending) {
             if (p->hash == packet->hash && (source == nullptr || p->dedupe_source != source) &&
@@ -695,7 +698,7 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
         if (candidates.empty()) {
             packet->packet_no = unique_packet_no.fetch_add(1);
             packet->dedupe_sources.assign(1, source);
-            evicted = dedupe_insert(window, packet);
+            evicted = window.insert(packet);
             return;
         }
 
@@ -778,19 +781,69 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
     if (!duplicate) {
         packet->packet_no = unique_packet_no.fetch_add(1);
         packet->dedupe_sources.assign(1, source);
-        evicted = dedupe_insert(window, packet);
+        evicted = window.insert(packet);
     }
 }
 
-std::shared_ptr<kis_packet> packet_chain::dedupe_insert(dedupe_window& window,
-        const std::shared_ptr<kis_packet>& packet) {
-    const auto slot = window.pos;
-    window.pos = (window.pos + 1) % dedupe_list_sz;
+void packet_chain::dedupe_window::find_candidates(const kis_packet& packet,
+        std::vector<std::shared_ptr<kis_packet>>& candidates) const {
+    const auto& bucket = buckets[bucket_for(packet.hash)];
+    if (bucket.head == no_slot)
+        return;
 
-    auto evicted = std::move(window.pkt[slot]);
-    window.hash[slot] = packet->hash;
-    window.arrival_no[slot] = packet->arrival_no;
-    window.pkt[slot] = packet;
+    const auto source = packet.dedupe_source;
+    if (source != nullptr && bucket.one_source && pkt[bucket.head]->dedupe_source == source)
+        return;
+
+    for (auto i = bucket.head; i != no_slot; i = next[i]) {
+        if (hash[i] != packet.hash || (source != nullptr && pkt[i]->dedupe_source == source))
+            continue;
+
+        // A packet that arrived later may already have run on another worker.
+        const auto a = arrival_no[i];
+        const auto dist = a > packet.arrival_no ? a - packet.arrival_no : packet.arrival_no - a;
+        if (dist <= dedupe_list_sz && arrival_distance_us(*pkt[i], packet) <= dedupe_max_age_us)
+            candidates.push_back(pkt[i]);
+    }
+}
+
+std::shared_ptr<kis_packet> packet_chain::dedupe_window::remove_slot(size_t slot) {
+    auto removed = std::move(pkt[slot]);
+    if (removed == nullptr)
+        return removed;
+
+    auto& bucket = buckets[bucket_for(hash[slot])];
+    if (prev[slot] == no_slot)
+        bucket.head = next[slot];
+    else
+        next[prev[slot]] = next[slot];
+
+    if (next[slot] != no_slot)
+        prev[next[slot]] = prev[slot];
+
+    if (bucket.head == no_slot || next[bucket.head] == no_slot)
+        bucket.one_source = true;
+
+    return removed;
+}
+
+std::shared_ptr<kis_packet> packet_chain::dedupe_window::insert(const std::shared_ptr<kis_packet>& packet) {
+    const auto slot = pos;
+    pos = (pos + 1) % dedupe_list_sz;
+
+    auto evicted = remove_slot(slot);
+    auto& bucket = buckets[bucket_for(packet->hash)];
+    prev[slot] = no_slot;
+    next[slot] = bucket.head;
+    if (bucket.head != no_slot) {
+        prev[bucket.head] = slot;
+        if (pkt[bucket.head]->dedupe_source != packet->dedupe_source)
+            bucket.one_source = false;
+    }
+    bucket.head = slot;
+    hash[slot] = packet->hash;
+    arrival_no[slot] = packet->arrival_no;
+    pkt[slot] = packet;
 
     return evicted;
 }
@@ -814,6 +867,28 @@ namespace {
     }
 }
 
+void packet_chain::record_radiotap_crc(const kis_packet& packet, std::string_view frame, uint32_t crc) {
+    postcap_crc = {&packet, frame, crc};
+}
+
+void packet_chain::pc_chains::run_postcap(const std::shared_ptr<kis_packet>& packet) const {
+    // A nested injection can discard this observation; the worker then recalculates it.
+    postcap_crc = {};
+    for (const auto& link : postcap) {
+        if (link.callback != nullptr)
+            link.callback(link.auxdata, packet);
+    }
+    // A plugin may have rewritten bytes in place, even if the frame still has the
+    // same address and length. Only reuse FCS work across a known read-only chain.
+    if (preserves_radiotap && postcap_crc.packet == packet.get()) {
+        packet->hash_frame = postcap_crc.frame;
+        packet->hash = postcap_crc.crc;
+    } else {
+        packet->hash_frame = {};
+    }
+    postcap_crc = {};
+}
+
 int packet_chain::process_packet(std::shared_ptr<kis_packet> in_pack) {
     if (in_pack == nullptr)
         return 1;
@@ -829,10 +904,7 @@ int packet_chain::process_packet(std::shared_ptr<kis_packet> in_pack) {
         pc_chains_ref cur_chains;
         cur_chains.set(fetch_chains());
 
-        for (const auto& pcl : cur_chains->postcap) {
-            if (pcl.callback != nullptr)
-                pcl.callback(pcl.auxdata, in_pack);
-        }
+        cur_chains->run_postcap(in_pack);
     }
 
     // Packets with an assignment id go to a consistent thread.  Others are assigned from
@@ -962,8 +1034,14 @@ std::vector<packet_chain::pc_link> *packet_chain::select_chain(pc_chains *in_cha
     }
 }
 
+void packet_chain::pc_chains::update_postcap_access() {
+    preserves_radiotap = std::all_of(postcap.begin(), postcap.end(),
+            [](const pc_link& link) { return link.frame_access == postcap_bytes::preserves_radiotap; });
+}
+
 void packet_chain::publish_chains(std::shared_ptr<pc_chains> in_chains) {
     in_chains->generation = chains->generation + 1;
+    in_chains->update_postcap_access();
 
     std::weak_ptr<const pc_chains> old_chains = chains;
 
@@ -980,8 +1058,9 @@ void packet_chain::publish_chains(std::shared_ptr<pc_chains> in_chains) {
         retired_chains.push_back(old_chains);
 }
 
-int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio) {
-    kis_lock_guard<kis_shared_mutex> lk(packetchain_mutex, "register_int_handler");
+int packet_chain::register_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio,
+        postcap_bytes frame_access) {
+    kis_lock_guard<kis_shared_mutex> lk(packetchain_mutex, "register_handler");
 
     auto new_chains = std::make_shared<pc_chains>(*chains);
     auto chain = select_chain(new_chains.get(), in_chain);
@@ -996,6 +1075,7 @@ int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_c
     link.callback = in_cb;
     link.auxdata = in_aux;
     link.id = next_handlerid++;
+    link.frame_access = frame_access;
 
     chain->push_back(link);
     std::stable_sort(chain->begin(), chain->end(), SortLinkPriority());
@@ -1007,6 +1087,10 @@ int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_c
 
 int packet_chain::register_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio) {
     return register_int_handler(in_cb, in_aux, in_chain, in_prio);
+}
+
+int packet_chain::register_int_handler(pc_callback in_cb, void *in_aux, int in_chain, int in_prio) {
+    return register_handler(in_cb, in_aux, in_chain, in_prio, postcap_bytes::may_change);
 }
 
 int packet_chain::remove_int_handler(const std::function<bool (const pc_link&)>& in_match, int in_chain) {

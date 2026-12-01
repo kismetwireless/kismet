@@ -137,6 +137,12 @@ public:
         update_first = in_upd;
     }
 
+    // Set before publishing a high-rate RRD.  Repeated samples in a second only
+    // need their final rollups when the time changes or a reader requests them.
+    void defer_same_second_rollups() {
+        defer_rollups = true;
+    }
+
     time_t get_last_time() const {
         return (time_t) last_time.get();
     }
@@ -162,6 +168,7 @@ public:
         if (ltime <= 0 || now <= 0)
             return 0;
 
+        finish_pending_rollup();
         const int64_t now_hour = now / 3600;
         const int64_t last_hour = ltime / 3600;
         const int64_t to = std::min(now_hour, last_hour);
@@ -200,6 +207,9 @@ public:
             last_value_n1.set(last_value.get());
             last_value.set(m_agg.combine_element(last_value.get(), in_s));
         } else {
+            // A backfill changes the seconds without rebuilding the upper levels.
+            // Finish the previous second before either a backfill or a rotation.
+            finish_pending_rollup();
             last_value_n1.set(last_value.get());
             last_value.set(in_s);
         }
@@ -329,6 +339,10 @@ public:
                 if (in_time == ltime) {
                     double v = minute_vec[sec_bucket];
                     minute_vec[sec_bucket] = m_agg.combine_element(v, in_s);
+                    if (defer_rollups) {
+                        rollup_pending = true;
+                        return;
+                    }
                 } else {
                     for (size_t s = 0; s < minutes_different(last_sec_bucket + 1, sec_bucket); s++) {
                         minute_vec[(last_sec_bucket + 1 + s) % 60] = m_agg.default_val();
@@ -337,14 +351,7 @@ public:
                     minute_vec[sec_bucket] = in_s;
                 }
 
-                // Update all the averages
-                double sec_avg = 0, min_avg = 0;
-
-                sec_avg = h_agg.combine_vector(minute_vec);
-                hour_vec[min_bucket] = sec_avg;
-
-                min_avg = d_agg.combine_vector(hour_vec);
-                day_vec[hour_bucket] = min_avg;
+                update_rollups(min_bucket, hour_bucket);
             }
         }
 
@@ -390,6 +397,20 @@ public:
     }
 
 protected:
+    // Mutex must be held
+    void update_rollups(size_t min_bucket, size_t hour_bucket) {
+        hour_vec[min_bucket] = h_agg.combine_vector(minute_vec);
+        day_vec[hour_bucket] = d_agg.combine_vector(hour_vec);
+    }
+
+    void finish_pending_rollup() {
+        if (rollup_pending) {
+            const auto t = get_last_time();
+            update_rollups((t / 60) % 60, (t / 3600) % 24);
+            rollup_pending = false;
+        }
+    }
+
     struct vec_children {
         vec_children(const kis_tracked_rrd_field_ids& ids) :
             minute_vec{ids.minute_vec},
@@ -465,6 +486,7 @@ protected:
                 return shared_tracker_element(v, &v->minute_vec);
             }
 
+            finish_pending_rollup();
             if (id == ids.hour_vec) {
                 v->hour_vec.get().assign(hour_vec.begin(), hour_vec.end());
                 return shared_tracker_element(v, &v->hour_vec);
@@ -501,6 +523,7 @@ protected:
         if (self == nullptr)
             return;
 
+        finish_pending_rollup();
         auto v = get_vec_children();
         v->minute_vec.get().assign(minute_vec.begin(), minute_vec.end());
         v->hour_vec.get().assign(hour_vec.begin(), hour_vec.end());
@@ -575,6 +598,8 @@ protected:
     unsigned int serialize_depth;
 
     bool update_first;
+    bool defer_rollups = false;
+    bool rollup_pending = false;
 };
 
 // Easier to make this it's own class since for a single-minute RRD the logic is

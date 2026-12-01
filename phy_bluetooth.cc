@@ -132,7 +132,8 @@ kis_bluetooth_phy::kis_bluetooth_phy(int in_phyid) :
 
     packetchain->register_handler(&common_classifier_bluetooth, this, CHAINPOS_CLASSIFIER, -100);
     packetchain->register_handler(&packet_tracker_bluetooth, this, CHAINPOS_TRACKER, -100);
-    packetchain->register_handler(&packet_assign_hci, this, CHAINPOS_POSTCAP, 100);
+    packetchain->register_handler(&packet_assign_hci, this, CHAINPOS_POSTCAP, 100,
+            packet_chain::postcap_bytes::preserves_radiotap);
     packetchain->register_handler(&packet_classifier_hci, this, CHAINPOS_CLASSIFIER, -99);
     packetchain->register_handler(&packet_bluetooth_scan_json_classifier, this, CHAINPOS_CLASSIFIER, -99);
     packetchain->register_handler(&packet_bluetooth_hci_json_classifier, this, CHAINPOS_CLASSIFIER, -99);

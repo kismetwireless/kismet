@@ -184,7 +184,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     packetchain->register_handler(&phydot11_packethook_wep, this, CHAINPOS_DECRYPT, -100);
     packetchain->register_handler(&phydot11_packethook_dot11, this, CHAINPOS_LLCDISSECT, -100);
     // After the DLT decapsulation handlers, before the packet is handed to a thread
-    packetchain->register_handler(&phydot11_packethook_assign, this, CHAINPOS_POSTCAP, 100);
+    packetchain->register_handler(&phydot11_packethook_assign, this, CHAINPOS_POSTCAP, 100,
+            packet_chain::postcap_bytes::preserves_radiotap);
 
     // If we haven't registered packet components yet, do so.  We have to
     // co-exist with the old tracker core for some time
@@ -1720,7 +1721,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                         in_pack, dot11info);
             }
 
-            d11phy->devicetracker->update_view_device(dot11info->bssid_dev);
+            d11phy->devicetracker->update_packet_views(dot11info->bssid_dev);
         }
 
         dev_held.unlock();
@@ -1797,7 +1798,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 handle_probed_ssid = true;
             }
 
-            d11phy->devicetracker->update_view_device(dot11info->source_dev);
+            d11phy->devicetracker->update_packet_views(dot11info->source_dev);
         }
 
         dev_held.unlock();
@@ -1833,7 +1834,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             dot11info->dest_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
             dot11info->dest_dot11->update_randomized_mac(*dot11info->dest_dev);
 
-            d11phy->devicetracker->update_view_device(dot11info->dest_dev);
+            d11phy->devicetracker->update_packet_views(dot11info->dest_dev);
         }
 
         dev_held.unlock();
@@ -2978,7 +2979,7 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
             ssid->set_channel(in_pack->common_info.channel);
         }
 
-        d11phy->devicetracker->update_view_device(bssid_dev);
+        d11phy->devicetracker->update_packet_views(bssid_dev);
 
     } catch (const std::exception& e) {
         _MSG_ERROR("Invalid phy80211/Wi-Fi scan report: {}", e.what());
@@ -3324,7 +3325,7 @@ void kis_80211_phy::handle_mbssid(const std::shared_ptr<kis_packet>& in_pack,
                 dot11->update_randomized_mac(*dev);
             }
 
-            devicetracker->update_view_device(dev);
+            devicetracker->update_packet_views(dev);
         }
 
         if (link) {
@@ -5998,7 +5999,7 @@ void kis_80211_phy::promote_inferred_client(const std::shared_ptr<kis_packet>& i
     // Seen directly by another thread in the meantime; it's a real device now
     if (dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id) != nullptr) {
         held.unlock();
-        devicetracker->update_view_device(dev);
+        devicetracker->update_packet_views(dev);
         return;
     }
 
@@ -6012,7 +6013,7 @@ void kis_80211_phy::promote_inferred_client(const std::shared_ptr<kis_packet>& i
 
     auto key = dev->get_tracker_key();
     held.unlock();
-    devicetracker->update_view_device(dev);
+    devicetracker->update_packet_views(dev);
 
     kis_device_lock lk(ap_dev, false);
 

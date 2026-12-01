@@ -30,7 +30,7 @@
 #include "kis_dlt_btle_radio.h"
 
 kis_dlt_btle_radio::kis_dlt_btle_radio() :
-    kis_dlt_handler() {
+    kis_dlt_handler(packet_chain::postcap_bytes::preserves_radiotap) {
 
     dlt_name = "BTLE_RADIO";
     dlt = KDLT_BTLE_RADIO;

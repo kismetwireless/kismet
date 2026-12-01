@@ -18,6 +18,10 @@
 
 
 #include "crc32.h"
+#include <limits>
+#include <zlib.h>
+// zlib can remap this name in large-file builds; keep our C++ symbol below.
+#undef crc32_combine
 #if defined(__OpenBSD__)
 #include "endian.h"
 #define __BYTE_ORDER BYTE_ORDER
@@ -545,17 +549,18 @@ uint32_t crc32_16bytes_prefetch(const void* data, size_t length, uint32_t previo
 /// compute CRC32 using the fastest algorithm for large datasets on modern CPUs
 uint32_t crc32_fast(const void* data, size_t length, uint32_t previousCrc32)
 {
-#ifdef CRC32_USE_LOOKUP_TABLE_SLICING_BY_16
-  return crc32_16bytes (data, length, previousCrc32);
-#elif defined(CRC32_USE_LOOKUP_TABLE_SLICING_BY_8)
-  return crc32_8bytes  (data, length, previousCrc32);
-#elif defined(CRC32_USE_LOOKUP_TABLE_SLICING_BY_4)
-  return crc32_4bytes  (data, length, previousCrc32);
-#elif defined(CRC32_USE_LOOKUP_TABLE_BYTE)
-  return crc32_1byte   (data, length, previousCrc32);
-#else
-  return crc32_halfbyte(data, length, previousCrc32);
-#endif
+  if (length == 0)
+    return previousCrc32;
+
+  const auto* bytes = static_cast<const Bytef*>(data);
+  constexpr auto max_block = std::numeric_limits<uInt>::max();
+  while (length > max_block)
+  {
+    previousCrc32 = ::crc32(previousCrc32, bytes, max_block);
+    bytes += max_block;
+    length -= max_block;
+  }
+  return ::crc32(previousCrc32, bytes, static_cast<uInt>(length));
 }
 
 

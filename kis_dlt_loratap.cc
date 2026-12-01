@@ -27,7 +27,7 @@
 #include "packet.h"
 #include "packetchain.h"
 
-kis_dlt_loratap::kis_dlt_loratap() : kis_dlt_handler() {
+kis_dlt_loratap::kis_dlt_loratap() : kis_dlt_handler(packet_chain::postcap_bytes::preserves_radiotap) {
     dlt_name = "Loratap";
     dlt = KDLT_LORATAP;
 

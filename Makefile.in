@@ -413,6 +413,10 @@ TEST_FLOW_RRD_O = \
 	test/ethernet/flow_rrd_test.cc.o wired_flow_rrd.cc.o wired_flow_history.cc.o wired_flow_tracker.cc.o \
 	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
 
+TEST_RRD_ROLLUP = test/rrd/rollup_test
+TEST_RRD_ROLLUP_O = test/rrd/rollup_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
 LOGTOOL_KISMETDB_JSON =log_tools/kismetdb_dump_devices
 LOGTOOL_KISMETDB_JSON_O = \
 	log_tools/kismetdb_dump_devices.cc.o \
@@ -698,6 +702,9 @@ $(TEST_ENVIRONMENT):	$(TEST_ENVIRONMENT_O) $(DATASOURCE_COMMON_A)
 $(TEST_FLOW_RRD):	$(TEST_FLOW_RRD_O)
 	$(LD) $(LDFLAGS) -o $(TEST_FLOW_RRD) $(TEST_FLOW_RRD_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
+$(TEST_RRD_ROLLUP):	$(TEST_RRD_ROLLUP_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_ROLLUP_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
 diagspec/enrichment/cpp/lte_band.cpp.o:	diagspec/enrichment/cpp/lte_band.cpp
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@ -MMD -MP -MF $(@:.o=.d)
 
@@ -740,6 +747,9 @@ $(TOOL_KISMET_DISCOVERY): 	$(TOOL_KISMET_DISCOVERY_O) $(patsubst %c.o,%c.d,$(TOO
 
 $(DATASOURCE_COMMON_A):	mpack/mpack.c.o $(DATASOURCE_COMMON_C_O)
 	$(AR) rcs $(DATASOURCE_COMMON_A) $(DATASOURCE_COMMON_C_O)
+
+test/capture_framework/data_encoding_test: test/capture_framework/data_encoding_test.c.o $(DATASOURCE_COMMON_A)
+	$(CC) $(LDFLAGS) -o $@ $^ $(DATASOURCE_LIBS)
 
 $(CAPTURE_PCAPFILE):	$(DATASOURCE_COMMON_A) $(CAPTURE_PCAPFILE_O)
 	$(CC) $(LDFLAGS) -o $(CAPTURE_PCAPFILE) $(CAPTURE_PCAPFILE_O) $(DATASOURCE_COMMON_A) $(PCAPLIBS) $(DATASOURCE_LIBS)
@@ -1361,6 +1371,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)
 	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
+	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP)
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ)
 	@-rm -f test/dot11_rate/*.o $(TEST_DOT11_RATE) $(TEST_DOT11_RATE_FUZZ) $(TEST_DOT11_RATE_DUMP) \
@@ -1415,6 +1426,7 @@ clean: all-plugins-clean depclean
 	@(cd capture_lorapipe && make clean)
 
 	@-rm -f $(DATASOURCE_COMMON_A)
+	@-rm -f test/capture_framework/data_encoding_test.c.o test/capture_framework/data_encoding_test
 	@-rm -f protobuf_cpp/*.pb.*
 
 distclean: clean

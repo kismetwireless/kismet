@@ -209,6 +209,7 @@ protected:
     // Record membership in both the presence map and the device; caller holds view_mutex
     // exclusively
     void set_present(const std::shared_ptr<kis_tracked_device_base>& device, bool present);
+    void set_present_direct(const std::shared_ptr<kis_tracked_device_base>& device, bool present);
 
     // Main vector of devices.  A device that leaves the view leaves a null slot, so the
     // order holds without moving the rest; the slots are squeezed out once they're a
@@ -221,6 +222,9 @@ protected:
     // walks a batch at a time.  After the map, so the members before keep their offsets.
     uint64_t slots_squeezed = 0;
     uint32_t next_join_serial = 1;
+
+    // Seen-by membership changes only when a device gains a source.
+    bool source_membership_only = false;
 
     void device_endpoint_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
     // Devices seen (last_time) or, with modified, changed (mod_time) since a timestamp

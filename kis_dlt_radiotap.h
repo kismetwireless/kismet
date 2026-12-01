@@ -51,13 +51,8 @@ public:
 
 protected:
     virtual int handle_packet(const std::shared_ptr<kis_packet>& in_pack) override;
+    static void validate_fcs(kis_packet& packet, std::string_view frame, uint32_t fcs);
 
-    unsigned int update_crc32_80211(unsigned int crc, const char *data,
-            int len, unsigned int poly);
-    void crc32_init_table_80211(unsigned int *crc32_table);
-    unsigned int crc32_le_80211(unsigned int *crc32_table, const char *buf, int len);
-
-    unsigned int crc32_table[256];
 };
 
 #endif

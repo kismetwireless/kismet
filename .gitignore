@@ -41,12 +41,14 @@ test/capture_framework/rx_full_fuzz
 test/capture_framework/rx_split_fuzz
 test/capture_framework/rx_v2_partial_test
 test/capture_framework/chan_refuse_test
+test/capture_framework/data_encoding_test
 test/capture_framework/cfgreq_fuzz
 test/serial_baud/baud_test
 test/ethernet/l3_parse_test
 test/ethernet/flow_history_test
 test/ethernet/flow_rates_test
 test/ethernet/flow_rrd_test
+test/rrd/rollup_test
 test/entity/graph_test
 test/entity/graph_fuzz
 test/entity/view_walk_test
