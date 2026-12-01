@@ -2139,7 +2139,7 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                 packinfo->basic_rates.clear();
                 packinfo->basic_rates.reserve(ie_tag.tag_data().size());
                 for (uint8_t r : ie_tag.tag_data()) {
-                    const auto half_mbps = r & 0x7f;
+                    const auto half_mbps = static_cast<size_t>(r & 0x7f);
                     const auto label = supported_rate_labels[half_mbps][r >> 7];
                     if (label != nullptr) {
                         packinfo->basic_rates.emplace_back(label);

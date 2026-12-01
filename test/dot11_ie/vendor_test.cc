@@ -1,5 +1,6 @@
 /* make test/dot11_ie/vendor_test && test/dot11_ie/vendor_test */
 
+#include <cstdio>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -32,8 +33,13 @@ int main() {
         vendor.parse(std::make_shared<kaitai::kstream>(&input));
     };
 
-    check_subtype<dot11_ie_150_vendor>(bytes);
-    check_subtype<dot11_ie_150_vendor>(stream);
-    check_subtype<dot11_ie_221_vendor>(bytes);
-    check_subtype<dot11_ie_221_vendor>(stream);
+    try {
+        check_subtype<dot11_ie_150_vendor>(bytes);
+        check_subtype<dot11_ie_150_vendor>(stream);
+        check_subtype<dot11_ie_221_vendor>(bytes);
+        check_subtype<dot11_ie_221_vendor>(stream);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vendor IE test: %s\n", e.what());
+        return 1;
+    }
 }
