@@ -104,7 +104,7 @@ clean:
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 # Only the object rule writes each depfile (-MMD), with the object's own path,
 # ../test/ ones included, as its target; the empty %.c.d rule never writes one,

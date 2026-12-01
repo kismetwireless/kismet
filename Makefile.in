@@ -722,7 +722,7 @@ $(TEST_RRD_ROLLUP):	$(TEST_RRD_ROLLUP_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_ROLLUP_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 diagspec/enrichment/cpp/lte_band.cpp.o:	diagspec/enrichment/cpp/lte_band.cpp
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 $(LOGTOOL_KISMETDB_JSON):	$(LOGTOOL_KISMETDB_JSON_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_JSON_O))
 	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_JSON) $(LOGTOOL_KISMETDB_JSON_O) $(LIBS) $(CXXLIBS) -rdynamic
@@ -1503,13 +1503,15 @@ protobuf_cpp/%.pb.h: protobuf_definitions/%.proto
 # Decompression libraries for firmware files
 firmware_file.c.o firmware_file.c.d: CFLAGS += $(FIRMWARECFLAGS)
 
+# -MT names the object in the depfile; under distcc the preprocessor never sees -o and
+# would name it foo.o, so header changes wouldn't rebuild foo.cc.o
 %.c.o:	%.c
 %.c.o : %.c %.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.cc.o: %.cc
 %.cc.o:	%.cc %.cc.d
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $*.cc -o $@ -MMD -MP -MF $(@:.o=.d)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $*.cc -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.d:  %.c
 	$(CC) -MM -MP $(CFLAGS) $(CPPFLAGS) -MT $*.c.o $*.c -MF $*.c.d

@@ -15,11 +15,15 @@ UWIFI_LIBS = $(UWIFI)/libuwifi.a $(UWIFI)/libuwifi_mm8108.a
 
 # The channel glue uses the kernel headers, as the driver does
 KC_INCLUDES = -I$(V)/kcompat/include -I$(V)/kcompat/upstream -I$(V)/kcompat/upstream/uapi
-GLUE_CFLAGS = -std=gnu11 -pthread -MMD -MP $(KC_INCLUDES) $(LIBUSBCFLAGS) -O2 -g -fPIE \
+
+# Each depfile beside its object and naming it; distcc's preprocessor never sees -o
+DEPFLAGS = -MMD -MP -MT $@ -MF $(@:.o=.d)
+
+GLUE_CFLAGS = -std=gnu11 -pthread $(DEPFLAGS) $(KC_INCLUDES) $(LIBUSBCFLAGS) -O2 -g -fPIE \
 	-Wall -Wextra @USBWIFI_WNOCFLAGS@ -I$(V) -I$(V)/mac80211 -I$(V)/drivers
 
 # The capture binary uses Kismet's headers, not kcompat's
-CAP_CFLAGS = $(CFLAGS) -MMD -MP -I.. -DFIRMWAREDIR=\"$(FIRMWAREDIR)\"
+CAP_CFLAGS = $(CFLAGS) $(DEPFLAGS) -I.. -DFIRMWAREDIR=\"$(FIRMWAREDIR)\"
 
 OBJS = capture_mm8108.o mm8108_kismet.o
 MONITOR_BIN = kismet_cap_mm8108_halow
