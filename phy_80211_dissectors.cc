@@ -1862,13 +1862,8 @@ void kis_80211_phy::packet_dot11_parse_ie_list(kis_packet* in_pack, dot11_packin
         if (chunk->dlt != KDLT_IEEE802_11)
             return;
 
-        membuf tags_membuf((char *) &(chunk->data()[packinfo->header_offset]),
-                (char *) &(chunk->data()[chunk->length()]));
-        std::istream istream_ietags(&tags_membuf);
-
         try {
-            auto stream_ietags = kaitai::kstream(&istream_ietags);
-            packinfo->ie_tags.parse(stream_ietags);
+            packinfo->ie_tags.parse_bytes(chunk->substr(packinfo->header_offset));
         } catch (const std::exception& e) {
             return;
         }
@@ -1909,13 +1904,8 @@ unsigned int kis_80211_phy::packet_dot11_parse_mbssid(kis_packet* in_pack, dot11
                 packinfo->header_offset >= chunk->length())
             return 0;
 
-        membuf tags_membuf((char *) &(chunk->data()[packinfo->header_offset]),
-                (char *) &(chunk->data()[chunk->length()]));
-        std::istream istream_ietags(&tags_membuf);
-
         try {
-            auto stream_ietags = kaitai::kstream(&istream_ietags);
-            packinfo->ie_tags.parse(stream_ietags);
+            packinfo->ie_tags.parse_bytes(chunk->substr(packinfo->header_offset));
         } catch (const std::exception& e) {
             packinfo->ie_tags.reset();
             return 0;
@@ -2047,13 +2037,8 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
 
     // Do a first-order processing of the tags to make sure it's a valid frame
     if (packinfo->ie_tags.size() == 0) {
-        membuf tags_membuf((char *) &(chunk->data()[packinfo->header_offset]),
-                (char *) &(chunk->data()[chunk->length()]));
-        std::istream istream_ietags(&tags_membuf);
-
         try {
-            auto ks = kaitai::kstream(&istream_ietags);
-            packinfo->ie_tags.parse(ks);
+            packinfo->ie_tags.parse_bytes(chunk->substr(packinfo->header_offset));
         } catch (const std::exception& e) {
             // fmt::print(stderr, "debug - IE tag structure corrupt\n");
             packinfo->corrupt = 1;

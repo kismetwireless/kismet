@@ -52,6 +52,7 @@ test/entity/graph_fuzz
 test/entity/view_walk_test
 test/radiotap/walk_test
 test/radiotap/walk_fuzz
+test/dot11_ie/framing_test
 test/dot11_ie/vendor_test
 test/packet_content/content_lock_test
 test/dot11_rate/rate_test
