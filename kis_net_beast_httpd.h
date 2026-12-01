@@ -799,7 +799,7 @@ protected:
 
     kis_mutex& mutex;
     kis_mutex dfl_mutex;
-    bool use_mutex;
+    bool use_mutex{false};
 
     wrapper_func_t pre_func, post_func;
 };
@@ -845,7 +845,7 @@ protected:
 
     kis_mutex& mutex;
     kis_mutex dfl_mutex;
-    bool use_mutex;
+    bool use_mutex{false};
 
     gen_func_t generator;
     wrapper_func_t pre_func;
@@ -965,7 +965,7 @@ protected:
 
     handler_func_t handler_cb;
 
-    std::atomic<bool> running;
+    std::atomic<bool> running{false};
     std::promise<void> running_promise;
 
 };

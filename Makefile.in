@@ -291,6 +291,11 @@ TEST_HTTPD_LOGIN_LIMIT = test/httpd_login_limit/login_limit_test
 TEST_HTTPD_LOGIN_LIMIT_O = \
 	test/httpd_login_limit/login_limit_test.cc.o kis_net_login_limit.cc.o
 
+# Whether each http endpoint constructor takes the endpoint mutex; built on request
+TEST_HTTPD_ENDPOINT = test/httpd_endpoint/endpoint_init_test
+TEST_HTTPD_ENDPOINT_O = \
+	test/httpd_endpoint/endpoint_init_test.cc.o
+
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
 TEST_EXTERNAL_POLICY_O = \
@@ -635,6 +640,9 @@ $(TEST_HTTPD_ABORT):	$(TEST_HTTPD_ABORT_O)
 
 $(TEST_HTTPD_LOGIN_LIMIT):	$(TEST_HTTPD_LOGIN_LIMIT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_LIMIT) $(TEST_HTTPD_LOGIN_LIMIT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_HTTPD_ENDPOINT):	$(TEST_HTTPD_ENDPOINT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ENDPOINT) $(TEST_HTTPD_ENDPOINT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
@@ -1389,6 +1397,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
 	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)
 	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
+	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP)
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
