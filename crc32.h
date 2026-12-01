@@ -39,8 +39,7 @@
 // size_t
 #include <cstddef>
 
-// crc32_fast selects the fastest algorithm depending on flags (CRC32_USE_LOOKUP_...)
-/// compute CRC32 using the fastest algorithm for large datasets on modern CPUs
+/// compute IEEE CRC32 using the system zlib
 uint32_t crc32_fast    (const void* data, size_t length, uint32_t previousCrc32 = 0);
 
 /// merge two CRC32 such that result = crc32(dataB, lengthB, crc32(dataA, lengthA))
