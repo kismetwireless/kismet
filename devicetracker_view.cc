@@ -452,6 +452,14 @@ void device_tracker_view::set_present(const std::shared_ptr<kis_tracked_device_b
     list_sz->set(device_list->size() - list_holes);
 }
 
+void device_tracker_view::set_present_direct(const std::shared_ptr<kis_tracked_device_base>& device, bool present) {
+    set_present(device, present);
+    // A caller can add or remove a still-tracked device directly. The next packet
+    // reconciles that change with the device's actual source records.
+    if (source_membership_only)
+        device->seenby_views_changed.store(true, std::memory_order_release);
+}
+
 void device_tracker_view::new_device(std::shared_ptr<kis_tracked_device_base> device) {
     if (new_cb != nullptr) {
         // Hold the device through the membership change so a concurrent update can't
@@ -502,7 +510,7 @@ void device_tracker_view::update_device(std::shared_ptr<kis_tracked_device_base>
 
 void device_tracker_view::remove_device(std::shared_ptr<kis_tracked_device_base> device) {
     kis_view_lock vlk(view_mutex, false);
-    set_present(device, false);
+    set_present_direct(device, false);
 }
 
 void device_tracker_view::add_device_direct(std::shared_ptr<kis_tracked_device_base> device) {
@@ -514,14 +522,14 @@ void device_tracker_view::add_device_direct(std::shared_ptr<kis_tracked_device_b
         return;
 
     kis_view_lock vlk(view_mutex, false);
-    set_present(device, true);
+    set_present_direct(device, true);
 }
 
 void device_tracker_view::remove_device_direct(std::shared_ptr<kis_tracked_device_base> device) {
     KIS_CHECK_NO_DEVICE_LOCKS("device_tracker_view remove_device_direct");
     kis_lock_guard<kis_mutex> lk(devicetracker->get_devicelist_mutex());
     kis_view_lock vlk(view_mutex, false);
-    set_present(device, false);
+    set_present_direct(device, false);
 }
 
 std::shared_ptr<tracker_element>

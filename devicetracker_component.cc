@@ -454,6 +454,7 @@ void kis_tracked_device_base::inc_seenby_count(kis_datasource *source, time_t tv
             (seenby->get_signal_data())->append_signal(lay1, gps, update_rrd, tv_sec);
 
 			seenby_map->insert(source->get_source_key(), seenby);
+            seenby_views_changed.store(true, std::memory_order_release);
 		}
     } else {
         auto seenby_r = static_cast<kis_tracked_seenby_data *>(seenby_iter->second.get());

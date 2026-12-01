@@ -1721,7 +1721,7 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
         }
 
         if (map_seenby_views && !(in_flags & UCD_UPDATE_DEFER_VIEWS))
-            update_view_device(device);
+            update_packet_views(device);
 
         if (sc != nullptr)
             delete(sc);
@@ -2107,6 +2107,23 @@ void device_tracker::update_view_device(std::shared_ptr<kis_tracked_device_base>
         auto vi = static_cast<device_tracker_view *>(i.get());
         vi->update_device(in_device);
     }
+}
+
+void device_tracker::update_packet_views(const std::shared_ptr<kis_tracked_device_base>& device) {
+    if (device->seenby_views_changed.load(std::memory_order_acquire) &&
+            device->seenby_views_changed.exchange(false, std::memory_order_acq_rel)) {
+        try {
+            update_view_device(device);
+        } catch (...) {
+            device->seenby_views_changed.store(true, std::memory_order_release);
+            throw;
+        }
+        return;
+    }
+
+    const auto views = get_view_snapshot(false);
+    for (const auto& i : *views)
+        static_cast<device_tracker_view *>(i.get())->update_device(device);
 }
 
 void device_tracker::remove_view_device(std::shared_ptr<kis_tracked_device_base> in_device) {
@@ -2642,6 +2659,7 @@ void device_tracker::handle_new_datasource_event(std::shared_ptr<eventbus_event>
                         [source_key](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
                             return dev->get_seenby_map()->find(source_key) != dev->get_seenby_map()->end();
                         });
+            seenby_view->source_membership_only = true;
             seenby_view_map[source_uuid] = seenby_view;
             add_view(seenby_view);
         }

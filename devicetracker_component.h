@@ -710,6 +710,10 @@ public:
     // Set while the device is in the modified queue
     std::atomic<bool> mod_queued{false};
 
+    // Recheck source views on the first packet (also for imported records) and when
+    // a source is added. A phy may defer the view update until it finishes classification.
+    std::atomic<bool> seenby_views_changed{true};
+
     // Lock the device, or nest inside a lock this thread already holds.  An exclusive
     // request while this thread holds only a shared lock can't be satisfied and throws.
     void lock_device(bool shared) {
