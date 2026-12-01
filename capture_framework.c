@@ -6729,6 +6729,7 @@ int cf_send_data(kis_capture_handler_t *caph,
 
     uint32_t seqno;
     uint32_t flags;
+    const int has_gps = gps != NULL || caph->gps_fixed_lat != 0;
 
     if (msg != NULL) {
         if (caph->verbose) {
@@ -6789,9 +6790,9 @@ int cf_send_data(kis_capture_handler_t *caph,
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
 
-    mpack_build_map(&writer);
+    mpack_start_map(&writer, 1 + has_gps + (signal != NULL));
 
-    if (gps != NULL || caph->gps_fixed_lat != 0) {
+    if (has_gps) {
         mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_DATAREPORT_FIELD_GPSBLOCK);
         mpack_build_map(&writer);
 
@@ -6916,8 +6917,9 @@ int cf_send_data(kis_capture_handler_t *caph,
     }
 
     /* write the packet itself */
+    flags = cf_packet_flags(caph, ts);
     mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_DATAREPORT_FIELD_PACKETBLOCK);
-    mpack_build_map(&writer);
+    mpack_start_map(&writer, 5 + (flags != 0));
 
     mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_DLT);
     mpack_write_u32(&writer, dlt);
@@ -6931,7 +6933,7 @@ int cf_send_data(kis_capture_handler_t *caph,
     mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_LENGTH);
     mpack_write_u32(&writer, original_sz);
 
-    if ((flags = cf_packet_flags(caph, ts)) != 0) {
+    if (flags != 0) {
         mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_FLAGS);
         mpack_write_u32(&writer, flags);
     }
@@ -6939,10 +6941,8 @@ int cf_send_data(kis_capture_handler_t *caph,
     mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_CONTENT);
     mpack_write_bin(&writer, (const char *) pack, packet_sz);
 
-    mpack_complete_map(&writer);
-
-    /* complete the map */
-    mpack_complete_map(&writer);
+    mpack_finish_map(&writer);
+    mpack_finish_map(&writer);
 
     final_len = mpack_writer_buffer_used(&writer);
 
@@ -6972,6 +6972,7 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
 
     uint32_t seqno;
     uint32_t flags;
+    const int has_gps = gps != NULL || caph->gps_fixed_lat != 0;
 
     uint32_t synth_packet_sz = header_sz + packet_sz + footer_sz;
     uint32_t synth_original_sz = header_sz + original_sz + footer_sz;
@@ -7035,9 +7036,9 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
 
-    mpack_build_map(&writer);
+    mpack_start_map(&writer, 1 + has_gps + (signal != NULL));
 
-    if (gps != NULL || caph->gps_fixed_lat != 0) {
+    if (has_gps) {
         mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_DATAREPORT_FIELD_GPSBLOCK);
         mpack_build_map(&writer);
 
@@ -7162,8 +7163,9 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
     }
 
     /* write the packet itself */
+    flags = cf_packet_flags(caph, ts);
     mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_DATAREPORT_FIELD_PACKETBLOCK);
-    mpack_build_map(&writer);
+    mpack_start_map(&writer, 5 + (flags != 0));
 
     mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_DLT);
     mpack_write_u32(&writer, dlt);
@@ -7177,7 +7179,7 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
     mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_LENGTH);
     mpack_write_u32(&writer, synth_original_sz);
 
-    if ((flags = cf_packet_flags(caph, ts)) != 0) {
+    if (flags != 0) {
         mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_FLAGS);
         mpack_write_u32(&writer, flags);
     }
@@ -7189,10 +7191,8 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
     mpack_write_bytes(&writer, (const char *) foot, footer_sz);
     mpack_finish_bin(&writer);
 
-    mpack_complete_map(&writer);
-
-    /* complete the map */
-    mpack_complete_map(&writer);
+    mpack_finish_map(&writer);
+    mpack_finish_map(&writer);
 
     final_len = mpack_writer_buffer_used(&writer);
 
