@@ -131,7 +131,7 @@ static int parse_xmci(const char *response, char json_out[][JSON_BUF_MAX],
         int h_tac = parse_hex(fields[3], &tac) && tac <= 0xFFFF && tac != 0xFFFE;
         int h_cell_id = parse_hex(fields[4], &cell_id) && cell_id <= 0x0FFFFFFF;
         int h_pci = parse_hex(fields[5], &pci_u) && pci_u <= 503;
-        int h_earfcn = parse_hex(fields[6], &earfcn_u) && earfcn_u <= 262143;
+        int h_earfcn = parse_hex(fields[6], &earfcn_u) && earfcn_u <= 262143 && earfcn_u != 0xFFFF;
         int h_ri = parse_int(fields[9], &rsrp_idx);
         int h_qi = parse_int(fields[10], &rsrq_idx);
         int h_sv = parse_int(fields[11], &snr_v);
