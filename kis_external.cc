@@ -36,6 +36,7 @@
 #endif
 
 #include <array>
+#include <cstring>
 
 #include "boost/asio/use_future.hpp"
 #include "configfile.h"
@@ -111,6 +112,11 @@ void kis_external_io::handle_read_error(const boost::system::error_code& ec) {
 }
 
 int kis_external_io::dispatch_frames() {
+    return dispatch_frames(false);
+}
+
+int kis_external_io::dispatch_frames(bool allow_pause) {
+    size_t dispatched_bytes = 0;
     while (!stopped_ && rx_buf_.size() >= sizeof(kismet_external_frame_stub_t)) {
         const auto frame = static_cast<const kismet_external_frame_stub_t *>(rx_buf_.data().data());
 
@@ -122,10 +128,12 @@ int kis_external_io::dispatch_frames() {
         const size_t data_sz = kis_ntoh32(frame->data_sz);
         size_t total_length = data_sz;
 
-        if (kis_ntoh16(frame->proto_sentinel) == KIS_EXTERNAL_V2_SIG &&
-                kis_ntoh16(frame->proto_version) == 0x02) {
+        const auto sentinel = kis_ntoh16(frame->proto_sentinel);
+        const auto version = kis_ntoh16(frame->proto_version);
+        const bool v2 = sentinel == KIS_EXTERNAL_V2_SIG && version == 2;
+        if (v2) {
             total_length += sizeof(kismet_external_frame_v2_t);
-        } else if (kis_ntoh16(frame->proto_sentinel) == KIS_EXTERNAL_V3_SIG) {
+        } else if (sentinel == KIS_EXTERNAL_V3_SIG) {
             total_length += sizeof(kismet_external_frame_v3_t);
         }
 
@@ -141,6 +149,16 @@ int kis_external_io::dispatch_frames() {
         if (rx_buf_.size() < total_length)
             break;
 
+        bool packet_report = false;
+        const auto bytes = rx_buf_.data().data();
+        if (sentinel == KIS_EXTERNAL_V3_SIG && version == 3) {
+            const auto v3_frame = static_cast<const kismet_external_frame_v3_t *>(bytes);
+            packet_report = kis_ntoh16(v3_frame->pkt_type) == KIS_EXTERNAL_V3_KDS_PACKET;
+        } else if (v2) {
+            const auto v2_frame = static_cast<const kismet_external_frame_v2_t *>(bytes);
+            packet_report = std::memcmp(v2_frame->command, "KDSDATAREPORT", sizeof("KDSDATAREPORT")) == 0;
+        }
+
         // Each frame gets its own buffer, which the packet may keep a reference to
         std::shared_ptr<boost::asio::streambuf> frame_buf = Globalreg::globalreg->streambuf_pool.acquire();
         frame_buf->commit(boost::asio::buffer_copy(frame_buf->prepare(total_length),
@@ -149,6 +167,21 @@ int kis_external_io::dispatch_frames() {
 
         if (interface_->handle_packet(frame_buf) < 0)
             return -1;
+
+        // Asio sizes reads from the buffer's spare capacity. Grow it once
+        // packet reports start; handshakes keep the original read sizing.
+        if (packet_report && rx_buf_.capacity() < MAX_EXTERNAL_FRAME_LEN)
+            rx_buf_.prepare(MAX_EXTERNAL_FRAME_LEN - rx_buf_.size());
+
+        // In a burst, check for backpressure as often as with Asio's initial
+        // 512-byte reads. Leave the remaining frames in order for the timer.
+        dispatched_bytes += total_length;
+        if (allow_pause && packet_report && dispatched_bytes >= 512 && rx_buf_.size() != 0) {
+            dispatched_bytes = 0;
+            if (Globalreg::globalreg->packetchain != nullptr &&
+                    Globalreg::globalreg->packetchain->backlog_high())
+                return 0;
+        }
     }
 
     return 1;
@@ -168,23 +201,37 @@ void kis_external_io::read_frames(S& stream) {
                     if (ec)
                         return self->handle_read_error(ec);
 
-                    if (self->dispatch_frames() < 0) {
-                        if (!self->stopped_)
-                            self->close();
-
-                        return;
-                    }
-
-                    self->read_after_backlog();
+                    self->dispatch_read(true);
                 }));
 }
 
 void kis_external_io::read_after_backlog() {
+    dispatch_read(false);
+}
+
+void kis_external_io::dispatch_read(bool newly_read) {
     if (stopped_)
         return;
 
-    if (Globalreg::globalreg->packetchain == nullptr || !Globalreg::globalreg->packetchain->backlog_high())
-        return start_read();
+    const auto backlog_high = [] {
+        auto chain = Globalreg::globalreg->packetchain;
+        return chain != nullptr && chain->backlog_high();
+    };
+
+    // A completed read gets its first dispatch immediately, including handshake
+    // replies. A timer retry must wait for capacity before draining a saved tail.
+    if (newly_read || !backlog_high()) {
+        const auto result = dispatch_frames(true);
+        if (result < 0) {
+            if (!stopped_)
+                close();
+            return;
+        }
+        if (stopped_)
+            return;
+        if (result > 0 && !backlog_high())
+            return start_read();
+    }
 
     // Leave the data in the stream; the sender slows down rather than us dropping packets
     backlog_timer_.expires_after(std::chrono::milliseconds(2));

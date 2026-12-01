@@ -145,6 +145,10 @@ size_t kis_simple_ringbuf_peek(kis_simple_ringbuf_t *ringbuf, void *ptr, size_t 
  */
 size_t kis_simple_ringbuf_peek_zc(kis_simple_ringbuf_t *ringbuf, void **ptr, size_t size);
 
+/* Peek the longest contiguous prefix of the queued bytes without copying.
+ * Release it with peek_free, just like peek_zc. */
+size_t kis_simple_ringbuf_peek_contiguous(kis_simple_ringbuf_t *ringbuf, void **ptr);
+
 /* Frees peeked zc data.  Must be called after peeking; a NULL ptr (from a
  * 0-byte peek) is a no-op.
  *

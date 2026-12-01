@@ -40,6 +40,7 @@
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <signal.h>
 #include <unistd.h>
 #include <time.h>
@@ -4936,23 +4937,29 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
         case LWS_CALLBACK_CLIENT_ESTABLISHED:
             caph->lwsestablished = 1;
             cf_send_newsource(caph, caph->lwsuuid);
-            break;
+            /* Request a write for anything queued before the handshake, even if
+             * its wake was already handled. */
+            /* fall through */
         case LWS_CALLBACK_EVENT_WAIT_CANCELLED:
             /* Other threads queue messages and wake the service loop; only this thread
              * may ask for a writeable callback */
             pthread_mutex_lock(&caph->out_ringbuf_lock);
-            caph->lwswake = 0;
-            if (caph->lwsring != NULL && caph->lwsclientwsi != NULL &&
-                    lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL)
-                lws_callback_on_writable(caph->lwsclientwsi);
+            /* The writeable callback keeps scheduling itself until the queue empties. */
+            caph->lwswake = caph->lwsestablished && caph->lwsring != NULL &&
+                    caph->lwsclientwsi != NULL &&
+                    lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL;
+            if (caph->lwswake && lws_callback_on_writable(caph->lwsclientwsi) < 0)
+                caph->lwswake = 0;
             pthread_mutex_unlock(&caph->out_ringbuf_lock);
             break;
         case LWS_CALLBACK_CLIENT_WRITEABLE:
             pthread_mutex_lock(&caph->out_ringbuf_lock);
 
             wmsg = (struct cf_ws_msg *) lws_ring_get_element(caph->lwsring, &caph->lwstail);
-            if (wmsg == NULL)
+            if (wmsg == NULL) {
+                caph->lwswake = 0;
                 goto skip;
+            }
 
             m = lws_write(wsi, (unsigned char *) wmsg->payload + LWS_PRE,
                     wmsg->len, LWS_WRITE_BINARY);
@@ -4967,8 +4974,12 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
 
             lws_ring_consume_single_tail(caph->lwsring, &caph->lwstail, 1);
 
-            if (lws_ring_get_element(caph->lwsring, &caph->lwstail)) {
-                lws_callback_on_writable(wsi);
+            /* A writeable callback is already chained while messages remain.
+             * The next producer only needs to wake an idle service loop. */
+            caph->lwswake = lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL;
+            if (caph->lwswake) {
+                if (lws_callback_on_writable(wsi) < 0)
+                    caph->lwswake = 0;
             } else if (caph->spindown) {
                 /* If we have no more packets and we're spinning down, finish */
                 caph->shutdown = 1;
@@ -5007,12 +5018,36 @@ skip:
     return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
 
+/* Prepare, commit and the ring share one allocation. Keep metadata first so
+ * cf_cancel_packet can free it directly. Keep the LWS padding malloc-aligned. */
+struct cf_ws_frame {
+    cf_frame_metadata meta;
+    struct cf_ws_msg msg;
+    _Alignas(max_align_t) char padded[];
+};
+
+static struct cf_ws_frame *cf_alloc_ws_frame(size_t wire_len) {
+    struct cf_ws_frame *frame;
+
+    if (wire_len > SIZE_MAX - sizeof(*frame) - LWS_PRE)
+        return NULL;
+
+    frame = malloc(sizeof(*frame) + LWS_PRE + wire_len);
+    if (frame != NULL) {
+        frame->msg.payload = frame->padded;
+        frame->msg.len = 0;
+    }
+    return frame;
+}
+
 static void ws_destroy_msg(void *in_msg) {
     struct cf_ws_msg *msg = (struct cf_ws_msg *) in_msg;
 
-    free(msg->payload);
+    /* The ring holds a copy of the descriptor; its payload still belongs to the frame. */
+    char *allocation = msg->payload - offsetof(struct cf_ws_frame, padded);
     msg->payload = NULL;
     msg->len = 0;
+    free(allocation);
 }
 
 /* A helper can warn before cf_handler_loop starts the websocket service, such as
@@ -5516,7 +5551,7 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
 
                 pthread_mutex_lock(&(caph->out_ringbuf_lock));
 
-                peeked_sz = kis_simple_ringbuf_peek_zc(caph->out_ringbuf, (void **) &peek_buf, 0);
+                peeked_sz = kis_simple_ringbuf_peek_contiguous(caph->out_ringbuf, (void **) &peek_buf);
 
                 /* Don't know how we'd get here... */
                 if (peeked_sz == 0) {
@@ -5768,7 +5803,7 @@ static int cf_ws_out_fits(kis_capture_handler_t *caph, enum cf_out_class cls) {
 
 int cf_send_ws_raw_bytes(kis_capture_handler_t *caph, uint8_t *data, size_t len) {
     int n;
-    struct cf_ws_msg wsmsg;
+    struct cf_ws_frame *frame;
 
     pthread_mutex_lock(&caph->out_ringbuf_lock);
 
@@ -5783,20 +5818,21 @@ int cf_send_ws_raw_bytes(kis_capture_handler_t *caph, uint8_t *data, size_t len)
         return 0;
     }
 
-    wsmsg.payload = (char *) malloc(LWS_PRE + len);
-    if (wsmsg.payload == NULL) {
+    frame = cf_alloc_ws_frame(len);
+    if (frame == NULL) {
         fprintf(stderr, "FATAL: Failed to allocate ws buffer\n");
         pthread_mutex_unlock(&caph->out_ringbuf_lock);
         lws_cancel_service(caph->lwscontext);
         return -1;
     }
 
-    memcpy(wsmsg.payload + LWS_PRE, data, len);
+    memcpy(frame->padded + LWS_PRE, data, len);
 
-    wsmsg.len = len;
+    frame->msg.len = len;
 
-    n = (int) lws_ring_insert(caph->lwsring, &wsmsg, 1);
+    n = (int) lws_ring_insert(caph->lwsring, &frame->msg, 1);
     if (n != 1) {
+        free(frame);
         fprintf(stderr, "FATAL:  Failed to queue ws message\n");
         pthread_mutex_unlock(&caph->out_ringbuf_lock);
         lws_cancel_service(caph->lwscontext);
@@ -5947,21 +5983,11 @@ int cf_send_rb_packet(kis_capture_handler_t *caph, unsigned int command,
 }
 
 #ifdef HAVE_LIBWEBSOCKETS
-/* Prepare a websockets command in an allocated buffer.
- *
- * Websockets use a queue of allocated buffers, so the advantages aren't as
- * large as for the tcp rb, but this still prevents excess memory copies
- *
- * The packet must be concluded with cf_commit_rb_packet with the final size.
- */
-struct cf_ws_msg *cf_prep_ws_packet(kis_capture_handler_t *caph,
-        unsigned int command, uint32_t seqno, uint16_t code,
-        size_t estimated_len) {
-    /* msg record */
-    struct cf_ws_msg *ws_msg = NULL;
-
-    /* Frame we'll be sending */
-    kismet_external_frame_v3_t *frame = NULL;
+/* Hold out_ringbuf_lock from reservation until commit or cancel. */
+static struct cf_ws_frame *cf_prepare_ws_frame(kis_capture_handler_t *caph,
+        unsigned int command, uint32_t seqno, uint16_t code, size_t estimated_len) {
+    struct cf_ws_frame *record;
+    kismet_external_frame_v3_t *frame;
 
     enum cf_out_class cls = cf_out_frame_class(command);
     uint64_t dropped;
@@ -5981,25 +6007,18 @@ struct cf_ws_msg *cf_prep_ws_packet(kis_capture_handler_t *caph,
         return NULL;
     }
 
-    ws_msg = (struct cf_ws_msg *) calloc(1, sizeof(struct cf_ws_msg));
-    if (ws_msg == NULL) {
+    record = estimated_len > SIZE_MAX - sizeof(*frame) ? NULL :
+        cf_alloc_ws_frame(sizeof(*frame) + estimated_len);
+    if (record == NULL) {
         fprintf(stderr, "FATAL: Failed to allocate ws buffer\n");
         pthread_mutex_unlock(&caph->out_ringbuf_lock);
         return NULL;
     }
 
-    ws_msg->payload = (char *) malloc(LWS_PRE + estimated_len + sizeof(kismet_external_frame_v3_t));
-    if (ws_msg->payload == NULL) {
-        fprintf(stderr, "FATAL: Failed to allocate ws buffer\n");
-        free(ws_msg);
-        pthread_mutex_unlock(&caph->out_ringbuf_lock);
-        return NULL;
-    }
-
-    // ws_msg->len = len + sizeof(kismet_external_frame_v3_t);
-
-    /* Map to the tx frame */
-    frame = (kismet_external_frame_v3_t *) (ws_msg->payload + LWS_PRE);
+    frame = (kismet_external_frame_v3_t *) (record->padded + LWS_PRE);
+    record->meta.frame = frame;
+    record->meta.metadata = &record->msg;
+    record->meta.free_record = NULL;
 
     /* Set the signature and data size */
     frame->signature = htonl(KIS_EXTERNAL_PROTO_SIG);
@@ -6013,7 +6032,13 @@ struct cf_ws_msg *cf_prep_ws_packet(kis_capture_handler_t *caph,
     frame->code = htons(code);
     // frame->length = htons(len);
 
-    return ws_msg;
+    return record;
+}
+
+struct cf_ws_msg *cf_prep_ws_packet(kis_capture_handler_t *caph,
+        unsigned int command, uint32_t seqno, uint16_t code, size_t estimated_len) {
+    struct cf_ws_frame *record = cf_prepare_ws_frame(caph, command, seqno, code, estimated_len);
+    return record == NULL ? NULL : &record->msg;
 }
 
 int cf_commit_ws_packet(kis_capture_handler_t *caph, struct cf_ws_msg *wsmsg, size_t final_len) {
@@ -6025,15 +6050,10 @@ int cf_commit_ws_packet(kis_capture_handler_t *caph, struct cf_ws_msg *wsmsg, si
     frame = (kismet_external_frame_v3_t *) (wsmsg->payload + LWS_PRE);
     frame->length = htonl(final_len);
 
-    /* performing the insert here causes a memcpy of the wsmsg struct,
-     * so we're now able to (and must) destroy our copy */
+    /* The ring copies the descriptor and takes ownership only on success. */
     n = lws_ring_insert(caph->lwsring, wsmsg, 1);
-
-    /* free the holder, the data content will be freed when the websocket
-     * ringbuffer triggers the element delete */
-    free(wsmsg);
-
     if (n != 1) {
+        ws_destroy_msg(wsmsg);
         fprintf(stderr, "FATAL:  Failed to queue ws message\n");
         pthread_mutex_unlock(&caph->out_ringbuf_lock);
         lws_cancel_service(caph->lwscontext);
@@ -6084,15 +6104,6 @@ static void cf_free_rb_meta(kis_capture_handler_t *caph,
     kis_simple_ringbuf_commit(caph->out_ringbuf, meta->frame, 0);
 }
 
-#ifdef HAVE_LIBWEBSOCKETS
-static void cf_free_ws_meta(kis_capture_handler_t *caph,
-        struct _cf_frame_metadata *meta) {
-    struct cf_ws_msg *msg = (struct cf_ws_msg *) meta->metadata;
-    free(msg->payload);
-    free(meta->metadata);
-}
-#endif
-
 cf_frame_metadata *cf_prepare_packet(kis_capture_handler_t *caph,
         unsigned int command, uint32_t seqno, uint16_t code,
         size_t estimated_len) {
@@ -6118,22 +6129,9 @@ cf_frame_metadata *cf_prepare_packet(kis_capture_handler_t *caph,
         return meta;
 #ifdef HAVE_LIBWEBSOCKETS
     } else if (caph->use_ws) {
-        struct cf_ws_msg *ws_msg =
-            cf_prep_ws_packet(caph, command, seqno, code, estimated_len);
-
-        if (ws_msg == NULL) {
-            return NULL;
-        }
-
-        meta = (cf_frame_metadata *) malloc(sizeof(cf_frame_metadata));
-        memset(meta, 0, sizeof(cf_frame_metadata));
-
-        meta->free_record = cf_free_ws_meta;
-
-        meta->metadata = ws_msg;
-        meta->frame = (kismet_external_frame_v3_t *) (ws_msg->payload + LWS_PRE);
-
-        return meta;
+        struct cf_ws_frame *record =
+            cf_prepare_ws_frame(caph, command, seqno, code, estimated_len);
+        return record == NULL ? NULL : &record->meta;
 #endif
     } else {
         fprintf(stderr, "ERROR:  cf_send_packet with unknown connection type\n");
@@ -6165,7 +6163,8 @@ int cf_commit_packet(kis_capture_handler_t *caph, cf_frame_metadata *meta, size_
         r = cf_commit_rb_packet(caph, meta->frame, final_len);
 #ifdef HAVE_LIBWEBSOCKETS
     } else if (caph->use_ws) {
-        r = cf_commit_ws_packet(caph, (struct cf_ws_msg *) meta->metadata, final_len);
+        /* The queued WebSocket frame owns the metadata too. */
+        return cf_commit_ws_packet(caph, (struct cf_ws_msg *) meta->metadata, final_len);
 #endif
     }
 

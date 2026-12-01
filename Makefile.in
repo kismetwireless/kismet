@@ -1355,6 +1355,7 @@ depclean:
 	@-rm -f test/entity/*.d
 	@-rm -f test/gpsd_tpv/*.d
 	@-rm -f test/rtl433_json/*.d
+	@-rm -f test/capture_framework/data_encoding_test.c.d
 	@-rm -f protobuf_cpp/*.d
 
 clean: all-plugins-clean depclean
@@ -1519,6 +1520,7 @@ include $(wildcard $(patsubst %.o,%.d,$(TEST_DATASOURCE_PROBED_O)))
 include $(wildcard $(patsubst %.o,%.d,$(TEST_HTTPD_LOGIN_CONF_O)))
 include $(wildcard $(patsubst %.o,%.d,$(TEST_ENVIRONMENT_O)))
 include $(wildcard $(patsubst %.o,%.d,$(TEST_RTL433_JSON_O)))
+include $(wildcard test/capture_framework/data_encoding_test.c.d)
 include $(wildcard $(patsubst %c.o,%c.d,$(DATASOURCE_COMMON_C_O)))
 ifneq ($(BUILD_CAPTURE_PCAPFILE)x, "x")
 	include $(wildcard $(patsubst %c.o,%c.d,$(CAPTURE_PCAPFILE_O)))

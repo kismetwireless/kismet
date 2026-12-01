@@ -60,6 +60,46 @@ static void wrap_commit(kis_simple_ringbuf_t *rb, size_t off, size_t len) {
     CHECK(memcmp(want, got, len) == 0);
 }
 
+/* A nonblocking writer may accept none or only part of each span. */
+static void partial_drain(kis_simple_ringbuf_t *rb) {
+    uint8_t data[40], *buf = NULL;
+    size_t done = 0;
+
+    /* A mapped ring may have been rounded up to a full page. */
+    kis_simple_ringbuf_clear(rb);
+    rb->start_pos = rb->buffer_sz - 10;
+    fill(data, sizeof(data), 0x30);
+    CHECK(kis_simple_ringbuf_write(rb, data, sizeof(data)) == sizeof(data));
+
+    /* A write that would block releases its peek and retries the same bytes. */
+    CHECK(kis_simple_ringbuf_peek_contiguous(rb, (void **) &buf) > 0);
+    kis_simple_ringbuf_peek_free(rb, buf);
+
+    while (done < sizeof(data)) {
+        size_t expected = sizeof(data) - done;
+#ifndef USE_MMAP_RBUF
+        size_t to_end = rb->buffer_sz - rb->start_pos;
+        if (expected > to_end)
+            expected = to_end;
+#endif
+        size_t offered = kis_simple_ringbuf_peek_contiguous(rb, (void **) &buf);
+        CHECK(offered == expected);
+        CHECK(buf == rb->buffer + rb->start_pos);
+        if (offered != expected || buf == NULL)
+            return;
+        CHECK(memcmp(buf, data + done, offered) == 0);
+
+        size_t written = offered > 7 ? 7 : offered;
+        CHECK(kis_simple_ringbuf_read(rb, NULL, written) == written);
+        kis_simple_ringbuf_peek_free(rb, buf);
+        done += written;
+    }
+
+    CHECK(kis_simple_ringbuf_peek_contiguous(rb, (void **) &buf) == 0);
+    CHECK(buf == NULL);
+    kis_simple_ringbuf_peek_free(rb, buf);
+}
+
 int main(void) {
     kis_simple_ringbuf_t *rb = kis_simple_ringbuf_create(RING_SZ);
     uint8_t *buf = NULL;
@@ -69,6 +109,8 @@ int main(void) {
     CHECK(rb != NULL);
     if (rb == NULL)
         return 1;
+
+    partial_drain(rb);
 
     /* Every split point, many times over, so a per-commit leak is large */
     for (round = 0; round < 50; round++) {
