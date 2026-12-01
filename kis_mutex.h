@@ -38,6 +38,18 @@
 
 #include "fmt.h"
 
+#if defined(__SANITIZE_THREAD__)
+#define KIS_TSAN_ANNOTATE 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define KIS_TSAN_ANNOTATE 1
+#endif
+#endif
+
+#ifdef KIS_TSAN_ANNOTATE
+#include <sanitizer/tsan_interface.h>
+#endif
+
 #define KIS_THREAD_TIMEOUT      30
 
 template <>struct fmt::formatter<std::thread::id> : fmt::ostream_formatter {};
@@ -107,6 +119,15 @@ public:
     // Only the owner writes its own id, so this is exact for the calling thread
     bool owned_by_this_thread() const {
         return owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    }
+
+    // A pooled object's mutex is a new lock each time the object is reused; tell TSan, or it
+    // joins the lock order of every object that lived at this address.  Only while unlocked.
+    void recycled() {
+#ifdef KIS_TSAN_ANNOTATE
+        __tsan_mutex_destroy(native_handle(), 0);
+        __tsan_mutex_create(native_handle(), 0);
+#endif
     }
 
     // Previous workaround for gcc try_lock_for bugs here, but now we require c++14 so we don't

@@ -110,6 +110,9 @@ void kis_packet::reset() {
         content_vec[x].reset();
 
     tag_map.clear();
+
+    // Dedupe locks packets newest first; this object's next packet is a new one in that order
+    mutex.recycled();
 }
 
    
