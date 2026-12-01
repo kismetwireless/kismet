@@ -512,6 +512,14 @@ extern "C" int diag_native_decode_gps_fix(diag_native_gnss_tracker_t *tracker,
                                          payload_len, out_fix);
 }
 
+extern "C" int diag_native_decode_gps_record(diag_native_gnss_tracker_t *tracker,
+        const diag_log_record_t *rec, diag_native_gps_fix_t *out_fix) {
+    if (rec == nullptr)
+        return -1;
+    return diag_native_decode_gps_fix_at(tracker, rec->log_code, rec->ts64,
+                                         rec->payload, rec->payload_len, out_fix);
+}
+
 extern "C" int diag_native_decode_gps_fix_at(diag_native_gnss_tracker_t *tracker,
         uint16_t log_code, uint64_t log_time, const uint8_t *payload,
         size_t payload_len, diag_native_gps_fix_t *out_fix) {
