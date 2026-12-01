@@ -16,6 +16,10 @@ AC_PREREQ([2.71])
 # Check for host type
 AC_CANONICAL_HOST
 
+# The user's own flags, before AC_PROG_CC/AC_PROG_CXX add their "-g -O2" default
+kis_user_cflags="$CFLAGS"
+kis_user_cxxflags="$CXXFLAGS"
+
 # Checks for programs.
 AC_PROG_CC
 AC_PROG_CXX
@@ -245,8 +249,45 @@ AC_LANG_POP([C])
 
 AC_SUBST(PLUGINLDFLAGS)
 
-CXXFLAGS="$CXXFLAGS -O3"
-CFLAGS="$CFLAGS -O3"
+# -O3 by default; an optimization level in the user's own CFLAGS/CXXFLAGS (-O0, -O1, -O2,
+# -Os, -Og, -Oz, -Ofast) is kept as given.  Flags are checked a word at a time, so a
+# linker option such as -Wl,-O1 doesn't count.
+kis_has_olevel() {
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+kis_strip_olevel() {
+    kis_flags=""
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) ;;
+            *) kis_flags="$kis_flags $kis_flag" ;;
+        esac
+    done
+    printf '%s\n' "$kis_flags"
+}
+
+AC_ARG_ENABLE(optimization,
+	[  --disable-optimization        disable -Ox gcc optimization],
+	[case "${enableval}" in
+	  no) wantopto=no ;;
+	   *) wantopto=yes ;;
+	 esac],
+	[wantopto=yes]
+)
+if test "$wantopto" != "yes"; then
+    CPPFLAGS=`kis_strip_olevel "$CPPFLAGS"`
+    CFLAGS=`kis_strip_olevel "$CFLAGS"`
+    CXXFLAGS=`kis_strip_olevel "$CXXFLAGS"`
+else
+    kis_has_olevel "$kis_user_cxxflags" || CXXFLAGS="$CXXFLAGS -O3"
+    kis_has_olevel "$kis_user_cflags" || CFLAGS="$CFLAGS -O3"
+fi
 
 AC_CONFIG_SRCDIR([kismet_server.cc])
 AC_CONFIG_HEADERS([config.h])
@@ -2227,19 +2268,6 @@ AC_ARG_WITH(suidgroup,
 AC_SUBST(suidgroup)
 
 AC_DEFINE(HAVE_GPS, 1, GPS support will be built.)
-
-AC_ARG_ENABLE(optimization,
-	[  --disable-optimization        disable -Ox gcc optimization],
-	[case "${enableval}" in
-	  no) wantopto=no ;;
-	   *) wantopto=yes ;;
-	 esac],
-	[wantopto=yes]
-)
-if test "$wantopto" != "yes"; then
-	CPPFLAGS=`echo $CPPFLAGS | sed -e 's/-O.//g'`
-	CXXFLAGS=`echo $CXXFLAGS | sed -e 's/-O.//g'`
-fi
 
 AC_ARG_ENABLE(asan,
 	[  --enable-asan           enable ASAN address debugging],
