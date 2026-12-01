@@ -44,6 +44,7 @@
 #include "packetchain.h"
 
 #include "crc32.h"
+#include <random>
 
 class SortLinkPriority {
 public:
@@ -397,6 +398,10 @@ void packet_chain::start_processing() {
     }
 
     dedupe_windows = std::make_unique<dedupe_window[]>(n_packet_threads);
+    std::random_device rd;
+    const uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    for (size_t i = 0; i < n_packet_threads; ++i)
+        dedupe_windows[i].bucket_seed = seed;
     dedupe_window_count.store(n_packet_threads, std::memory_order_release);
 
     packet_threads = std::make_unique<std::unique_ptr<packet_thread>[]>(n_packet_threads);
@@ -630,10 +635,7 @@ void packet_chain::dedupe_sweep() {
 
                 if (window.arrival_no[i] + dedupe_list_sz < cut_no ||
                         window.pkt[i]->arrival_us + dedupe_max_age_us < cut_us) {
-                    dropped.push_back(std::move(window.pkt[i]));
-                    window.pkt[i] = nullptr;
-                    window.hash[i] = 0;
-                    window.arrival_no[i] = 0;
+                    dropped.push_back(window.remove_slot(i));
                 }
             }
         }
@@ -685,23 +687,7 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
     {
         std::lock_guard<std::mutex> lk(window.mutex);
 
-        // Threads run at different points in the stream, so an identical packet which
-        // arrived later may already be in the window; match it either way
-        for (size_t i = 0; i < dedupe_list_sz; i++) {
-            if (window.hash[i] != packet->hash || window.pkt[i] == nullptr)
-                continue;
-
-            // Our own source's packets, originals or duplicates, already list it
-            if (source != nullptr && window.pkt[i]->dedupe_source == source)
-                continue;
-
-            const auto a = window.arrival_no[i];
-            const auto dist = a > packet->arrival_no ? a - packet->arrival_no : packet->arrival_no - a;
-
-            if (dist <= dedupe_list_sz &&
-                    arrival_distance_us(*window.pkt[i], *packet) <= dedupe_max_age_us)
-                candidates.push_back(window.pkt[i]);
-        }
+        window.find_candidates(*packet, candidates);
 
         for (const auto& p : window.pending) {
             if (p->hash == packet->hash && (source == nullptr || p->dedupe_source != source) &&
@@ -712,7 +698,7 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
         if (candidates.empty()) {
             packet->packet_no = unique_packet_no.fetch_add(1);
             packet->dedupe_sources.assign(1, source);
-            evicted = dedupe_insert(window, packet);
+            evicted = window.insert(packet);
             return;
         }
 
@@ -795,19 +781,69 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
     if (!duplicate) {
         packet->packet_no = unique_packet_no.fetch_add(1);
         packet->dedupe_sources.assign(1, source);
-        evicted = dedupe_insert(window, packet);
+        evicted = window.insert(packet);
     }
 }
 
-std::shared_ptr<kis_packet> packet_chain::dedupe_insert(dedupe_window& window,
-        const std::shared_ptr<kis_packet>& packet) {
-    const auto slot = window.pos;
-    window.pos = (window.pos + 1) % dedupe_list_sz;
+void packet_chain::dedupe_window::find_candidates(const kis_packet& packet,
+        std::vector<std::shared_ptr<kis_packet>>& candidates) const {
+    const auto& bucket = buckets[bucket_for(packet.hash)];
+    if (bucket.head == no_slot)
+        return;
 
-    auto evicted = std::move(window.pkt[slot]);
-    window.hash[slot] = packet->hash;
-    window.arrival_no[slot] = packet->arrival_no;
-    window.pkt[slot] = packet;
+    const auto source = packet.dedupe_source;
+    if (source != nullptr && bucket.one_source && pkt[bucket.head]->dedupe_source == source)
+        return;
+
+    for (auto i = bucket.head; i != no_slot; i = next[i]) {
+        if (hash[i] != packet.hash || (source != nullptr && pkt[i]->dedupe_source == source))
+            continue;
+
+        // A packet that arrived later may already have run on another worker.
+        const auto a = arrival_no[i];
+        const auto dist = a > packet.arrival_no ? a - packet.arrival_no : packet.arrival_no - a;
+        if (dist <= dedupe_list_sz && arrival_distance_us(*pkt[i], packet) <= dedupe_max_age_us)
+            candidates.push_back(pkt[i]);
+    }
+}
+
+std::shared_ptr<kis_packet> packet_chain::dedupe_window::remove_slot(size_t slot) {
+    auto removed = std::move(pkt[slot]);
+    if (removed == nullptr)
+        return removed;
+
+    auto& bucket = buckets[bucket_for(hash[slot])];
+    if (prev[slot] == no_slot)
+        bucket.head = next[slot];
+    else
+        next[prev[slot]] = next[slot];
+
+    if (next[slot] != no_slot)
+        prev[next[slot]] = prev[slot];
+
+    if (bucket.head == no_slot || next[bucket.head] == no_slot)
+        bucket.one_source = true;
+
+    return removed;
+}
+
+std::shared_ptr<kis_packet> packet_chain::dedupe_window::insert(const std::shared_ptr<kis_packet>& packet) {
+    const auto slot = pos;
+    pos = (pos + 1) % dedupe_list_sz;
+
+    auto evicted = remove_slot(slot);
+    auto& bucket = buckets[bucket_for(packet->hash)];
+    prev[slot] = no_slot;
+    next[slot] = bucket.head;
+    if (bucket.head != no_slot) {
+        prev[bucket.head] = slot;
+        if (pkt[bucket.head]->dedupe_source != packet->dedupe_source)
+            bucket.one_source = false;
+    }
+    bucket.head = slot;
+    hash[slot] = packet->hash;
+    arrival_no[slot] = packet->arrival_no;
+    pkt[slot] = packet;
 
     return evicted;
 }

@@ -430,10 +430,34 @@ public:
 protected:
     // Identical frames get the same assignment id, so each assignment slot keeps its own
     // duplicate window and lock; a packet spilled to another thread still checks its slot's
-    // window.  Hashes are kept apart from the packets so the scan reads contiguous memory;
-    // a null packet marks an empty slot.
+    // window. A null packet marks an empty ring slot.
     struct dedupe_window {
         std::mutex mutex;
+
+        static constexpr uint16_t no_slot = std::numeric_limits<uint16_t>::max();
+        static_assert(dedupe_list_sz <= no_slot);
+
+        struct bucket {
+            uint16_t head = no_slot;
+            // True only when all entries have the head packet's source.
+            bool one_source = true;
+        };
+
+        // Each occupied ring slot occurs once in the bucket for its hash. Links in both
+        // directions let expiry and ring replacement remove any slot in constant time.
+        std::array<bucket, dedupe_list_sz> buckets{};
+        std::array<uint16_t, dedupe_list_sz> next{}, prev{};
+        uint64_t bucket_seed = 0;
+
+        size_t bucket_for(uint32_t frame_hash) const {
+            return ankerl::unordered_dense::hash<uint64_t>{}(bucket_seed ^ frame_hash) % buckets.size();
+        }
+
+        // Caller holds the window mutex. Release removed packets after dropping it.
+        std::shared_ptr<kis_packet> remove_slot(size_t slot);
+        std::shared_ptr<kis_packet> insert(const std::shared_ptr<kis_packet>& packet);
+        void find_candidates(const kis_packet& packet,
+                std::vector<std::shared_ptr<kis_packet>>& candidates) const;
 
         // Window load follows the assignment keys, so a busy window covers less time than
         // a quiet one; the arrival bound keeps the lookback the same for every window
@@ -442,7 +466,7 @@ protected:
         std::array<std::shared_ptr<kis_packet>, dedupe_list_sz> pkt;
 
         // Next slot to fill
-        size_t pos = 0;
+        uint16_t pos = 0;
 
         // Packets which matched a hash and are still being compared; they're visible to the
         // dedupe scan but don't occupy the window until confirmed as originals
@@ -455,11 +479,6 @@ protected:
 
     // Number the packet or alias it to an identical earlier packet
     void dedupe_packet(const std::shared_ptr<kis_packet>& packet);
-
-    // Add an original to the window; caller holds the window lock.  Returns the evicted
-    // packet so it can be released after the lock is dropped.
-    std::shared_ptr<kis_packet> dedupe_insert(dedupe_window& window,
-            const std::shared_ptr<kis_packet>& packet);
 
     // Drop the packets no queued or later packet can match: those more than dedupe_list_sz
     // arrivals or dedupe_max_age_us older than the oldest packet not yet processed
