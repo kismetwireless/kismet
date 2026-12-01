@@ -173,9 +173,12 @@ static void tlv_u32_list(tlvbuf_t *t, uint8_t type, int n, const uint32_t *v) {
     tlv_end(t, s);
 }
 
-static void tlv_nr_cell(tlvbuf_t *t) {
+/* The PLMN a modem with none to report sends: all zeros */
+static const uint8_t kPlmnFiller[3] = { 0x00, 0x00, 0x00 };
+
+static void tlv_nr_cell_plmn(tlvbuf_t *t, const uint8_t plmn[3]) {
     size_t s = tlv_begin(t, 0x2F);
-    for (int i = 0; i < 3; i++) put8(t, kPlmn00101[i]);
+    for (int i = 0; i < 3; i++) put8(t, plmn[i]);
     put8(t, 0x00); put8(t, 0x12); put8(t, 0x34);   /* TAC, big-endian */
     put64(t, 0xABCDE1);
     put16(t, 5);
@@ -185,6 +188,10 @@ static void tlv_nr_cell(tlvbuf_t *t) {
     tlv_end(t, s);
 }
 
+static void tlv_nr_cell(tlvbuf_t *t) {
+    tlv_nr_cell_plmn(t, kPlmn00101);
+}
+
 static void tlv_status(tlvbuf_t *t, uint8_t type, uint8_t status) {
     size_t s = tlv_begin(t, type);
     put8(t, status); put8(t, 0); put8(t, 0);
@@ -192,7 +199,7 @@ static void tlv_status(tlvbuf_t *t, uint8_t type, uint8_t status) {
 }
 
 /* The 29-byte per-RAT system info block, every value valid */
-static void tlv_sysinfo_block(tlvbuf_t *t, uint8_t type) {
+static void tlv_sysinfo_block_mcc(tlvbuf_t *t, uint8_t type, const char *mcc) {
     size_t s = tlv_begin(t, type);
     put8(t, 1); put8(t, 2);        /* domain */
     put8(t, 1); put8(t, 3);        /* capability */
@@ -202,10 +209,14 @@ static void tlv_sysinfo_block(tlvbuf_t *t, uint8_t type) {
     put8(t, 1); put32(t, 0xABCDE1);
     put8(t, 0); put8(t, 0); put8(t, 0);
     put8(t, 1);
-    put8(t, '0'); put8(t, '0'); put8(t, '1');
+    put8(t, (uint8_t) mcc[0]); put8(t, (uint8_t) mcc[1]); put8(t, (uint8_t) mcc[2]);
     put8(t, '0'); put8(t, '1'); put8(t, 0xFF);
     put8(t, 1); put16(t, 0x1234);
     tlv_end(t, s);
+}
+
+static void tlv_sysinfo_block(tlvbuf_t *t, uint8_t type) {
+    tlv_sysinfo_block_mcc(t, type, "001");
 }
 
 static int parse_nas(const uint8_t *frame, size_t len, qmux_msg_t *m) {
@@ -398,6 +409,7 @@ static void test_bcd(void) {
     CHECK(qmi_bcd_plmn(three, mcc, mnc) && strcmp(mcc, "001") == 0 && strcmp(mnc, "001") == 0,
           "001/001 keeps its third MNC digit (%s/%s)", mcc, mnc);
     CHECK(!qmi_bcd_plmn(hex, mcc, mnc), "a non-digit nibble is refused");
+    CHECK(!qmi_bcd_plmn(kPlmnFiller, mcc, mnc), "an all-zero PLMN is no PLMN");
 }
 
 static void test_signal(void) {
@@ -565,6 +577,15 @@ static void test_sysinfo(void) {
     n = sysinfo_frame(f, sizeof(f), -1, -1, 0, 0);
     CHECK(parse_nas(f, n, &m) && qmi_nas_sysinfo_decode(&m, &s) && s.lte_status == -1 &&
           s.nr_status == -1 && !s.lte.have, "absent statuses are -1");
+
+    /* Network id "000": the block stays, its PLMN does not */
+    tlvbuf_t t = { .n = 0 };
+    tlv_result(&t, 0, 0);
+    tlv_sysinfo_block_mcc(&t, 0x19, "000");
+    n = nas_response(f, sizeof(f), QMI_NAS_GET_SYSTEM_INFO, &t);
+    CHECK(parse_nas(f, n, &m) && qmi_nas_sysinfo_decode(&m, &s) && s.lte.have &&
+          s.lte.mcc[0] == '\0' && s.lte.mnc[0] == '\0' && s.lte.cell_id == 0xABCDE1,
+          "MCC 000 in system info is no PLMN (%s/%s)", s.lte.mcc, s.lte.mnc);
 }
 
 /* ---------------------------------------------------------- observations */
@@ -712,6 +733,25 @@ static void test_obs_nr(void) {
     CHECK(r == 1 && strstr(rows[0], "\"rat\":\"NR\"") != NULL &&
           strstr(rows[0], "\"cell_id\":11259361,\"tac\":4660") != NULL,
           "NR from system info: %s", r > 0 ? rows[0] : "");
+
+    /* A modem with no SIM, camped NR-SA, sends PLMN 000000 beside a real TAC
+     * and cell id.  No PLMN, so no global identity: the row is keyed on PCI +
+     * ARFCN like a neighbour, and never names a network 000-000. */
+    t.n = 0;
+    tlv_result(&t, 0, 0);
+    tlv_u32(&t, 0x2E, 100);
+    tlv_nr_cell_plmn(&t, kPlmnFiller);
+    n = nas_response(f, sizeof(f), QMI_NAS_GET_CELL_LOCATION_INFO, &t);
+    parse_nas(f, n, &m);
+    qmi_nas_cellloc_decode(&m, &cl);
+    CHECK(cl.have_nr && cl.nr_mcc[0] == '\0' && cl.nr_mnc[0] == '\0',
+          "NR PLMN 000000 decodes as no PLMN (%s/%s)", cl.nr_mcc, cl.nr_mnc);
+    r = qmi_obs_build(NULL, &cl, NULL, 2.0, rows, QMI_OBS_MAX, &st);
+    CHECK(r == 1 && strcmp(rows[0], "{\"rat\":\"NR\",\"pci\":5,\"earfcn\":100,"
+                           "\"rsrp\":-98.5,\"rsrq\":-11.0,\"snr\":4.5,\"is_serving\":true,"
+                           "\"observation_type\":\"serving\",\"prov\":{\"src\":\"qmi\","
+                           "\"origin\":\"NAS:0x0043\",\"captured_at\":2.000}}") == 0,
+          "NR serving row without a PLMN: %s", r > 0 ? rows[0] : "");
 }
 
 /* ------------------------------------------------------------- open order */
