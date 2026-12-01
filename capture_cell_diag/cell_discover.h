@@ -97,6 +97,22 @@ int cell_usb_matches(const char *usbdev, const char *want);
  * the scan host-wide. */
 int cell_diagport_scan_scope(const char *diagport, char *usbdev, size_t usbdevsz);
 
+/* Where a celldiag source's DIAG-open AT identify scan may write "AT".
+ * CELL_SCAN_SCOPE_NAME: the source is named celldiag-usb<port>, so only that
+ * USB device (`usbdev` = name_val), whatever diagport= says -- the IMEI being
+ * looked for was picked from that device. CELL_SCAN_SCOPE_DIAGPORT: no USB
+ * name, but an explicit tty diagport= places the modem (`usbdev` = its device).
+ * CELL_SCAN_SCOPE_HOST: neither, `usbdev` "", every unheld port on the host. */
+typedef enum {
+    CELL_SCAN_SCOPE_HOST = 0,
+    CELL_SCAN_SCOPE_NAME,
+    CELL_SCAN_SCOPE_DIAGPORT,
+} cell_scan_scope_t;
+cell_scan_scope_t cell_identify_scan_scope(cell_name_kind_t name_kind,
+                                           const char *name_val,
+                                           const char *diagport,
+                                           char *usbdev, size_t usbdevsz);
+
 /* The modems a simple name's scan found, one per IMEI. */
 #define CELL_PICK_MAX 8
 

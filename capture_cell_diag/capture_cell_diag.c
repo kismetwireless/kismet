@@ -4069,12 +4069,13 @@ static int diag_at_rescan(kis_capture_handler_t *caph, local_diag_t *local,
 
 /* The USB IMEI scan, plus its one busy-port rescan.
  *
- * An explicit ttyUSB diagport= already names one physical modem, so the scan
- * walks only that USB device's ports (the celldiag-usb<port> filter,
- * g_scan_usbdev). Without the scope, a celldiag-<IMEI> source AT-probes every
- * unheld modem port on the host until its IMEI answers, writing "AT" to modems
- * that belong to nobody in this capture. A diagport= the scan cannot place on
- * a USB device (a usb: spec, a node that is gone) keeps the host-wide scan.
+ * A celldiag-usb<port> source names one physical modem, and so does an
+ * explicit ttyUSB diagport=, so the scan walks only that USB device's ports
+ * (the g_scan_usbdev filter; the source name wins, as in pick_modems()).
+ * Without a scope, a celldiag-<IMEI> source AT-probes every unheld modem port
+ * on the host until its IMEI answers, writing "AT" to modems that belong to
+ * nobody in this capture. A diagport= the scan cannot place on a USB device (a
+ * usb: spec, a node that is gone) keeps the host-wide scan.
  * Returns 1 when the IMEI was found (at_port / fw / imei / ident filled). */
 static int diag_scan_usb_for_imei(kis_capture_handler_t *caph,
                                   local_diag_t *local, const char *imei_def,
@@ -4084,7 +4085,17 @@ static int diag_scan_usb_for_imei(kis_capture_handler_t *caph,
                                   char *imei_buf, size_t imei_sz,
                                   int *rescanned, modemident_t *ident) {
     char scope[CELL_NAME_USB_MAX];
-    if (cell_diagport_scan_scope(diagport, scope, sizeof(scope))) {
+    cell_scan_scope_t how = cell_identify_scan_scope(local->name_kind,
+                                                     local->name_val, diagport,
+                                                     scope, sizeof(scope));
+    if (how == CELL_SCAN_SCOPE_NAME) {
+        char buf[STATUS_MAX];
+        snprintf(buf, sizeof(buf),
+                 "%s IMEI %s: the source names USB device %s; the AT identify "
+                 "scan probes only that device's ports",
+                 local->name ? local->name : "celldiag", imei_def, scope);
+        cf_send_message(caph, buf, MSGFLAG_INFO);
+    } else if (how == CELL_SCAN_SCOPE_DIAGPORT) {
         char buf[STATUS_MAX];
         snprintf(buf, sizeof(buf),
                  "%s IMEI %s: explicit diagport=%s is on USB device %s; the AT "
