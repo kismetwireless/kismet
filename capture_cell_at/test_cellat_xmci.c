@@ -121,6 +121,12 @@ static const char *XMCI_OTHER_RATS =
     "\"0xFFFFFFFF\",\"0xFFFFFFFF\",40,15,255,\"0x7FFFFFFF\",\"0x00000000\"\r\n"
     "OK\r\n";
 
+/* DL EARFCN 0xFFFF is the unknown marker, not channel 65535. */
+static const char *XMCI_EARFCN_UNKNOWN =
+    "+XMCI: 5,000,000,\"0xFFFE\",\"0xFFFFFFFF\",\"0x0002\",\"0x0000FFFF\","
+    "\"0xFFFFFFFF\",\"0xFFFFFFFF\",40,15,255,\"0x7FFFFFFF\",\"0x00000000\"\r\n"
+    "OK\r\n";
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
@@ -210,6 +216,14 @@ int main(void) {
 
     printf("\n[9] max_obs bounds the output\n");
     check(parse_xmci(XMCI_SERVING_NEIGHBOUR, obs, 1) == 1, "max_obs 1 -> one observation");
+
+    printf("\n[10] earfcn 0xFFFF is unknown, not channel 65535\n");
+    n = parse_xmci(XMCI_EARFCN_UNKNOWN, obs, MAX_OBS);
+    check(n == 1, "one observation");
+    if (n == 1) {
+        check_lacks(obs[0], "\"earfcn\"", "earfcn 0xFFFF not emitted");
+        check_has(obs[0], "\"pci\":2", "pci still decoded");
+    }
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;
