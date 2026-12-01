@@ -7804,6 +7804,15 @@ int cf_drop_caps_keep(kis_capture_handler_t *caph, const int *keep, size_t n_kee
 #endif
 }
 
+int cf_clear_keepcaps(void) {
+#ifdef SYS_LINUX
+    if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) == -1)
+        return -1;
+#endif
+
+    return 0;
+}
+
 #ifdef SYS_LINUX
 /* Hidden by the include order ahead of _GNU_SOURCE */
 extern int unshare(int flags);
@@ -8345,6 +8354,37 @@ static int cf_ipc_drop_to_real_ids(void) {
         return -1;
 
     return 0;
+}
+
+int cf_drop_to_real_ids(void) {
+    gid_t egid = getegid();
+
+    if (getuid() == geteuid() && getgid() == egid)
+        return 0;
+
+#ifdef HAVE_CAPABILITY
+    {
+        /* Lowering needs no privilege, and neither do the id changes after it, since each
+         * id is set to one the process already holds */
+        cap_t none = cap_init();
+        int r = none != NULL ? cap_set_proc(none) : -1;
+
+        if (none != NULL)
+            cap_free(none);
+
+        if (r < 0)
+            return -1;
+    }
+#endif
+
+    if (cf_ipc_drop_to_real_ids() < 0)
+        return -1;
+
+    /* The saved gid went too, so the old group can't come back */
+    if (getgid() != egid && setegid(egid) == 0)
+        return -1;
+
+    return 1;
 }
 
 /* Closes every descriptor from lowfd up; only async-signal-safe calls, for a forked child */

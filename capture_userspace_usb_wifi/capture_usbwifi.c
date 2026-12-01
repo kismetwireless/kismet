@@ -25,8 +25,12 @@
  *   ht_channels=true|false   include HT40 channels (default true)
  *   vht_channels=true|false  include VHT80/160 channels (default true)
  *   country=XX               regulatory country reported to the driver
- *   firmware=DIR             directory searched first for driver firmware
+ *   firmware=DIR             directory searched first for driver firmware; refused when the
+ *                            helper runs setuid, as it reads firmware as root
  *   verbose=true             forward driver informational messages
+ *
+ * Installed setuid root, the helper needs root only to open the adapter, then drops to the
+ * user who ran it.
  */
 
 #define _GNU_SOURCE
@@ -42,6 +46,7 @@
 
 #include "../config.h"
 #include "../capture_framework.h"
+#include "../firmware_file.h"
 
 #include "common/uwifi_kismet.h"
 
@@ -172,6 +177,28 @@ static int usbwifi_init(local_usbwifi_t *local, const char *fw_dir) {
         paths[n++] = sys_dirs[i];
 
     return uwifi_kis_init(paths, n, usbwifi_log, local, local->verbose ? KLOG_INFO : KLOG_ERR);
+}
+
+/* A setuid helper would read the user's directory as root, and parse what it finds there */
+static bool usbwifi_fw_dir_refused(const char *ifname, const char *fw_dir, char *msg) {
+    if (fw_dir == NULL || !fw_file_privileged())
+        return false;
+
+    snprintf(msg, STATUS_MAX, "%s: firmware= can't be used while kismet_cap_usbwifi runs setuid; "
+            "install the firmware in %s or the system firmware directory instead", ifname, FIRMWAREDIR);
+    return true;
+}
+
+/* Says why a setuid helper refused a firmware file, which errstr alone doesn't */
+static void usbwifi_open_error(char *msg, const char *name, const char *errstr) {
+    const char *refused = fw_file_last_refused();
+
+    if (refused != NULL)
+        snprintf(msg, STATUS_MAX, "%s: %s; firmware %s was refused because kismet_cap_usbwifi "
+                "runs setuid and the file isn't owned by root or is writable by other users",
+                name, errstr, refused);
+    else
+        snprintf(msg, STATUS_MAX, "%s: %s", name, errstr);
 }
 
 static bool flag_true(char *definition, const char *flag, bool dfl) {
@@ -314,6 +341,12 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
             char errstr[STATUS_MAX];
             char *fw_dir = flag_dup(definition, "firmware");
 
+            if (usbwifi_fw_dir_refused(ifname, fw_dir, msg)) {
+                free(fw_dir);
+                free(ifname);
+                return 0;
+            }
+
             if (fw_dir != NULL)
                 usbwifi_init(local, fw_dir);
             free(fw_dir);
@@ -324,7 +357,7 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
             if (local->dev != NULL) {
                 *uuid = usbwifi_uuid(local->dev);
             } else {
-                snprintf(msg, STATUS_MAX, "%s: %s", ifname, errstr);
+                usbwifi_open_error(msg, ifname, errstr);
                 ret = 0;
             }
         }
@@ -372,6 +405,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     local->verbose = flag_true(definition, "verbose", false);
 
     fw_dir = flag_dup(definition, "firmware");
+    if (usbwifi_fw_dir_refused(local->name, fw_dir, msg)) {
+        free(fw_dir);
+        return -1;
+    }
+
     if (usbwifi_init(local, fw_dir) < 0) {
         free(fw_dir);
         snprintf(msg, STATUS_MAX, "%s could not initialize USB", local->name);
@@ -382,7 +420,14 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     /* A remote capture already opened the adapter while probing */
     if (local->dev == NULL &&
             (local->dev = uwifi_kis_open(local->interface, errstr, sizeof(errstr))) == NULL) {
-        snprintf(msg, STATUS_MAX, "%s: %s", local->name, errstr);
+        usbwifi_open_error(msg, local->name, errstr);
+        return -1;
+    }
+
+    /* Resets and firmware reloads use the open device and the world-readable firmware
+     * directories; a reconnecting remote capture forks a new helper from the privileged parent */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", local->name);
         return -1;
     }
 
@@ -621,6 +666,12 @@ int main(int argc, char *argv[]) {
     cf_handler_remote_capture(caph);
     cf_jail_filesystem(caph);
     cf_drop_most_caps(caph);
+
+    /* Otherwise the driver threads keep their capabilities after the drop to the user's ids */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 
