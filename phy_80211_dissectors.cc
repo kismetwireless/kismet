@@ -2067,28 +2067,18 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
     for (const auto& ie_tag : packinfo->ie_tags.tags()) {
         auto hash = std::hash<std::string>{};
 
-        switch (ie_tag.tag_num()) {
-            case 150:
-                try {
-                    dot11_ie_150_vendor vendor;
-                    vendor.parse(ie_tag.tag_data());
+        auto hash_vendor = [&](const auto& vendor) {
+            try {
+                packinfo->ietag_hash_map.emplace(ie_tag_tuple{ie_tag.tag_num(), vendor.vendor_oui_int(),
+                        vendor.vendor_oui_type()}, hash(ie_tag.tag_data()));
+            } catch (const std::exception&) {
+                // A missing fingerprint entry must not interrupt vendor dissection.
+            }
+        };
 
-                    packinfo->ietag_hash_map.insert(std::make_pair(ie_tag_tuple{150, vendor.vendor_oui_int(),
-                                vendor.vendor_oui_type()}, hash(ie_tag.tag_data())));
-                } catch (const std::exception& e) { }
-                break;
-            case 221:
-                try {
-                    dot11_ie_221_vendor vendor;
-                    vendor.parse(ie_tag.tag_data());
-
-                    packinfo->ietag_hash_map.insert(std::make_pair(ie_tag_tuple{221, vendor.vendor_oui_int(),
-                                vendor.vendor_oui_type()}, hash(ie_tag.tag_data())));
-                } catch (const std::exception& e) { }
-                break;
-            default:
-                packinfo->ietag_hash_map.insert(std::make_pair(ie_tag_tuple{ie_tag.tag_num(), 0, 0},
-                            hash(ie_tag.tag_data())));
+        if (ie_tag.tag_num() != 150 && ie_tag.tag_num() != 221) {
+            packinfo->ietag_hash_map.emplace(ie_tag_tuple{ie_tag.tag_num(), 0, 0},
+                    hash(ie_tag.tag_data()));
         }
 
         std::vector<std::string> basicrates;
@@ -2549,6 +2539,7 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                 try {
                     dot11_ie_150_vendor vendor;
                     vendor.parse(ie_tag.tag_data());
+                    hash_vendor(vendor);
 
                     if (vendor.vendor_oui_int() == dot11_ie_150_cisco_powerlevel::cisco_oui()) {
                         dot11_ie_150_cisco_powerlevel ccx_power;
@@ -2655,6 +2646,7 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                 try {
                     dot11_ie_221_vendor vendor;
                     vendor.parse(ie_tag.tag_data());
+                    hash_vendor(vendor);
 
                     // Match mis-sized WMM
                     if (packinfo->subtype == packet_sub_beacon &&

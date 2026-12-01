@@ -23,8 +23,7 @@ void dot11_ie_150_vendor::parse(std::shared_ptr<kaitai::kstream> p_io) {
     m_vendor_oui = p_io->read_bytes(3);
     m_vendor_tag = p_io->read_bytes_full();
 
-    if (m_vendor_tag.length() >= 1)
-        m_vendor_oui_type = m_vendor_tag[0];
+    m_vendor_oui_type = m_vendor_tag.empty() ? 0 : m_vendor_tag[0];
 }
 
 void dot11_ie_150_vendor::parse(const std::string& data) {
@@ -35,6 +34,5 @@ void dot11_ie_150_vendor::parse(const std::string& data) {
     m_vendor_oui = p_io.read_bytes(3);
     m_vendor_tag = p_io.read_bytes_full();
 
-    if (m_vendor_tag.length() >= 1)
-        m_vendor_oui_type = m_vendor_tag[0];
+    m_vendor_oui_type = m_vendor_tag.empty() ? 0 : m_vendor_tag[0];
 }
