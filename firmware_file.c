@@ -20,10 +20,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef SYS_LINUX
+#include <sys/auxv.h>
+#endif
 
 #ifdef HAVE_LIBZSTD
 #include <zstd.h>
@@ -52,6 +57,35 @@ size_t fw_file_suffixes(const char *suffixes[FW_FILE_MAX_SUFFIXES]) {
     return n;
 }
 
+bool fw_file_ids_privileged(uid_t ruid, uid_t euid, gid_t rgid, gid_t egid, bool secure) {
+    return secure || ruid != euid || rgid != egid;
+}
+
+bool fw_file_privileged(void) {
+    bool secure = false;
+
+    /* Set at exec for setuid, setgid and file capabilities, and kept after an id drop */
+#if defined(SYS_LINUX) && defined(AT_SECURE)
+    secure = getauxval(AT_SECURE) != 0;
+#endif
+
+    return fw_file_ids_privileged(getuid(), geteuid(), getgid(), getegid(), secure);
+}
+
+/* The last file refused as untrusted; firmware loads finish before the open returns */
+static char fw_file_refused[256];
+
+const char *fw_file_last_refused(void) {
+    return fw_file_refused[0] != '\0' ? fw_file_refused : NULL;
+}
+
+bool fw_file_stat_trusted(const struct stat *st) {
+    if (!S_ISREG(st->st_mode) || st->st_uid != 0 || (st->st_mode & S_IWOTH))
+        return false;
+
+    return !(st->st_mode & S_IWGRP) || st->st_gid == 0;
+}
+
 static bool fw_file_has_suffix(const char *path, const char *suffix) {
     size_t pl = strlen(path), sl = strlen(suffix);
     return pl > sl && strcmp(path + pl - sl, suffix) == 0;
@@ -63,12 +97,21 @@ static int fw_file_read_raw(const char *path, size_t max_len, uint8_t **data, si
     size_t got = 0;
     int fd;
 
-    if ((fd = open(path, O_RDONLY)) < 0)
+    /* Non-blocking so a FIFO can't hang the open; it has no effect on regular files.  Links
+     * are followed, since linux-firmware and morse-firmware install some files as links;
+     * privileged callers search only directories root controls. */
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)) < 0)
         return -errno;
 
     if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         return -EINVAL;
+    }
+
+    if (fw_file_privileged() && !fw_file_stat_trusted(&st)) {
+        close(fd);
+        snprintf(fw_file_refused, sizeof(fw_file_refused), "%s", path);
+        return -EACCES;
     }
 
     if (st.st_size <= 0) {

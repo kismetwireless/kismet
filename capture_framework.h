@@ -827,6 +827,24 @@ int cf_drop_most_caps(kis_capture_handler_t *caph);
  */
 int cf_drop_caps_keep(kis_capture_handler_t *caph, const int *keep, size_t n_keep);
 
+/* Clears the keep-caps flag cf_drop_most_caps sets, so a later uid change away from root
+ * clears every capability.  The flag is per thread and threads inherit it: a helper which
+ * will call cf_drop_to_real_ids calls this in main, after the cap drop and before any thread
+ * starts.  Returns 0, or -1 if it can't be cleared (a parent locked it); a no-op off Linux. */
+int cf_clear_keepcaps(void);
+
+/* For a setuid or setgid helper which needed root only to open its device: drops every
+ * thread to the real uid and gid for good, saved ids included, and clears the calling
+ * thread's capabilities.  Other threads lose theirs with the uid change only if keep-caps
+ * was cleared before they started (cf_clear_keepcaps).  Opened descriptors stay usable.
+ *
+ * Returns:
+ * -1   Error; the ids may be partly changed, so the caller should fail
+ *  0   Not setuid or setgid, nothing to drop
+ *  1   Dropped, and verified that root and the effective group can't be regained
+ */
+int cf_drop_to_real_ids(void);
+
 /* Assign a channel hopping list processed by a capture binary */
 void cf_handler_assign_hop_channels(kis_capture_handler_t *caph, char **stringchans,
         void **privchans, size_t chan_sz, double rate, int shuffle, int shuffle_spacing,

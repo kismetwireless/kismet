@@ -28,7 +28,8 @@
  *   country=XX       regulatory domain (default: the adapter OTP, else US)
  *   widths=1,2,...   only use channels of these widths in MHz
  *   firmwaredir=DIR  directory searched first for firmware and board config files; then
- *                    Kismet's, and on Linux the system firmware directories
+ *                    Kismet's, and on Linux the system firmware directories.  Refused when
+ *                    the helper runs setuid, as it reads firmware as root
  *   firmware=FILE    firmware file name to load instead of the one chosen by chip revision;
  *                    found in the firmware directories, not a path
  *   boardfile=FILE   board config (BCF) file name to load instead of the one chosen by the
@@ -37,6 +38,9 @@
  *                    bcf_mf15457.bin shipped with Kismet is used, and only if it's missing,
  *                    on Linux, the system's bcf_default.bin
  *   verbose=true     driver logging
+ *
+ * Installed setuid root, the helper needs root only to open the adapter, then drops to the
+ * user who ran it.
  *
  * Firmware and board config files from https://github.com/MorseMicro/morse-firmware are
  * installed to Kismet's share/kismet/firmware/morse, under Morse Micro's license
@@ -53,6 +57,7 @@
 
 #include "../config.h"
 #include "../capture_framework.h"
+#include "../firmware_file.h"
 
 #include "mm8108_kismet.h"
 
@@ -249,6 +254,14 @@ static int mm8108_open(local_mm8108_t *local, char *definition, const char *ifna
     bcf_name = flag_dup(definition, "boardfile");
     country = flag_dup(definition, "country");
 
+    /* A setuid helper would read the user's directory as root, and parse what it finds there */
+    if (fw_dir != NULL && fw_file_privileged()) {
+        snprintf(msg, STATUS_MAX, "%s firmwaredir= can't be used while kismet_cap_mm8108_halow "
+                "runs setuid; install the files in %s or the system firmware directory "
+                "instead", ifname, FIRMWAREDIR);
+        goto out;
+    }
+
     if (fw_name != NULL && !firmware_name_valid(fw_name)) {
         snprintf(msg, STATUS_MAX, "%s firmware= takes a firmware file name, not a path; use "
                 "firmwaredir= to set the directory", ifname);
@@ -275,7 +288,15 @@ static int mm8108_open(local_mm8108_t *local, char *definition, const char *ifna
 
     if ((local->dev = mm_kis_open(ifname, fw_name, bcf_name, country, errstr,
                     sizeof(errstr))) == NULL) {
-        snprintf(msg, STATUS_MAX, "%s", errstr);
+        const char *refused = fw_file_last_refused();
+
+        /* Says why a setuid helper refused a firmware file, which errstr alone doesn't */
+        if (refused != NULL)
+            snprintf(msg, STATUS_MAX, "%s; firmware %s was refused because kismet_cap_mm8108_halow "
+                    "runs setuid and the file isn't owned by root or is writable by other users",
+                    errstr, refused);
+        else
+            snprintf(msg, STATUS_MAX, "%s", errstr);
         goto out;
     }
 
@@ -408,6 +429,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     /* A remote capture already opened the adapter while probing */
     if (local->dev == NULL && mm8108_open(local, definition, local->interface, msg) < 0)
         return -1;
+
+    /* Firmware is loaded at open and everything after uses the open device; a reconnecting
+     * remote capture forks a new helper from the privileged parent */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", local->name);
+        return -1;
+    }
 
     widths = flag_dup(definition, "widths");
     chan_def = flag_dup(definition, "channel");
@@ -675,6 +703,12 @@ int main(int argc, char *argv[]) {
     cf_handler_remote_capture(caph);
     cf_jail_filesystem(caph);
     cf_drop_most_caps(caph);
+
+    /* Otherwise the driver threads keep their capabilities after the drop to the user's ids */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 
