@@ -1,0 +1,1516 @@
+/*
+    This file is part of Kismet
+
+    Kismet is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 2 of the License, or
+    (at your option) any later version.
+
+    Kismet is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Kismet; if not, write to the Free Software
+    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+*/
+
+#include "kis_net_beast_httpd.h"
+
+#include <boost/asio/post.hpp>
+#include <atomic>
+#include <exception>
+#include <future>
+
+#include <algorithm>
+#include <sstream>
+#include <utility>
+
+#include <sys/socket.h>
+
+#include "globalregistry.h"
+
+#include "base64.h"
+#include "messagebus.h"
+#include "util.h"
+
+// Held by a connection's thread for as long as it runs
+class kis_net_beast_conn_slot {
+public:
+    kis_net_beast_conn_slot(std::shared_ptr<kis_net_beast_httpd> httpd, const std::string& addr) :
+        httpd{httpd},
+        addr{addr} { }
+
+    ~kis_net_beast_conn_slot() {
+        httpd->detach_connection_fd(this);
+        httpd->release_connection(addr);
+    }
+
+    void attach(int fd) {
+        httpd->attach_connection_fd(this, fd);
+    }
+
+    void detach() {
+        httpd->detach_connection_fd(this);
+    }
+
+    kis_net_beast_conn_slot(const kis_net_beast_conn_slot&) = delete;
+    kis_net_beast_conn_slot& operator=(const kis_net_beast_conn_slot&) = delete;
+
+private:
+    std::shared_ptr<kis_net_beast_httpd> httpd;
+    std::string addr;
+};
+
+std::unique_ptr<kis_net_beast_conn_slot> kis_net_beast_httpd::claim_connection(const std::string& addr) {
+    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd claim_connection");
+
+    auto ai = conn_by_addr_.find(addr);
+    auto addr_count = ai == conn_by_addr_.end() ? 0 : ai->second;
+
+    if ((max_connections_ > 0 && conn_count_ >= max_connections_) ||
+            (max_connections_per_addr_ > 0 && addr_count >= max_connections_per_addr_)) {
+        auto now = time(0);
+
+        if (now - conn_limit_warned_ >= 60) {
+            conn_limit_warned_ = now;
+            _MSG_ERROR("Refusing HTTP connections from {}: too many open connections ({} from "
+                    "this address, {} total; httpd_max_connections_per_ip={}, "
+                    "httpd_max_connections={})", addr, addr_count, conn_count_,
+                    max_connections_per_addr_, max_connections_);
+        }
+
+        return nullptr;
+    }
+
+    conn_count_++;
+    conn_by_addr_[addr] = addr_count + 1;
+
+    return std::unique_ptr<kis_net_beast_conn_slot>(new kis_net_beast_conn_slot(shared_from_this(), addr));
+}
+
+void kis_net_beast_httpd::attach_connection_fd(kis_net_beast_conn_slot *slot, int fd) {
+    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd attach_connection_fd");
+
+    conn_fds_[slot] = fd;
+
+    // Accepted just as the server stopped; end it straight away
+    if (conns_stopping_)
+        ::shutdown(fd, SHUT_RDWR);
+}
+
+void kis_net_beast_httpd::detach_connection_fd(kis_net_beast_conn_slot *slot) {
+    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd detach_connection_fd");
+    conn_fds_.erase(slot);
+}
+
+void kis_net_beast_httpd::release_connection(const std::string& addr) {
+    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd release_connection");
+
+    if (conn_count_ > 0)
+        conn_count_--;
+
+    conn_cv_.notify_all();
+
+    auto ai = conn_by_addr_.find(addr);
+    if (ai != conn_by_addr_.end()) {
+        if (ai->second <= 1)
+            conn_by_addr_.erase(ai);
+        else
+            ai->second--;
+    }
+}
+
+bool kis_net_beast_httpd::claim_websocket(const std::string& addr) {
+    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd claim_websocket");
+
+    auto ai = ws_by_addr_.find(addr);
+    auto addr_count = ai == ws_by_addr_.end() ? 0 : ai->second;
+
+    if ((max_websockets_ > 0 && ws_count_ >= max_websockets_) ||
+            (max_websockets_per_addr_ > 0 && addr_count >= max_websockets_per_addr_)) {
+        auto now = time(0);
+
+        if (now - ws_limit_warned_ >= 60) {
+            ws_limit_warned_ = now;
+            _MSG_ERROR("Refusing websockets from {}: too many open ({} from this address, {} "
+                    "total; httpd_max_websockets_per_ip={}, httpd_max_websockets={})", addr,
+                    addr_count, ws_count_, max_websockets_per_addr_, max_websockets_);
+        }
+
+        return false;
+    }
+
+    ws_count_++;
+    ws_by_addr_[addr] = addr_count + 1;
+
+    return true;
+}
+
+void kis_net_beast_httpd::release_websocket(const std::string& addr) {
+    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd release_websocket");
+
+    if (ws_count_ > 0)
+        ws_count_--;
+
+    auto ai = ws_by_addr_.find(addr);
+    if (ai != ws_by_addr_.end()) {
+        if (ai->second <= 1)
+            ws_by_addr_.erase(ai);
+        else
+            ai->second--;
+    }
+}
+// Request bodies on routes without their own limit
+constexpr size_t default_body_limit = 100000;
+
+static std::string beast_peer_addr(const boost::asio::ip::tcp::socket& socket) {
+    boost::system::error_code ec;
+    auto ep = socket.remote_endpoint(ec);
+
+    if (ec)
+        return "";
+
+    auto addr = ep.address();
+
+    // An IPv4 client on a dual-stack socket counts with its plain IPv4 address
+    if (addr.is_v6() && addr.to_v6().is_v4_mapped())
+        return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6()).to_string();
+
+    return addr.to_string();
+}
+
+static void beast_refuse(boost::asio::ip::tcp::socket& socket) {
+    boost::system::error_code ec;
+    socket.close(ec);
+}
+
+void kis_net_beast_httpd::start_accept() {
+    if (!running)
+        return;
+
+    auto this_ref = shared_from_this();
+
+    acceptor.async_accept(boost::asio::make_strand(Globalreg::globalreg->io),
+            boost::beast::bind_front_handler(&kis_net_beast_httpd::handle_connection, shared_from_this()));
+}
+
+void kis_net_beast_httpd::handle_connection(const boost::system::error_code& ec,
+        boost::asio::ip::tcp::socket socket) {
+
+    if (!running)
+        return;
+
+    // Spin each connection into its own thread
+    if (!ec) {
+        auto slot = claim_connection(beast_peer_addr(socket));
+
+        if (slot == nullptr) {
+            beast_refuse(socket);
+            return start_accept();
+        }
+
+        try {
+            std::thread conthread([this, slot = std::move(slot),
+                    tcp_socket = boost::beast::tcp_stream(std::move(socket))]() mutable {
+                    thread_set_process_name("BEAST");
+
+                    slot->attach(tcp_socket.socket().native_handle());
+
+                    boost::beast::flat_buffer read_buffer;
+
+                    while (tcp_socket.socket().is_open()) {
+                        // Associate the socket
+                        auto conn = std::make_shared<kis_net_beast_httpd_connection>(tcp_socket,
+                                read_buffer, shared_from_this());
+
+                        // Run the connection
+                        auto retain = conn->start();
+
+                        if (retain == false)
+                            break;
+
+                        // An idle keep-alive socket holds only the pipelined bytes, if any
+                        read_buffer.shrink_to_fit();
+                    }
+
+                    try {
+                        tcp_socket.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_send);
+                    } catch (...) {
+                        ;
+                    }
+
+                    slot->detach();
+                });
+
+            conthread.detach();
+        } catch (const std::system_error& e) {
+            // Out of threads; the lambda, its socket and slot, are gone with the failed thread
+            _MSG_ERROR("Unable to start a thread for a HTTP connection: {}", e.what());
+        }
+    }
+
+    // Accept another connection
+    return start_accept();
+}
+
+void kis_net_beast_httpd::start_ssl_accept() {
+    if (!running)
+        return;
+
+    ssl_acceptor.async_accept(boost::asio::make_strand(Globalreg::globalreg->io),
+            boost::beast::bind_front_handler(&kis_net_beast_httpd::handle_ssl_connection, shared_from_this()));
+}
+
+void kis_net_beast_httpd::handle_ssl_connection(const boost::system::error_code& ec,
+        boost::asio::ip::tcp::socket socket) {
+
+    if (!running)
+        return;
+
+    if (!ec) {
+        auto slot = claim_connection(beast_peer_addr(socket));
+
+        if (slot == nullptr) {
+            beast_refuse(socket);
+            return start_ssl_accept();
+        }
+
+        auto tls = std::make_shared<kis_net_beast_httpd_connection::tls_stream_t>(
+                boost::beast::tcp_stream(std::move(socket)), *ssl_ctx);
+
+        try {
+            std::thread conthread([this, tls, ctx = ssl_ctx, slot = std::move(slot)]() mutable {
+                    thread_set_process_name("BEAST-TLS");
+
+                    slot->attach(boost::beast::get_lowest_layer(*tls).socket().native_handle());
+
+                    // The handshake runs on the socket's strand so a stalled client times out
+                    auto hs_promise = std::make_shared<std::promise<boost::system::error_code>>();
+                    auto hs_future = hs_promise->get_future();
+                    boost::system::error_code hs_ec;
+
+                    try {
+                        boost::asio::post(tls->get_executor(), [tls, hs_promise]() {
+                            try {
+                                boost::beast::get_lowest_layer(*tls).expires_after(std::chrono::seconds(30));
+                                tls->async_handshake(boost::asio::ssl::stream_base::server,
+                                        [hs_promise](const boost::system::error_code& ec) {
+                                            hs_promise->set_value(ec);
+                                        });
+                            } catch (...) {
+                                hs_promise->set_exception(std::current_exception());
+                            }
+                        });
+
+                        hs_ec = hs_future.get();
+                    } catch (const std::exception&) {
+                        hs_ec = boost::asio::error::operation_aborted;
+                    }
+
+                    // Plain HTTP to the HTTPS port, or a client that doesn't trust the certificate
+                    if (hs_ec) {
+                        slot->detach();
+
+                        try {
+                            boost::beast::get_lowest_layer(*tls).socket().close();
+                        } catch (...) {
+                            ;
+                        }
+                        return;
+                    }
+
+                    boost::beast::flat_buffer read_buffer;
+
+                    while (boost::beast::get_lowest_layer(*tls).socket().is_open()) {
+                        auto conn = std::make_shared<kis_net_beast_httpd_connection>(*tls,
+                                read_buffer, shared_from_this());
+
+                        if (conn->start() == false)
+                            break;
+
+                        read_buffer.shrink_to_fit();
+                    }
+
+                    try {
+                        boost::beast::get_lowest_layer(*tls).socket().shutdown(boost::asio::ip::tcp::socket::shutdown_send);
+                    } catch (...) {
+                        ;
+                    }
+
+                    slot->detach();
+                });
+
+            conthread.detach();
+        } catch (const std::system_error& e) {
+            _MSG_ERROR("Unable to start a thread for a HTTPS connection: {}", e.what());
+        }
+    }
+
+    return start_ssl_accept();
+}
+
+namespace {
+    // json errors a malformed request causes: a parse error (1xx), a wrong type (302),
+    // the wrong container for at/[]/value (304-306), an array index (401) or key (403)
+    // that isn't there, or a number that doesn't fit (406)
+    constexpr bool json_request_error(int id) {
+        return (id >= 100 && id < 200) || id == 302 || (id >= 304 && id <= 306) ||
+            id == 401 || id == 403 || id == 406;
+    }
+
+    static_assert(json_request_error(101) && json_request_error(302) && json_request_error(305) &&
+            json_request_error(401) && json_request_error(403) && json_request_error(406));
+    static_assert(!json_request_error(203) && !json_request_error(301) && !json_request_error(303) &&
+            !json_request_error(307) && !json_request_error(316) && !json_request_error(402) &&
+            !json_request_error(501));
+
+    struct endpoint_error {
+        std::string detail;
+        bool client = false;
+    };
+
+    // A malformed request is the client's error, 400; any other json error (such as 316,
+    // invalid UTF-8 on dump) is a server fault, 500.  Neither sends the exception text.
+    // Other exceptions are a 500 with their text, as before.  Returns the detail of a json
+    // error for the log, written once the caller holds no lock.
+    endpoint_error write_endpoint_error(kis_net_beast_httpd_connection& con, std::ostream& os,
+            const std::exception& e) {
+        const auto je = dynamic_cast<const nlohmann::json::exception *>(&e);
+        const bool bad_request = je != nullptr && json_request_error(je->id);
+
+        try {
+            con.set_status(bad_request ? 400 : 500);
+        } catch (const std::exception&) {
+            ;
+        }
+
+        if (je == nullptr) {
+            os << "ERROR: " << e.what() << "\n";
+            return {};
+        }
+
+        if (bad_request)
+            os << "ERROR: Invalid or missing field in request\n";
+        else
+            os << "ERROR: Internal error handling request\n";
+
+        constexpr size_t max_log_uri = 128;
+        constexpr size_t max_log_what = 256;
+        const auto uri = con.uri();
+        const auto what = std::string_view(e.what());
+        auto what_p = munge_to_printable(what.data(), std::min(what.size(), max_log_what));
+
+        if (what_p.size() > max_log_what)
+            what_p.resize(max_log_what);
+
+        return {fmt::format("{} {}: {}", bad_request ? 400 : 500,
+                munge_to_printable(uri.data(), std::min(uri.size(), max_log_uri)), what_p),
+                bad_request};
+    }
+
+    // At most one log line per interval per bucket, so a client can't flood the log; client
+    // errors have their own bucket so they can't hide server faults
+    struct endpoint_error_limiter {
+        static constexpr int64_t interval_s = 10;
+        std::atomic<int64_t> next_log{0};
+        std::atomic<unsigned int> suppressed{0};
+
+        // Whether to log now, and how many were suppressed since the last line
+        bool admit(unsigned int& n_suppressed) {
+            const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            auto next = next_log.load();
+
+            if (now < next || !next_log.compare_exchange_strong(next, now + interval_s)) {
+                suppressed++;
+                return false;
+            }
+
+            n_suppressed = suppressed.exchange(0);
+            return true;
+        }
+    };
+
+    endpoint_error_limiter endpoint_client_error_limit;
+    endpoint_error_limiter endpoint_server_error_limit;
+    endpoint_error_limiter large_list_refused_limit;
+
+    void log_endpoint_error(const endpoint_error& err) {
+        if (err.detail.empty())
+            return;
+
+        unsigned int suppressed = 0;
+
+        if (err.client) {
+            if (!endpoint_client_error_limit.admit(suppressed))
+                return;
+
+            if (suppressed != 0)
+                _MSG_INFO("(HTTP) Invalid JSON request to an endpoint: {} ({} more since the last report)",
+                        err.detail, suppressed);
+            else
+                _MSG_INFO("(HTTP) Invalid JSON request to an endpoint: {}", err.detail);
+
+            return;
+        }
+
+        if (!endpoint_server_error_limit.admit(suppressed))
+            return;
+
+        if (suppressed != 0)
+            _MSG_ERROR("(HTTP) JSON error in an endpoint: {} ({} more since the last report)",
+                    err.detail, suppressed);
+        else
+            _MSG_ERROR("(HTTP) JSON error in an endpoint: {}", err.detail);
+    }
+}
+
+kis_net_beast_httpd_connection::kis_net_beast_httpd_connection(boost::beast::tcp_stream& socket,
+        boost::beast::flat_buffer& read_buffer, std::shared_ptr<kis_net_beast_httpd> httpd) :
+    httpd{httpd},
+    stream_{socket},
+    tls_{nullptr},
+    buffer{read_buffer},
+    login_valid_{false},
+    first_response_write{false} {
+        Globalreg::n_tracked_http_connections.fetch_add(1, std::memory_order_relaxed);
+    }
+
+kis_net_beast_httpd_connection::kis_net_beast_httpd_connection(tls_stream_t& socket,
+        boost::beast::flat_buffer& read_buffer, std::shared_ptr<kis_net_beast_httpd> httpd) :
+    httpd{httpd},
+    stream_{socket.next_layer()},
+    tls_{&socket},
+    buffer{read_buffer},
+    login_valid_{false},
+    first_response_write{false} {
+        Globalreg::n_tracked_http_connections.fetch_add(1, std::memory_order_relaxed);
+    }
+
+kis_net_beast_httpd_connection::~kis_net_beast_httpd_connection() {
+    Globalreg::n_tracked_http_connections.fetch_sub(1, std::memory_order_relaxed);
+
+    try {
+        closure_cb.fire();
+    } catch (...) {
+        ;
+    }
+}
+
+bool kis_net_beast_httpd_connection::claim_list_slot(size_t n_elements, concurrency_limit::slot& slot) {
+    if (n_elements <= kis_net_beast_httpd::large_list_min)
+        return true;
+
+    auto& limit = httpd->large_list_limit();
+
+    slot = limit.try_acquire();
+
+    if (slot.held())
+        return true;
+
+    set_status(503);
+    append_header("Retry-After", fmt::format("{}", kis_net_beast_httpd::large_list_retry_s));
+
+    std::ostream os(&response_stream_);
+    os << "ERROR: Too many large lists are being built at once; retry shortly, or request "
+        "the list in pages\n";
+
+    // Endpoints may hold a lock here, so the generator thread logs it once the endpoint returns
+    list_refused_ = n_elements;
+
+    return false;
+}
+
+void kis_net_beast_httpd_connection::log_list_refused() {
+    if (list_refused_ == 0)
+        return;
+
+    unsigned int suppressed = 0;
+
+    if (!large_list_refused_limit.admit(suppressed))
+        return;
+
+    constexpr size_t max_log_uri = 128;
+
+    _MSG_INFO("(HTTP) Turned away a request for a list of {} ({}): the server is already building "
+            "httpd_max_large_lists={} large lists ({} more turned away since the last report)",
+            list_refused_, munge_to_printable(uri_.data(), std::min(uri_.size(), max_log_uri)),
+            httpd->large_list_limit().max(), suppressed);
+}
+
+void kis_net_beast_httpd_connection::set_status(unsigned int status) {
+    if (first_response_write)
+        throw std::runtime_error("tried to set status connection already in progress");
+
+    response.result(status);
+}
+
+void kis_net_beast_httpd_connection::set_status(boost::beast::http::status status) {
+    if (first_response_write)
+        throw std::runtime_error("tried to set status connection already in progress");
+
+    response.result(status);
+}
+
+void kis_net_beast_httpd_connection::set_mime_type(const std::string& type) {
+    if (first_response_write)
+        throw std::runtime_error("tried to set mime type of connection already in progress");
+
+    response.set(boost::beast::http::field::content_type, type);
+}
+
+void kis_net_beast_httpd_connection::set_target_file(const std::string& fname) {
+    if (first_response_write)
+        throw std::runtime_error("tried to set file target on connection already in progress");
+
+    // Filenames can come from the URI; keep only plain characters in the header
+    std::string safe;
+    for (auto c : fname.substr(0, 128))
+        safe += (isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_' || c == ':') ? c : '_';
+
+    if (safe.empty() || safe[0] == '.')
+        safe = "kismet" + safe;
+
+    response.set(boost::beast::http::field::content_disposition,
+            fmt::format("attachment; filename=\"{}\"", safe));
+}
+
+void kis_net_beast_httpd_connection::clear_timeout() {
+    // Called from the endpoint thread; the stream timer is only touched on its strand
+    timeout_cleared_ = true;
+}
+
+void kis_net_beast_httpd_connection::append_header(const std::string& header, const std::string& value) {
+    if (first_response_write)
+        throw std::runtime_error("tried to set a header on a connection already in progress");
+
+    // Proxied helpers supply these; a CR or LF would split the response
+    if (header.find_first_of("\r\n\0:", 0, 4) != std::string::npos ||
+            value.find_first_of("\r\n\0", 0, 3) != std::string::npos)
+        throw std::runtime_error("invalid character in http header");
+
+    response.set(header, value);
+}
+
+void kis_net_beast_httpd_connection::check_login(
+        const boost::beast::http::request<boost::beast::http::string_body>& hdr) {
+    // Extract the auth cookie
+    auto cookie_h = hdr.find(boost::beast::http::field::cookie);
+    if (cookie_h != hdr.end()) {
+        httpd->decode_cookies(cookie_h->value(), cookies_);
+
+        auto auth_cookie_k = cookies_.find(httpd->auth_cookie());
+        if (auth_cookie_k == cookies_.end())
+            auth_cookie_k = cookies_.find(httpd->AUTH_COOKIE);
+        if (auth_cookie_k != cookies_.end())
+            auth_token_ = auth_cookie_k->second;
+    }
+
+    // Websockets can't set headers, so a client on another origin passes its token in the
+    // URI; it wins over a cookie, which may be another server's on the same host
+    auto uri_cookie_k = http_variables_.find(httpd->AUTH_COOKIE);
+    if (uri_cookie_k != http_variables_.end())
+        auth_token_ = uri_cookie_k->second;
+
+    // An API token given as a bearer token, by clients that can't rely on the cookie
+    auto bearer_h = hdr.find(boost::beast::http::field::authorization);
+    if (bearer_h != hdr.end() && bearer_h->value().starts_with("Bearer "))
+        auth_token_ = static_cast<std::string>(bearer_h->value().substr(7));
+
+    auto auth_t = httpd->check_auth_token(auth_token_);
+    if (auth_t != nullptr) {
+        login_valid_ = true;
+        login_role_ = auth_t->role();
+    } else {
+        // _MSG_INFO("(DEBUG) {} {} had auth {} but isn't valid", verb_, uri_, auth_token_);
+
+        // Never echo an unvalidated client token back in Set-Cookie
+        auth_token_.clear();
+
+        // Extract the basic auth
+        auto auth_h = hdr.find(boost::beast::http::field::authorization);
+        if (auth_h != hdr.end()) {
+            auto sp = auth_h->value().find_first_of(" ");
+
+            if (sp != boost::beast::string_view::npos) {
+                auto auth_type = auth_h->value().substr(0, sp);
+                if (auth_type == "Basic") {
+                    auto auth_data =
+                        base64::decode(static_cast<std::string>(auth_h->value().substr(sp + 1,
+                                        auth_h->value().length())));
+
+                    auto cp = auth_data.find_first_of(":");
+
+                    if (cp != std::string::npos) {
+                        auto user = auth_data.substr(0, cp);
+                        auto pass = auth_data.substr(cp + 1, auth_data.length());
+
+                        // Basic auth *always* grants us the login role and overrides a session check
+                        login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()), user, pass,
+                                login_retry_after_) == kis_net_beast_httpd::password_login::valid;
+
+                        if (login_valid_) {
+                            login_role_ = kis_net_beast_httpd::LOGON_ROLE;
+
+                            // If we have a valid pw login and no, or an invalid, auth token, create one
+                            // auth_token_ = httpd->create_or_find_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
+                            auth_token_ = httpd->create_jwt_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
+                        }
+                    }
+                }
+            }
+        } else {
+            auto uri_user_k = http_variables_.find("user");
+            auto uri_pass_k = http_variables_.find("password");
+
+            if (uri_user_k != http_variables_.end() && uri_pass_k != http_variables_.end()) {
+                login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()), uri_user_k->second,
+                        uri_pass_k->second, login_retry_after_) == kis_net_beast_httpd::password_login::valid;
+
+                if (login_valid_) {
+                    login_role_ = kis_net_beast_httpd::LOGON_ROLE;
+
+                    // auth_token_ = httpd->create_or_find_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
+                    auth_token_ = httpd->create_jwt_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
+                }
+            }
+        }
+    }
+}
+
+bool kis_net_beast_httpd_connection::start() {
+    // The body limit is set once the headers are read and the route and login are known
+    parser_.emplace();
+    parser_->body_limit(boost::none);
+
+    // The stream and its timer must be accessed through the socket's strand.
+    // The connection thread waits while the asynchronous read is in progress.
+    auto read_request = [this](bool header_only) -> bool {
+        auto read_promise = std::make_shared<std::promise<boost::beast::error_code>>();
+        auto read_future = read_promise->get_future();
+
+        try {
+            boost::asio::post(stream_.get_executor(), [this, read_promise, header_only]() {
+                try {
+                    stream_.expires_after(std::chrono::seconds(30));
+                    io([&](auto& s) {
+                        auto done = [read_promise](boost::beast::error_code ec, std::size_t) {
+                            read_promise->set_value(ec);
+                        };
+
+                        if (header_only)
+                            boost::beast::http::async_read_header(s, buffer, *parser_, done);
+                        else
+                            boost::beast::http::async_read(s, buffer, *parser_, done);
+                    });
+                } catch (...) {
+                    read_promise->set_exception(std::current_exception());
+                }
+            });
+
+            return !read_future.get();
+        } catch (const std::exception&) {
+            // Also handle failures to schedule or initiate the read.
+            return false;
+        }
+    };
+
+    // The headers come first, so a route can take a larger body once its login is checked
+    if (!read_request(true))
+        return do_close();
+
+    const auto& hdr = parser_->get();
+
+    uri_ = hdr.target();
+    verb_ = hdr.method();
+
+    httpd->strip_uri_prefix(uri_);
+    auto trimmed_uri = httpd->decode_get_variables(uri_, http_variables_);
+
+    // Fix any double-slashes which will break the parser/splitter
+    std::regex re("/+/");
+    trimmed_uri = std::regex_replace(trimmed_uri, re, "/");
+
+    httpd->map_legacy_uri(trimmed_uri);
+
+    uri_storage_ = std::move(trimmed_uri);
+    uri_ = boost::beast::string_view(uri_storage_);
+
+    // Process close headers - http 1.0 always closes unless keepalive, 1.1 never closes unless specified
+    bool client_req_close = false;
+
+    if (hdr.version() == 10)
+        client_req_close = true;
+
+    auto client_connection_h = hdr.find(boost::beast::http::field::connection);
+    if (client_connection_h != hdr.end()) {
+        auto connection_decode = httpd->decode_uri(client_connection_h->value(), true);
+
+        if (hdr.version() == 10 && connection_decode == "keep-alive") {
+            client_req_close = false;
+            response.set(boost::beast::http::field::connection, "keep-alive");
+        }
+
+        if (connection_decode == "close") {
+            client_req_close = true;
+        }
+    }
+
+    bool cors_preflight = hdr.method() == boost::beast::http::verb::options && httpd->allow_cors();
+    std::shared_ptr<kis_net_beast_route> route;
+    size_t body_limit = default_body_limit;
+
+    if (!cors_preflight) {
+        check_login(hdr);
+
+        // Only a route's own logins get its larger body limit
+        if (!boost::beast::websocket::is_upgrade(hdr)) {
+            route = httpd->find_endpoint(shared_from_this());
+
+            if (route != nullptr && route->body_limit() > 0 && route->match_verb(verb_) &&
+                    route->match_role(login_valid_, login_role_))
+                body_limit = route->body_limit();
+        }
+    }
+
+    // A password from a locked out address wasn't checked; refuse it without reading the body
+    if (login_retry_after_.count() > 0) {
+        boost::beast::http::response<boost::beast::http::string_body>
+            res{boost::beast::http::status::too_many_requests, hdr.version()};
+
+        res.set(boost::beast::http::field::server, "Kismet");
+        res.set(boost::beast::http::field::content_type, "text/html");
+        res.set(boost::beast::http::field::connection, "close");
+        res.set(boost::beast::http::field::retry_after, fmt::format("{}", login_retry_after_.count()));
+        res.body() = std::string("<html><head><title>429 Too many login failures</title></head><body>"
+                "<h1>429 Too many login failures</h1><br><p>Too many wrong passwords came from this "
+                "address; try again later.</p></body></html>\n");
+        res.prepare_payload();
+
+        append_cors_headers(res);
+
+        // Closed either way, so a write error changes nothing
+        write_timeout(res);
+
+        return do_close();
+    }
+
+    // A chunked body is checked against the limit as it's read, but a Content-Length only
+    // while the headers are, so that is checked here
+    parser_->body_limit(body_limit);
+
+    auto content_len = parser_->content_length();
+    if (content_len.has_value() && *content_len > body_limit) {
+        boost::beast::http::response<boost::beast::http::string_body>
+            res{boost::beast::http::status::payload_too_large, hdr.version()};
+
+        res.set(boost::beast::http::field::server, "Kismet");
+        res.set(boost::beast::http::field::content_type, "text/html");
+        res.set(boost::beast::http::field::connection, "close");
+        res.body() = std::string("<html><head><title>413 Request too large</title></head><body>"
+                "<h1>413 Request too large</h1><br><p>The request body is larger than this "
+                "resource accepts.</p></body></html>\n");
+        res.prepare_payload();
+
+        append_cors_headers(res);
+
+        boost::system::error_code error;
+        error = write_timeout(res);
+
+        return do_close();
+    }
+
+    if (!read_request(false))
+        return do_close();
+
+    // hdr is gone after this
+    request_ = boost::beast::http::request<boost::beast::http::string_body>(parser_->release());
+
+    // Handle CORS before auth and route finding; always returns
+    if (request_.method() == boost::beast::http::verb::options && httpd->allow_cors()) {
+        response.result(boost::beast::http::status::ok);
+
+        std::string uri_rewrite = "";
+        append_common_headers(response, uri_rewrite);
+
+        response.set(boost::beast::http::field::content_length, "0");
+
+        boost::beast::http::response_serializer<boost::beast::http::buffer_body,
+            boost::beast::http::fields> sr{response};
+
+        boost::system::error_code error;
+        error = write_header_timeout(sr);
+
+        if (error)
+            return do_close();
+
+        // Send the completion record for the chunked response
+        response.body().data = nullptr;
+        response.body().size = 0;
+        response.body().more = false;
+
+        error = write_timeout(sr);
+
+        if (error || client_req_close)
+            return do_close();
+
+        return true;
+    }
+
+    if (boost::beast::websocket::is_upgrade(request_)) {
+        // All websockets must be authenticated, and are resolved in their own routing table
+        auto route = httpd->find_websocket_endpoint(shared_from_this());
+
+        if (route == nullptr) {
+            boost::beast::http::response<boost::beast::http::string_body>
+                res{boost::beast::http::status::not_found, request_.version()};
+
+            res.set(boost::beast::http::field::server, "Kismet");
+            res.set(boost::beast::http::field::content_type, "text/html");
+            res.body() =
+                std::string(fmt::format("<html><head><title>404 not found</title></head>"
+                            "<body><h1>404 Not Found</h1><br>"
+                            "<p>Could not find <code>{}</code></p></body></html>\n",
+                            httpd->escape_html(static_cast<std::string>(uri_))));
+            res.prepare_payload();
+
+            append_cors_headers(res);
+
+            boost::system::error_code error;
+
+            error = write_timeout(res);
+
+            return do_close();
+        }
+
+        if (!route->match_role(login_valid_, login_role_)) {
+            boost::beast::http::response<boost::beast::http::string_body>
+                res{boost::beast::http::status::unauthorized, request_.version()};
+
+            res.set(boost::beast::http::field::server, "Kismet");
+            res.set(boost::beast::http::field::content_type, "text/html");
+            res.body() = std::string("<html><head><title>401 Permission denied</title></head><body>"
+                    "<h1>401 Permission denied</h1><br><p>This resource requires a login or session "
+                    "token.</p></body></html>\n");
+            res.prepare_payload();
+
+            append_cors_headers(res);
+
+            boost::system::error_code error;
+
+            error = write_timeout(res);
+
+            return do_close();
+        }
+
+        const auto ws_addr = beast_peer_addr(stream_.socket());
+
+        if (!httpd->claim_websocket(ws_addr)) {
+            boost::beast::http::response<boost::beast::http::string_body>
+                res{boost::beast::http::status::service_unavailable, request_.version()};
+
+            res.set(boost::beast::http::field::server, "Kismet");
+            res.set(boost::beast::http::field::content_type, "text/html");
+            res.body() = std::string("<html><head><title>503 Too many websockets</title></head><body>"
+                    "<h1>503 Too many websockets</h1><br><p>The server has too many open "
+                    "websockets.</p></body></html>\n");
+            res.prepare_payload();
+
+            append_cors_headers(res);
+
+            boost::system::error_code error;
+
+            error = write_timeout(res);
+
+            return do_close();
+        }
+
+        struct ws_slot {
+            std::shared_ptr<kis_net_beast_httpd> httpd;
+            std::string addr;
+            ~ws_slot() { httpd->release_websocket(addr); }
+        } slot{httpd, ws_addr};
+
+        boost::beast::get_lowest_layer(stream_).expires_never();
+
+        route->invoke(shared_from_this());
+
+        return do_close();
+    }
+
+    if (route != nullptr) {
+        if (!route->match_verb(verb_)) {
+            boost::beast::http::response<boost::beast::http::string_body>
+                res{boost::beast::http::status::method_not_allowed, request_.version()};
+
+            res.set(boost::beast::http::field::server, "Kismet");
+            res.set(boost::beast::http::field::content_type, "text/html");
+            res.body() = std::string("<html><head><title>405 Incorrect method</title></head><body><h1>405 Incorrect method</h1><br><p>This method is not valid for this resource.</p></body></html>\n");
+            res.prepare_payload();
+
+            append_cors_headers(res);
+
+            boost::system::error_code error;
+
+            error = write_timeout(res);
+
+            if (error || client_req_close)
+                return do_close();
+
+            return true;
+        }
+
+        if (!route->match_role(login_valid_, login_role_)) {
+            boost::beast::http::response<boost::beast::http::string_body>
+                res{boost::beast::http::status::unauthorized, request_.version()};
+
+            // We don't generally want to send a WWW-Authorize header because it makes browsers prompt for logins
+            // which interrupts the UI, and curl handles it fine - but wget will not send the auth until it gets
+            // a 401 with a WWW-Authorize then it repeats the request
+            auto ua_h = request_.find(boost::beast::http::field::user_agent);
+            if (ua_h != request_.end()) {
+                auto ua = httpd->decode_uri(ua_h->value(), true);
+
+                if (ua.find_first_of("Wget") == 0) {
+                    res.set(boost::beast::http::field::www_authenticate, "Basic realm=Kismet");
+                }
+            }
+
+            res.set(boost::beast::http::field::server, "Kismet");
+            res.set(boost::beast::http::field::content_type, "text/html");
+            res.body() = std::string("<html><head><title>401 Permission denied</title></head><body><h1>401 Permission denied</h1><br><p>This resource requires a login or session token.</p></body></html>\n");
+            res.prepare_payload();
+
+            append_cors_headers(res);
+
+            boost::system::error_code error;
+
+            error = write_timeout(res);
+
+            if (error || client_req_close)
+                return do_close();
+
+            return true;
+        }
+    } else if (route == nullptr) {
+        using serve_result = kis_net_beast_httpd::serve_result;
+
+        auto served = serve_result::not_found;
+
+        // Static files and the fallback content are GET/HEAD only; other methods 404
+        if (verb_ == boost::beast::http::verb::get || verb_ == boost::beast::http::verb::head) {
+            served = httpd->serve_file(shared_from_this());
+
+            if (served == serve_result::not_found && httpd->redirect_unknown())
+                served = httpd->serve_file(shared_from_this(), httpd->redirect_unknown_target());
+        }
+
+        if (served == serve_result::failed)
+            return do_close();
+
+        // If we still didn't serve content, 404
+        if (served == serve_result::not_found) {
+            boost::beast::http::response<boost::beast::http::string_body>
+                res{boost::beast::http::status::not_found, request_.version()};
+
+            res.set(boost::beast::http::field::server, "Kismet");
+            res.set(boost::beast::http::field::content_type, "text/html");
+            res.body() =
+                std::string(fmt::format("<html><head><title>404 not found</title></head>"
+                            "<body><h1>404 Not Found</h1><br>"
+                            "<p>Could not find <code>{}</code></p></body></html>\n",
+                            httpd->escape_html(static_cast<std::string>(uri_))));
+            res.prepare_payload();
+
+            append_cors_headers(res);
+
+            boost::system::error_code error;
+
+            error = write_timeout(res);
+
+            if (error || client_req_close)
+                return do_close();
+
+            return true;
+        }
+
+        if (client_req_close)
+            return do_close();
+
+        return true;
+    }
+
+    append_common_headers(response, uri_);
+
+    if (request_.method() == boost::beast::http::verb::post) {
+        // Handle POST data fields
+        http_post = request_.body();
+
+        auto content_type = request_[boost::beast::http::field::content_type];
+
+        if (boost::beast::iequals(content_type, "application/x-www-form-urlencoded") ||
+                boost::beast::iequals(content_type, "application/x-www-form-urlencoded; charset=UTF-8")) {
+            httpd->decode_variables(http_post, http_variables_, true);
+
+            auto j_k = http_variables_.find("json");
+            if (j_k != http_variables_.end()) {
+                try {
+                    std::stringstream ss(j_k->second);
+                    ss >> json_;
+                } catch (std::exception& e) {
+                    ;
+                }
+            }
+        } else if (boost::beast::iequals(content_type, "application/json") ||
+                boost::beast::iequals(content_type, "application/json; charset=UTF-8")) {
+
+            try {
+                json_ = nlohmann::json::parse(http_post.data());
+            } catch (std::exception& e) {
+                ;
+            }
+        }
+    }
+
+    response.result(boost::beast::http::status::ok);
+    response.set(boost::beast::http::field::transfer_encoding, "chunked");
+
+    // Create the chunked response serializer
+    boost::beast::http::response_serializer<boost::beast::http::buffer_body,
+        boost::beast::http::fields> sr{response};
+
+
+    // Spawn the generator thread
+    auto generator_launched = std::promise<void>();
+    auto generator_ft = generator_launched.get_future();
+
+    std::thread tr([this, route, generator_launched = std::move(generator_launched),
+            self = shared_from_this()]() mutable {
+        thread_set_process_name("BEAST-WAIT");
+
+        generator_launched.set_value();
+
+        try {
+            route->invoke(self);
+        } catch (const std::exception& e) {
+            std::ostream os(&response_stream_);
+            log_endpoint_error(write_endpoint_error(*this, os, e));
+        } catch (...) {
+            // Anything else leaving this detached thread would end the server
+            try {
+                set_status(500);
+            } catch (...) {
+                ;
+            }
+
+            std::ostream os(&response_stream_);
+            os << "ERROR: unknown error";
+        }
+
+        log_list_refused();
+
+        response_stream_.complete();
+    });
+    tr.detach();
+
+    generator_ft.wait();
+
+    boost::system::error_code error;
+    while (future_chainbuf_pending(response_stream_)) {
+        auto sz = response_stream_.size();
+
+        if (sz) {
+            // Write the headers once we have body content
+            if (!first_response_write) {
+                error = write_header_timeout(sr);
+
+                if (error) {
+                    // _MSG_ERROR("(DEBUG) {} {} - Error writing headers - {}", verb_, uri_, error.message());
+                    return do_close();
+                }
+            }
+
+            // we no longer accept header modifiers
+            first_response_write = true;
+
+            char *body_data;
+            auto chunk_sz = response_stream_.get(&body_data);
+
+            response.body().data = (void *) body_data;
+            response.body().size = chunk_sz;
+            response.body().more = true;
+
+            error = write_timeout(sr);
+
+            response_stream_.consume(chunk_sz);
+
+            // _MSG_INFO("(DEBUG) {} {} - Consumed {}/{} running {}", verb_, uri_, sz, response_stream_.size(), response_stream_.running());
+
+            if (error == boost::beast::http::error::need_buffer) {
+                // Beast returns 'need_buffer' when it's completed writing a buffer, configure
+                // as a non-error
+                error = {};
+            } else if (error) {
+                // _MSG_INFO("(DEBUG) {} {} - chunk write error {}", verb_, uri_, error.message());
+                response_stream_.cancel();
+                return do_close();
+            }
+        }
+
+        // If the buffer has any pending data, regardless of error or completeness,
+        // this will instantly return, otherwise it will stall waiting for it to be
+        // populated.  A large response can take seconds to build before its first byte,
+        // and with nothing to write a client that gave up is never noticed, so look for it
+        // while waiting; the generator sees the cancel and stops.  Leaving it because the
+        // generator completed goes back to the check above, which drains what it left.
+        while (response_stream_.wait_for(peer_check_interval) == 0 && response_stream_.running()) {
+            if (socket_peer_closed(stream_.socket().native_handle())) {
+                response_stream_.cancel();
+                return do_close();
+            }
+        }
+    }
+
+    // _MSG_INFO("(DEBUG) {} {} - Out of buffer poll loop, remaining {}, running {}", verb_, uri_, response_stream_.size(), response_stream_.running());
+
+    // Send the completion record for the chunked response
+    response.body().data = nullptr;
+    response.body().size = 0;
+    response.body().more = false;
+
+    error = write_timeout(sr);
+
+    if (error) {
+        // _MSG_INFO("(DEBUG) {} {} - Error writing conclusion of stream: {}", verb_, uri_, error.message());
+        return do_close();
+    }
+
+    if (client_req_close)
+        return do_close();
+
+    return true;
+}
+
+bool kis_net_beast_httpd_connection::do_close() {
+    closure_cb.fire();
+
+    try {
+        stream_.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_send);
+    } catch (const std::exception& e) {
+        ;
+    }
+
+    return false;
+}
+void kis_net_web_tracked_endpoint::handle_request(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+    kis_unique_lock<kis_mutex> lk(mutex, std::defer_lock, "tracked endpoint");
+
+    if (use_mutex)
+        lk.lock();
+
+    // Requests queue on the endpoint mutex; one whose client left while it waited is done
+    if (con->cancelled())
+        return;
+
+    std::ostream os(&con->response_stream());
+    endpoint_error error_detail;
+    concurrency_limit::slot list_slot;
+
+    try {
+        auto output_content = std::shared_ptr<tracker_element>();
+        auto rename_map = Globalreg::new_from_pool<tracker_element_serializer::rename_map>();
+
+        if (content == nullptr && generator == nullptr) {
+            con->set_status(500);
+            os << "Invalid request:  No backing content or generator\n";
+            return;
+        }
+
+        if (generator != nullptr)
+            output_content = generator(con);
+        else
+            output_content = content;
+
+        if (pre_func)
+            pre_func(output_content);
+
+        std::shared_ptr<tracker_element> summary;
+
+        if (output_content != nullptr && output_content->get_type() == tracker_type::tracker_vector) {
+            // Summarized one element at a time, as summarize_with_json would, so a list whose
+            // client has gone away stops early
+            auto in_vec = std::static_pointer_cast<tracker_element_vector>(output_content);
+
+            if (!con->claim_list_slot(in_vec->size(), list_slot))
+                return;
+
+            const auto summary_vec = con->summary_fields();
+            auto out_vec = Globalreg::new_from_pool<tracker_element_vector>();
+            out_vec->reserve(in_vec->size());
+
+            for (const auto& i : *in_vec) {
+                if (con->cancelled())
+                    return;
+
+                out_vec->push_back(summarize_tracker_element(i, summary_vec, rename_map));
+            }
+
+            summary = out_vec;
+        } else {
+            summary = con->summarize_with_json(output_content, rename_map);
+        }
+
+        // A cancelled stream throws out of the serializer instead of writing the rest
+        os.exceptions(std::ios::badbit);
+
+        Globalreg::globalreg->entrytracker->serialize(static_cast<std::string>(con->uri()), os,
+                summary, rename_map);
+
+        os.flush();
+
+        if (post_func)
+            post_func(output_content);
+
+    } catch (const future_chainbuf::cancelled_error&) {
+        // The client went away part way through; there's no one to tell
+        ;
+    } catch (const std::exception& e) {
+        error_detail = write_endpoint_error(*con, os, e);
+    }
+
+    if (use_mutex)
+        lk.unlock();
+
+    log_endpoint_error(error_detail);
+}
+
+void kis_net_web_function_endpoint::handle_request(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+    kis_unique_lock<kis_mutex> lk(mutex, std::defer_lock, "function endpoint");
+    endpoint_error error_detail;
+
+    if (use_mutex)
+        lk.lock();
+
+    try {
+        if (pre_func != nullptr)
+            pre_func();
+
+        function(con);
+
+        if (post_func != nullptr)
+            post_func();
+    } catch (const future_chainbuf::cancelled_error&) {
+        // The client went away part way through; there's no one to tell
+        ;
+    } catch (const std::exception& e) {
+        std::ostream os(&con->response_stream());
+        error_detail = write_endpoint_error(*con, os, e);
+    }
+
+    if (use_mutex)
+        lk.unlock();
+
+    log_endpoint_error(error_detail);
+}
+
+namespace {
+    // Reformat compact JSON from the v2 serializer without re-parsing it, so string contents
+    // (which may not be valid UTF-8) pass through unchanged
+    void json_v2_pretty(const std::string& in, std::ostream& os) {
+        int depth = 0;
+        bool in_str = false;
+        bool esc = false;
+
+        auto newline = [&os](int d) {
+            os << '\n';
+            for (int i = 0; i < d; i++)
+                os << "    ";
+        };
+
+        for (size_t i = 0; i < in.size(); i++) {
+            const char c = in[i];
+
+            if (in_str) {
+                os << c;
+
+                if (esc)
+                    esc = false;
+                else if (c == '\\')
+                    esc = true;
+                else if (c == '"')
+                    in_str = false;
+
+                continue;
+            }
+
+            switch (c) {
+                case '"':
+                    in_str = true;
+                    os << c;
+                    break;
+                case '{':
+                case '[':
+                    os << c;
+                    if (i + 1 < in.size() && (in[i + 1] == '}' || in[i + 1] == ']')) {
+                        os << in[++i];
+                        break;
+                    }
+                    newline(++depth);
+                    break;
+                case '}':
+                case ']':
+                    depth = std::max(depth - 1, 0);
+                    newline(depth);
+                    os << c;
+                    break;
+                case ',':
+                    os << c;
+                    newline(depth);
+                    break;
+                case ':':
+                    os << ": ";
+                    break;
+                case ' ':
+                case '\t':
+                case '\r':
+                case '\n':
+                    break;
+                default:
+                    os << c;
+            }
+        }
+
+        os << '\n';
+    }
+
+    // Write each member of a top level array as its own line, or the whole object as one line
+    void json_v2_lines(const std::string& in, std::ostream& os) {
+        const auto b = in.find_first_not_of(" \t\r\n");
+
+        if (b == std::string::npos)
+            return;
+
+        if (in[b] != '[') {
+            os << in << '\n';
+            return;
+        }
+
+        auto emit = [&in, &os](size_t start, size_t end) {
+            const auto s = in.find_first_not_of(" \t\r\n", start);
+            const auto e = in.find_last_not_of(" \t\r\n", end - 1);
+
+            if (s == std::string::npos || e == std::string::npos || s >= end || e < s)
+                return;
+
+            os.write(in.data() + s, e - s + 1);
+            os << '\n';
+        };
+
+        int depth = 0;
+        bool in_str = false;
+        bool esc = false;
+        size_t start = b + 1;
+
+        for (size_t i = b + 1; i < in.size(); i++) {
+            const char c = in[i];
+
+            if (in_str) {
+                if (esc)
+                    esc = false;
+                else if (c == '\\')
+                    esc = true;
+                else if (c == '"')
+                    in_str = false;
+
+                continue;
+            }
+
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '{' || c == '[') {
+                depth++;
+            } else if (c == '}' || c == ']') {
+                if (depth == 0) {
+                    emit(start, i);
+                    return;
+                }
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                emit(start, i);
+                start = i + 1;
+            }
+        }
+    }
+}
+
+void kis_net_web_jsonable_endpoint::handle_request(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+    kis_unique_lock<kis_mutex> lk(mutex, std::defer_lock, __func__);
+
+    if (use_mutex)
+        lk.lock();
+
+    std::ostream os(&con->response_stream());
+    endpoint_error error_detail;
+
+    try {
+        if (content == nullptr) {
+            con->set_status(500);
+            os << "Invalid request:  No backing content or generator\n";
+            return;
+        }
+
+        const auto ft_k = con->uri_params().find("FILETYPE");
+        const auto ext = ft_k != con->uri_params().end() ? str_lower(ft_k->second) : std::string{"json"};
+
+        const bool compact = ext == "json" || ext == "cmd" || ext == "jcmd";
+
+        if (!compact && ext != "prettyjson" && ext != "ekjson" && ext != "itjson") {
+            con->set_status(400);
+            os << "Invalid request:  Unsupported output format\n";
+            return;
+        }
+
+        if (pre_func)
+            pre_func(content);
+
+        json_adapter_v2::raw_field_list fields;
+        con->extract_field_summary_v2(fields);
+
+        if (compact) {
+            json_adapter_v2::serialize(os, content, ext, fields);
+        } else {
+            std::stringstream ss;
+
+            if (ext == "ekjson") {
+                // ELK style, no dots in field names
+                json_adapter_v2::serialize(ss, content, ext, fields,
+                        [](const std::string& n) {
+                            return fmt::format("\"{}\"",
+                                    json_adapter_v2::sanitize_string(multi_replace_all(n, ".", "_")));
+                        });
+            } else {
+                json_adapter_v2::serialize(ss, content, ext, fields);
+            }
+
+            if (ext == "prettyjson")
+                json_v2_pretty(ss.str(), os);
+            else
+                json_v2_lines(ss.str(), os);
+        }
+
+        os.flush();
+
+        if (post_func)
+            post_func(content);
+
+    } catch (const std::exception& e) {
+        error_detail = write_endpoint_error(*con, os, e);
+    }
+
+    if (use_mutex)
+        lk.unlock();
+
+    log_endpoint_error(error_detail);
+}
