@@ -57,8 +57,8 @@ static int check_frame(kis_capture_handler_t *caph, int multi, int gps_mode,
     content = mpack_node_map_uint(packet, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_CONTENT);
     n = len + (multi ? sizeof(head) + sizeof(tail) : 0);
     valid = mpack_tree_size(&tree) == wire_len &&
-        mpack_node_map_count(root) == (size_t) (1 + (gps_mode != 0) + (signal_mode != 0)) &&
-        mpack_node_map_count(packet) == (size_t) (5 + flags) &&
+        mpack_node_map_count(root) == 1 + (size_t) (gps_mode != 0) + (size_t) (signal_mode != 0) &&
+        mpack_node_map_count(packet) == 5 + (size_t) flags &&
         mpack_node_u32(mpack_node_map_uint(packet, KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_LENGTH)) == n + 11 &&
         mpack_node_bin_size(content) == n;
     if (flags)
