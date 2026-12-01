@@ -5,7 +5,8 @@
  *
  * Two data threads retry cf_send_data like a busy helper, a notice thread floods
  * messages, a service thread pings, and a slow writer drains the queue in partial
- * chunks (rb) or one message at a time (ws) under out_ringbuf_lock.  The frame stream
+ * chunks (rb, held off until the ring has refused data and notices) or one message at
+ * a time (ws) under out_ringbuf_lock.  The frame stream
  * must stay intact, every ping get its pong in order, and the drop reports add up to
  * the refused notices, not counting a refused report.  Default rb for 3 seconds.
  */
@@ -154,6 +155,12 @@ static void *drain_thread(void *a) {
     unsigned int r = 12345;
     unsigned int n = 0;
     (void) a;
+    /* Hold the byte ring's writer until data and notices have both been refused, so
+     * the full-ring path runs however slowly the producers are scheduled; the 64K
+     * reply share still has room for the pongs queued meanwhile */
+    while (!is_ws && !atomic_load(&stop_drain) &&
+            (atomic_load(&msg_fail) == 0 || atomic_load(&data_retry) == 0))
+        usleep(100);
     while (!atomic_load(&stop_drain)) {
         r = r * 1103515245 + 12345;
         drain_step(1 + (r >> 8) % 9000);

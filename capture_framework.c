@@ -5231,7 +5231,7 @@ static void cf_ipc_service(kis_capture_handler_t *caph, fd_set *rset, fd_set *ws
                 size_t peeked_sz = 0;
                 uint8_t *peek_buf = NULL;
 
-                peeked_sz = kis_simple_ringbuf_peek_zc(ipc_iter->out_ringbuf, (void **) &peek_buf, 0);
+                peeked_sz = kis_simple_ringbuf_peek_contiguous(ipc_iter->out_ringbuf, (void **) &peek_buf);
 
                 /* Don't know how we'd get here... */
                 if (peeked_sz == 0) {
@@ -6789,7 +6789,7 @@ int cf_send_data(kis_capture_handler_t *caph,
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
 
-    mpack_start_map(&writer, 1 + has_gps + (signal != NULL));
+    mpack_start_map(&writer, (uint32_t) (1 + has_gps + (signal != NULL)));
 
     if (has_gps) {
         mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_DATAREPORT_FIELD_GPSBLOCK);
@@ -7035,7 +7035,7 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
 
-    mpack_start_map(&writer, 1 + has_gps + (signal != NULL));
+    mpack_start_map(&writer, (uint32_t) (1 + has_gps + (signal != NULL)));
 
     if (has_gps) {
         mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_DATAREPORT_FIELD_GPSBLOCK);
