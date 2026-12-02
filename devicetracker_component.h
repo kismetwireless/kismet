@@ -491,11 +491,10 @@ public:
         set_tracker_value<std::string>(devicename, in);
     }
 
+    // A cleared user name puts the device or MAC name back
     __ProxyDynamicL(username, std::string, std::string, std::string, username, username_id,
-            [this](std::string i) -> bool {
-
-            // Always override the common name
-            set_commonname(i);
+            [this](const std::string&) -> bool {
+            reset_commonname();
             return true;
             });
 
@@ -516,6 +515,9 @@ public:
 
     // Drop an inherited name: no name, and the common name back to the user name or the MAC
     void clear_linked_dhcp_name();
+
+    // The common name from the current user name, device name and MAC (dhcp_name::common_name)
+    void reset_commonname();
 
     // A name the device gives itself (SSID, Bluetooth name...) or a phy set, as opposed to
     // none, a blank name, a DHCP name, or its own MAC address

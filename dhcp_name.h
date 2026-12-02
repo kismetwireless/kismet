@@ -120,6 +120,17 @@ inherit decide_inherit(const name_state& wifi, bool wired_present, const name_st
 // written) equal to mac, any case.  mac is written the same way, usually "AA:BB:CC:DD:EE:FF".
 bool is_mac_name(std::string_view name, std::string_view mac);
 
+// The name a device is listed under (kismet.device.base.commonname): the user name, else the
+// device name from any source (a phy, DHCP or a linked record), else the MAC address
+constexpr std::string_view common_name(std::string_view username, std::string_view devicename,
+        std::string_view mac) {
+    if (!username.empty())
+        return username;
+    if (!devicename.empty())
+        return devicename;
+    return mac;
+}
+
 }
 
 #endif
