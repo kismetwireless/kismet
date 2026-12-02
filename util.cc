@@ -486,6 +486,26 @@ std::string munge_to_printable(const std::string& s) noexcept {
     return munge_to_printable(s.data(), s.length());
 }
 
+std::string_view ipv4_text(uint32_t addr, std::array<char, 16>& buf) {
+    // Four octets of at most 3 digits and 3 dots fit in 15
+    size_t p = 0;
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        const unsigned int o = (addr >> shift) & 0xFF;
+
+        if (o >= 100)
+            buf[p++] = static_cast<char>('0' + o / 100);
+        if (o >= 10)
+            buf[p++] = static_cast<char>('0' + (o / 10) % 10);
+        buf[p++] = static_cast<char>('0' + o % 10);
+
+        if (shift != 0)
+            buf[p++] = '.';
+    }
+
+    return std::string_view(buf.data(), p);
+}
+
 std::string munge_to_display(std::string_view in_str, size_t max_len) {
     size_t len = in_str.length();
     const bool cut = len > max_len;

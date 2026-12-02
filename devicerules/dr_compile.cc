@@ -262,6 +262,10 @@ private:
     bool *cur_now;
     uint16_t nregs;
     ankerl::unordered_dense::map<std::string, int> slot_map;
+    // Field tests made by text() so far, against max_text_terms
+    size_t text_terms = 0;
+    bool text_resolved = false;
+    std::vector<int> text_slot_list;
 
     [[noreturn]] void error(const node *n, const std::string& msg) {
         parse_error e(cur_what + ": " + msg, n->line, n->col);
@@ -327,6 +331,7 @@ private:
         switch (fs.leaf) {
             case ftype::integer:
             case ftype::uinteger:
+            case ftype::ipv4:
                 fs.type = vtype::integer;
                 break;
             case ftype::real:
@@ -389,6 +394,11 @@ private:
                     error(n, "in_baseline() needs a field holding one MAC address, such as "
                             "dot11.device/dot11.device.last_bssid");
                 break;
+            case derive::ipv4_text:
+                if (fs.leaf != ftype::ipv4 || fs.index >= 0)
+                    error(n, "'" + full + "' isn't an IPv4 address");
+                fs.type = vtype::string;
+                break;
         }
 
         if (rs.fields.size() >= 65535)
@@ -409,6 +419,17 @@ private:
 
     bool is_multi(const std::unique_ptr<node>& n) {
         return n->kind == nkind::field && rs.fields[n->slot].multi;
+    }
+
+    // An IPv4 field used as a string reads as its dotted text; it stays a number for
+    // numbers and sorts, so existing integer rules keep working
+    void ipv4_as_text(std::unique_ptr<node>& n) {
+        if (n->kind != nkind::field || n->how != derive::none ||
+                rs.fields[n->slot].leaf != ftype::ipv4 || rs.fields[n->slot].index >= 0)
+            return;
+        n->how = derive::ipv4_text;
+        n->slot = resolve_field(n.get(), n->str, -1, std::string(), derive::ipv4_text);
+        n->type = vtype::string;
     }
 
     // Literal int to real, for mixed comparisons
@@ -677,28 +698,49 @@ private:
         return n;
     }
 
-    // text("s") is true when any string text field contains s, ignoring case; text
-    // fields that don't resolve or aren't strings are skipped
-    void expand_text(std::unique_ptr<node>& n) {
-        if (rs.text_fields.empty())
-            error(n.get(), "text() can only be used in device list filters");
+    // The string slots text() searches, resolved on its first use; fields that don't
+    // resolve or aren't strings are left out, and IPv4 fields read as text
+    const std::vector<int>& text_slots(const node *at) {
+        if (text_resolved)
+            return text_slot_list;
+        text_resolved = true;
 
-        std::vector<std::unique_ptr<node>> terms;
         ankerl::unordered_dense::set<int> seen;
 
         for (const auto& t : rs.text_fields) {
             int slot;
             try {
-                slot = resolve_field(n.get(), t);
+                slot = resolve_field(at, t);
+                if (rs.fields[slot].leaf == ftype::ipv4)
+                    slot = resolve_field(at, t, -1, std::string(), derive::ipv4_text);
             } catch (const parse_error&) {
                 continue;
             }
 
-            if (rs.fields[slot].type != vtype::string || !seen.insert(slot).second)
-                continue;
+            if (rs.fields[slot].type == vtype::string && seen.insert(slot).second)
+                text_slot_list.push_back(slot);
+        }
 
+        return text_slot_list;
+    }
+
+    // text("s") is true when any string text field contains s, ignoring case
+    void expand_text(std::unique_ptr<node>& n) {
+        if (rs.text_fields.empty())
+            error(n.get(), "text() can only be used in device list filters");
+
+        const auto& slots = text_slots(n.get());
+
+        text_terms += slots.size();
+        if (text_terms > max_text_terms)
+            error(n.get(), "text() searches too many fields; use fewer text() terms");
+
+        std::vector<std::unique_ptr<node>> terms;
+
+        for (auto slot : slots) {
             auto f = mk_node(nkind::field, n.get());
             f->str = rs.fields[slot].text;
+            f->how = rs.fields[slot].how;
 
             auto s = mk_node(nkind::literal, n.get());
             s->type = vtype::string;
@@ -771,6 +813,10 @@ private:
             n->o = o = mirror(o);
         }
 
+        if (n->b->type == vtype::string || o == op::contains || o == op::icontains ||
+                o == op::startswith || o == op::endswith || o == op::matches)
+            ipv4_as_text(n->a);
+
         auto at = n->a->type;
         auto bt = n->b->type;
 
@@ -841,11 +887,16 @@ private:
     }
 
     void check_in(std::unique_ptr<node>& n) {
-        auto at = n->a->type;
         auto& sn = n->b;
 
         if (sn->kind != nkind::literal || sn->set.empty())
             error(n.get(), "'in' needs a [list] of values");
+
+        if (std::any_of(sn->set.begin(), sn->set.end(),
+                    [](const std::unique_ptr<node>& e) { return e->type == vtype::string; }))
+            ipv4_as_text(n->a);
+
+        auto at = n->a->type;
 
         if (is_lit(n->a))
             error(n.get(), "testing a value against a set");

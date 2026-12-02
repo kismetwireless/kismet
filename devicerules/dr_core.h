@@ -68,6 +68,8 @@ enum class derive : uint8_t {
     days_active,
     // in_baseline(): the device with this MAC is in the baseline
     baseline_mac,
+    // An ipv4 field used as a string: its dotted text
+    ipv4_text,
 };
 
 // When Kismet started, for start_time and uptime; set once at startup
@@ -87,6 +89,9 @@ enum class ftype : uint8_t {
     // Containers of plain values
     string_list,
     real_list,
+    // An IPv4 address held as an integer, first octet in the top byte: compared as a
+    // number with numbers, and as dotted text with strings and in text()
+    ipv4,
 };
 
 struct value {
@@ -404,6 +409,8 @@ struct regex_ent {
 
 // Backtracking cap for rule regexes
 constexpr uint32_t regex_match_limit = 100000;
+// Field tests every text() in a ruleset may expand to, together
+constexpr size_t max_text_terms = 4096;
 constexpr size_t max_regs = 4096;
 
 // Bytecode

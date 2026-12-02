@@ -116,6 +116,10 @@ export function createDataTable(container, {
         // { filter, sort } from query, instead of search
         filter: null,
         unfiltered: 0,
+        // The search box's error came from the server, and clears once it takes the search
+        serverQueryError: false,
+        // { key, err } for the search the server refused (see refuse)
+        refused: null,
         timer: null,
         rowHeight: 0,
         lastScroll: 0,
@@ -158,11 +162,22 @@ export function createDataTable(container, {
                     .filter(Boolean).join('\n') : queryHelp;
         }
 
-        if (next.search === state.search && JSON.stringify(next.filter) === JSON.stringify(state.filter))
+        if (next.search === state.search && JSON.stringify(next.filter) === JSON.stringify(state.filter)) {
+            // Enter asks again for a search the server refused
+            if (refusedNow()) {
+                state.refused = null;
+                restart(true);
+            }
             return;
+        }
         const resort = (next.filter?.sort ?? '') !== (state.filter?.sort ?? '');
         state.search = next.search;
         state.filter = next.filter;
+        // The server's error was about the last search
+        if (state.serverQueryError) {
+            state.serverQueryError = false;
+            showQueryError(null);
+        }
         if (resort)
             buildHeader();
         restart(true);
@@ -172,7 +187,9 @@ export function createDataTable(container, {
     const searchInput = el('input', { type: 'search', class: 'search', placeholder: query ? 'Search or filter' : 'Search',
         title: query ? queryHelp : '',
         oninput: () => (searchInput.value.trim() === '' ? applySearch() : typedSearch()),
-        onsearch: applySearch });
+        onsearch: applySearch,
+        // Firefox has no search event
+        onkeydown: (e) => (e.key === 'Enter' ? applySearch() : null) });
     const queryError = el('span', { class: 'search-error', hidden: true, role: 'alert' });
 
     function showQueryError(text) {
@@ -536,11 +553,27 @@ export function createDataTable(container, {
         const all = new Map();
         const add = (spec) => all.set(fieldName(spec), spec);
         alwaysFields.forEach(add);
-        listOf(searchFields).forEach((f) => (f.fields ?? [f]).forEach(add));
+        listOf(searchFields).forEach((f) => (typeof f === 'object' ? f.fields ?? [] : [f]).forEach(add));
         shownColumns.forEach((c) => c.fields.forEach(add));
         listOf(icons).forEach((i) => i.fields.forEach(add));
         activeHighlights().forEach(({ h }) => h.fields.forEach(add));
         return [...all.values()];
+    }
+
+    // The request body: the fields, and while searching the search fields'
+    // searchOnly paths, within the server's limits (32 paths of 1-512 bytes)
+    function requestBody() {
+        const body = { fields: wantedFields() };
+        if (!searching())
+            return body;
+        const paths = new Set();
+        for (const f of listOf(searchFields))
+            for (const p of Array.isArray(f?.searchOnly) ? f.searchOnly : [])
+                if (typeof p === 'string' && /^[\x21-\x7e]{1,512}$/.test(p) && paths.size < 32)
+                    paths.add(p);
+        if (paths.size)
+            body.search_fields = [...paths];
+        return body;
     }
 
     // Row height, measured from a real row: rows are sized in em, so the
@@ -673,7 +706,8 @@ export function createDataTable(container, {
     }
 
     function showOutline() {
-        if (rows.total !== null) {
+        // A search the server refused has nothing coming; the message says why
+        if (rows.total !== null || refusedNow()) {
             outline?.done();
             outline = null;
             return;
@@ -698,6 +732,21 @@ export function createDataTable(container, {
 
     const searching = () => !!(state.search || state.filter?.filter);
 
+    // A search or filter the server refused (400: too long, too slow, a bad
+    // filter) isn't asked for again until it changes or Enter is pressed, so
+    // a slow search doesn't run over and over
+    const queryKey = () => JSON.stringify([typeof endpoint === 'function' ? endpoint() : endpoint,
+        state.search, state.filter?.filter ?? '', state.filter?.sort ?? '']);
+    const refusedNow = () => state.refused !== null && state.refused.key === queryKey();
+
+    function refuse(why, text) {
+        const err = new api.ApiError(400, text);
+        state.refused = { key: queryKey(), err };
+        state.serverQueryError = true;
+        showQueryError(why);
+        return err;
+    }
+
     const searchKey = (target) => JSON.stringify([target.endpoint, state.search, state.filter?.filter ?? '']);
 
     // The matches in countIn's list, when it has one and the count is for
@@ -710,7 +759,7 @@ export function createDataTable(container, {
 
     async function countOther() {
         const target = searching() ? countIn?.() : null;
-        if (!target || state.other.busy)
+        if (!target || state.other.busy || refusedNow())
             return;
         const key = searchKey(target);
         if (key === state.other.key && Date.now() - state.other.at < countSeconds * 1000)
@@ -719,7 +768,7 @@ export function createDataTable(container, {
         let count = null;
         try {
             // Only the count: one row, unsorted
-            const result = await api.post(target.endpoint, { fields: wantedFields() }, {
+            const result = await api.post(target.endpoint, requestBody(), {
                 page: 0, length: 1,
                 search: state.search || undefined,
                 filter: state.filter?.filter || undefined,
@@ -760,7 +809,9 @@ export function createDataTable(container, {
             countInfo.textContent += ' (paused)';
 
         let text = '';
-        if (state.error && rows.total === null)
+        if (refusedNow())
+            text = state.refused.err.message;
+        else if (state.error && rows.total === null)
             text = `Could not load ${noun}: ${state.error.message}`;
         else if (total === 0)
             text = searching() ? `No ${noun} match the search` +
@@ -771,6 +822,8 @@ export function createDataTable(container, {
     }
 
     async function loadPage(page, size, signal) {
+        if (refusedNow())
+            throw state.refused.err;
         countOther();
         const sortColumn = columns.get(state.sort.column);
         const vars = {
@@ -786,7 +839,7 @@ export function createDataTable(container, {
         const path = typeof endpoint === 'function' ? endpoint() : endpoint;
         let result;
         try {
-            result = await api.post(path, { fields: wantedFields() }, vars, { signal });
+            result = await api.post(path, requestBody(), vars, { signal });
         } catch (err) {
             // The server's own check of a filter
             let j = null;
@@ -798,10 +851,21 @@ export function createDataTable(container, {
                 }
             }
             if (j?.error) {
-                showQueryError(`${j.in === 'sort' ? 'Sort' : 'Filter'}: ${j.error}`);
-                throw new api.ApiError(400, `the ${j.in === 'sort' ? 'sort' : 'filter'} didn't work: ${j.error}`);
+                const what = j.in === 'sort' ? 'sort' : 'filter';
+                throw refuse(`${j.in === 'sort' ? 'Sort' : 'Filter'}: ${j.error}`, `The ${what} didn't work: ${j.error}`);
+            }
+            // A search the server turned away: too long, or too slow
+            if (state.search && err instanceof api.ApiError && err.status === 400) {
+                const why = err.message.replace(/^Invalid (request|search): /, '');
+                const again = /took longer/.test(why) ? '; press Enter in the search box to try again' : '';
+                throw refuse(`Search: ${why}`, `The search didn't work: ${why}${again}`);
             }
             throw err;
+        }
+        // The server took the search this time
+        if (state.serverQueryError) {
+            state.serverQueryError = false;
+            showQueryError(null);
         }
         state.unfiltered = result.total_row ?? 0;
         return { rows: result.data ?? [], total: result.last_row ?? 0 };

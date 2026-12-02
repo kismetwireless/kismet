@@ -102,8 +102,8 @@ export function register(kismet) {
         tooltip: (row) => allOf(hostNames(row.eth_names)),
     });
 
-    // The device list's search can't look inside lists, so addresses, names
-    // and VLANs are filters: ip == 192.0.2.10, hostname ~ printer, vlan == 20
+    // Addresses and names are searched (searchOnly, below), and with VLANs are
+    // filters too: ip == 192.0.2.10, hostname ~ printer, vlan == 20
     const filterHint = (id, names, fields, more = {}) => ui.filterHints.add({ id, phy, names, fields, ...more });
     filterHint('eth_ip', ['ip'], [`${e}/${e}.ipv4/${e}.ip.address`, `${e}/${e}.ipv6/${e}.ip.address`],
         { help: 'IPv4 and IPv6 addresses of Ethernet devices' });
@@ -112,9 +112,10 @@ export function register(kismet) {
     filterHint('eth_vlan', ['vlan'], [`${e}/${e}.vlans/${e}.vlan.vid`],
         { filterKind: 'number', help: 'VLAN IDs Ethernet devices sent on (the outer tag)' });
     ui.searchFields.add({
-        id: 'ethernet', phy, description: 'DHCP vendor class',
+        id: 'ethernet', phy, description: 'DHCP vendor class, IP addresses and hostnames',
         fields: [`${e}/${e}.dhcp_vendor`, `${e}/${e}.dhcpv6_vendor`],
-        help: 'DHCP and DHCPv6 vendor class of Ethernet devices',
+        searchOnly: [`${e}/${e}.ipv4/${e}.ip.address`, `${e}/${e}.ipv6/${e}.ip.address`, `${e}/${e}.names/${e}.name.name`],
+        help: 'DHCP and DHCPv6 vendor class, IP addresses and hostnames of Ethernet devices',
     });
 
     // ---- links to devices by MAC -------------------------------------------

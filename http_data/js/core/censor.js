@@ -28,6 +28,7 @@
 // names in them.
 
 import * as settings from './settings.js';
+import { ipv4 } from './format.js';
 
 const off = new Set(['0', 'false', 'no', 'off']);
 const params = new URLSearchParams(location.search);
@@ -80,6 +81,7 @@ export function apply(next) {
 const identField = /(?:^|[._])(?:name|commonname|username|longname|shortname|ssid|callsign|hostname|dhcp_host|identity|serial|serial_number|serialnumber|nodeid|owner|imei|imsi|cellid|address|gateway|ipv4|url|notes|addr_a|addr_b|client_id|dhcpv6_duid)$/;
 const notIdent = /^kismet\.(?:system|datasource|gps|alert|devicerules|plugin|logfile|stream|httpd|phy|range|eventbus|messagebus)\.|(?:phyname|company_name|uuid_name|appearance_name|vendor_name|state_name|type_name|default_name|phy_name|dirname|model_name|ssidalert\.name)$/;
 const alsoIdent = new Set(['kismet.datasource.cell.modem_imei']);
+const ipdataField = /^kismet\.common\.ipdata\.(?:address|gateway)$/;
 
 const macPattern = /\b([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})\2[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}\b/g;
 const macOnly = /^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$/;
@@ -110,6 +112,12 @@ function remember(s) {
 }
 
 function learnValue(key, v) {
+    // Wi-Fi client addresses are numbers the page shows as dotted text
+    if (typeof v === 'number' && ipdataField.test(key)) {
+        const ip = ipv4(v);
+        if (ip)
+            remember(ip);
+    }
     if (typeof v === 'number')
         v = String(v);
     if (typeof v !== 'string')

@@ -106,6 +106,10 @@ export const phyColors = createRegistry('phyColors', {
 // fields people will search for (a ship's name, an aircraft's callsign) here.
 // The id names them all in the search box's filters.
 //   id, description, fields,
+//   searchOnly: paths the server searches without sending them, for fields
+//     inside lists (an Ethernet device's addresses, a Wi-Fi client's DHCP
+//     hostname); sent as search_fields only while searching.  fields may be
+//     left out when searchOnly is given.
 //   filterKind: the kind of the fields that aren't text, as { path: kind }
 //   filterConvert: for duration fields, as { path: function } (see columns)
 //   filterEmpty, filterPresent: as for columns, one for all or { path: ... }
@@ -113,8 +117,7 @@ export const phyColors = createRegistry('phyColors', {
 //   help: what the fields are, for the search help (default: description)
 //   phy: the phy (as the server names it) these fields belong to, for the search help
 export const searchFields = createRegistry('searchFields', {
-    required: ['fields'],
-    defaults: { description: '' },
+    defaults: { description: '', fields: [], searchOnly: [] },
 });
 
 // Names the search box's filters know for fields that aren't columns or

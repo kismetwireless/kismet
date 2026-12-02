@@ -18,6 +18,11 @@
 
 #include "config.h"
 
+#include <algorithm>
+#include <array>
+#include <span>
+#include <string_view>
+
 #include "devicetracker_view_workers.h"
 #include "devicetracker_component.h"
 #include "util.h"
@@ -265,67 +270,97 @@ bool device_tracker_view_stringmatch_worker::match_device(std::shared_ptr<kis_tr
 }
 
 device_tracker_view_icasestringmatch_worker::device_tracker_view_icasestringmatch_worker(const std::string& in_query,
-        const std::vector<std::vector<int>>& in_paths) :
+        const std::vector<std::vector<int>>& in_paths,
+        const std::vector<std::vector<int>>& in_list_paths,
+        std::chrono::steady_clock::time_point in_deadline) :
     query { in_query },
-    fieldpaths { in_paths } {
+    fieldpaths { in_paths },
+    list_paths { in_list_paths },
+    deadline { in_deadline } {
 
     // Generate cached match for mac addresses
     mac_addr::prepare_search_term(query, mac_query_term, mac_query_term_len);
+
+    for (size_t i = 0; i < ipv4_ids.size(); i++)
+        ipv4_ids[i] = Globalreg::globalreg->entrytracker->get_field_id(std::string(ipv4_text_fields[i]));
 }
 
-bool device_tracker_view_icasestringmatch_worker::match_device(std::shared_ptr<kis_tracked_device_base> device) {
-    bool matched = false;
-
-    auto icasesearch = [](const std::string& haystack, const std::string& needle) -> bool {
+namespace {
+    bool icasesearch(std::string_view haystack, const std::string& needle) {
         auto pos = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
                 [](unsigned char ch1, unsigned char ch2) -> bool {
                     return std::toupper(ch1) == std::toupper(ch2);
                 });
         return (pos != haystack.end());
-    };
+    }
+}
+
+bool device_tracker_view_icasestringmatch_worker::match_leaf(const shared_tracker_element& field) const {
+    if (field == nullptr)
+        return false;
+
+    // IPv4 addresses held as integers match as dotted text; 0 is no address
+    if (field->get_type() == tracker_type::tracker_uint64 && field->get_id() != 0 &&
+            std::find(ipv4_ids.begin(), ipv4_ids.end(), field->get_id()) != ipv4_ids.end()) {
+        const auto v = static_cast<tracker_element_uint64 *>(field.get())->get();
+        if (v == 0 || v > UINT32_MAX)
+            return false;
+        std::array<char, 16> buf;
+        return icasesearch(ipv4_text(static_cast<uint32_t>(v), buf), query);
+    }
+
+    std::string val;
+
+    switch (field->get_type()) {
+        case tracker_type::tracker_string:
+        case tracker_type::tracker_string_pointer:
+            // We can only do a straight string match against string fields
+            return icasesearch(get_tracker_value<std::string>(field), query);
+        case tracker_type::tracker_byte_array:
+            // Try a raw string match against a binary field
+            return icasesearch(std::static_pointer_cast<tracker_element_byte_array>(field)->get(), query);
+        case tracker_type::tracker_vector_string:
+            // Any one of a list of strings, such as tags
+            for (const auto& s : *std::static_pointer_cast<tracker_element_vector_string>(field)) {
+                if (icasesearch(s, query))
+                    return true;
+            }
+            return false;
+        case tracker_type::tracker_mac_addr:
+            // If we were able to interpret the query term as a partial mac address, do a
+            // mac compare
+            if (mac_query_term_len != 0)
+                return std::static_pointer_cast<tracker_element_mac_addr>(field)->get().partial_search(mac_query_term,
+                        mac_query_term_len);
+            return false;
+        default:
+            if (Globalreg::globalreg->entrytracker->search_xform(field, val))
+                return icasesearch(val, query);
+            return false;
+    }
+}
+
+bool device_tracker_view_icasestringmatch_worker::match_device(std::shared_ptr<kis_tracked_device_base> device) {
+    // Lists can be long, so the whole search is bounded; the rest of the devices don't match
+    if (!expired && (++checked & 63) == 0 && std::chrono::steady_clock::now() > deadline)
+        expired = true;
+
+    if (expired)
+        return false;
 
     for (const auto& i : fieldpaths) {
-        auto field = get_tracker_element_path(i, device);
-        std::string val;
+        if (match_leaf(get_tracker_element_path(i, device)))
+            return true;
+    }
 
-        if (field == nullptr)
-            continue;
+    if (list_paths.empty())
+        return false;
 
-        switch (field->get_type()) {
-            case tracker_type::tracker_string:
-            case tracker_type::tracker_string_pointer:
-                // We can only do a straight string match against string fields
-                matched = icasesearch(get_tracker_value<std::string>(field), query);
-                break;
-            case tracker_type::tracker_byte_array:
-                // Try a raw string match against a binary field
-                matched = icasesearch(std::static_pointer_cast<tracker_element_byte_array>(field)->get(), query);
-                break;
-            case tracker_type::tracker_vector_string:
-                // Any one of a list of strings, such as tags
-                for (const auto& s : *std::static_pointer_cast<tracker_element_vector_string>(field)) {
-                    if (icasesearch(s, query)) {
-                        matched = true;
-                        break;
-                    }
-                }
-                break;
-            case tracker_type::tracker_mac_addr:
-                if (mac_query_term_len != 0) {
-                    // If we were able to interpret the query term as a partial
-                    // mac address, do a mac compare
-                    matched =
-                        std::static_pointer_cast<tracker_element_mac_addr>(field)->get().partial_search(mac_query_term, mac_query_term_len);
-                }
-                break;
-            default:
-                if (Globalreg::globalreg->entrytracker->search_xform(field, val)) {
-                    matched = icasesearch(val, query);
-                }
-                break;
-        }
+    const shared_tracker_element root = device;
+    auto leaf = [this](const shared_tracker_element& e) { return match_leaf(e); };
 
-        if (matched)
+    for (const auto& p : list_paths) {
+        if (any_tracker_element_path(std::span<const int>(p), root, leaf, max_search_nesting))
             return true;
     }
 
