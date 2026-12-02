@@ -260,14 +260,10 @@ public:
 
     template<typename T>
     std::shared_ptr<T> new_packet_component() {
-        // One pool per component type, made on first use; pools protect their own state,
-        // and pooled objects outliving the pool are simply deleted
-        static const auto pool = [] {
-            auto p = std::make_shared<shared_object_pool<T>>();
-            p->set_max(1024);
-            p->set_reset([](T *c) { c->reset(); });
-            return p;
-        }();
+        // One pool per component type, made on first use, for the life of the process: packet
+        // threads and timers can still release components while static destructors run at exit
+        constexpr size_t pool_max = 1024;
+        static kis_no_destroy<shared_object_pool<T>> pool{pool_max, [](T *c) { c->reset(); }};
 
         return pool->acquire();
     }

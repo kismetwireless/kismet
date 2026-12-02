@@ -62,6 +62,7 @@ test/dot11_ie/framing_test
 test/dot11_ie/vendor_test
 test/dot11_p2p/noa_test
 test/packet_content/content_lock_test
+test/packet_content/pool_lifetime_test
 test/dot11_rate/rate_test
 test/dot11_rate/decode_fuzz
 test/dot11_rate/rate_dump

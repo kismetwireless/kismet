@@ -21,11 +21,34 @@
 
 #include <functional>
 #include <memory>
+#include <new>
 #include <stack>
 #include <thread>
 #include <mutex>
+#include <utility>
 
 #include "kis_mutex.h"
+
+// An object built in place and never destroyed, for function-local statics that other threads
+// can still use while static destructors run at exit.  What it owns stays reachable, so leak
+// checkers don't report it.
+template <class T>
+class kis_no_destroy {
+public:
+    template <typename... Args>
+    explicit kis_no_destroy(Args&&... args) {
+        ::new (static_cast<void *>(storage_)) T(std::forward<Args>(args)...);
+    }
+
+    kis_no_destroy(const kis_no_destroy&) = delete;
+    kis_no_destroy& operator=(const kis_no_destroy&) = delete;
+
+    T& get() noexcept { return *std::launder(reinterpret_cast<T *>(storage_)); }
+    T *operator->() noexcept { return &get(); }
+
+private:
+    alignas(T) unsigned char storage_[sizeof(T)] = {};
+};
 
 template <class T>
 class shared_object_pool {
@@ -81,6 +104,11 @@ public:
         this_(new shared_object_pool<T>*(this)),
         max_sz{maxsz},
         reset_([](T*) {}) { }
+
+    shared_object_pool(size_t maxsz, std::function<void (T*)> reset) :
+        this_(new shared_object_pool<T>*(this)),
+        max_sz{maxsz},
+        reset_(std::move(reset)) { }
 
     virtual ~shared_object_pool() { }
 
