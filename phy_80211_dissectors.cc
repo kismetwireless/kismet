@@ -708,9 +708,11 @@ int kis_80211_phy::packet_dot11_assign_thread(kis_packet *in_pack) {
 // which changes every beacon with the DTIM count and the buffered traffic, and of the QBSS load;
 // the TIM keeps only its number, since its length follows the traffic bitmap.  Multiple BSSID
 // elements (71) keep only their number too, and are summed into mbssid_csum instead.  With none
-// of these present it is the CRC of the whole tag list.
+// of these present it is the CRC of the whole tag list.  p2p_attrs gets the offset of the
+// attributes of the first P2P IE, found the way rtlwifi finds it (npos if none).
 static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& cs,
-        dot11_qbss_load& qbss, uint32_t& mbssid_csum) {
+        dot11_qbss_load& qbss, uint32_t& mbssid_csum, size_t& p2p_attrs) {
+    p2p_attrs = std::string_view::npos;
     uint8_t ds_channel = 0, ht_channel = 0;
     uint32_t csum = 0;
     size_t pos = 0;
@@ -740,6 +742,9 @@ static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& 
             cs.op_class = d[1];
             cs.new_channel = d[2];
             cs.count = d[3];
+        } else if (p2p_attrs == std::string_view::npos && dot11_wfa_p2p_ie::is_rtlwifi_p2p_ie(tag,
+                    std::string_view(reinterpret_cast<const char *>(d), tag_len))) {
+            p2p_attrs = pos + 2 + dot11_wfa_p2p_ie::p2p_oui_type.size();
         }
 
         // Multiple BSSID elements (71) get their own checksum, since EMA APs rotate them
@@ -768,6 +773,15 @@ static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& 
     cs.cur_channel = ht_channel != 0 ? ht_channel : ds_channel;
 
     return crc32_fast(ies + run, len - run, csum);
+}
+
+static void raise_rtlwifi_p2p(alert_tracker& alerts, int ref, kis_packet *in_pack,
+        const dot11_packinfo *packinfo, const std::string& channel) {
+    alerts.raise_alert(ref, in_pack, packinfo->bssid_mac, packinfo->source_mac,
+            packinfo->dest_mac, packinfo->other_mac, channel,
+            "A Wi-Fi Direct P2P packet with an oversized Notice of Absence report "
+            "seen.  This may indicate an attempt to exploit a bug "
+            "in the Linux RTLWIFI drivers as detailed in CVE-2019-17666");
 }
 
 // hidedata: cut a data frame and the link frame it came from to the capture headers and the
@@ -1084,6 +1098,22 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
         std::optional<dot11_fixed_parameters> fixparm;
 
+        // Beacons and probe responses reach the IE dissector only when their advertised tags
+        // change, so the rtlwifi P2P check runs here on every one; the alert rate limit covers
+        // repeats
+        auto check_rtlwifi_p2p = [&](size_t p2p_attrs) {
+            if (p2p_attrs == std::string_view::npos)
+                return;
+
+            const auto tagged = chunk->substr(packinfo->header_offset);
+            if (!dot11_wfa_p2p_ie::noa_exceeds_rtlwifi_max(tagged.substr(p2p_attrs)))
+                return;
+
+            const auto chan = packinfo->chan_switch.cur_channel;
+            raise_rtlwifi_p2p(*alertracker, alert_rtlwifi_p2p_ref, in_pack, packinfo.get(),
+                    chan != 0 ? fmt::format("{}", chan) : packinfo->channel);
+        };
+
         // Association and reassociation frames have no timestamp or beacon interval; their
         // body starts directly with the capability field
         const char *capability = nullptr;
@@ -1215,10 +1245,14 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
                 packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
 
-                packinfo->ietag_csum =
-                    walk_adv_ies(reinterpret_cast<const uint8_t *>(chunk->data()) + packinfo->header_offset,
-                        chunk->length() - packinfo->header_offset, packinfo->chan_switch,
-                        packinfo->qbss_load, packinfo->mbssid_csum);
+                {
+                    size_t p2p_attrs = std::string_view::npos;
+                    packinfo->ietag_csum =
+                        walk_adv_ies(reinterpret_cast<const uint8_t *>(chunk->data()) + packinfo->header_offset,
+                            chunk->length() - packinfo->header_offset, packinfo->chan_switch,
+                            packinfo->qbss_load, packinfo->mbssid_csum, p2p_attrs);
+                    check_rtlwifi_p2p(p2p_attrs);
+                }
 
                 break;
 
@@ -1257,10 +1291,14 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 packinfo->beacon_interval = fixparm->beacon;
 
-                packinfo->ietag_csum =
-                    walk_adv_ies(reinterpret_cast<const uint8_t *>(chunk->data()) + packinfo->header_offset,
-                        chunk->length() - packinfo->header_offset, packinfo->chan_switch,
-                        packinfo->qbss_load, packinfo->mbssid_csum);
+                {
+                    size_t p2p_attrs = std::string_view::npos;
+                    packinfo->ietag_csum =
+                        walk_adv_ies(reinterpret_cast<const uint8_t *>(chunk->data()) + packinfo->header_offset,
+                            chunk->length() - packinfo->header_offset, packinfo->chan_switch,
+                            packinfo->qbss_load, packinfo->mbssid_csum, p2p_attrs);
+                    check_rtlwifi_p2p(p2p_attrs);
+                }
 
                 break;
 
@@ -2038,8 +2076,9 @@ std::shared_ptr<dot11_packinfo> kis_80211_phy::build_mbssid_packinfo(const dot11
 
     // Changes only when what the BSS advertises changes, like the transmitter's checksum
     uint32_t mbssid_csum = 0;
+    size_t p2p_attrs = std::string_view::npos;
     pi->ietag_csum = walk_adv_ies(reinterpret_cast<const uint8_t *>(merged.data()), merged.length(),
-            pi->chan_switch, pi->qbss_load, mbssid_csum);
+            pi->chan_switch, pi->qbss_load, mbssid_csum, p2p_attrs);
 
     return pi;
 }
@@ -2064,12 +2103,34 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
 
     // Do a first-order processing of the tags to make sure it's a valid frame
     if (packinfo->ie_tags.size() == 0) {
+        // rtlwifi reads P2P attributes through the end of the tagged parameters, so judge the raw
+        // bytes, even when the IE structure is corrupt (CVE-2019-17666).  Beacons and probe
+        // responses are checked on every frame by the classifier instead.
+        const bool advertisement = packinfo->type == packet_management &&
+            (packinfo->subtype == packet_sub_beacon || packinfo->subtype == packet_sub_probe_resp);
+        const bool rtlwifi_overflow = !advertisement && packinfo->header_offset < chunk->length() &&
+            dot11_wfa_p2p_ie::rtlwifi_noa_overflow(chunk->substr(packinfo->header_offset));
+
+        auto raise_rtlwifi_alert = [&](const std::string& channel) {
+            raise_rtlwifi_p2p(*alertracker, alert_rtlwifi_p2p_ref, in_pack, packinfo, channel);
+        };
+
         try {
             packinfo->ie_tags.parse_bytes(chunk->substr(packinfo->header_offset));
         } catch (const std::exception& e) {
             // fmt::print(stderr, "debug - IE tag structure corrupt\n");
             packinfo->corrupt = 1;
+            if (rtlwifi_overflow)
+                raise_rtlwifi_alert(packinfo->channel);
             return -1;
+        }
+
+        if (rtlwifi_overflow) {
+            const auto ds = packinfo->ie_tags.tags_map().find(3);
+            if (ds != packinfo->ie_tags.tags_map().end() && ds->second->tag_len() == 1)
+                raise_rtlwifi_alert(fmt::format("{}", static_cast<uint8_t>(ds->second->tag_data()[0])));
+            else
+                raise_rtlwifi_alert(packinfo->channel);
         }
     }
 
@@ -2725,33 +2786,6 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                                     packinfo->owe_transition.parse(vendor.vendor_tag());
                                     packinfo->cryptset |= crypt_wpa_owe;
                                     break;
-                                }
-
-                                // Look for WFA p2p to check the rtlwifi exploit
-                                dot11_ie_221_wfa wfa;
-                                wfa.parse(vendor.vendor_tag());
-
-                                if (wfa.wfa_subtype() == dot11_ie_221_wfa::wfa_sub_p2p()) {
-                                    auto ietags = Globalreg::new_from_pool<dot11_wfa_p2p_ie>();
-                                    ietags->parse(wfa.wfa_content());
-
-                                    for (const auto& wfa_ie_tag : *(ietags->tags())) {
-                                        if (ie_tag.tag_num() == 12) {
-                                            // Affected code in rtlwifi:
-                                            // noa_num = (noa_len - 2) / 13;
-                                            // if (noa_num > P2P_MAX_NOA_NUM)
-                                            // and P2P_MAX_NOA_NUM is 2, therefore:
-                                            if (wfa_ie_tag->tag_len() > 28) {
-                                                alertracker->raise_alert(alert_rtlwifi_p2p_ref, in_pack,
-                                                        packinfo->bssid_mac, packinfo->source_mac,
-                                                        packinfo->dest_mac, packinfo->other_mac,
-                                                        packinfo->channel,
-                                                        "A Wi-Fi Direct P2P packet with an over-long Notification of Absence report "
-                                                        "seen.  This may indicate an attempt to exploit a bug "
-                                                        "in the Linux RTLWIFI drivers as detailed in CVE-2019-17666");
-                                            }
-                                        }
-                                    }
                                 }
                             } catch (...) { }
 

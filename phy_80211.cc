@@ -84,7 +84,6 @@
 #include "dot11_parsers/dot11_ie_221_wpa_transition.h"
 #include "dot11_parsers/dot11_ie_221_rsn_pmkid.h"
 #include "dot11_parsers/dot11_ie_221_wfa.h"
-#include "dot11_parsers/dot11_p2p_ie.h"
 
 #include "phy_80211_components_v2.h"
 
@@ -165,10 +164,6 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     Globalreg::enable_pool_type<dot11_ie_221_owe_transition>([](auto *a) { a->reset(); });
 
     Globalreg::enable_pool_type<dot11_ie_221_ms_wps>([](auto *a) { a->reset(); });
-
-    Globalreg::enable_pool_type<dot11_wfa_p2p_ie>([](auto *a) { a->reset(); });
-    Globalreg::enable_pool_type<dot11_wfa_p2p_ie::shared_ie_tag_vector>([](auto *a) { a->clear(); });
-    Globalreg::enable_pool_type<dot11_wfa_p2p_ie::dot11_wfa_p2p_ie_tag>([](auto *a) { a->reset(); });
 
     set_phy_name("IEEE802.11");
 
