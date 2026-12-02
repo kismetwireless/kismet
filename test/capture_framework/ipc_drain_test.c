@@ -64,7 +64,7 @@ int main(void) {
     pthread_mutexattr_t mutexattr;
     int p[2];
     uint8_t chunk[RING_SZ], rbuf[PIPE_SZ * 4];
-    size_t queued = 0, received = 0, i, idle = 0;
+    size_t queued = 0, received = 0, prefill = 0, i, idle = 0;
     int mismatch = 0;
 
     caph = cf_handler_init("ipcdrain");
@@ -101,6 +101,16 @@ int main(void) {
     memset(chunk, 0, sizeof(chunk));
     kis_simple_ringbuf_write(ipc->out_ringbuf, chunk, START_POS);
     kis_simple_ringbuf_read(ipc->out_ringbuf, NULL, START_POS);
+
+    /* Fill the pipe so the first drain meets EAGAIN; without F_SETPIPE_SZ (macOS) the
+     * pipe is too large to ever fill from the reads below.  The reader discards these */
+    for (;;) {
+        ssize_t w = write(p[1], chunk, sizeof(chunk));
+        if (w <= 0)
+            break;
+        prefill += (size_t) w;
+    }
+    CHECK(prefill > 0);
 
     watch_fd = p[1];
     watch_rb = ipc->out_ringbuf;
@@ -139,10 +149,13 @@ int main(void) {
         /* Read a little at a time so the pipe stays full and writes come back short */
         r = read(p[0], rbuf, (n_writes % 3 == 0) ? sizeof(rbuf) : PIPE_SZ / 3);
         if (r > 0) {
-            for (i = 0; i < (size_t) r; i++)
-                if (rbuf[i] != stream_byte(received + i))
+            size_t skip = prefill < (size_t) r ? prefill : (size_t) r;
+
+            prefill -= skip;
+            for (i = skip; i < (size_t) r; i++)
+                if (rbuf[i] != stream_byte(received + i - skip))
                     mismatch = 1;
-            received += (size_t) r;
+            received += (size_t) r - skip;
             idle = 0;
         } else {
             idle++;
