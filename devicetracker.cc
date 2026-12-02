@@ -1173,28 +1173,34 @@ int device_tracker::register_phy_handler(kis_phy_handler *in_weak_handler) {
     // phy_mutex is not recursive; release it before building views and publishing events
     lk.unlock();
 
+    // Plugins register phys after the httpd and IO threads start; phy_view_map readers hold
+    // devicelist_mutex.  The view (and its routes) is built unlocked, phy ids are never reused.
     if (map_phy_views) {
         auto phy_id = strongphy->fetch_phy_id();
 
-        auto k = phy_view_map.find(phy_id);
-        if (k == phy_view_map.end()) {
-            auto phy_view =
-                std::make_shared<device_tracker_view>(fmt::format("phy-{}", strongphy->fetch_phy_name()),
-                        fmt::format("{} devices", strongphy->fetch_phy_name()),
-                        std::vector<std::string>{"phy", strongphy->fetch_phy_name()},
-                        [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
-                            return dev->get_phyid() == phy_id;
-                        },
-                        [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
-                            return dev->get_phyid() == phy_id;
-                        }
-                        );
-            phy_view_map[phy_id] = phy_view;
+        auto phy_view =
+            std::make_shared<device_tracker_view>(fmt::format("phy-{}", strongphy->fetch_phy_name()),
+                    fmt::format("{} devices", strongphy->fetch_phy_name()),
+                    std::vector<std::string>{"phy", strongphy->fetch_phy_name()},
+                    [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
+                        return dev->get_phyid() == phy_id;
+                    },
+                    [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
+                        return dev->get_phyid() == phy_id;
+                    }
+                    );
 
-            if (!strongphy->fetch_phy_indexed()) {
-                phy_view->set_indexed(false);
-            }
+        if (!strongphy->fetch_phy_indexed()) {
+            phy_view->set_indexed(false);
+        }
 
+        bool inserted = false;
+        {
+            kis_lock_guard<kis_mutex> dlk(devicelist_mutex, "device_tracker register_phy_handler phy_view_map");
+            inserted = phy_view_map.try_emplace(phy_id, phy_view).second;
+        }
+
+        if (inserted) {
             add_view(phy_view);
         }
     }
