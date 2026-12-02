@@ -95,7 +95,7 @@ protected:
 
     kis_mutex packet_mutex;
 
-    std::atomic<bool> log_open;
+    std::atomic<bool> log_open{false};
 
     bool log_duplicate_packets;
     bool log_data_packets;

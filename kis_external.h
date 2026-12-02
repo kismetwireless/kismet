@@ -178,7 +178,7 @@ public:
         return stopped_;
     }
 
-    std::atomic<bool> stopped_;
+    std::atomic<bool> stopped_{false};
 
     std::shared_ptr<kis_external_interface> interface_;
     boost::asio::io_context::strand strand_;
@@ -656,17 +656,17 @@ protected:
     unsigned int send_pong(uint32_t ping_seqno);
     unsigned int send_shutdown(std::string reason);
 
-    std::atomic<bool> cancelled;
+    std::atomic<bool> cancelled{false};
 
     kis_mutex ext_mutex;
 
     std::shared_ptr<time_tracker> timetracker;
     std::shared_ptr<ipc_tracker_v2> ipctracker;
 
-    std::atomic<uint32_t> seqno;
+    std::atomic<uint32_t> seqno{0};
     // Liveness: when the last whole frame of any type came from the helper, not
     // only the last PONG; a busy helper's PONG queues behind its data
-    std::atomic<time_t> last_pong;
+    std::atomic<time_t> last_pong{0};
 
     int ping_timer_id;
 
@@ -695,7 +695,7 @@ protected:
 
     kis_ipc_record ipc;
 
-    std::atomic<unsigned int> protocol_version;
+    std::atomic<unsigned int> protocol_version{3};
 
     // Eventbus proxy code
     std::shared_ptr<event_bus> eventbus;

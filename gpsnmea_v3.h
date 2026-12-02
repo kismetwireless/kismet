@@ -169,7 +169,7 @@ protected:
     boost::asio::streambuf in_buf;
     gps_nmea::gsv_collector gsv;
     boost::asio::strand<boost::asio::io_context::executor_type> strand_;
-    std::atomic<bool> stopped;
+    std::atomic<bool> stopped{true};
 
     // Only touched on the strand
     bool warned_about_binary;

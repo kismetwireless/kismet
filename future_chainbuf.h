@@ -485,18 +485,18 @@ protected:
 
     std::atomic<size_t> chunk_sz_;
     std::atomic<size_t> sync_sz_;
-    std::atomic<size_t> total_sz_;
+    std::atomic<size_t> total_sz_{0};
 
     std::promise<void> wait_promise_;
-    std::atomic<bool> waiting_;
+    std::atomic<bool> waiting_{false};
 
     std::promise<void> write_wait_promise_;
-    std::atomic<bool> write_waiting_;
+    std::atomic<bool> write_waiting_{false};
 
-    std::atomic<bool> complete_;
-    std::atomic<bool> cancel_;
+    std::atomic<bool> complete_{false};
+    std::atomic<bool> cancel_{false};
 
-    std::atomic<bool> packet_;
+    std::atomic<bool> packet_{false};
 
 };
 

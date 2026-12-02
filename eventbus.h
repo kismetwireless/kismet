@@ -169,7 +169,7 @@ protected:
     std::queue<std::shared_ptr<eventbus_event>> event_queue;
     std::thread event_dispatch_t;
     conditional_locker<int> event_cl;
-    std::atomic<bool> shutdown;
+    std::atomic<bool> shutdown{false};
     void event_queue_dispatcher();
     
 };

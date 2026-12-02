@@ -263,8 +263,8 @@ protected:
     const gps_protocol fixed_protocol;
 
     // Closed by the user; nothing reopens the port
-    std::atomic<bool> stopped;
-    std::atomic<bool> port_open;
+    std::atomic<bool> stopped{true};
+    std::atomic<bool> port_open{false};
     std::atomic<time_t> last_data_time;
 
     // Strand only; completions from an earlier open are ignored

@@ -442,10 +442,10 @@ protected:
     int dt_length_id, dt_filter_id, dt_draw_id;
 
 	// Total # of packets
-    std::atomic<int> num_packets;
-	std::atomic<int> num_datapackets;
-	std::atomic<int> num_errorpackets;
-	std::atomic<int> num_filterpackets;
+    std::atomic<int> num_packets{0};
+	std::atomic<int> num_datapackets{0};
+	std::atomic<int> num_errorpackets{0};
+	std::atomic<int> num_filterpackets{0};
 
 	// Per-phy #s of packets
     std::map<int, std::atomic<int>> phy_packets;
@@ -584,12 +584,12 @@ protected:
     kis_mutex devicelist_mutex;
 
     kis_mutex storing_mutex;
-    std::atomic<bool> devices_storing;
+    std::atomic<bool> devices_storing{false};
 
     // If we log devices to the kismet database...
     int databaselog_timer;
-    std::atomic<time_t> last_database_logged;
-    std::atomic<bool> databaselog_logging;
+    std::atomic<time_t> last_database_logged{0};
+    std::atomic<bool> databaselog_logging{false};
     // The device log runs from its timer and from a kismetdb rotation; one pass at a time
     std::mutex databaselog_pass_mutex;
 

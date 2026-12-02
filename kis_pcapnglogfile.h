@@ -149,11 +149,11 @@ protected:
     }
 
     // A rotate request over the API, taken up by the writer thread
-    std::atomic<bool> rotate_requested;
+    std::atomic<bool> rotate_requested{false};
 
     // Set by close_log() under buffer_mutex, so a rotation can't swap in a buffer
     // close_log() never cancels
-    std::atomic<bool> closing;
+    std::atomic<bool> closing{false};
 
     // Wakes the writer when the current file is due, so it rotates without packets
     int duration_timer_id;

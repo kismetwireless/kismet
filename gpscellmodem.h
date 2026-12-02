@@ -64,7 +64,7 @@ protected:
     bool warned_other_source;
 
     // Read without gps_mutex, which is taken before data_mutex
-    std::atomic<time_t> last_feed_time;
+    std::atomic<time_t> last_feed_time{0};
 };
 
 class gps_cellmodem_builder : public kis_gps_builder {

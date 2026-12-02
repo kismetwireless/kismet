@@ -144,7 +144,7 @@ protected:
     std::string hardware_reason;
 
     // Transaction ID
-    std::atomic<unsigned int> transaction_id;
+    std::atomic<unsigned int> transaction_id{0};
 
     // Finish cancelling a source
     void probe_cancel_complete(unsigned int sid);
@@ -152,7 +152,7 @@ protected:
     std::string definition;
 
     std::function<void (unsigned long, shared_datasource_builder)> probe_cb;
-    std::atomic<bool> cancelled;
+    std::atomic<bool> cancelled{false};
 
     unsigned long probe_id;
 };
@@ -211,9 +211,9 @@ protected:
     std::string definition;
 
     std::function<void (std::vector<shared_interface>)> list_cb;
-    std::atomic<bool> cancelled;
+    std::atomic<bool> cancelled{false};
 
-    std::atomic<int> cancel_event_id;
+    std::atomic<int> cancel_event_id{-1};
 
     std::vector<shared_interface> listed_sources;
 
@@ -473,7 +473,7 @@ protected:
 
     // Sub-workers probing for a source definition
     std::map<unsigned int, shared_dst_source_probe> probing_map;
-    std::atomic<unsigned int> next_probe_id;
+    std::atomic<unsigned int> next_probe_id{0};
 
     // Masked datasource types that won't be used for scan or autoprobing,
     // for systems where python takes so long to load it causes problems
@@ -487,7 +487,7 @@ protected:
 
     // Sub-workers listing interfaces
     std::map<unsigned int, shared_dst_source_list> listing_map;
-    std::atomic<unsigned int> next_list_id;
+    std::atomic<unsigned int> next_list_id{0};
 
     // Sub-workers slated for being removed
     std::vector<shared_dst_source_list> listing_complete_vec;
@@ -501,7 +501,7 @@ protected:
     void schedule_cleanup();
 
     // UUIDs to source numbers
-    unsigned int next_source_num;
+    unsigned int next_source_num{0};
     std::map<uuid, unsigned int> uuid_source_num_map;
 
     std::shared_ptr<datasource_tracker_defaults> config_defaults;
@@ -518,7 +518,7 @@ protected:
     bool database_log_enabled{false};
     // Writes the datasources into each kismetdb file as it opens
     unsigned long database_open_evt_id;
-    std::atomic<bool> database_logging;
+    std::atomic<bool> database_logging{false};
 
     // Buffer sizes
     size_t tcp_buffer_sz;
@@ -646,7 +646,7 @@ public:
     void handle_accept(const boost::system::error_code& ec, tcp::socket socket);
 
 protected:
-    std::atomic<bool> stopped;
+    std::atomic<bool> stopped{false};
     tcp::acceptor acceptor;
     tcp::socket incoming_socket;
     std::shared_ptr<datasource_tracker> datasourcetracker;

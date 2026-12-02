@@ -64,7 +64,7 @@ protected:
     // Internal closure that performs the closing; must be executed on the gps strand
     void close_impl();
 
-    std::atomic<bool> stopped;
+    std::atomic<bool> stopped{true};
 
     tcp::resolver resolver;
     tcp::socket socket;
@@ -82,15 +82,15 @@ protected:
     std::atomic<time_t> last_data_time;
     int data_timeout_timer;
 
-    std::atomic<int> error_reconnect_timer;
+    std::atomic<int> error_reconnect_timer{-1};
 
-    // Last time we calculated the heading, don't do it more than once every 
+    // Last time we calculated the heading, don't do it more than once every
     // few seconds or we get nasty noise
     time_t last_heading_time;
 
     // Last time we saw an ATT heading, and heading data
-    time_t last_att_heading_time;
-    double last_att_heading;
+    time_t last_att_heading_time = 0;
+    double last_att_heading = 0;
 
 
     // Decaying reconnection algorithm
