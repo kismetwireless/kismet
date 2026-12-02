@@ -281,6 +281,16 @@ TEST_UTIL_UTF8 = test/util_utf8/utf8_test
 TEST_UTIL_UTF8_O = \
 	test/util_utf8/utf8_test.cc.o util.cc.o
 
+# IPv4 address text tests; built on request
+TEST_UTIL_IPV4 = test/util_ipv4/ipv4_text_test
+TEST_UTIL_IPV4_O = \
+	test/util_ipv4/ipv4_text_test.cc.o util.cc.o
+
+# Device list search_fields request tests; built on request
+TEST_DEVICE_SEARCH = test/device_search/search_fields_test
+TEST_DEVICE_SEARCH_O = \
+	test/device_search/search_fields_test.cc.o devicetracker_view_search.cc.o
+
 # The http client abort and large list limit tests; built on request
 TEST_HTTPD_ABORT = test/httpd_abort/abort_test
 TEST_HTTPD_ABORT_O = \
@@ -388,6 +398,12 @@ TEST_DEVICE_RULES_O = \
 	devicerules/dr_parse.cc.o devicerules/dr_compile.cc.o devicerules/dr_tree.cc.o \
 	devicerules/dr_vm.cc.o devicerules/dr_jit.cc.o devicerules/dr_sort.cc.o devicerules/dr_sljit.c.o
 
+# Device rules text(), search fields and IPv4 text tests; built on request
+TEST_DEVICE_RULES_TEXT = test/device_rules/text_test
+TEST_DEVICE_RULES_TEXT_O = \
+	test/device_rules/text_test.cc.o \
+	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
+
 # The probed-interface (list_interfaces) tests; built on request. The
 # objects are what a tracked component needs: the entry tracker and its deps
 TEST_DATASOURCE_PROBED = test/datasource_probed/probed_test
@@ -400,7 +416,7 @@ TEST_DATASOURCE_PROBED_O = \
 	util.cc.o alertracker.cc.o configfile.cc.o json_adapter_v2.cc.o kis_httpd_ssl.cc.o \
 	devicetracker.cc.o gpstracker.cc.o packet.cc.o packetchain.cc.o trackedelement_workers.cc.o \
 	trackedlocation.cc.o crc32.cc.o device_rules.cc.o devicetracker_component.cc.o \
-	devicetracker_httpd.cc.o devicetracker_view.cc.o devicetracker_view_workers.cc.o \
+	devicetracker_httpd.cc.o devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
 	gpscellmodem.cc.o gpsfake.cc.o gpsgpsd_v3.cc.o gpsmeta.cc.o gpsserial_v3.cc.o \
 	gpstcp_v2.cc.o gpsweb.cc.o kis_database.cc.o kis_gps.cc.o macaddr.cc.o \
 	manuf.cc.o range_tracker.cc.o streamtracker.cc.o timetracker.cc.o \
@@ -535,7 +551,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	packetchain.cc.o packet_filter.cc.o class_filter.cc.o \
 	trackedelement.cc.o trackedelement_workers.cc.o trackedcomponent.cc.o entrytracker.cc.o \
 	trackedlocation.cc.o devicetracker_component.cc.o \
-	devicetracker_view.cc.o devicetracker_view_workers.cc.o \
+	devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
 	devicetracker_view_workers_v2.cc.o \
 	range_tracker.cc.o \
 	device_rules.cc.o device_alerts.cc.o webhooks.cc.o devicerules/dr_parse.cc.o devicerules/dr_compile.cc.o \
@@ -642,6 +658,12 @@ $(TEST_DOT11_KARMA):	$(TEST_DOT11_KARMA_O)
 $(TEST_UTIL_UTF8):	$(TEST_UTIL_UTF8_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UTIL_UTF8) $(TEST_UTIL_UTF8_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
+$(TEST_UTIL_IPV4):	$(TEST_UTIL_IPV4_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_IPV4) $(TEST_UTIL_IPV4_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DEVICE_SEARCH):	$(TEST_DEVICE_SEARCH_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_SEARCH) $(TEST_DEVICE_SEARCH_O) $(CXXLIBS)
+
 $(TEST_HTTPD_ABORT):	$(TEST_HTTPD_ABORT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ABORT) $(TEST_HTTPD_ABORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
@@ -722,6 +744,9 @@ $(TEST_KISMETDB_JOURNAL):	$(TEST_KISMETDB_JOURNAL_O)
 
 $(TEST_DEVICE_RULES):	$(TEST_DEVICE_RULES_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES_TEXT):	$(TEST_DEVICE_RULES_TEXT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_TEXT_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_DATASOURCE_PROBED):	$(TEST_DATASOURCE_PROBED_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_PROBED) $(TEST_DATASOURCE_PROBED_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1389,11 +1414,13 @@ clean: all-plugins-clean depclean
 	@-rm -f test/btle_related/*.o $(TEST_BTLE_RELATED)
 	@-rm -f test/btle_expire/*.o $(TEST_BTLE_EXPIRE)
 	@-rm -f test/dot11_karma/*.o $(TEST_DOT11_KARMA)
-	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES)
+	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT)
+	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
 	@-rm -f test/httpd_login_conf/*.o $(TEST_HTTPD_LOGIN_CONF)
 	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
+	@-rm -f test/util_ipv4/*.o $(TEST_UTIL_IPV4)
 	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)
 	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)

@@ -18,8 +18,12 @@
 
 #include "config.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <deque>
 #include <fstream>
+#include <string_view>
 #include <sstream>
 #include <unordered_set>
 
@@ -32,11 +36,13 @@
 #include "alertracker.h"
 #include "configfile.h"
 #include "device_rules.h"
+#include "devicetracker_view_search.h"
 #include "devicetracker_view_workers.h"
 #include "entrytracker.h"
 #include "messagebus.h"
 #include "packetchain.h"
 #include "timetracker.h"
+#include "util.h"
 
 namespace {
 
@@ -67,8 +73,6 @@ constexpr const char *api_origin = "api";
 constexpr size_t max_query_text = 16 * 1024;
 constexpr size_t max_text_fields = 64;
 constexpr size_t max_query_cache = 16;
-// A filter or sort request that runs longer than this stops with an error
-constexpr std::chrono::seconds max_query_time{10};
 
 using namespace devicerules;
 
@@ -261,9 +265,26 @@ public:
 
     virtual void reset() override {
         holds.clear();
+        ipv4_used = 0;
     }
 
 private:
+    // Text of IPv4 fields loaded for this device; a deque keeps the buffers in place, so
+    // loaded strings stay valid until reset()
+    std::deque<std::array<char, 16>> ipv4_bufs;
+    size_t ipv4_used = 0;
+
+    // An IPv4 field's value; 0 and anything wider than 32 bits are no address
+    static bool ipv4_value(tracker_element *e, uint32_t& out) {
+        if (e == nullptr || e->get_type() != tracker_type::tracker_uint64)
+            return false;
+        const auto v = static_cast<tracker_element_uint64 *>(e)->get();
+        if (v == 0 || v > UINT32_MAX)
+            return false;
+        out = static_cast<uint32_t>(v);
+        return true;
+    }
+
     bool load_derived(const field_slot& f, value& out) {
         out = value{};
 
@@ -296,6 +317,17 @@ private:
                     return false;
                 out.i = active_days(static_cast<tracker_element_uint64 *>(e)->get(), now);
                 break;
+            case derive::ipv4_text: {
+                uint32_t a;
+                if (!ipv4_value(e, a))
+                    return false;
+                if (ipv4_used == ipv4_bufs.size())
+                    ipv4_bufs.emplace_back();
+                const auto t = ipv4_text(a, ipv4_bufs[ipv4_used++]);
+                out.s = t.data();
+                out.len = static_cast<uint32_t>(t.size());
+                break;
+            }
             default:
                 return false;
         }
@@ -590,6 +622,20 @@ private:
             return false;
         }
 
+        // Used before fn returns, so a local buffer will do
+        if (f.how == derive::ipv4_text) {
+            uint32_t a;
+            if (!ipv4_value(e, a))
+                return false;
+            std::array<char, 16> buf;
+            const auto t = ipv4_text(a, buf);
+            value v{};
+            v.s = t.data();
+            v.len = static_cast<uint32_t>(t.size());
+            v.valid = 1;
+            return fn(v, arg);
+        }
+
         value v;
         if (!leaf(e, v))
             return false;
@@ -613,6 +659,11 @@ private:
         return true;
     }
 };
+
+bool is_ipv4_field(const std::string& name) {
+    return std::find(std::begin(ipv4_text_fields), std::end(ipv4_text_fields), name) !=
+        std::end(ipv4_text_fields);
+}
 
 class kismet_resolver : public resolver {
 public:
@@ -643,7 +694,7 @@ public:
                 t = ftype::integer;
                 break;
             case tracker_type::tracker_uint64:
-                t = ftype::uinteger;
+                t = is_ipv4_field(name) ? ftype::ipv4 : ftype::uinteger;
                 break;
             case tracker_type::tracker_float:
             case tracker_type::tracker_double:
@@ -1385,23 +1436,38 @@ bool device_rules::sort_devices(const std::string& sort, std::shared_ptr<tracker
 }
 
 std::shared_ptr<devicerules::ruleset> device_rules::compile_query(const std::string& filter,
-        const std::string& sort, const std::vector<std::string>& text_fields) {
+        const std::string& sort, const std::vector<std::string>& text_fields,
+        const std::vector<std::string>& search_fields) {
     if (filter.size() > max_query_text || sort.size() > max_query_text) {
         devicerules::parse_error pe("longer than " + std::to_string(max_query_text) + " bytes", 0, 0);
         pe.origin = filter.size() > max_query_text ? "filter" : "sort";
         throw pe;
     }
 
+    // Requested fields are trimmed on their own, so many columns can't push out the
+    // search fields
     size_t ntext = std::min(text_fields.size(), max_text_fields);
+    size_t nsearch = std::min(search_fields.size(), max_search_fields);
 
-    std::string key = filter;
-    key += '\0';
-    key += sort;
+    // Each part is length prefixed, so different requests can't make the same key
+    std::string key;
+    auto add_key = [&key](const std::string& s) {
+        key += std::to_string(s.size());
+        key += ':';
+        key += s;
+    };
+
+    add_key(filter);
+    add_key(sort);
     if (!filter.empty()) {
-        for (size_t i = 0; i < ntext; i++) {
-            key += '\0';
-            key += text_fields[i];
-        }
+        key += std::to_string(ntext);
+        key += 't';
+        for (size_t i = 0; i < ntext; i++)
+            add_key(text_fields[i]);
+        key += std::to_string(nsearch);
+        key += 's';
+        for (size_t i = 0; i < nsearch; i++)
+            add_key(search_fields[i]);
     }
 
     {
@@ -1419,6 +1485,9 @@ std::shared_ptr<devicerules::ruleset> device_rules::compile_query(const std::str
     for (size_t i = 0; i < ntext; i++)
         if (!text_fields[i].empty() && text_fields[i].size() <= 1024)
             rs->text_fields.push_back(text_fields[i]);
+    for (size_t i = 0; i < nsearch; i++)
+        if (!search_fields[i].empty() && search_fields[i].size() <= max_search_field_len)
+            rs->text_fields.push_back(search_fields[i]);
 
     // Errors say which text they're in, "filter" or "sort", as their origin
     std::string in = "filter";
@@ -1468,12 +1537,12 @@ std::shared_ptr<devicerules::ruleset> device_rules::compile_query(const std::str
 }
 
 void device_rules::filter_devices(const std::string& filter, const std::string& sort,
-        const std::vector<std::string>& text_fields, std::shared_ptr<tracker_element_vector>& devices,
-        size_t first) {
+        const std::vector<std::string>& text_fields, const std::vector<std::string>& search_fields,
+        std::shared_ptr<tracker_element_vector>& devices, size_t first) {
     if (filter.empty() && sort.empty())
         return;
 
-    auto rs = compile_query(filter, sort, text_fields);
+    auto rs = compile_query(filter, sort, text_fields, search_fields);
     bool has_filter = rs->size() > 0;
 
     kismet_env env;

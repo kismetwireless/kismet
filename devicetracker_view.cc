@@ -26,6 +26,7 @@
 #include "devicetracker.h"
 #include "device_rules.h"
 #include "devicetracker_component.h"
+#include "devicetracker_view_search.h"
 #include "util.h"
 
 #include "kis_mutex.h"
@@ -597,6 +598,11 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     // Search paths, if any
     auto search_paths = std::vector<std::vector<int>>{};
 
+    // Fields searched by the plain search and text() but not returned; their paths may
+    // cross containers
+    auto search_fields = std::vector<std::string>{};
+    auto search_list_paths = std::vector<std::vector<int>>{};
+
     // Order path
     auto order_field = std::vector<int>{};
 
@@ -653,15 +659,23 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             }
         }
 
+        auto sf = con->json().find("search_fields");
+        if (sf != con->json().end()) {
+            std::string err;
+            if (!parse_search_fields(*sf, search_fields, err))
+                throw std::runtime_error(err);
+        }
+
         // Capture timestamp and negative-offset timestamp
         auto raw_ts = con->json().value("last_time", static_cast<int64_t>(0));
         if (raw_ts < 0)
             timestamp_min = time(0) + raw_ts;
         else
             timestamp_min = raw_ts;
-    } catch (const std::runtime_error& e) {
+    } catch (const std::exception& e) {
         con->set_status(400);
         os << "Invalid request: " << e.what() << "\n";
+        return;
     }
 
     // Input fields from variables
@@ -670,6 +684,8 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     unsigned int in_dt_draw = 0;
     std::string in_order_column_num;
     unsigned int in_order_direction = 0;
+
+    const auto search_too_long = "search is longer than " + std::to_string(max_search_term_len) + " bytes";
 
     // Parse datatables sub-data for windowing, etc
     try {
@@ -748,6 +764,9 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             if (search_k != con->http_variables().end())
                 search_term = search_k->second;
 
+            if (search_term.length() > max_search_term_len)
+                throw std::runtime_error(search_too_long);
+
             // Search every field we return
             if (search_term.length() != 0)
                 for (const auto& svi : summary_vec)
@@ -821,6 +840,9 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             if (search_k != con->http_variables().end())
                 search_term = search_k->second;
 
+            if (search_term.length() > max_search_term_len)
+                throw std::runtime_error(search_too_long);
+
             // Search every field we return
             if (search_term.length() != 0)
                 for (const auto& svi : summary_vec)
@@ -862,10 +884,28 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     }
 
     // Apply a string filter
-    if (search_term.length() > 0 && search_paths.size() > 0) {
+    if (search_term.length() > 0) {
+        // A search field that doesn't resolve matches nothing
+        for (const auto& f : search_fields) {
+            auto p = resolve_tracker_element_path(f);
+            if (!p.empty())
+                search_list_paths.push_back(std::move(p));
+        }
+    }
+
+    if (search_term.length() > 0 && (search_paths.size() > 0 || search_list_paths.size() > 0)) {
         auto worker =
-            device_tracker_view_icasestringmatch_worker(search_term, search_paths);
+            device_tracker_view_icasestringmatch_worker(search_term, search_paths, search_list_paths,
+                    std::chrono::steady_clock::now() + device_rules::max_query_time);
         auto s_vec = do_readonly_device_work(worker, next_work_vec);
+
+        if (worker.timed_out()) {
+            con->set_status(400);
+            os << "Invalid search: the search took longer than " << device_rules::max_query_time.count() <<
+                " seconds\n";
+            return;
+        }
+
         next_work_vec->set(s_vec->begin(), s_vec->end());
     }
 
@@ -900,7 +940,7 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
         }
 
         try {
-            rules->filter_devices(filter, filter_sort, text_fields, next_work_vec, sort_first);
+            rules->filter_devices(filter, filter_sort, text_fields, search_fields, next_work_vec, sort_first);
         } catch (const devicerules::parse_error& e) {
             con->set_status(400);
             con->set_mime_type("application/json");

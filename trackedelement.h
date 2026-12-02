@@ -39,6 +39,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <span>
 #include <unordered_map>
 
 #include "fmt.h"
@@ -2500,6 +2501,130 @@ std::vector<shared_tracker_element> get_tracker_element_multi_path(const std::ve
 // Resolve a '/' separated field path to ids once, for paths applied to many elements; empty
 // when any field is unknown
 std::vector<int> resolve_tracker_element_path(const std::string& in_path);
+
+namespace tracker_path_walk {
+    // The element an alias points to, or the element
+    inline const shared_tracker_element& deref(const shared_tracker_element& e, shared_tracker_element& hold) {
+        if (e == nullptr || e->get_type() != tracker_type::tracker_alias)
+            return e;
+        hold = static_cast<tracker_element_alias *>(e.get())->get();
+        return hold;
+    }
+
+    template<typename C, typename F>
+    bool each_value(tracker_element *c, F& fn) {
+        for (const auto& i : *static_cast<C *>(c))
+            if (fn(i.second))
+                return true;
+        return false;
+    }
+
+    // Call fn for each element of a container, in place, until it returns true
+    template<typename F>
+    bool each(tracker_element *c, F& fn) {
+        switch (c->get_type()) {
+            case tracker_type::tracker_vector:
+                for (const auto& i : *static_cast<tracker_element_vector *>(c))
+                    if (fn(i))
+                        return true;
+                return false;
+            case tracker_type::tracker_int_map:
+                return each_value<tracker_element_int_map>(c, fn);
+            case tracker_type::tracker_hashkey_map:
+                return each_value<tracker_element_hashkey_map>(c, fn);
+            case tracker_type::tracker_double_map:
+                return each_value<tracker_element_double_map>(c, fn);
+            case tracker_type::tracker_string_map:
+                return each_value<tracker_element_string_map>(c, fn);
+            case tracker_type::tracker_key_map:
+                return each_value<tracker_element_device_key_map>(c, fn);
+            case tracker_type::tracker_uuid_map:
+                return each_value<tracker_element_uuid_map>(c, fn);
+            case tracker_type::tracker_mac_map:
+                // Filter maps share the type tag with a different container
+                if (dynamic_cast<tracker_element_mac_map *>(c) != nullptr)
+                    return each_value<tracker_element_mac_map>(c, fn);
+                if (dynamic_cast<tracker_element_macfilter_map *>(c) != nullptr)
+                    return each_value<tracker_element_macfilter_map>(c, fn);
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    inline bool is_container(const tracker_element *c) {
+        switch (c->get_type()) {
+            case tracker_type::tracker_vector:
+            case tracker_type::tracker_int_map:
+            case tracker_type::tracker_hashkey_map:
+            case tracker_type::tracker_double_map:
+            case tracker_type::tracker_string_map:
+            case tracker_type::tracker_key_map:
+            case tracker_type::tracker_uuid_map:
+            case tracker_type::tracker_mac_map:
+                return true;
+            default:
+                return false;
+        }
+    }
+}
+
+// Call fn with each element at the end of a resolved path until it returns true, looking
+// through the containers along it as get_tracker_element_multi_path does, without making
+// a list.  Containers held in containers are looked through too; every container crossed
+// counts toward max_nesting.  The caller holds whatever lock covers elem.
+template<typename F>
+bool any_tracker_element_path(std::span<const int> path, const shared_tracker_element& elem, F& fn,
+        unsigned int max_nesting, unsigned int nesting = 0) {
+    if (path.empty() || elem == nullptr)
+        return false;
+
+    // Map steps hold their element, since lazily built children only live while held
+    shared_tracker_element hold, alias_hold;
+    const shared_tracker_element *cur = &tracker_path_walk::deref(elem, alias_hold);
+
+    for (size_t i = 0; i < path.size(); i++) {
+        if (*cur == nullptr || path[i] < 0 || (*cur)->get_type() != tracker_type::tracker_map)
+            return false;
+
+        auto next = static_cast<tracker_element_map *>(cur->get())->get_sub(path[i]);
+        if (next != nullptr && next->get_type() == tracker_type::tracker_alias)
+            next = static_cast<tracker_element_alias *>(next.get())->get();
+        if (next == nullptr)
+            return false;
+
+        hold = std::move(next);
+        cur = &hold;
+
+        if (i + 1 == path.size() || !tracker_path_walk::is_container(hold.get()))
+            continue;
+
+        if (nesting >= max_nesting)
+            return false;
+
+        const auto rest = path.subspan(i + 1);
+
+        // An element of a container crossed after n others
+        auto record = [&](const shared_tracker_element& r, unsigned int n, auto& self) -> bool {
+            shared_tracker_element rh;
+            const auto& e = tracker_path_walk::deref(r, rh);
+            if (e == nullptr)
+                return false;
+            if (tracker_path_walk::is_container(e.get())) {
+                if (n + 1 >= max_nesting)
+                    return false;
+                auto inner = [&](const shared_tracker_element& c) { return self(c, n + 1, self); };
+                return tracker_path_walk::each(e.get(), inner);
+            }
+            return any_tracker_element_path(rest, e, fn, max_nesting, n + 1);
+        };
+
+        auto outer = [&](const shared_tracker_element& r) { return record(r, nesting, record); };
+        return tracker_path_walk::each(hold.get(), outer);
+    }
+
+    return fn(*cur);
+}
 
 // Summarize a complex record using a collection of summary elements.  The summarized
 // element is returned, and the rename mapping for serialization is updated in rename.

@@ -38,6 +38,7 @@
 #include <math.h>
 #include <string.h>
 
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <string>
@@ -88,6 +89,10 @@ std::string munge_to_printable(const char *begin, size_t len) noexcept;
 // become \uXXXX and invalid bytes \xNN.  Quotes and backslashes are left as they are for
 // the output encoder (JSON, kismetdb) to escape.
 std::string munge_to_display(std::string_view in_str, size_t max_len);
+
+// A device ipdata IPv4 address (first octet in the top byte, on every host) as dotted text
+// in buf; the view points into buf
+std::string_view ipv4_text(uint32_t addr, std::array<char, 16>& buf);
 
 std::string str_lower(const std::string& in_str);
 std::string str_upper(const std::string& in_str);
