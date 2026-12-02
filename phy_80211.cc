@@ -1553,6 +1553,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                             in_pack, (UCD_UPDATE_SEENBY | UCD_UPDATE_EXISTING_ONLY),
                             "Wi-Fi Device (Inferred)");
             }
+        } else if (dot11info->type == packet_data) {
+            d11phy->handle_duplicate_data(in_pack, dot11info.get());
+        } else if (dot11info->type == packet_phy && d11phy->track_control) {
+            d11phy->handle_control_activity(in_pack, dot11info.get());
         }
 
         return 1;
@@ -5833,6 +5837,59 @@ void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_
 
 }
 
+void kis_80211_phy::handle_duplicate_data(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info) {
+    // The same devices the original data frame updates, without its counts; signal,
+    // frequency and location only for the roles that take them from the original
+    auto usable = [](const mac_addr& m) {
+        return m != Globalreg::globalreg->empty_mac &&
+            !m.bitwise_and(Globalreg::globalreg->multicast_mac);
+    };
+
+    constexpr unsigned int dupe_flags = UCD_UPDATE_SEENBY | UCD_UPDATE_EXISTING_ONLY;
+
+    if (usable(dot11info->bssid_mac)) {
+        unsigned int bflags = dupe_flags;
+
+        if (dot11info->source_mac == dot11info->bssid_mac) {
+            bflags |= (UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
+
+            if (!signal_from_beacon)
+                bflags |= UCD_UPDATE_SIGNAL;
+        }
+
+        devicetracker->update_common_device(dot11info->bssid_mac, this, in_pack, bflags,
+                "Wi-Fi Device");
+    }
+
+    if (dot11info->source_mac != dot11info->bssid_mac && usable(dot11info->source_mac)) {
+        unsigned int bflags = dupe_flags;
+
+        if (dot11info->distrib == distrib_to)
+            bflags |= (UCD_UPDATE_SIGNAL | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
+
+        devicetracker->update_common_device(dot11info->source_mac, this, in_pack, bflags,
+                "Wi-Fi Device");
+    }
+
+    if (dot11info->dest_mac != dot11info->source_mac &&
+            dot11info->dest_mac != dot11info->bssid_mac && usable(dot11info->dest_mac))
+        devicetracker->update_common_device(dot11info->dest_mac, this, in_pack, dupe_flags,
+                "Wi-Fi Device (Inferred)");
+
+    if (dot11info->transmit_mac != dot11info->source_mac &&
+            dot11info->transmit_mac != dot11info->dest_mac &&
+            dot11info->transmit_mac != dot11info->bssid_mac && usable(dot11info->transmit_mac))
+        devicetracker->update_common_device(dot11info->transmit_mac, this, in_pack,
+                dupe_flags | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION, "Wi-Fi Device");
+
+    if (dot11info->receive_mac != dot11info->source_mac &&
+            dot11info->receive_mac != dot11info->dest_mac &&
+            dot11info->receive_mac != dot11info->bssid_mac && usable(dot11info->receive_mac))
+        devicetracker->update_common_device(dot11info->receive_mac, this, in_pack, dupe_flags,
+                "Wi-Fi Device");
+}
+
 void kis_80211_phy::handle_control_activity(const std::shared_ptr<kis_packet>& in_pack,
         const dot11_packinfo *dot11info) {
     // RTS, BAR, Block ACK, NDP announcement and PS-Poll name both sides; ACK and CTS only
@@ -5868,12 +5925,25 @@ void kis_80211_phy::handle_control_activity(const std::shared_ptr<kis_packet>& i
     if (pair && ta == ra)
         return;
 
+    // A duplicate was counted with its original; it only adds its source to the inferred
+    // clients the frame names
+    if (in_pack->duplicate && !infer_clients)
+        return;
+
     std::shared_ptr<kis_tracked_device_base> ta_dev, ra_dev;
 
     if (ta_ok)
         ta_dev = devicetracker->fetch_device(device_key(fetch_phyname_hash(), ta));
     if (ra_ok)
         ra_dev = devicetracker->fetch_device(device_key(fetch_phyname_hash(), ra));
+
+    if (in_pack->duplicate) {
+        if (ta_dev != nullptr)
+            refresh_inferred_client(ta_dev, in_pack, ta, true);
+        if (ra_dev != nullptr)
+            refresh_inferred_client(ra_dev, in_pack, ra, false);
+        return;
+    }
 
     const time_t ts = in_pack->ts.tv_sec;
 
@@ -5970,7 +6040,9 @@ void kis_80211_phy::refresh_inferred_client(const std::shared_ptr<kis_tracked_de
             return;
     }
 
-    unsigned int flags = UCD_UPDATE_EXISTING_ONLY | UCD_UPDATE_SEENBY | UCD_UPDATE_PACKETS;
+    unsigned int flags = UCD_UPDATE_EXISTING_ONLY | UCD_UPDATE_SEENBY;
+    if (!in_pack->duplicate)
+        flags |= UCD_UPDATE_PACKETS;
     if (sent)
         flags |= UCD_UPDATE_SIGNAL | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION;
 
