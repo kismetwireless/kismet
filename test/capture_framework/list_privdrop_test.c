@@ -1,0 +1,365 @@
+/* --list runs with the privileges a server-launched helper lists with.
+ *
+ *   tools/unit.sh <tree> test/capture_framework/list_privdrop_test.c --set framework \
+ *       --libs "-llzma -lcap" --flavor asan
+ *
+ * Each case forks a helper which does what every helper's main does: init, set
+ * the list callback, parse the options, then jail and drop its privileges (marked
+ * here, and done for real with cf_drop_caps_keep when run as root), the remote
+ * capture call, and the loop.  The list callback has to run after the drop, once,
+ * with --list taking over from IPC, remote and autodetect options given with it,
+ * and the output and exit code stay as before.  A warning raised while jailing or
+ * dropping for a --list run is shown on stderr instead of being lost.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "capture_framework.h"
+
+#ifdef HAVE_CAPABILITY
+#include <sys/capability.h>
+#endif
+
+static int failures = 0;
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
+
+/* Set by the fake helper once it has done its jail and cap drop */
+static int dropped = 0;
+
+/* Where the list callback reports */
+static int report_fd = -1;
+
+/* Effective capability mask of this process, from /proc/self/status; 0 if unknown */
+static unsigned long long cap_eff(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    unsigned long long v = 0;
+
+    if (f == NULL)
+        return 0;
+
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, "CapEff: %llx", &v) == 1)
+            break;
+    }
+
+    fclose(f);
+    return v;
+}
+
+static int list_cb(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
+        cf_params_list_interface_t ***interfaces) {
+    char rep[128];
+    int n;
+
+    (void) caph;
+    (void) seqno;
+    (void) msg;
+
+    n = snprintf(rep, sizeof(rep), "listed dropped=%d capeff=%llx\n", dropped, cap_eff());
+    if (write(report_fd, rep, (size_t) n) != n)
+        _exit(97);
+
+    *interfaces = (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *));
+    (*interfaces)[0] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
+    (*interfaces)[0]->interface = strdup("test0");
+    (*interfaces)[0]->flags = strdup("opt=1");
+    (*interfaces)[0]->hardware = strdup("Test Radio");
+
+    return 1;
+}
+
+static int list_none_cb(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
+        cf_params_list_interface_t ***interfaces) {
+    (void) caph;
+    (void) seqno;
+    (void) msg;
+    (void) interfaces;
+
+    return 0;
+}
+
+enum list_cb_kind { LIST_CB_ONE, LIST_CB_NONE, LIST_CB_UNSET };
+
+/* The fake helper's main; never returns */
+static void fake_helper(int argc, char *argv[], enum list_cb_kind kind, const char *warn) {
+    kis_capture_handler_t *caph;
+    int r;
+
+    /* --autodetect without the fix waits for an announcement forever */
+    alarm(10);
+
+    if ((caph = cf_handler_init("listtest")) == NULL)
+        _exit(96);
+
+    if (kind == LIST_CB_ONE)
+        cf_handler_set_listdevices_cb(caph, list_cb);
+    else if (kind == LIST_CB_NONE)
+        cf_handler_set_listdevices_cb(caph, list_none_cb);
+
+    r = cf_handler_parse_opts(caph, argc, argv);
+
+    if (r == 0)
+        _exit(0);
+    if (r < 0)
+        _exit(95);
+
+    /* As cf_jail_filesystem and the cap drop would */
+    if (warn != NULL)
+        cf_send_warning(caph, warn);
+
+#ifdef HAVE_CAPABILITY
+    if (geteuid() == 0) {
+        const int keep[1] = { CAP_NET_RAW };
+        if (cf_drop_caps_keep(caph, keep, 1) < 0)
+            _exit(94);
+    }
+#endif
+
+    dropped = 1;
+
+    cf_handler_remote_capture(caph);
+    cf_handler_loop(caph);
+
+    /* --list never gets here */
+    cf_handler_shutdown(caph);
+    cf_handler_free(caph);
+    _exit(93);
+}
+
+static size_t drain(int fd, char *buf, size_t bufsz) {
+    size_t len = 0;
+    ssize_t r;
+
+    while (len + 1 < bufsz) {
+        r = read(fd, buf + len, bufsz - 1 - len);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        len += (size_t) r;
+    }
+
+    buf[len] = 0;
+    return len;
+}
+
+static int count_str(const char *hay, const char *needle) {
+    int n = 0;
+    const char *p = hay;
+
+    while ((p = strstr(p, needle)) != NULL) {
+        n++;
+        p += strlen(needle);
+    }
+
+    return n;
+}
+
+struct run_result {
+    int status;
+    char report[512];
+    char err[4096];
+};
+
+/* Runs the fake helper with argv (NULL terminated); 0, or -1 if it had to be killed */
+static int run_helper(char *const *args, enum list_cb_kind kind, const char *warn,
+        struct run_result *res) {
+    int rep[2], errp[2];
+    char *argv[16];
+    int argc = 0;
+    pid_t pid;
+    int i, w;
+
+    memset(res, 0, sizeof(*res));
+
+    argv[argc++] = (char *) "kismet_cap_listtest";
+    for (i = 0; args[i] != NULL && argc < 15; i++)
+        argv[argc++] = args[i];
+    argv[argc] = NULL;
+
+    if (pipe(rep) < 0 || pipe(errp) < 0)
+        return -1;
+
+    fflush(stdout);
+    fflush(stderr);
+
+    pid = fork();
+    if (pid < 0)
+        return -1;
+
+    if (pid == 0) {
+        close(rep[0]);
+        close(errp[0]);
+        report_fd = rep[1];
+        dup2(errp[1], STDERR_FILENO);
+        dup2(errp[1], STDOUT_FILENO);
+        close(errp[1]);
+        fake_helper(argc, argv, kind, warn);
+        _exit(92);
+    }
+
+    close(rep[1]);
+    close(errp[1]);
+
+    /* Output is a few lines, well under a pipe's buffer, so it can wait */
+    for (i = 0; i < 1500; i++) {
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+
+        w = waitpid(pid, &res->status, WNOHANG);
+        if (w == pid)
+            break;
+        nanosleep(&ts, NULL);
+    }
+
+    if (i == 1500) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &res->status, 0);
+        close(rep[0]);
+        close(errp[0]);
+        return -1;
+    }
+
+    drain(rep[0], res->report, sizeof(res->report));
+    drain(errp[0], res->err, sizeof(res->err));
+    close(rep[0]);
+    close(errp[0]);
+
+    return 0;
+}
+
+static int exited_with(const struct run_result *res, int code) {
+    return WIFEXITED(res->status) && WEXITSTATUS(res->status) == code;
+}
+
+static const char *expect_out =
+    "listtest supported data sources:\n"
+    "    test0:opt=1 (Test Radio)\n";
+
+/* Listed once, after the drop, with the usual output and exit code */
+static void check_listed(const char *name, char *const *args) {
+    struct run_result res;
+    char want[64];
+
+    fprintf(stderr, "case %s\n", name);
+
+    CHECK(run_helper(args, LIST_CB_ONE, NULL, &res) == 0);
+    CHECK(exited_with(&res, KIS_EXTERNAL_RETCODE_ARGUMENTS));
+    CHECK(count_str(res.report, "listed ") == 1);
+    CHECK(strstr(res.report, "dropped=1 ") != NULL);
+    CHECK(strstr(res.err, expect_out) != NULL);
+
+#ifdef HAVE_CAPABILITY
+    /* As root the drop is real: only CAP_NET_RAW is left when the callback runs */
+    if (geteuid() == 0) {
+        snprintf(want, sizeof(want), "capeff=%llx\n", 1ULL << CAP_NET_RAW);
+        CHECK(strstr(res.report, want) != NULL);
+    }
+#else
+    (void) want;
+#endif
+
+    if (failures)
+        fprintf(stderr, "  status %d report [%s] output [%s]\n", res.status, res.report, res.err);
+}
+
+int main(void) {
+    struct run_result res;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    fprintf(stderr, "running as uid %u euid %u, CapEff %llx\n", getuid(), geteuid(), cap_eff());
+
+    {
+        char *a[] = { (char *) "--list", NULL };
+        check_listed("list", a);
+    }
+
+    /* A launch's IPC descriptors with --list: list, don't serve the pipe */
+    {
+        char *a[] = { (char *) "--in-fd=0", (char *) "--out-fd=1", (char *) "--list", NULL };
+        check_listed("list-ipc", a);
+    }
+
+    /* A remote with --list: list, connect nowhere */
+    {
+        char *a[] = { (char *) "--list", (char *) "--connect", (char *) "127.0.0.1:1",
+            (char *) "--source", (char *) "test0", (char *) "--tcp", NULL };
+        check_listed("list-remote-tcp", a);
+    }
+
+    {
+        char *a[] = { (char *) "--list", (char *) "--connect", (char *) "127.0.0.1:1",
+            (char *) "--source", (char *) "test0", (char *) "--tcp", (char *) "--daemonize", NULL };
+        check_listed("list-remote-daemon", a);
+    }
+
+    /* --autodetect waits for a server's announcement; --list doesn't */
+    {
+        char *a[] = { (char *) "--list", (char *) "--autodetect", NULL };
+        check_listed("list-autodetect", a);
+    }
+
+    /* Nothing to list: same message and exit code */
+    {
+        char *a[] = { (char *) "--list", NULL };
+
+        fprintf(stderr, "case list-none\n");
+        CHECK(run_helper(a, LIST_CB_NONE, NULL, &res) == 0);
+        CHECK(exited_with(&res, KIS_EXTERNAL_RETCODE_ARGUMENTS));
+        CHECK(strstr(res.err, "listtest - No supported data sources found...\n") != NULL);
+    }
+
+    /* A helper with no list callback */
+    {
+        char *a[] = { (char *) "--list", NULL };
+
+        fprintf(stderr, "case list-unsupported\n");
+        CHECK(run_helper(a, LIST_CB_UNSET, NULL, &res) == 0);
+        CHECK(exited_with(&res, KIS_EXTERNAL_RETCODE_ARGUMENTS));
+        CHECK(strstr(res.err, "listtest does not support listing available devices, sorry!\n") != NULL);
+    }
+
+    /* A jail or drop warning during a --list run reaches the user */
+    {
+        char *a[] = { (char *) "--list", NULL };
+
+        fprintf(stderr, "case list-warning\n");
+        CHECK(run_helper(a, LIST_CB_ONE, "jail warning for the test", &res) == 0);
+        CHECK(exited_with(&res, KIS_EXTERNAL_RETCODE_ARGUMENTS));
+        CHECK(strstr(res.err, "jail warning for the test\n") != NULL);
+        CHECK(strstr(res.err, "unknown connection type") == NULL);
+        CHECK(strstr(res.err, expect_out) != NULL);
+    }
+
+    /* Without --list nothing is listed: IPC mode still needs both descriptors */
+    {
+        char *a[] = { (char *) "--in-fd=0", NULL };
+
+        fprintf(stderr, "case no-list\n");
+        CHECK(run_helper(a, LIST_CB_ONE, NULL, &res) == 0);
+        CHECK(exited_with(&res, 95));
+        CHECK(res.report[0] == 0);
+    }
+
+    if (failures) {
+        fprintf(stderr, "list_privdrop_test: %d failures\n", failures);
+        return 1;
+    }
+
+    fprintf(stderr, "list_privdrop_test: all passed\n");
+    return 0;
+}

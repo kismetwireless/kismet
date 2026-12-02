@@ -359,6 +359,10 @@ struct kis_capture_handler {
     /* Kick into daemon mode for remote connections */
     int daemonize;
 
+    /* --list: cf_handler_loop lists and exits, so the helper has already jailed
+     * itself and dropped its privileges as it would for a server launch */
+    int list_devices;
+
     /* TCP client connection */
     int tcp_fd;
 
