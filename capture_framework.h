@@ -40,6 +40,7 @@
 #include <getopt.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <fcntl.h>
 
 /* According to POSIX.1-2001, POSIX.1-2008 */
@@ -659,6 +660,13 @@ int cf_find_flag(char **ret_value, const char *flag, char *definition);
  *  1+  Number of instances of flag found in definition
  */
 int cf_count_flag(const char *flag, char *definition);
+
+/* Write device or helper text to a terminal (--list output): printable ASCII and
+ * printable UTF-8 pass, a backslash is doubled, and every other byte (controls,
+ * C1 and bidi controls, malformed UTF-8) is written as \xNN.  Text past max_len
+ * bytes is replaced with "...".  NULL writes nothing.
+ */
+void cf_fputs_printable(FILE *f, const char *str, size_t max_len);
 
 
 /* Parse a comma separated list of strings, such as channels, into an array of char*.

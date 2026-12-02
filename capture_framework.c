@@ -1474,6 +1474,78 @@ void cf_handler_set_hop_shuffle_spacing(kis_capture_handler_t *caph, int spacing
     pthread_mutex_unlock(&(caph->handler_lock));
 }
 
+/* Length of the well-formed UTF-8 character at s if it is printable, else 0.
+ * C1 controls and bidi controls are not printable.  Stops at a NUL. */
+static size_t cf_printable_utf8_len(const unsigned char *s) {
+    uint32_t cp;
+    size_t len, i;
+
+    if (s[0] >= 0xC2 && s[0] <= 0xDF) {
+        len = 2;
+        cp = s[0] & 0x1F;
+    } else if (s[0] >= 0xE0 && s[0] <= 0xEF) {
+        len = 3;
+        cp = s[0] & 0x0F;
+    } else if (s[0] >= 0xF0 && s[0] <= 0xF4) {
+        len = 4;
+        cp = s[0] & 0x07;
+    } else {
+        return 0;
+    }
+
+    for (i = 1; i < len; i++) {
+        if ((s[i] & 0xC0) != 0x80)
+            return 0;
+        cp = (cp << 6) | (s[i] & 0x3F);
+    }
+
+    /* Overlong forms, surrogates, past U+10FFFF */
+    if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
+        return 0;
+
+    if (cp <= 0x9F || cp == 0x061C || cp == 0x200E || cp == 0x200F ||
+            (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069))
+        return 0;
+
+    return len;
+}
+
+/* Bound on each piece of device text --list prints */
+#define CF_LIST_TEXT_MAX 512
+
+void cf_fputs_printable(FILE *f, const char *str, size_t max_len) {
+    const unsigned char *s = (const unsigned char *) str;
+    size_t i = 0;
+    size_t len;
+
+    if (str == NULL)
+        return;
+
+    while (s[i] != 0) {
+        len = cf_printable_utf8_len(s + i);
+
+        if (len == 0)
+            len = 1;
+
+        if (len > max_len - i) {
+            fputs("...", f);
+            return;
+        }
+
+        if (s[i] == '\\')
+            fputs("\\\\", f);
+        else if (s[i] >= 0x20 && s[i] < 0x7F)
+            fputc(s[i], f);
+        else if (len > 1)
+            fwrite(s + i, 1, len, f);
+        else
+            fprintf(f, "\\x%02x", s[i]);
+
+        i += len;
+    }
+}
+
 void cf_handler_list_devices(kis_capture_handler_t *caph) {
     cf_params_list_interface_t **interfaces = NULL;
 
@@ -1495,11 +1567,11 @@ void cf_handler_list_devices(kis_capture_handler_t *caph) {
 
     cbret = (*(caph->listdevices_cb))(caph, 0, msgstr, &interfaces);
 
+    /* Device and helper text is escaped; it can carry terminal control sequences */
     if (strlen(msgstr) != 0 && caph->verbose) {
-        if (cbret <= 0)
-            fprintf(stderr, "ERROR: %s\n", msgstr);
-        else
-            fprintf(stderr, "INFO: %s\n", msgstr);
+        fputs(cbret <= 0 ? "ERROR: " : "INFO: ", stderr);
+        cf_fputs_printable(stderr, msgstr, STATUS_MAX);
+        fputs("\n", stderr);
     }
 
     if (cbret <= 0) {
@@ -1512,14 +1584,18 @@ void cf_handler_list_devices(kis_capture_handler_t *caph) {
     if (cbret > 0) {
         for (i = 0; i < (size_t) cbret; i++) {
             if (interfaces[i] != NULL) {
-                fprintf(stderr, "    %s", interfaces[i]->interface);
+                fputs("    ", stderr);
+                cf_fputs_printable(stderr, interfaces[i]->interface, CF_LIST_TEXT_MAX);
 
                 if (interfaces[i]->flags != NULL) {
-                    fprintf(stderr, ":%s", interfaces[i]->flags);
+                    fputs(":", stderr);
+                    cf_fputs_printable(stderr, interfaces[i]->flags, CF_LIST_TEXT_MAX);
                 }
 
                 if (interfaces[i]->hardware != NULL) {
-                    fprintf(stderr, " (%s)", interfaces[i]->hardware);
+                    fputs(" (", stderr);
+                    cf_fputs_printable(stderr, interfaces[i]->hardware, CF_LIST_TEXT_MAX);
+                    fputs(")", stderr);
                 }
 
                 fprintf(stderr, "\n");
@@ -6239,9 +6315,10 @@ int cf_send_message(kis_capture_handler_t *caph, const char *msg, unsigned int f
 
     /* A --list run has no server; jail and cap drop warnings go to the user */
     if (caph->list_devices) {
-        fprintf(stderr, "%s: %s\n",
-                (flags & (KIS_EXTERNAL_V3_MSG_ERROR | KIS_EXTERNAL_V3_MSG_FATAL)) ? "ERROR" : "INFO",
-                msg);
+        fputs((flags & (KIS_EXTERNAL_V3_MSG_ERROR | KIS_EXTERNAL_V3_MSG_ALERT |
+                        KIS_EXTERNAL_V3_MSG_FATAL)) ? "ERROR: " : "INFO: ", stderr);
+        cf_fputs_printable(stderr, msg, STATUS_MAX);
+        fputs("\n", stderr);
         return 1;
     }
 
