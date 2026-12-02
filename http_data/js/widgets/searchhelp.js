@@ -11,6 +11,7 @@ const syntax = [
     ['Huawei', 'Plain words search the name, MAC, manufacturer and other text, as before'],
     ['192.0.2', 'Plain words also find the hostnames and IP addresses of Ethernet devices and Wi-Fi clients'],
     ['ip == 192.0.2.10', 'An IP address; hostname ~ printer is a hostname'],
+    ['name_source == dhcp', 'Devices named from their own DHCP request; linked_dhcp is a Wi-Fi client named from its linked Ethernet device'],
     ['"guest net"', 'A quoted phrase'],
     ['Huawei || Dell', 'Either one; || and "or" are the same'],
     ['packets > 1000 && signal > -60', 'Both; && and "and" are the same, as are two terms side by side'],
