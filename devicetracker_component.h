@@ -509,6 +509,14 @@ public:
     // True when the name or its time changed.
     bool update_dhcp_name(const dhcp_name::candidate& c);
 
+    // The DHCP name of the Ethernet record linked to this Wi-Fi record (entity linking), with
+    // that record's name time; name_source is then "linked_dhcp".  The caller decides with
+    // dhcp_name::decide_inherit under the device lock.
+    void set_linked_dhcp_name(std::string_view name, int64_t ts);
+
+    // Drop an inherited name: no name, and the common name back to the user name or the MAC
+    void clear_linked_dhcp_name();
+
     // A name the device gives itself (SSID, Bluetooth name...) or a phy set, as opposed to
     // none, a blank name, a DHCP name, or its own MAC address
     bool has_real_name() const;
@@ -516,6 +524,9 @@ public:
     dhcp_name::source get_dhcp_name_source() const {
         return dhcp_name_src;
     }
+
+    // Packet time of the DHCP name, 0 without one
+    int64_t get_dhcp_name_time() const;
 
     // The name source and time fields, registered once at startup by the device tracker
     static void register_name_fields(entry_tracker *et);
@@ -998,9 +1009,16 @@ protected:
     // Erase the name source and time, before a real name replaces the DHCP name
     void drop_dhcp_name();
 
+    // Show name as the device name and common name (unless a user name is set), not as a real name
+    void show_dhcp_name(const std::string& name);
+
+    // Set the name source and time fields for a DHCP name from src
+    void set_dhcp_name_fields(dhcp_name::source src, int64_t ts);
+
     static inline int name_time_id = -1;
-    // One shared, never written "dhcp" element for every device's name source
+    // Shared, never written "dhcp" and "linked_dhcp" elements for every device's name source
     static inline std::shared_ptr<tracker_element_string> name_source_dhcp;
+    static inline std::shared_ptr<tracker_element_string> name_source_linked;
 };
 
 // Scoped device lock that tolerates nesting within the same thread

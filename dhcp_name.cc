@@ -240,6 +240,33 @@ update decide(const candidate& c, std::string_view cur_name, source cur_src, int
     return order < 0 ? update::name : update::none;
 }
 
+inherit decide_inherit(const name_state& wifi, bool wired_present, const name_state& wired, bool link_ok) {
+    if (wifi.real_name)
+        return inherit::none;
+
+    const bool give = wired_present && link_ok && !wired.real_name && own_source(wired.src) && !wired.name.empty();
+
+    if (wifi.src == source::linked_dhcp) {
+        // The Ethernet record expired: nothing contradicts the name, so it stays
+        if (!wired_present)
+            return inherit::none;
+        if (!give)
+            return inherit::clear;
+        return (wifi.name != wired.name || wifi.ts != wired.ts) ? inherit::set : inherit::none;
+    }
+
+    if (!give)
+        return inherit::none;
+
+    if (wifi.src == source::none)
+        return inherit::set;
+
+    if (same_name(wifi.name, wired.name))
+        return inherit::none;
+
+    return wired.ts > wifi.ts ? inherit::set : inherit::none;
+}
+
 bool is_mac_name(std::string_view name, std::string_view mac) {
     const auto n = mac_digits(name);
 

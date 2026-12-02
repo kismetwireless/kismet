@@ -134,33 +134,7 @@ PY
         cp "$d/$t.log" "$OUT/$mode-$t.log"
         [ -f "$d/out.$t" ] && cp "$d/out.$t" "$OUT/$mode.$t"
     done
-    python3 -I - "$d" $mode <<'PY' || bad "$mode: KML, GPX or CSV output"
-import csv, io, os, sys
-import xml.etree.ElementTree as ET
-d, mode = sys.argv[1], sys.argv[2]
-bad = 0
-for f in ("out.kml", "out.gpx"):
-    raw = open(os.path.join(d, f), "rb").read()
-    raw.decode("utf-8", "strict")
-    root = ET.fromstring(raw)
-    print("%s %s: %d bytes, %d elements, strict XML" % (mode, f, len(raw), sum(1 for _ in root.iter())))
-text = open(os.path.join(d, "out.wiglecsv"), "rb").read().decode("utf-8", "strict")
-lines = text.splitlines()
-if not lines or not lines[0].startswith("WigleWifi-"):
-    print("%s csv: no pre-header" % mode)
-    sys.exit(1)
-rows = list(csv.reader(io.StringIO("\n".join(lines[1:]))))
-for r in rows[1:]:
-    if len(r) != len(rows[0]):
-        print("%s csv: %d columns, header has %d: %r" % (mode, len(r), len(rows[0]), r))
-        bad += 1
-    elif r[1][:1] in ("=", "+", "-", "@"):
-        print("%s csv: formula prefix in %r" % (mode, r[1]))
-        bad += 1
-print("%s out.wiglecsv: %d rows of %d columns, types %s" % (mode, len(rows) - 1, len(rows[0]),
-    sorted(set(r[-1] for r in rows[1:]))))
-sys.exit(1 if bad else 0)
-PY
+    python3 -I "$HERE/check_exports.py" "$d" $mode || bad "$mode: KML, GPX or CSV output"
 }
 
 run on

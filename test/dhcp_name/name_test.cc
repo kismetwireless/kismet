@@ -326,6 +326,91 @@ static void test_order_independent() {
     }
 }
 
+// The device's own DHCP message against a name it inherited: newer wins, the own one on a tie
+static void test_decide_own_vs_linked() {
+    using dhcp_name::candidate;
+
+    CHECK(dhcp_name::decide(candidate{"own", source::dhcp_hostname, 10}, "wired", source::linked_dhcp, 10) ==
+            update::name);
+    CHECK(dhcp_name::decide(candidate{"own", source::dhcpv6_fqdn, 10}, "wired", source::linked_dhcp, 10) ==
+            update::name);
+    CHECK(dhcp_name::decide(candidate{"own", source::dhcp_hostname, 11}, "wired", source::linked_dhcp, 10) ==
+            update::name);
+    CHECK(dhcp_name::decide(candidate{"own", source::dhcp_hostname, 9}, "wired", source::linked_dhcp, 10) ==
+            update::none);
+    // The same name from the device itself takes over as its own
+    CHECK(dhcp_name::decide(candidate{"WIRED", source::dhcp_hostname, 10}, "wired", source::linked_dhcp, 10) ==
+            update::time);
+
+    CHECK(!dhcp_name::own_source(source::none));
+    CHECK(!dhcp_name::own_source(source::linked_dhcp));
+    CHECK(dhcp_name::own_source(source::dhcpv6_fqdn));
+    CHECK(dhcp_name::own_source(source::dhcp_fqdn));
+    CHECK(dhcp_name::own_source(source::dhcp_hostname));
+}
+
+static void test_decide_inherit() {
+    using dhcp_name::inherit;
+    using dhcp_name::name_state;
+    const auto d = dhcp_name::decide_inherit;
+
+    const name_state wired{false, source::dhcp_hostname, "wired", 100};
+    const name_state wired_v6{false, source::dhcpv6_fqdn, "wired", 100};
+    const name_state wired_none{};
+    const name_state wired_real{true, source::none, "", 0};
+    // Ethernet records never inherit, but a linked name there is still not one to pass on
+    const name_state wired_linked{false, source::linked_dhcp, "relay", 100};
+
+    const name_state none{};
+    const name_state real{true, source::none, "", 0};
+    const name_state linked_same{false, source::linked_dhcp, "wired", 100};
+    const name_state linked_old{false, source::linked_dhcp, "older", 50};
+    const name_state linked_time{false, source::linked_dhcp, "wired", 50};
+    const name_state linked_case{false, source::linked_dhcp, "WIRED", 100};
+    const name_state own_old{false, source::dhcp_hostname, "own", 50};
+    const name_state own_new{false, source::dhcp_hostname, "own", 150};
+    const name_state own_tie{false, source::dhcp_hostname, "own", 100};
+    const name_state own_same{false, source::dhcp_hostname, "Wired", 50};
+
+    // No name: set only over a qualifying link from a present record with a DHCP name
+    CHECK(d(none, true, wired, true) == inherit::set);
+    CHECK(d(none, true, wired_v6, true) == inherit::set);
+    CHECK(d(none, true, wired, false) == inherit::none);
+    CHECK(d(none, false, wired, true) == inherit::none);
+    CHECK(d(none, true, wired_none, true) == inherit::none);
+    CHECK(d(none, true, wired_real, true) == inherit::none);
+    CHECK(d(none, true, wired_linked, true) == inherit::none);
+    CHECK(d(none, true, name_state{false, source::dhcp_hostname, "", 100}, true) == inherit::none);
+
+    // A real name is never touched
+    CHECK(d(real, true, wired, true) == inherit::none);
+    CHECK(d(real, true, wired, false) == inherit::none);
+    CHECK(d(real, false, wired, true) == inherit::none);
+
+    // Inherited: follows the Ethernet name and time, clears when the link or that name goes,
+    // stays when the Ethernet record is gone
+    CHECK(d(linked_same, true, wired, true) == inherit::none);
+    CHECK(d(linked_old, true, wired, true) == inherit::set);
+    CHECK(d(linked_time, true, wired, true) == inherit::set);
+    CHECK(d(linked_case, true, wired, true) == inherit::set);
+    CHECK(d(linked_same, true, wired, false) == inherit::clear);
+    CHECK(d(linked_same, true, wired_none, true) == inherit::clear);
+    CHECK(d(linked_same, true, wired_real, true) == inherit::clear);
+    CHECK(d(linked_same, true, wired_linked, true) == inherit::clear);
+    CHECK(d(linked_same, false, wired, true) == inherit::none);
+    CHECK(d(linked_same, false, wired_none, false) == inherit::none);
+
+    // Own name: the newer one wins, the own one on a tie or the same name; never cleared
+    CHECK(d(own_old, true, wired, true) == inherit::set);
+    CHECK(d(own_new, true, wired, true) == inherit::none);
+    CHECK(d(own_tie, true, wired, true) == inherit::none);
+    CHECK(d(own_same, true, wired, true) == inherit::none);
+    CHECK(d(own_old, true, wired, false) == inherit::none);
+    CHECK(d(own_old, true, wired_none, true) == inherit::none);
+    CHECK(d(own_old, false, wired, true) == inherit::none);
+    CHECK(d(name_state{false, source::dhcpv6_fqdn, "own", 50}, true, wired, true) == inherit::set);
+}
+
 static void test_is_mac_name() {
     const char *mac = "02:00:5E:00:53:0A";
     CHECK(dhcp_name::is_mac_name("02:00:5E:00:53:0A", mac));
@@ -352,6 +437,8 @@ int main() {
     test_same_name();
     test_decide();
     test_order_independent();
+    test_decide_own_vs_linked();
+    test_decide_inherit();
     test_is_mac_name();
 
     if (failures != 0) {

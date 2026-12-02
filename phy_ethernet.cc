@@ -26,6 +26,7 @@
 #include "censor.h"
 #include "configfile.h"
 #include "dhcp_name.h"
+#include "entity_tracker.h"
 #include "kis_net_beast_httpd.h"
 #include "messagebus.h"
 #include "phy_ethernet.h"
@@ -1248,6 +1249,8 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
     const char *client_source = nullptr;
     const bool deep_tags = (f.errors & kis_l3::err_tags_deep) != 0;
     bool vlan_new;
+    // The DHCP name or its time changed; entity linking is told once the device is unlocked
+    bool dhcp_named = false;
 
     {
         auto ed = ephy->fetch_ethernet(dev);
@@ -1350,7 +1353,7 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
                 ephy->add_name(*ed, clean(d4.fqdn.view()), "dhcp_fqdn", ts);
 
             if (name_ts != 0)
-                dev->update_dhcp_name(dhcp_name::pick(d4.hostname.view(),
+                dhcp_named |= dev->update_dhcp_name(dhcp_name::pick(d4.hostname.view(),
                             d4.has_fqdn ? d4.fqdn.view() : std::string_view{}, {}, name_ts));
 
             if (!d4.prl.empty()) {
@@ -1427,7 +1430,7 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
                     if (d6.has_fqdn && !d6.fqdn.empty()) {
                         ephy->add_name(*ed, clean(d6.fqdn.view()), "dhcpv6_fqdn", ts);
                         if (name_ts != 0)
-                            dev->update_dhcp_name(dhcp_name::pick({}, {}, d6.fqdn.view(), name_ts));
+                            dhcp_named |= dev->update_dhcp_name(dhcp_name::pick({}, {}, d6.fqdn.view(), name_ts));
                     }
                     if (!d6.vendor.empty()) {
                         auto v = clean(d6.vendor.view());
@@ -1457,6 +1460,12 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
     }
 
     dlk.unlock();
+
+    if (dhcp_named) {
+        auto et = Globalreg::fetch_global_as<entity_tracker>();
+        if (et != nullptr)
+            et->name_changed(src);
+    }
 
     if (!deep_tags)
         ephy->count_vlan(f, wire_len, ts, vlan_new);

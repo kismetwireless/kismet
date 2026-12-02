@@ -39,6 +39,7 @@ constexpr int64_t max_future_skew_s = 60;
 // Where the name came from, in rank order: within one packet second the higher one wins
 enum class source : uint8_t {
     none = 0,
+    linked_dhcp,    // a linked Ethernet record's DHCP name (entity linking); below the device's own
     dhcpv6_fqdn,    // DHCPv6 option 39, first label
     dhcp_fqdn,      // DHCPv4 option 81, first label
     dhcp_hostname,  // DHCPv4 option 12, whole
@@ -86,6 +87,34 @@ enum class update : uint8_t {
 // ignoring ASCII case.  Names equal ignoring case are one name.  cur_src none means the
 // device has no DHCP name.
 update decide(const candidate& c, std::string_view cur_name, source cur_src, int64_t cur_ts);
+
+// A name from the device's own DHCP messages, not one inherited over a link
+constexpr bool own_source(source s) {
+    return s != source::none && s != source::linked_dhcp;
+}
+
+// A device's name as inheritance sees it.  real_name: a name the device gives itself or a phy
+// set (has_real_name); src, name and ts describe its DHCP name when src isn't none.
+struct name_state {
+    bool real_name = false;
+    source src = source::none;
+    std::string_view name;
+    int64_t ts = 0;
+};
+
+enum class inherit : uint8_t {
+    none = 0,   // leave the Wi-Fi record's name alone
+    set,        // take the linked record's name and time
+    clear,      // drop the inherited name
+};
+
+// What a Wi-Fi record does with the DHCP name of the Ethernet record with its MAC.  wired_present:
+// that record exists; link_ok: the two are linked strongly enough to share a name.  A real name
+// is never touched.  An inherited name follows the Ethernet name, goes when the link no longer
+// qualifies or the Ethernet record loses its DHCP name, and stays when the Ethernet record is
+// gone.  Against the device's own DHCP name the newer time wins, the own name on a tie or when
+// the names are the same.
+inherit decide_inherit(const name_state& wifi, bool wired_present, const name_state& wired, bool link_ok);
 
 // The name is a MAC address (12 hex digits, alone or grouped by ':', '-' or '.' as MACs are
 // written) equal to mac, any case.  mac is written the same way, usually "AA:BB:CC:DD:EE:FF".
