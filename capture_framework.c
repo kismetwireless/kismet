@@ -646,6 +646,8 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     /* Disable daemon mode by default */
     ch->daemonize = 0;
 
+    ch->list_devices = 0;
+
     /* Zero the GPS */
     ch->gps_fixed_lat = 0;
     ch->gps_fixed_lon = 0;
@@ -1632,9 +1634,7 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
             fprintf(stderr, "INFO: Entering daemon mode after initial setup\n");
             daemon = 1;
         } else if (r == 7) {
-            cf_handler_list_devices(caph);
-            cf_handler_free(caph);
-            exit(KIS_EXTERNAL_RETCODE_ARGUMENTS);
+            caph->list_devices = 1;
         } else if (r == 8) {
             gps_arg = strdup(optarg);
         } else if (r == 9) {
@@ -1709,6 +1709,21 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
             goto cleanup;
 #endif
         }
+    }
+
+    /* Listing waits for cf_handler_loop, after the helper's jail and privilege drop;
+     * it uses no IPC, remote connection or announcement */
+    if (caph->list_devices) {
+        caph->use_ipc = 0;
+        caph->use_tcp = 0;
+
+        if (caph->remote_host != NULL) {
+            free(caph->remote_host);
+            caph->remote_host = NULL;
+        }
+
+        ret = 1;
+        goto cleanup;
     }
 
 #ifndef HAVE_LIBWEBSOCKETS
@@ -5330,6 +5345,14 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
     int ret;
     int rv = 0;
 
+    /* Every helper reaches the loop only after its jail and cap drop, so --list runs
+     * with exactly the privileges a server's list request is answered with */
+    if (caph->list_devices) {
+        cf_handler_list_devices(caph);
+        cf_handler_free(caph);
+        exit(KIS_EXTERNAL_RETCODE_ARGUMENTS);
+    }
+
     if (caph->use_tcp || caph->use_ipc) {
         if (caph->in_ringbuf == NULL) {
             caph->in_ringbuf = kis_simple_ringbuf_create(CAP_FRAMEWORK_RINGBUF_IN_SZ);
@@ -6213,6 +6236,14 @@ int cf_send_message(kis_capture_handler_t *caph, const char *msg, unsigned int f
 
     mpack_writer_t writer;
     mpack_error_t err;
+
+    /* A --list run has no server; jail and cap drop warnings go to the user */
+    if (caph->list_devices) {
+        fprintf(stderr, "%s: %s\n",
+                (flags & (KIS_EXTERNAL_V3_MSG_ERROR | KIS_EXTERNAL_V3_MSG_FATAL)) ? "ERROR" : "INFO",
+                msg);
+        return 1;
+    }
 
     meta =
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_CMD_MESSAGE, seqno, 0, est_len);
@@ -8085,6 +8116,10 @@ void cf_handler_daemonize(kis_capture_handler_t *caph) {
 void cf_handler_remote_capture(kis_capture_handler_t *caph) {
     pid_t monitor_pid;
     int status;
+
+    /* --list connects nowhere; cf_handler_loop lists */
+    if (caph->list_devices)
+        return;
 
     cf_handler_daemonize(caph);
 
