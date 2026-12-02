@@ -602,23 +602,24 @@ private:
         }
     }
 
-    // Relative work per device, estimated once after field resolution. Without
-    // selectivity statistics, keep the requested order for equally costly tests.
+    // Relative work per device, estimated once after field resolution.  Without
+    // selectivity statistics, a test on one field costs nothing: those keep the
+    // requested order, and only move ahead of list walks, counts, regexes and large
+    // sets, since moving a cheap term that rarely decides only adds a field read.
     size_t order_predicates(node& n) {
+        constexpr size_t scan_cost = 16, regex_cost = 32, small_set = 16;
+
         if (n.kind == nkind::field || n.kind == nkind::exists || n.kind == nkind::count) {
             const auto& f = rs.fields[n.slot];
-            size_t cost = f.path.size();
-            if (f.how != derive::none || !f.key.empty())
-                cost += 8;
             // exists(list) only checks for its presence. A container along
             // the path can require looking through its records even for exists().
             const bool scan = n.kind == nkind::exists ?
                 std::find(f.fanout.begin(), f.fanout.end(), true) != f.fanout.end() :
                 f.multi || n.kind == nkind::count;
-            return cost + (scan ? 16 : 0);
+            return scan ? scan_cost : 0;
         }
         if (n.kind == nkind::unary)
-            return 1 + order_predicates(*n.a);
+            return order_predicates(*n.a);
         if (n.kind != nkind::binary)
             return 0;
 
@@ -650,17 +651,17 @@ private:
         size_t cost = order_predicates(*n.a) + order_predicates(*n.b);
         switch (n.o) {
             case op::matches:
-                return cost + 32;
-            case op::contains:
-            case op::icontains:
-                return cost + 8;
+                return cost + regex_cost;
             case op::in: {
-                // Real values and masked MACs use a linear search.
+                // A large set costs a lookup at least; real values and masked MACs
+                // add a linear search.
                 const auto& set = rs.sets[n.aux];
-                return cost + 2 + set.reals.size() + set.masked.size();
+                const size_t linear = set.reals.size() + set.masked.size();
+                const size_t total = linear + set.ints.size() + set.strings.size() + set.macs.size();
+                return cost + (total > small_set ? scan_cost + linear : 0);
             }
             default:
-                return cost + (n.a->type == vtype::string ? 2 : 1);
+                return cost;
         }
     }
 

@@ -482,6 +482,8 @@ static void test_request_predicates() {
     check("(sent_alert_classes icontains \"campus\" or last_time > 10) and packets > 0",
             true, {packets, last, classes});
     check("text(\"campus\")", true, {name});
+    // Tests on one field keep the written order, a string search included.
+    check(name + " icontains \"x\" and last_time > 0", false, {name});
 #ifdef HAVE_LIBPCRE2
     check(name + " matches \"^C\" and packets > 10", false, {packets});
     CHECK(fails_with("false and " + name + " matches \"(\"", "bad regex", parse_source::block::filter));
