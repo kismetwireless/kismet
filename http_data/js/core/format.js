@@ -177,6 +177,15 @@ export function duration(sec) {
     return `${m}m ${sec % 60}s`;
 }
 
+// An IPv4 address Kismet keeps as a number with the first octet in the top
+// byte (a Wi-Fi client's address, netmask and gateway), as 192.0.2.10; null
+// for 0 (none seen) or anything that isn't one
+export function ipv4(v) {
+    if (typeof v !== 'number' || !Number.isInteger(v) || v <= 0 || v > 0xffffffff)
+        return null;
+    return [v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255].join('.');
+}
+
 // Kismet uses 0 for "no signal recorded"
 export function signal(dbm) {
     if (!dbm)

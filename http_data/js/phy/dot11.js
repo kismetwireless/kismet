@@ -83,6 +83,17 @@ export function register(kismet) {
         { help: '802.11d country code the access point advertises' });
     filterHint('wifi_mesh_id', ['mesh_id'], [`${beacon}/dot11.advertisedssid.dot11s.meshid`], { help: '802.11s mesh ID' });
 
+    // A client's DHCP hostname and IP address, one per access point it joined:
+    // searched, and the ip and hostname filters, shared with Ethernet
+    const clientMap = 'dot11.device/dot11.device.client_map/dot11.client';
+    const clientIp = `${clientMap}.ipdata/kismet.common.ipdata.address`;
+    filterHint('wifi_client_ip', ['ip'], [clientIp], { filterEmpty: null, help: 'IPv4 addresses of Wi-Fi clients' });
+    filterHint('wifi_client_hostname', ['hostname'], [`${clientMap}.dhcp_host`], { help: 'DHCP hostnames of Wi-Fi clients' });
+    ui.searchFields.add({
+        id: 'wifi_client', phy, description: 'DHCP hostname and IP address of Wi-Fi clients',
+        searchOnly: [`${clientMap}.dhcp_host`, clientIp],
+    });
+
     const { el } = dom;
     const isWifi = (row) => row[`${base}.phyname`] === phy;
 
@@ -448,6 +459,7 @@ function registerDetails(kismet) {
         el('button', { class: 'copy-button', type: 'button', title: 'Copy', onclick: () => navigator.clipboard?.writeText(v) },
             icons.icon('copy')));
     const count = (v) => v.toLocaleString();
+    const ipText = (v) => format.ipv4(v) ?? muted('Unknown');
     const dbm = (v) => `${v} dBm`;
     const enabled = () => 'Enabled';
     const point = (v) => (Array.isArray(v) && v[0] && v[1] ? `${v[1].toFixed(6)}, ${v[0].toFixed(6)}` : muted('Unknown'));
@@ -1025,14 +1037,12 @@ function registerDetails(kismet) {
         },
         {
             group: 'IP',
-            show: (c) => !!api.field(c, `${cl}.ipdata/kismet.common.ipdata.address`),
+            show: (c) => !!format.ipv4(api.field(c, `${cl}.ipdata/kismet.common.ipdata.address`)),
             fields: [
-                { title: 'IP address', field: `${cl}.ipdata/kismet.common.ipdata.address`,
+                { title: 'IP address', field: `${cl}.ipdata/kismet.common.ipdata.address`, format: ipText,
                     help: 'Kismet works out the addresses in use on a network from the traffic it sees and from DHCP answers.' },
-                { title: 'Netmask', field: `${cl}.ipdata/kismet.common.ipdata.netmask`,
-                    format: (v) => v || muted('Unknown') },
-                { title: 'Gateway', field: `${cl}.ipdata/kismet.common.ipdata.gateway`,
-                    format: (v) => v || muted('Unknown') },
+                { title: 'Netmask', field: `${cl}.ipdata/kismet.common.ipdata.netmask`, format: ipText },
+                { title: 'Gateway', field: `${cl}.ipdata/kismet.common.ipdata.gateway`, format: ipText },
             ],
         },
     ];

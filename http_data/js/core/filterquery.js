@@ -100,6 +100,10 @@ const durSeconds = { s: 1, m: 60, h: 3600, d: 86400 };
 const aliasByPath = new Map(Object.entries(aliases).map(([n, [p]]) => [p, n]));
 
 const pathOf = (spec) => (Array.isArray(spec) ? spec[0] : spec);
+// A search field's or hint's paths: its fields, and the ones only searched
+const listOf = (v) => (Array.isArray(v) ? v : []);
+const pathsOf = (s) => [...listOf(s.fields), ...listOf(s.searchOnly)].map(pathOf)
+    .filter((p) => typeof p === 'string' && p && !p.startsWith('#'));
 // The field a column's filters use: its sort field, its filterField, or its only field
 const columnPath = (c) => c.sortField ?? c.filterField ?? (c.fields?.length === 1 ? pathOf(c.fields[0]) : null);
 // Short names read better in the generated filter
@@ -181,7 +185,7 @@ export function fieldContext(columns = [], searchFields = [], hints = [], phys =
     }
 
     const fieldSet = (s, names) => {
-        const paths = (s.fields ?? []).map(pathOf).filter((p) => !p.startsWith('#'));
+        const paths = [...new Set(pathsOf(s))];
         const fk = s.filterKind;
         const kinds = paths.map((p) => (typeof fk === 'string' ? fk : fk?.[p]) ?? aliasKind(p) ?? 'text');
         const fc = s.filterConvert;
@@ -242,7 +246,7 @@ export function fieldGuide(columns = [], searchFields = [], hints = [], phys = n
         return (typeof fk === 'string' ? fk : fk?.[p]) ?? aliasKind(p) ?? 'text';
     };
     for (const s of searchFields) {
-        const paths = (s.fields ?? []).map(pathOf).filter((p) => !p.startsWith('#'));
+        const paths = [...new Set(pathsOf(s))];
         if (paths.length)
             push(s.phy ?? '', [s.id, ...(s.filterNames ?? [])], kindOf(s, paths[0]), paths, s.help ?? s.description);
     }
