@@ -9,7 +9,8 @@
  * capture call, and the loop.  The list callback has to run after the drop, once,
  * with --list taking over from IPC, remote and autodetect options given with it,
  * and the output and exit code stay as before.  A warning raised while jailing or
- * dropping for a --list run is shown on stderr instead of being lost.
+ * dropping for a --list run is shown on stderr instead of being lost.  Device
+ * text and messages reach the terminal escaped, with no control bytes.
  */
 
 #ifndef _GNU_SOURCE
@@ -92,7 +93,45 @@ static int list_none_cb(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
     return 0;
 }
 
-enum list_cb_kind { LIST_CB_ONE, LIST_CB_NONE, LIST_CB_UNSET };
+/* Device text carrying terminal escapes, C1 controls, bidi overrides and bad UTF-8.
+ * Literals are split where a hex escape would swallow the next character. */
+#define HOSTILE_IFACE "evil\x1b]0;pwn\x07"
+#define HOSTILE_FLAGS "a=\xc2\x9b" "31m"
+#define HOSTILE_HW "caf\xc3\xa9 \xe2\x80\xae" "rtl\x7f\x9b\xc0\x80\\ \r\t"
+#define HOSTILE_MSG "list msg\x1b[2J"
+#define HOSTILE_LONG_LEN 600
+
+static int list_hostile_cb(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
+        cf_params_list_interface_t ***interfaces) {
+    char *longhw;
+
+    (void) caph;
+    (void) seqno;
+
+    snprintf(msg, STATUS_MAX, "%s", HOSTILE_MSG);
+
+    if ((longhw = (char *) malloc(HOSTILE_LONG_LEN + 1)) == NULL)
+        _exit(97);
+    memset(longhw, 'A', HOSTILE_LONG_LEN);
+    longhw[HOSTILE_LONG_LEN] = 0;
+
+    *interfaces = (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) * 2);
+    (*interfaces)[0] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
+    (*interfaces)[0]->interface = strdup(HOSTILE_IFACE);
+    (*interfaces)[0]->flags = strdup(HOSTILE_FLAGS);
+    (*interfaces)[0]->hardware = strdup(HOSTILE_HW);
+    (*interfaces)[1] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
+    (*interfaces)[1]->interface = strdup("long0");
+    (*interfaces)[1]->flags = NULL;
+    (*interfaces)[1]->hardware = longhw;
+
+    return 2;
+}
+
+enum list_cb_kind { LIST_CB_ONE, LIST_CB_NONE, LIST_CB_UNSET, LIST_CB_HOSTILE };
+
+/* Sent as an ALERT message after the warning, if set */
+static const char *alert_msg = NULL;
 
 /* The fake helper's main; never returns */
 static void fake_helper(int argc, char *argv[], enum list_cb_kind kind, const char *warn) {
@@ -109,6 +148,10 @@ static void fake_helper(int argc, char *argv[], enum list_cb_kind kind, const ch
         cf_handler_set_listdevices_cb(caph, list_cb);
     else if (kind == LIST_CB_NONE)
         cf_handler_set_listdevices_cb(caph, list_none_cb);
+    else if (kind == LIST_CB_HOSTILE) {
+        cf_handler_set_listdevices_cb(caph, list_hostile_cb);
+        cf_set_verbose(caph, 1);
+    }
 
     r = cf_handler_parse_opts(caph, argc, argv);
 
@@ -120,6 +163,8 @@ static void fake_helper(int argc, char *argv[], enum list_cb_kind kind, const ch
     /* As cf_jail_filesystem and the cap drop would */
     if (warn != NULL)
         cf_send_warning(caph, warn);
+    if (alert_msg != NULL)
+        cf_send_message(caph, alert_msg, MSGFLAG_ALERT);
 
 #ifdef HAVE_CAPABILITY
     if (geteuid() == 0) {
@@ -167,6 +212,48 @@ static int count_str(const char *hay, const char *needle) {
     }
 
     return n;
+}
+
+/* 1 if s is well-formed UTF-8 with no control characters other than newline:
+ * no C0, DEL, C1 or bidi controls */
+static int term_safe(const char *s) {
+    const unsigned char *p = (const unsigned char *) s;
+    unsigned int cp, len, i;
+
+    while (*p) {
+        if (*p == '\n' || (*p >= 0x20 && *p < 0x7f)) {
+            p++;
+            continue;
+        }
+
+        if (*p >= 0xc2 && *p <= 0xdf) {
+            len = 2;
+            cp = *p & 0x1f;
+        } else if (*p >= 0xe0 && *p <= 0xef) {
+            len = 3;
+            cp = *p & 0x0f;
+        } else if (*p >= 0xf0 && *p <= 0xf4) {
+            len = 4;
+            cp = *p & 0x07;
+        } else {
+            return 0;
+        }
+
+        for (i = 1; i < len; i++) {
+            if ((p[i] & 0xc0) != 0x80)
+                return 0;
+            cp = (cp << 6) | (p[i] & 0x3f);
+        }
+
+        if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10ffff ||
+                (cp >= 0xd800 && cp <= 0xdfff) || cp <= 0x9f || cp == 0x061c || cp == 0x200e || cp == 0x200f ||
+                (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069))
+            return 0;
+
+        p += len;
+    }
+
+    return 1;
 }
 
 struct run_result {
@@ -343,6 +430,44 @@ int main(void) {
         CHECK(strstr(res.err, "jail warning for the test\n") != NULL);
         CHECK(strstr(res.err, "unknown connection type") == NULL);
         CHECK(strstr(res.err, expect_out) != NULL);
+    }
+
+    /* Hostile device text and messages are escaped for the terminal */
+    {
+        char *a[] = { (char *) "--list", NULL };
+        char want[HOSTILE_LONG_LEN + 32];
+
+        fprintf(stderr, "case list-hostile\n");
+        alert_msg = "alert text";
+        CHECK(run_helper(a, LIST_CB_HOSTILE, "jail warn\x1b[31m", &res) == 0);
+        alert_msg = NULL;
+        CHECK(exited_with(&res, KIS_EXTERNAL_RETCODE_ARGUMENTS));
+        CHECK(term_safe(res.err));
+        CHECK(strstr(res.err, "ERROR: jail warn\\x1b[31m\n") != NULL);
+        CHECK(strstr(res.err, "ERROR: alert text\n") != NULL);
+        CHECK(strstr(res.err, "INFO: list msg\\x1b[2J\n") != NULL);
+        CHECK(strstr(res.err, "    evil\\x1b]0;pwn\\x07:a=\\xc2\\x9b31m "
+                    "(caf\xc3\xa9 \\xe2\\x80\\xaertl\\x7f\\x9b\\xc0\\x80\\\\ \\x0d\\x09)\n") != NULL);
+
+        /* Long text is cut, and says so */
+        memset(want, 0, sizeof(want));
+        memcpy(want, "    long0 (", 11);
+        memset(want + 11, 'A', 512);
+        memcpy(want + 11 + 512, "...)\n", 5);
+        CHECK(strstr(res.err, want) != NULL);
+
+        if (failures) {
+            const unsigned char *p;
+
+            fprintf(stderr, "  status %d output [", res.status);
+            for (p = (const unsigned char *) res.err; *p; p++) {
+                if (*p == '\n' || (*p >= 0x20 && *p < 0x7f))
+                    fputc(*p, stderr);
+                else
+                    fprintf(stderr, "<%02x>", *p);
+            }
+            fprintf(stderr, "]\n");
+        }
     }
 
     /* Without --list nothing is listed: IPC mode still needs both descriptors */

@@ -51,6 +51,8 @@ test/capture_framework/data_encoding_test
 test/capture_framework/ipc_drain_test
 test/capture_framework/cfgreq_fuzz
 test/capture_framework/list_privdrop_test
+test/capture_framework/printable_test
+test/capture_framework/printable_fuzz
 test/firmware_file/fw_privilege_test
 test/serial_baud/baud_test
 test/device_open/device_open_test
