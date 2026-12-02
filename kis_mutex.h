@@ -123,8 +123,10 @@ public:
 
     // A pooled object's mutex is a new lock each time the object is reused; tell TSan, or it
     // joins the lock order of every object that lived at this address.  Only while unlocked.
+    // libc++'s recursive_timed_mutex (and libstdc++'s without timedlock) has no native_handle();
+    // its inner mutex is only held inside lock()/unlock(), so TSan sees no lock order to reset.
     void recycled() {
-#ifdef KIS_TSAN_ANNOTATE
+#if defined(KIS_TSAN_ANNOTATE) && defined(__GLIBCXX__) && _GTHREAD_USE_MUTEX_TIMEDLOCK
         __tsan_mutex_destroy(native_handle(), 0);
         __tsan_mutex_create(native_handle(), 0);
 #endif
