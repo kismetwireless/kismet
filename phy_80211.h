@@ -769,8 +769,14 @@ protected:
             const std::shared_ptr<kis_packet>& in_pack,
             const std::shared_ptr<dot11_packinfo>& dot11info);
 
+    // Adds a duplicate data frame's source to the seen-by of the existing devices its
+    // original updated; called with no device locks held
+    void handle_duplicate_data(const std::shared_ptr<kis_packet>& in_pack,
+            const dot11_packinfo *dot11info);
+
     // Count control frames on the known devices they name, and the stations an AP is
-    // seen with only in control frames; called with no device locks held
+    // seen with only in control frames; a duplicate only refreshes inferred clients.
+    // Called with no device locks held
     void handle_control_activity(const std::shared_ptr<kis_packet>& in_pack,
             const dot11_packinfo *dot11info);
 
