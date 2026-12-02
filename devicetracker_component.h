@@ -39,6 +39,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 
+#include "dhcp_name.h"
 #include "globalregistry.h"
 #include "trackedelement.h"
 #include "entrytracker.h"
@@ -451,22 +452,44 @@ public:
         phy_id = id;
     }
 
-    __ProxyL(devicename, std::string, std::string, std::string, devicename,
-            [this](std::string i) -> bool {
+    // Written out rather than __ProxyL, which stores the value before its lambda runs
+    inline shared_tracker_element get_tracker_devicename() {
+        return (std::shared_ptr<tracker_element>) devicename;
+    }
 
-            if (i == "")
+    inline std::string get_devicename() const {
+        return get_tracker_value<std::string>(devicename);
+    }
+
+    // Any name a phy sets replaces a DHCP name, except a blank one (a hidden SSID), which
+    // isn't a name and leaves the DHCP name in place
+    inline bool set_devicename(const std::string& in) {
+        if (dhcp_name_src != dhcp_name::source::none) {
+            if (dhcp_name::blank(in))
                 return true;
 
-            // Override the common name if there's no username
-            if (has_username()) {
-                if (get_username() == "")
-                    set_commonname(i);
-            } else {
-                set_commonname(i);
-            }
+            drop_dhcp_name();
+        }
 
+        set_tracker_value<std::string>(devicename, in);
+
+        if (in == "")
             return true;
-            });
+
+        // Override the common name if there's no username
+        if (has_username()) {
+            if (get_username() == "")
+                set_commonname(in);
+        } else {
+            set_commonname(in);
+        }
+
+        return true;
+    }
+
+    inline void set_only_devicename(const std::string& in) {
+        set_tracker_value<std::string>(devicename, in);
+    }
 
     __ProxyDynamicL(username, std::string, std::string, std::string, username, username_id,
             [this](std::string i) -> bool {
@@ -477,6 +500,25 @@ public:
             });
 
     __Proxy(commonname, std::string, std::string, std::string, commonname);
+
+    // Names from the device's own DHCP messages.  One is shown only while the device has no
+    // real name (none, blank, or its own MAC address); any non-blank name set with
+    // set_devicename replaces it.  While shown, the device carries
+    // kismet.device.base.name_source ("dhcp") and kismet.device.base.name_time (the message's
+    // packet time).  Called under the device lock.
+    // True when the name or its time changed.
+    bool update_dhcp_name(const dhcp_name::candidate& c);
+
+    // A name the device gives itself (SSID, Bluetooth name...) or a phy set, as opposed to
+    // none, a blank name, a DHCP name, or its own MAC address
+    bool has_real_name() const;
+
+    dhcp_name::source get_dhcp_name_source() const {
+        return dhcp_name_src;
+    }
+
+    // The name source and time fields, registered once at startup by the device tracker
+    static void register_name_fields(entry_tracker *et);
 
     // try to return the "most appropriate" name for printing that a message came from this
     // device.  user attached names are the most likely, then descend down the list
@@ -702,6 +744,11 @@ public:
 
     // Safe default until the owning phy says otherwise
     bool requires_list_lock{true};
+
+    // Set while devicename holds a DHCP name and the name source and time fields are present;
+    // read with get_dhcp_name_source.  In the padding after requires_list_lock, so no other
+    // member moves and the record doesn't grow.
+    dhcp_name::source dhcp_name_src{dhcp_name::source::none};
 
     std::array<std::atomic<uint64_t>, view_membership_capacity / 64> view_membership{};
 
@@ -947,6 +994,13 @@ protected:
     // Device-reported position; see the proxies above, major change in 2026-10-R1
     uint16_t reported_location_id;
     uint16_t reported_location_cloud_id;
+
+    // Erase the name source and time, before a real name replaces the DHCP name
+    void drop_dhcp_name();
+
+    static inline int name_time_id = -1;
+    // One shared, never written "dhcp" element for every device's name source
+    static inline std::shared_ptr<tracker_element_string> name_source_dhcp;
 };
 
 // Scoped device lock that tolerates nesting within the same thread

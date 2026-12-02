@@ -896,6 +896,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     track_control =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_track_control", true);
 
+    dhcp_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_dhcp_names", true);
+
     infer_clients = track_control &&
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_infer_clients", false);
     infer_min_frames = std::max(2U, static_cast<unsigned int>(
@@ -4083,7 +4085,8 @@ static void set_airmax_devicename(const std::shared_ptr<kis_tracked_device_base>
     const bool ssid_known = adv != nullptr && !adv->get_ssid_cloaked() && adv->get_ssid().length() != 0;
     const auto devicename = basedev->get_devicename();
 
-    if (devicename.length() != 0 && ssid_known)
+    // A DHCP name counts as no name
+    if (devicename.length() != 0 && basedev->get_dhcp_name_source() == dhcp_name::source::none && ssid_known)
         return;
 
     if (devicename != radioname)
@@ -6342,6 +6345,19 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
                 }
 
                 client_record->set_dhcp_host(pack_datainfo->discover_host);
+            }
+
+            // Only the DISCOVER's own sender, never an AP
+            if (dhcp_names && !pack_datainfo->discover_name.empty() &&
+                    dot11info->source_mac == clientdev->get_macaddr() &&
+                    pack_datainfo->dhcp_chaddr == clientdev->get_macaddr() &&
+                    !(clientdev->get_basic_type_set() & KIS_DEVICE_BASICTYPE_AP)) {
+                const auto name_ts = dhcp_name::packet_time(in_pack->ts.tv_sec,
+                        Globalreg::globalreg->last_tv_sec);
+
+                if (name_ts != 0)
+                    clientdev->update_dhcp_name(dhcp_name::candidate{pack_datainfo->discover_name,
+                            dhcp_name::source::dhcp_hostname, name_ts});
             }
 
             if (pack_datainfo->cdp_dev_id != "") {

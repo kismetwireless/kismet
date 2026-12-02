@@ -28,6 +28,7 @@
 #include "packetchain.h"
 #include "alertracker.h"
 
+#include "dhcp_name.h"
 #include "kis_dissector_ipdata.h"
 #include "kis_l3_parse.h"
 
@@ -245,8 +246,16 @@ int kis_dissector_ip_data::handle_packet(std::shared_ptr<kis_packet> in_pack) {
                 f.sport == 68 && f.dport == 67 && dhcp.msgtype == 1) {
             datainfo->proto = proto_dhcp_discover;
 
-            if (!dhcp.hostname.empty())
+            if (dhcp.chaddr_eth)
+                datainfo->dhcp_chaddr = mac_addr(dhcp.chaddr.data(), 6);
+
+            if (!dhcp.hostname.empty()) {
                 datainfo->discover_host = clean(dhcp.hostname.view());
+
+                const auto name = dhcp_name::pick(dhcp.hostname.view(), {}, {}, 0);
+                if (name.src != dhcp_name::source::none)
+                    datainfo->discover_name = std::string(name.name);
+            }
 
             if (!dhcp.vendor.empty())
                 datainfo->discover_vendor = clean(dhcp.vendor.view());

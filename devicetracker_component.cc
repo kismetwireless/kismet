@@ -592,6 +592,83 @@ void kis_tracked_device_base::reserve_fields(std::shared_ptr<tracker_element_map
     }
 }
 
+void kis_tracked_device_base::register_name_fields(entry_tracker *et) {
+    const auto source_id =
+        et->register_field("kismet.device.base.name_source", tracker_element_factory<tracker_element_string>(),
+                "where the device name came from when the device didn't give it as its name: dhcp, the "
+                "device's own DHCP messages (which anyone sending with its MAC can set); absent otherwise");
+    name_time_id =
+        et->register_field("kismet.device.base.name_time", tracker_element_factory<tracker_element_uint64>(),
+                "packet time (seconds) of the newest DHCP message giving the name in name_source");
+    name_source_dhcp = std::make_shared<tracker_element_string>(source_id, "dhcp");
+}
+
+bool kis_tracked_device_base::has_real_name() const {
+    if (dhcp_name_src != dhcp_name::source::none)
+        return false;
+
+    const auto& name = devicename->get();
+
+    if (dhcp_name::blank(name))
+        return false;
+
+    return !dhcp_name::is_mac_name(name, macaddr->get().mac_to_string());
+}
+
+bool kis_tracked_device_base::update_dhcp_name(const dhcp_name::candidate& c) {
+    if (c.src == dhcp_name::source::none || c.ts <= 0 || name_source_dhcp == nullptr || has_real_name())
+        return false;
+
+    std::shared_ptr<tracker_element_uint64> name_time;
+    int64_t cur_ts = 0;
+
+    if (dhcp_name_src != dhcp_name::source::none) {
+        const auto ti = find(static_cast<uint16_t>(name_time_id));
+        if (ti != end()) {
+            name_time = std::static_pointer_cast<tracker_element_uint64>(ti->second);
+            cur_ts = static_cast<int64_t>(name_time->get());
+        }
+    }
+
+    const auto u = dhcp_name::decide(c, devicename->get(), dhcp_name_src, cur_ts);
+
+    if (u == dhcp_name::update::none)
+        return false;
+
+    if (u == dhcp_name::update::name) {
+        // Not set_devicename, which treats every name it's given as a real one
+        const std::string name(c.name);
+        set_only_devicename(name);
+        if (!has_username() || get_username().empty())
+            set_commonname(name);
+    }
+
+    if (name_time == nullptr) {
+        insert(name_source_dhcp);
+        name_time = std::make_shared<tracker_element_uint64>(name_time_id);
+        insert(name_time);
+    }
+
+    name_time->set(static_cast<uint64_t>(c.ts));
+    dhcp_name_src = c.src;
+
+    return true;
+}
+
+void kis_tracked_device_base::drop_dhcp_name() {
+    dhcp_name_src = dhcp_name::source::none;
+
+    if (name_source_dhcp != nullptr) {
+        const auto si = find(static_cast<uint16_t>(name_source_dhcp->get_id()));
+        if (si != end())
+            erase(si);
+    }
+
+    const auto ti = find(static_cast<uint16_t>(name_time_id));
+    if (ti != end())
+        erase(ti);
+}
+
 void kis_tracked_device_base::add_related_device(const std::string& in_relationship, const device_key in_key) {
     auto related_group_i = related_devices_map->find(in_relationship);
 

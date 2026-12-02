@@ -807,6 +807,7 @@ public:
         cdp_port_id.clear();
         discover_host.clear();
         discover_vendor.clear();
+        discover_name.clear();
         auxstring.clear();
         dhcp_chaddr = mac_addr();
     }
@@ -828,10 +829,11 @@ public:
     std::string cdp_dev_id;
     std::string cdp_port_id;
 
-    // DHCP Discover data
-    std::string discover_host, discover_vendor;
+    // DHCP Discover data; discover_name is the hostname as a device name (dhcp_name::pick),
+    // empty when it isn't usable as one
+    std::string discover_host, discover_vendor, discover_name;
 
-    // DHCP Offer / ACK client hardware address; the frame may be broadcast
+    // DHCP Discover / Offer / ACK client hardware address; the frame may be broadcast
     mac_addr dhcp_chaddr;
 
     // IV

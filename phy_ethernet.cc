@@ -25,6 +25,7 @@
 
 #include "censor.h"
 #include "configfile.h"
+#include "dhcp_name.h"
 #include "kis_net_beast_httpd.h"
 #include "messagebus.h"
 #include "phy_ethernet.h"
@@ -236,6 +237,7 @@ kis_ethernet_phy::kis_ethernet_phy(int in_phyid) :
     max_devices = conf->fetch_opt_uint("wired_max_devices", 16384);
     new_device_rate = conf->fetch_opt_uint("wired_new_device_rate", 200);
     learn_remote_ips = conf->fetch_opt_bool("wired_learn_remote_ips", false);
+    dhcp_names = conf->fetch_opt_bool("wired_dhcp_names", true);
 
     std::random_device rd;
     const auto random_seed = [&rd]() { return (static_cast<uint64_t>(rd()) << 32) ^ rd(); };
@@ -1335,6 +1337,9 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
 
         const auto& d4 = f.dhcp4;
 
+        // Client messages name their sender; 0 for packets too far in the future
+        const auto name_ts = ephy->dhcp_names ? dhcp_name::packet_time(ts, now) : 0;
+
         if (d4.valid && d4.op == 1 && d4.chaddr_eth && mac_of(d4.chaddr) == src) {
             if (d4.ciaddr.set())
                 learn(d4.ciaddr, rank_dhcp, "dhcp");
@@ -1343,6 +1348,10 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
                 ephy->add_name(*ed, clean(d4.hostname.view()), "dhcp_hostname", ts);
             if (d4.has_fqdn && !d4.fqdn.empty())
                 ephy->add_name(*ed, clean(d4.fqdn.view()), "dhcp_fqdn", ts);
+
+            if (name_ts != 0)
+                dev->update_dhcp_name(dhcp_name::pick(d4.hostname.view(),
+                            d4.has_fqdn ? d4.fqdn.view() : std::string_view{}, {}, name_ts));
 
             if (!d4.prl.empty()) {
                 std::string prl;
@@ -1415,8 +1424,11 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
                         if (ed->get_dhcpv6_duid() != du)
                             ed->set_dhcpv6_duid(du);
                     }
-                    if (d6.has_fqdn && !d6.fqdn.empty())
+                    if (d6.has_fqdn && !d6.fqdn.empty()) {
                         ephy->add_name(*ed, clean(d6.fqdn.view()), "dhcpv6_fqdn", ts);
+                        if (name_ts != 0)
+                            dev->update_dhcp_name(dhcp_name::pick({}, {}, d6.fqdn.view(), name_ts));
+                    }
                     if (!d6.vendor.empty()) {
                         auto v = clean(d6.vendor.view());
                         if (ed->get_dhcpv6_vendor() != v)

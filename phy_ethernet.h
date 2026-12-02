@@ -509,10 +509,11 @@ protected:
 
     device_display_type type_device, type_router, type_server;
 
-    // wired_max_devices / wired_new_device_rate / wired_learn_remote_ips
+    // wired_max_devices / wired_new_device_rate / wired_learn_remote_ips / wired_dhcp_names
     size_t max_devices;
     unsigned int new_device_rate;
     bool learn_remote_ips;
+    bool dhcp_names = true;
 
     // Held across admitting and creating a new device, so concurrent new MACs can't pass
     // the cap together; taken before the device list lock
