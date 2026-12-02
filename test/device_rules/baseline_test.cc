@@ -423,6 +423,74 @@ static void test_alert_terms() {
                 {true, false, false, true, false, false, false}));
 }
 
+static void test_request_predicates() {
+    struct recording_env : test_env {
+        std::vector<std::string> reads;
+        bool load(const field_slot& f, value& out) override {
+            reads.push_back(f.text);
+            return test_env::load(f, out);
+        }
+        bool any(const field_slot& f, bool (*fn)(const value&, const void *), const void *arg) override {
+            reads.push_back(f.text);
+            return test_env::any(f, fn, arg);
+        }
+    } e;
+
+    const std::string packets = "kismet.device.base.packets.total";
+    const std::string first = "kismet.device.base.first_time", last = "kismet.device.base.last_time";
+    const std::string name = "kismet.device.base.name";
+    const std::string classes = "kismet.device.base.alerts/kismet.device.alerts.sent_classes";
+    test_device d;
+    d.ints[packets] = 5;
+    d.ints[last] = 8;
+    d.strs[name] = "Campus";
+    d.lists[classes] = {"campus"};
+    e.d = &d;
+
+    auto check = [&](const std::string& expr, bool want, const std::vector<std::string>& reads,
+            parse_source::block block = parse_source::block::filter) {
+        ruleset rs;
+        rs.text_fields = {classes, name};
+        auto err = build(rs, expr, block);
+        CHECK(err.empty());
+        if (!err.empty())
+            return;
+        eval_ctx ctx;
+        ctx.bind(&rs, &e);
+        auto verify = [&](bool result) {
+            CHECK(result == want);
+            CHECK(e.reads == reads);
+            e.reads.clear();
+        };
+        ctx.next_device(started);
+        verify(rs.eval_tree(ctx, 0));
+        ctx.next_device(started);
+        verify(rs.eval_vm(ctx, 0));
+        if (rs.jit(err)) {
+            uint8_t out = 0;
+            ctx.next_device(started);
+            rs.eval_all(ctx, nullptr, &out);
+            verify(out != 0);
+        }
+    };
+
+    // Plan the whole chain. Equally cheap scalar tests stay in source order,
+    // including a missing field that can decide the result before the list walk.
+    check("sent_alert_classes icontains \"campus\" and last_time > 0 and first_time > 0 and packets > 0",
+            false, {last, first});
+    check("not (sent_alert_classes icontains \"campus\" or packets > 0)", false, {packets});
+    check("(sent_alert_classes icontains \"campus\" or last_time > 10) and packets > 0",
+            true, {packets, last, classes});
+    check("text(\"campus\")", true, {name});
+#ifdef HAVE_LIBPCRE2
+    check(name + " matches \"^C\" and packets > 10", false, {packets});
+    CHECK(fails_with("false and " + name + " matches \"(\"", "bad regex", parse_source::block::filter));
+#endif
+    // A configured rule can also be named "filter".
+    check("rule filter { when sent_alert_classes icontains \"campus\" or packets > 0 tag \"t\" }",
+            true, {classes}, parse_source::block::any);
+}
+
 int main() {
     set_start_time(started);
 
@@ -436,6 +504,7 @@ int main() {
     test_in_baseline();
     test_random_linked();
     test_alert_terms();
+    test_request_predicates();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
