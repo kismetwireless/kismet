@@ -326,7 +326,7 @@ protected:
     // Current snapshot, protected by packetchain_mutex
     pc_chains_ptr chains;
     // Generation of the current snapshot, so packet threads can check it without locking
-    std::atomic<uint64_t> chains_generation;
+    std::atomic<uint64_t> chains_generation{0};
 
     pc_chains_ptr fetch_chains();
     static std::vector<pc_link> *select_chain(pc_chains *in_chains, int in_chain);
@@ -360,7 +360,7 @@ protected:
     std::unique_ptr<std::unique_ptr<packet_thread>[]> packet_threads;
     size_t n_packet_threads{0};
 
-    std::atomic<bool> packetchain_shutdown;
+    std::atomic<bool> packetchain_shutdown{false};
     std::atomic<bool> drain_started{false};
     std::atomic<bool> drain_at_shutdown{false};
 
@@ -401,10 +401,10 @@ protected:
     shared_object_pool<kis_packet> packet_pool;
 
     // Next unique packet number
-    std::atomic<uint64_t> unique_packet_no;
+    std::atomic<uint64_t> unique_packet_no{1};
 
     // Next arrival number
-    std::atomic<uint64_t> arrival_packet_no;
+    std::atomic<uint64_t> arrival_packet_no{1};
 
     // Recent unique packets per window for duplicate detection; matches are limited to
     // packets which arrived within this many packets of each other.  A packet leaves the

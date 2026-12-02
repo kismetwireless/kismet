@@ -155,8 +155,8 @@ public:
 	char **argv;
 	char **envp;
 
-    std::atomic<time_t> last_tv_sec;
-    std::atomic<uint64_t> last_tv_usec;
+    std::atomic<time_t> last_tv_sec{0};
+    std::atomic<uint64_t> last_tv_usec{0};
 
     std::shared_ptr<tracker_element_uuid> server_uuid;
     std::size_t server_uuid_hash;
@@ -167,13 +167,13 @@ public:
 	
     // Fatal terminate condition, as soon as we detect this in the main code we
     // should initiate a shutdown
-    std::atomic<bool> fatal_condition;
+    std::atomic<bool> fatal_condition{false};
 	// Are we in "spindown" mode, where we're giving components a little time
 	// to clean up their business with pollables and shut down
-    std::atomic<bool> spindown;
+    std::atomic<bool> spindown{false};
     // We're done; shut down; service threads should also use this as a final, absolute
     // termination clause
-    std::atomic<bool> complete;
+    std::atomic<bool> complete{false};
 
     // Signal service thread that gets cleaned up at exit
     std::thread signal_service_thread;
@@ -201,7 +201,7 @@ public:
     std::string version_git_rev;
     std::string build_date;
 
-    std::atomic<bool> reap_child_procs;
+    std::atomic<bool> reap_child_procs{false};
 	
     time_t start_time;
     std::string servername;
@@ -275,14 +275,14 @@ public:
     shared_object_pool<boost::asio::streambuf> streambuf_pool;
 
     // How many buffers are currently in circulation
-    std::atomic<unsigned int> streambuf_circulation;
+    std::atomic<unsigned int> streambuf_circulation{0};
 
     kis_mutex ext_mutex;
     // External global references, string to intid
     std::map<std::string, int> ext_name_map;
     // External globals
     std::map<int, std::shared_ptr<void> > ext_data_map;
-    std::atomic<int> next_ext_ref;
+    std::atomic<int> next_ext_ref{0};
 
     kis_mutex lifetime_mutex;
     std::vector<std::shared_ptr<lifetime_global> > lifetime_vec;

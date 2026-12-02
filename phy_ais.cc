@@ -541,7 +541,7 @@ void kis_ais_phy::register_aivdm_websocket(const std::string& uri, bool by_uuid)
                     kis_ais_phy *ais;
                     bool by_uuid;
                     uuid srcuuid;
-                    std::atomic<unsigned int> seq_id;
+                    std::atomic<unsigned int> seq_id{0};
                 };
 
                 auto uptr = new uptr_t();

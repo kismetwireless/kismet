@@ -318,8 +318,8 @@ protected:
     std::mutex global_m;
     webhook_bucket global_rate;
     size_t max_tracked;
-    std::atomic<uint64_t> seq;
-    std::atomic<uint64_t> group_seq;
+    std::atomic<uint64_t> seq{0};
+    std::atomic<uint64_t> group_seq{0};
 
     std::shared_ptr<device_tracker> devicetracker;
     int timer_id;

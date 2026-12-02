@@ -251,7 +251,7 @@ public:
     }
 
 protected:
-    std::atomic<bool> running;
+    std::atomic<bool> running{false};
     unsigned int port;
     std::string auth_cookie_name;
 
@@ -633,7 +633,7 @@ protected:
 
     boost::beast::string_view http_post;
 
-    std::atomic<bool> first_response_write;
+    std::atomic<bool> first_response_write{false};
 
     bool do_close();
 

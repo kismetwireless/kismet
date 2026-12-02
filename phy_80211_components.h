@@ -2388,7 +2388,7 @@ protected:
 
     // Do we need to snap the next beacon because we're trying to add a beacon
     // record to eapol or pmkid?
-    std::atomic<bool> snapshot_next_beacon;
+    std::atomic<bool> snapshot_next_beacon{false};
 
     std::shared_ptr<tracker_element_uint64> type_set;
 

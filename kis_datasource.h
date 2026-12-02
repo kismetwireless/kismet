@@ -953,7 +953,7 @@ protected:
     };
 
     // Tracked commands we need to ack
-    std::atomic<unsigned int> next_transaction;
+    std::atomic<unsigned int> next_transaction{1};
     std::map<uint32_t, std::shared_ptr<kis_datasource::tracked_command> > command_ack_map;
 
     // Get a command
@@ -1289,8 +1289,8 @@ protected:
     bool clobber_timestamp;
 
     // Ask the source to hop on the shared slot grid, and how often to report hop timing
-    std::atomic<bool> hop_sync;
-    unsigned int hop_report_ms;
+    std::atomic<bool> hop_sync{false};
+    unsigned int hop_report_ms{0};
 
     // Sensor report interval sent in the last open request, 0 if none; reports are
     // only taken after asking for them, and a malformed one is logged once

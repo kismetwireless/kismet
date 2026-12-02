@@ -188,10 +188,10 @@ protected:
             std::chrono::system_clock::time_point dispatch_tm);
 
     // Do we have to re-sort the list of timers?
-    std::atomic<bool> timer_sort_required;
+    std::atomic<bool> timer_sort_required{true};
 
     // Next timer ID to be assigned
-    std::atomic<int> next_timer_id;
+    std::atomic<int> next_timer_id{1};
 
     std::map<int, std::shared_ptr<timer_event>> timer_map;
     std::vector<std::shared_ptr<timer_event>> sorted_timers;
@@ -200,7 +200,7 @@ protected:
     std::vector<int> removed_timer_ids;
 
     std::thread time_dispatch_t;
-    std::atomic<bool> shutdown;
+    std::atomic<bool> shutdown{false};
 };
 
 class time_tracker_event {

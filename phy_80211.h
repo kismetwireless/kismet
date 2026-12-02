@@ -102,8 +102,8 @@ class dot11_wep_key {
         unsigned char key[DOT11_WEPKEY_MAX];
         unsigned int len;
         // Updated by any packet thread
-        std::atomic<unsigned int> decrypted;
-        std::atomic<unsigned int> failed;
+        std::atomic<unsigned int> decrypted{0};
+        std::atomic<unsigned int> failed{0};
 };
 
 // dot11 packet components

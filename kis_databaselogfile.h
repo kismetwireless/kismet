@@ -160,7 +160,7 @@ public:
 
 protected:
     // Is the database even enabled?
-    std::atomic<bool> db_enabled;
+    std::atomic<bool> db_enabled{false};
 
     // Held shared by everything that uses db while it uses it; close_log() takes it
     // exclusively to wait for those still in flight before closing the database.  Writers
@@ -169,7 +169,7 @@ protected:
 
     // close_log() called from inside a writer (an error path) can't wait for itself; the
     // writer's guard finishes the close once it has released the lock
-    std::atomic<bool> close_pending;
+    std::atomic<bool> close_pending{false};
 
     // The log whose lifetime lock this thread holds, if any
     static thread_local kis_database_logfile *current_writer;
@@ -178,7 +178,7 @@ protected:
     // so the busiest writer can't keep it from ever getting the lock.  Only the packet
     // writer waits: other writers may hold other locks (gps, system monitor) and must never
     // block on a rotation.
-    std::atomic<bool> rotate_gate;
+    std::atomic<bool> rotate_gate{false};
     std::mutex rotate_gate_mutex;
     std::condition_variable rotate_gate_cv;
 
@@ -249,9 +249,9 @@ protected:
     int pack_comp_linkframe, pack_comp_device, pack_comp_datasource,
         pack_comp_metablob, pack_comp_json;
 
-    std::atomic<time_t> last_device_log;
+    std::atomic<time_t> last_device_log{0};
 
-    std::atomic<bool> in_transaction_sync;
+    std::atomic<bool> in_transaction_sync{false};
 
     // Nasty define hack for checking if we're blocked on a really slow
     // device by comparing the transaction sync
@@ -357,7 +357,7 @@ protected:
     // kis_log_journal_mode, and the mode the current file got; WAL falls back to persist
     // when sqlite can't use it
     kismetdb_journal::journal_mode journal_cfg;
-    std::atomic<kismetdb_journal::journal_mode> journal_active;
+    std::atomic<kismetdb_journal::journal_mode> journal_active{kismetdb_journal::journal_mode::wal};
 
     // How long a commit may wait for another program's read; short, as every writer waits on
     // the connection meanwhile.  Closing and finishing a file can wait longer.
@@ -377,24 +377,24 @@ protected:
             const kismetdb_journal::mode_result& mode);
 
     // The page size of the current file, read when its journal is set up
-    std::atomic<int64_t> journal_page_size;
+    std::atomic<int64_t> journal_page_size{0};
     // That page size, read again if it couldn't be then; the caller holds a writer guard
     int64_t page_size();
 
     // When the open transaction's commit was first held, zero when it isn't
-    std::atomic<std::chrono::steady_clock::time_point> commit_held_since;
+    std::atomic<std::chrono::steady_clock::time_point> commit_held_since{std::chrono::steady_clock::time_point{}};
     // The held time so far, starting it at now when it wasn't held
     std::chrono::steady_clock::duration note_held(std::chrono::steady_clock::time_point now);
     // A tick dropped a held commit, and the reader holding it may still be there
-    std::atomic<bool> hold_dropped;
+    std::atomic<bool> hold_dropped{false};
     // A commit went through, or a new file started: no hold
     void hold_ended();
     // A rotation lost or dropped what the old file couldn't save; the tick's failure count
     // isn't for the file it saves next
-    std::atomic<bool> commit_report_reset;
+    std::atomic<bool> commit_report_reset{false};
     // A tick dropped devices logged in the held transaction; they're logged again once a
     // commit goes through, not into a transaction that's still held
-    std::atomic<bool> devices_dropped;
+    std::atomic<bool> devices_dropped{false};
 
     // WAL only: a second connection copying the bulk of each tick's WAL into the file.  The
     // tick holds checkpoint_mutex through that checkpoint, which can take seconds, so it's
@@ -443,17 +443,17 @@ protected:
     uint64_t max_size;
     std::atomic<std::chrono::steady_clock::time_point> file_opened;
     // After a failed rotation (such as a full disk), when to try again
-    std::atomic<std::chrono::steady_clock::time_point> rotate_retry;
+    std::atomic<std::chrono::steady_clock::time_point> rotate_retry{std::chrono::steady_clock::time_point{}};
     int rotate_timer;
     // A rotate request over the API, taken up by the next rotation timer run
-    std::atomic<bool> rotate_requested;
+    std::atomic<bool> rotate_requested{false};
     // Why file_due() started the next file; rotation timer only
     std::string rotate_reason;
     // The template can't make another file name; rotation stops, logging continues
-    std::atomic<bool> rotate_disabled;
+    std::atomic<bool> rotate_disabled{false};
     // Size of a new file once its devices and datasources are written; a size rotation
     // needs max_size / 4 of new data on top, so a device table over the limit can't loop
-    std::atomic<uint64_t> fresh_size;
+    std::atomic<uint64_t> fresh_size{0};
     bool fresh_size_warned;
 
     // What a rotation is doing, or what held up the last attempt, for the overdue warning
@@ -466,9 +466,9 @@ protected:
     // timer warns from them, since one attempt can take minutes and the rotation timer
     // doesn't run again until it returns.
     std::chrono::steady_clock::time_point rotate_due, rotate_last_tick;
-    std::atomic<rotate_hold> rotate_stage, rotate_held;
-    std::atomic<unsigned int> rotate_attempts;
-    std::atomic<int64_t> rotate_timer_late_s;
+    std::atomic<rotate_hold> rotate_stage{rotate_hold::none}, rotate_held{rotate_hold::none};
+    std::atomic<unsigned int> rotate_attempts{0};
+    std::atomic<int64_t> rotate_timer_late_s{0};
     int rotate_watch_timer;
     time_t rotate_warned;
 

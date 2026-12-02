@@ -115,7 +115,7 @@ protected:
     std::thread prune_t;
 
     // Atomic stop signal for the prune thread; checked between sleeps.
-    std::atomic<bool> shutting_down;
+    std::atomic<bool> shutting_down{false};
 
     // Active ring slot index (writer thread only).
     unsigned int active_slot;
@@ -129,7 +129,7 @@ protected:
     // rotation_cv so the snapshot can proceed. This indirection keeps all
     // rotate_ring() calls on the writer thread (avoids races with the
     // writer's fwrite + buffer access).
-    std::atomic<bool> force_rotate_pending;
+    std::atomic<bool> force_rotate_pending{false};
     std::mutex rotation_mutex;
     std::condition_variable rotation_cv;
     uint64_t rotation_count;  // monotonic; protected by rotation_mutex

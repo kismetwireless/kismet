@@ -246,9 +246,9 @@ protected:
 
     int timer_id;
 
-    unsigned int throttle_info;
+    unsigned int throttle_info{0};
 
-    std::atomic<unsigned int> n_info_sec;
+    std::atomic<unsigned int> n_info_sec{0};
 };
 
 #endif

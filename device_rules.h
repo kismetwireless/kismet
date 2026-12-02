@@ -284,7 +284,7 @@ protected:
     std::shared_ptr<kis_webhooks> webhooks;
 
     std::shared_ptr<active_set> current;
-    std::atomic<uint32_t> next_gen;
+    std::atomic<uint32_t> next_gen{1};
 
     // Views are never destroyed: their routes hold the view, so a rule that goes away
     // leaves an empty view that a later rule of the same name takes over
@@ -330,7 +330,7 @@ protected:
     unsigned int full_interval;
     bool full_pending;
 
-    std::atomic<uint64_t> stat_passes, stat_devices, stat_last_us;
+    std::atomic<uint64_t> stat_passes{0}, stat_devices{0}, stat_last_us{0};
 
     // Serializes checking a device's rule state and updating its view membership
     kis_mutex view_apply_mutex;
