@@ -1,4 +1,4 @@
-// tools/unit.sh <tree> test/radiotap/crc_reuse_test.cc packet.cc packetchain.cc kis_dlt_radiotap.cc crc32.cc --flavor asan
+// Built on request with the server objects it links: make test/radiotap/crc_reuse_test
 #include <cstdio>
 #include "kis_dlt_radiotap.h"
 #include "crc32.h"

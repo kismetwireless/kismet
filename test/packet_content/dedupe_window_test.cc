@@ -1,6 +1,5 @@
 // Differential check of indexed candidate selection, ring replacement and sweep removal.
-// Link with packetchain.cc and packet.cc via the focused unit runner:
-//   tools/unit.sh <tree> test/packet_content/dedupe_window_test.cc packetchain.cc packet.cc --flavor asan
+// Built on request with the server objects it links: make test/packet_content/dedupe_window_test
 #include <algorithm>
 #include <array>
 #include <cstdio>

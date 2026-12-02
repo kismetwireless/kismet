@@ -398,8 +398,16 @@ void packet_chain::start_processing() {
     }
 
     dedupe_windows = std::make_unique<dedupe_window[]>(n_packet_threads);
-    std::random_device rd;
-    const uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    uint64_t seed = 0;
+    try {
+        std::random_device rd;
+        seed = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    } catch (const std::exception& e) {
+        // Without an entropy source a clock seed still keeps the dedupe index working
+        seed = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()) ^
+            (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) << 32);
+        _MSG_ERROR("No random source ({}); seeding the packet dedupe index from the clock", e.what());
+    }
     for (size_t i = 0; i < n_packet_threads; ++i)
         dedupe_windows[i].bucket_seed = seed;
     dedupe_window_count.store(n_packet_threads, std::memory_order_release);
@@ -787,15 +795,15 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
 
 void packet_chain::dedupe_window::find_candidates(const kis_packet& packet,
         std::vector<std::shared_ptr<kis_packet>>& candidates) const {
-    const auto& bucket = buckets[bucket_for(packet.hash)];
-    if (bucket.head == no_slot)
+    const auto& hash_bucket = buckets[bucket_for(packet.hash)];
+    if (hash_bucket.head == no_slot)
         return;
 
     const auto source = packet.dedupe_source;
-    if (source != nullptr && bucket.one_source && pkt[bucket.head]->dedupe_source == source)
+    if (source != nullptr && hash_bucket.one_source && pkt[hash_bucket.head]->dedupe_source == source)
         return;
 
-    for (auto i = bucket.head; i != no_slot; i = next[i]) {
+    for (auto i = hash_bucket.head; i != no_slot; i = next[i]) {
         if (hash[i] != packet.hash || (source != nullptr && pkt[i]->dedupe_source == source))
             continue;
 
@@ -812,17 +820,17 @@ std::shared_ptr<kis_packet> packet_chain::dedupe_window::remove_slot(size_t slot
     if (removed == nullptr)
         return removed;
 
-    auto& bucket = buckets[bucket_for(hash[slot])];
+    auto& hash_bucket = buckets[bucket_for(hash[slot])];
     if (prev[slot] == no_slot)
-        bucket.head = next[slot];
+        hash_bucket.head = next[slot];
     else
         next[prev[slot]] = next[slot];
 
     if (next[slot] != no_slot)
         prev[next[slot]] = prev[slot];
 
-    if (bucket.head == no_slot || next[bucket.head] == no_slot)
-        bucket.one_source = true;
+    if (hash_bucket.head == no_slot || next[hash_bucket.head] == no_slot)
+        hash_bucket.one_source = true;
 
     return removed;
 }
@@ -832,15 +840,15 @@ std::shared_ptr<kis_packet> packet_chain::dedupe_window::insert(const std::share
     pos = (pos + 1) % dedupe_list_sz;
 
     auto evicted = remove_slot(slot);
-    auto& bucket = buckets[bucket_for(packet->hash)];
+    auto& hash_bucket = buckets[bucket_for(packet->hash)];
     prev[slot] = no_slot;
-    next[slot] = bucket.head;
-    if (bucket.head != no_slot) {
-        prev[bucket.head] = slot;
-        if (pkt[bucket.head]->dedupe_source != packet->dedupe_source)
-            bucket.one_source = false;
+    next[slot] = hash_bucket.head;
+    if (hash_bucket.head != no_slot) {
+        prev[hash_bucket.head] = slot;
+        if (pkt[hash_bucket.head]->dedupe_source != packet->dedupe_source)
+            hash_bucket.one_source = false;
     }
-    bucket.head = slot;
+    hash_bucket.head = slot;
     hash[slot] = packet->hash;
     arrival_no[slot] = packet->arrival_no;
     pkt[slot] = packet;
