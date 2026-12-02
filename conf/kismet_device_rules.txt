@@ -156,7 +156,11 @@
 #
 # Device views also take a condition and sort keys directly, as filter=<condition>
 # and filter_sort=<value> [asc|desc], ...  In a filter, text("<s>") matches devices
-# where any text field the request asks for contains s, in any case.
+# where any text field the request asks for contains s, in any case. Within a
+# group of 'and' or 'or' terms, a filter tests single fields before searching
+# lists, regexes and large sets, so it can skip a search such as an SSID regex
+# once the result is known; this costs a little when the single-field test
+# rarely decides, such as last_time > now - 1d when nearly every device is recent.
 #
 # Examples:
 #

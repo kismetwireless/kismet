@@ -185,6 +185,8 @@ public:
             cur_now = &r->uses_now;
             r->uses_now = false;
             check(r->expr, true);
+            if (r->request_filter)
+                order_predicates(*r->expr);
 
             if (r->recheck != 0 && !r->uses_now)
                 error(r->expr.get(), "'recheck' needs a condition that changes over time, such as "
@@ -586,6 +588,81 @@ private:
         n->aux = -1;
         n->icase = false;
         return n;
+    }
+
+    // Keep the shape of a short-circuit tree, collecting just the operands that
+    // can trade places. A different operator starts a separate group.
+    using node_ptr = std::unique_ptr<node>;
+    static void collect_operands(node_ptr& n, op group, std::vector<node_ptr *>& slots) {
+        if (n->kind == nkind::binary && n->o == group) {
+            collect_operands(n->a, group, slots);
+            collect_operands(n->b, group, slots);
+        } else {
+            slots.push_back(&n);
+        }
+    }
+
+    // Relative work per device, estimated once after field resolution.  Without
+    // selectivity statistics, a test on one field costs nothing: those keep the
+    // requested order, and only move ahead of list walks, counts, regexes and large
+    // sets, since moving a cheap term that rarely decides only adds a field read.
+    size_t order_predicates(node& n) {
+        constexpr size_t scan_cost = 16, regex_cost = 32, small_set = 16;
+
+        if (n.kind == nkind::field || n.kind == nkind::exists || n.kind == nkind::count) {
+            const auto& f = rs.fields[n.slot];
+            // exists(list) only checks for its presence. A container along
+            // the path can require looking through its records even for exists().
+            const bool scan = n.kind == nkind::exists ?
+                std::find(f.fanout.begin(), f.fanout.end(), true) != f.fanout.end() :
+                f.multi || n.kind == nkind::count;
+            return scan ? scan_cost : 0;
+        }
+        if (n.kind == nkind::unary)
+            return order_predicates(*n.a);
+        if (n.kind != nkind::binary)
+            return 0;
+
+        if (n.o == op::land || n.o == op::lor) {
+            std::vector<node_ptr *> slots;
+            collect_operands(n.a, n.o, slots);
+            collect_operands(n.b, n.o, slots);
+
+            struct term {
+                size_t cost;
+                node_ptr expr;
+            };
+            std::vector<term> terms;
+            terms.reserve(slots.size());
+            size_t cost = 0;
+            for (auto slot : slots) {
+                auto work = order_predicates(**slot);
+                cost += work;
+                terms.push_back({work, std::move(*slot)});
+            }
+            std::stable_sort(terms.begin(), terms.end(), [](const term& a, const term& b) {
+                return a.cost < b.cost;
+            });
+            for (size_t i = 0; i < slots.size(); ++i)
+                *slots[i] = std::move(terms[i].expr);
+            return cost;
+        }
+
+        size_t cost = order_predicates(*n.a) + order_predicates(*n.b);
+        switch (n.o) {
+            case op::matches:
+                return cost + regex_cost;
+            case op::in: {
+                // A large set costs a lookup at least; real values and masked MACs
+                // add a linear search.
+                const auto& set = rs.sets[n.aux];
+                const size_t linear = set.reals.size() + set.masked.size();
+                const size_t total = linear + set.ints.size() + set.strings.size() + set.macs.size();
+                return cost + (total > small_set ? scan_cost + linear : 0);
+            }
+            default:
+                return cost;
+        }
     }
 
     // Balanced so a long list of fields doesn't nest deeply

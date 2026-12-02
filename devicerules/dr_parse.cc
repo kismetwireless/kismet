@@ -771,6 +771,7 @@ public:
         r->uses_now = false;
         r->line = cur.line;
         r->name = "filter";
+        r->request_filter = true;
         ops = 0;
         r->expr = parse_expr();
         r->source = src;
