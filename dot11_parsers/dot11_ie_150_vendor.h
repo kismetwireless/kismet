@@ -68,7 +68,7 @@ public:
 protected:
     std::string m_vendor_oui;
     std::string m_vendor_tag;
-    uint8_t m_vendor_oui_type;
+    uint8_t m_vendor_oui_type = 0;
 };
 
 #endif

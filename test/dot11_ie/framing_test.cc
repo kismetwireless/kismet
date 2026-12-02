@@ -1,4 +1,5 @@
-/* Compare the packet-buffer path with the stream parser at every IE boundary.
+/* Compare the packet-buffer path with the stream parser at every IE boundary, and check that a
+ * truncated list leaves no tags behind.
  * make test/dot11_ie/framing_test && test/dot11_ie/framing_test
  */
 
@@ -22,7 +23,7 @@ bool completed(Parse parse) {
     try {
         parse();
         return true;
-    } catch (const std::ios_base::failure&) {
+    } catch (const std::exception&) {
         return false;
     }
 }
@@ -61,12 +62,53 @@ void check_prefix(const std::string& seed, std::string input) {
     require(completed([&] { direct.parse_bytes(input); }) == expected, "view completion");
     require(completed([&] { string_input.parse(input); }) == expected, "string completion");
     std::fill(input.begin(), input.end(), '\0');
-    require(&direct.tags().front() == first, "stable tag address on append");
+    if (expected)
+        require(&direct.tags().front() == first, "stable tag address on append");
+    else
+        require(direct.tags().empty() && direct.size() == 0, "truncated append leaves no tags");
     compare(reference, direct, seed.size() + input.size());
     compare(reference, string_input, seed.size() + input.size());
 
     direct.reset();
     require(direct.tags().empty() && direct.tags_map().empty(), "reset");
+}
+
+// Every tag kept must be whole, and a list cut inside a tag must keep none of them
+void check_cut(const std::string& list, size_t n) {
+    const auto input = list.substr(0, n);
+
+    dot11_ie full;
+    full.parse_bytes(list);
+
+    dot11_ie direct, string_input, stream_input;
+    kaitai::kstream stream(input);
+    const bool ok[] = {
+        completed([&] { direct.parse_bytes(input); }),
+        completed([&] { string_input.parse(input); }),
+        completed([&] { stream_input.parse(stream); }),
+    };
+
+    unsigned int i = 0;
+    for (auto* ie : {&direct, &string_input, &stream_input}) {
+        require(ok[i++] == ok[0], "entry points agree");
+
+        if (!ok[0]) {
+            require(ie->tags().empty() && ie->tags_map().empty() && ie->size() == 0,
+                    "truncated list leaves no tags");
+        } else {
+            size_t used = 0;
+            for (const auto& t : ie->tags()) {
+                require(t.tag_len() == t.tag_data().size(), "whole tag");
+                used += 2 + t.tag_len();
+            }
+            require(used == n, "complete list consumed");
+        }
+
+        // A rejected list doesn't leave anything behind for the next parse
+        ie->reset();
+        ie->parse_bytes(list);
+        require(ie->tags().size() == full.tags().size() && ie->size() == full.size(), "reparse");
+    }
 }
 
 }
@@ -79,6 +121,13 @@ int main() {
     try {
         for (size_t n = 0; n <= tags.size(); ++n)
             check_prefix(seed, tags.substr(0, n));
+
+        const auto list = seed + tags;
+        for (size_t n = 0; n <= list.size(); ++n)
+            check_cut(list, n);
+
+        dot11_ie::dot11_ie_tag blank;
+        require(blank.tag_num() == 0 && blank.tag_len() == 0 && blank.tag_data().empty(), "blank tag");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "IE framing test: %s\n", e.what());
         return 1;
