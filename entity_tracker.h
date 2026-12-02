@@ -30,11 +30,13 @@
 #include <vector>
 
 #include "devicetracker_view.h"
+#include "dhcp_name.h"
 #include "entity_graph.h"
 #include "eventbus.h"
 #include "globalregistry.h"
 #include "kis_mutex.h"
 #include "kis_net_beast_httpd.h"
+#include "macaddr.h"
 #include "trackedelement.h"
 
 class device_tracker;
@@ -54,12 +56,18 @@ class kis_tracked_device_base;
 // rescan of the Ethernet records once it has room, a batch of view slots per pass.  A pass
 // that fails puts back the MACs and dirty records it took.
 //
+// With entity_link_names, a linked Wi-Fi record that isn't an AP, at or above
+// entity_link_name_min_confidence, shows the Ethernet record's DHCP name when it has no other
+// (dhcp_name::decide_inherit).  The Ethernet phy queues the MAC when that name changes.
+//
 // Lock order:
 //   device list mutex -> index_mutex (the removal hook runs under the device list mutex)
 //   index_mutex and graph_mutex are leaves: nothing is taken while holding them, and they
 //   are never held together.  Device locks are taken one at a time, and view locks, only with
-//   neither held.
-// The timer is the only writer of the graph and of entity data on devices.
+//   neither held.  name_changed takes index_mutex from a packet thread holding no lock (the
+//   Ethernet phy calls it after releasing its device lock).
+// The timer is the only writer of the graph and of entity data on devices, inherited names
+// included.
 class entity_tracker : public lifetime_global, public deferred_startup {
 public:
     static std::string global_name() { return "ENTITYTRACKER"; }
@@ -83,7 +91,8 @@ public:
     static constexpr size_t rescan_batch_slots = 4096;
     // Errors from a timer pass are reported at most this often
     static constexpr auto error_report_interval = std::chrono::seconds(60);
-    static constexpr size_t n_status_fields = 26;
+    static constexpr size_t n_status_fields = 29;
+    static constexpr uint8_t default_link_name_min_confidence = 80;
 
 private:
     entity_tracker();
@@ -93,6 +102,10 @@ public:
 
     virtual void trigger_deferred_startup() override;
     virtual void trigger_deferred_shutdown() override;
+
+    // An Ethernet record's DHCP name or its time changed: read its MAC next pass so a linked
+    // Wi-Fi record follows.  Call holding no lock.
+    void name_changed(const mac_addr& mac);
 
 protected:
     // What one MAC's records show, read under each record's own lock; the record is kept for
@@ -106,6 +119,11 @@ protected:
         std::array<uint64_t, entity::max_via> via{};
         uint8_t n_via = 0;
         std::vector<uint32_t> ips;
+        // Read only with entity_link_names; the name only while it's a DHCP name
+        bool real_name = false;
+        dhcp_name::source name_src = dhcp_name::source::none;
+        std::string name;
+        int64_t name_ts = 0;
     };
 
     struct wired_facts {
@@ -115,11 +133,17 @@ protected:
         uint64_t iid = 0;
         bool ips_usable = false;
         std::vector<std::array<uint8_t, 4>> ips;
+        // Its own DHCP name, read only with entity_link_names
+        dhcp_name::source name_src = dhcp_name::source::none;
+        std::string name;
+        int64_t name_ts = 0;
     };
 
     struct reconcile_item {
         uint64_t mac = 0;
         bool refused = false;
+        // The link qualifies for sharing the Ethernet DHCP name (entity::shares_name)
+        bool shares_name = false;
         wifi_facts wifi;
         wired_facts wired;
     };
@@ -141,6 +165,7 @@ protected:
     void read_wifi(const std::shared_ptr<kis_tracked_device_base>& dev, wifi_facts& w);
     void read_wired(const std::shared_ptr<kis_tracked_device_base>& dev, wired_facts& w);
     bool apply_mirror(kis_tracked_device_base& dev, const entity::graph::mirror& m);
+    void apply_names(const std::vector<reconcile_item>& items);
     std::shared_ptr<kis_tracked_device_base> record_for(const std::vector<reconcile_item>& items,
             const entity::node& n);
 
@@ -158,6 +183,9 @@ protected:
     size_t evidence_per_tick = 2048;
     size_t sweep_per_tick = 1024;
     size_t index_cap = 0;
+    // entity_link_names / entity_link_name_min_confidence; set before any thread reads them
+    bool link_names = true;
+    uint8_t link_name_min_confidence = default_link_name_min_confidence;
 
     int wifi_phyid = -1, wired_phyid = -1;
     uint32_t wifi_hash = 0, wired_hash = 0;
@@ -180,6 +208,7 @@ protected:
     std::atomic<uint64_t> n_ticks{0}, n_reconciled{0}, n_writes{0};
     std::atomic<uint64_t> last_tick_us{0}, max_tick_us{0};
     std::atomic<uint64_t> n_rescans{0}, max_rescan_us{0};
+    std::atomic<uint64_t> n_names_set{0}, n_names_cleared{0};
     bool reported_index_full = false, reported_edge_cap = false;
     uint64_t retry_removals = 0;
     std::chrono::steady_clock::time_point last_rescan{}, last_error_report{};

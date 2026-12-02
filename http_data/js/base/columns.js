@@ -23,11 +23,14 @@ export function register(kismet) {
 
     ui.deviceColumns.add({
         id: 'name', title: 'Name', priority: 0, defaultVisible: true, minWidth: '32ch', shorten: true,
-        description: 'Device name: a name you set, the advertised name, or the MAC address',
+        description: 'Device name: a name you set, the advertised name, a DHCP hostname, or the MAC address',
         fields: [`${base}.commonname`, `${base}.macaddr`],
         sortField: `${base}.commonname`,
         render: (row) => row[`${base}.commonname`] || row[`${base}.macaddr`],
     });
+    ui.filterHints.add({ id: 'name_source', names: ['name_source'], fields: [`${base}.name_source`],
+        help: 'Where the name came from, for names taken from DHCP: dhcp (the device\'s own DHCP request) or ' +
+            'linked_dhcp (the DHCP name of the linked Ethernet device)' });
 
     ui.deviceColumns.add({
         id: 'type', title: 'Type', priority: 10, defaultVisible: true, width: '10em',

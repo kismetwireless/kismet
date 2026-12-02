@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <ctime>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -247,6 +248,13 @@ struct edge {
     time_t last_time = 0;           // server time it was last confirmed
 };
 
+// A link the Wi-Fi record can take the Ethernet record's DHCP name over: linked, at or above
+// min_conf, and the Wi-Fi record isn't an AP or WDS radio, whose name is its network's
+constexpr bool shares_name(const edge& e, uint8_t min_conf) {
+    return e.linked && !e.info.conflicted && e.info.kind != wifi_kind::ap && e.info.kind != wifi_kind::none &&
+        e.info.confidence >= min_conf;
+}
+
 struct params {
     size_t max_edges = 65536;
     size_t max_edges_per_node = 16;
@@ -301,6 +309,9 @@ public:
     uint64_t node_iid(const node& n) const;
     uint64_t entity_of(const node& n) const;
     void edges_of(const node& n, std::vector<edge>& out) const;
+
+    // The edge between two records, in either order, if there is one
+    std::optional<edge> find_edge(const node& a, const node& b) const;
 
     // The next n edges in table order, wrapping; for the sweep
     void sweep(size_t n, std::vector<edge>& out);

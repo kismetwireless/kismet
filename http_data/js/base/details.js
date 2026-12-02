@@ -1,6 +1,8 @@
 // The standard device panel sections, for every phy: device info (with the
 // name and notes you can edit), seen-by, and developer links.
 
+import { nameSource } from '../core/namesource.js';
+
 const base = 'kismet.device.base';
 const sig = `${base}.signal/kismet.common.signal`;
 const loc = `${base}.location/kismet.common.location`;
@@ -8,7 +10,7 @@ const loc = `${base}.location/kismet.common.location`;
 const rloc = `${base}.reported_location/kismet.common.location`;
 
 export function register(kismet) {
-    const { ui, format, dom, api, rrd, clock, icons } = kismet;
+    const { ui, format, dom, api, rrd, clock, icons, entities } = kismet;
     const { el } = dom;
     const { historyGraph, charts } = kismet.widgets;
     const muted = ui.muted;
@@ -61,6 +63,30 @@ export function register(kismet) {
         display.addEventListener('keydown', (e) => e.key === 'Enter' && startEdit());
 
         dom.replace(cell, display, multiline ? null : copyButton(shown));
+    }
+
+    // Under the name: where a DHCP name came from and when, with a link to the
+    // linked Ethernet device once the panel has read the device's links
+    function nameFrom(node, state, dev) {
+        const from = nameSource(dev);
+        let peer = null;
+        if (from?.source === 'linked_dhcp') {
+            const record = entities.peer(dev, 'IEEE802.3')?.record;
+            const key = record?.[`${base}.key`];
+            if (typeof key === 'string' && key !== '')
+                peer = { key, mac: String(record[`${base}.macaddr`] ?? key) };
+        }
+        const shape = JSON.stringify([from, peer]);
+        if (state.fromShape === shape)
+            return;
+        state.fromShape = shape;
+        node.hidden = !from;
+        if (!from) {
+            node.replaceChildren();
+            return;
+        }
+        dom.replace(node, from.time ? `${from.text}, ${format.time(from.time)}` : from.text,
+            peer ? ': ' : null, peer ? ui.deviceLink(peer.key, peer.mac, { title: 'Open the linked Ethernet device' }) : null);
     }
 
     // A graph kept in the row's state, so it's drawn once and then updated
@@ -137,13 +163,20 @@ export function register(kismet) {
         fields: [
             {
                 id: 'name', title: 'Name',
-                help: 'The device name: one you set, or one Kismet found in the device\'s packets, or its address.  Click to set your own.',
+                help: 'The device name: one you set, or one Kismet found in the device\'s packets, or its address.  Click to set your own.  ' +
+                    'A name from DHCP is the hostname the device asked for, or for a Wi-Fi client the one its linked Ethernet ' +
+                    'device asked for; any device can claim any name.',
                 draw: (cell, _v, dev, state) => {
+                    if (!state.parts) {
+                        state.parts = { name: el('div'), from: el('div', { class: 'muted name-source', hidden: true }) };
+                        cell.replaceChildren(state.parts.name, state.parts.from);
+                    }
                     const shown = dev[`${base}.username`] || dev[`${base}.commonname`] || dev[`${base}.macaddr`];
-                    editable(cell, state, shown, dev[`${base}.username`], {
+                    editable(state.parts.name, state, shown, dev[`${base}.username`], {
                         placeholder: 'Unnamed',
                         save: (name) => api.command(`devices/by-key/${encodeURIComponent(dev[`${base}.key`])}/set_name.cmd`, { username: name }),
                     });
+                    nameFrom(state.parts.from, state, dev);
                 },
             },
             {

@@ -83,6 +83,10 @@ entity_tracker::entity_tracker() :
     gparams.max_component = opt_in_range("entity_max_component", 32, 2, 256);
     evidence_per_tick = opt_in_range("entity_max_evidence_per_tick", 2048, 64, 65536);
     sweep_per_tick = opt_in_range("entity_sweep_per_tick", 1024, 0, 65536);
+    link_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity_link_names", true);
+    // Below linking's own threshold it would name records that aren't linked
+    link_name_min_confidence = static_cast<uint8_t>(opt_in_range("entity_link_name_min_confidence",
+                default_link_name_min_confidence, gparams.min_confidence, entity::max_reachable_confidence));
 
     auto wifi = devicetracker->fetch_phy_handler_by_name("IEEE802.11");
     auto wired = dynamic_cast<kis_ethernet_phy *>(devicetracker->fetch_phy_handler_by_name("IEEE802.3"));
@@ -147,6 +151,10 @@ entity_tracker::entity_tracker() :
         {"sweep_per_tick", "entity_sweep_per_tick"},
         {"rescans", "walks of the Ethernet records for MACs the full index refused, finished"},
         {"max_rescan_us", "longest rescan batch of a timer pass, microseconds"},
+        {"link_name_min_confidence", "entity_link_name_min_confidence; 0 when entity_link_names is off"},
+        {"names_set", "Wi-Fi records given or updated with a linked Ethernet record's DHCP name"},
+        {"names_cleared", "inherited names dropped: the link no longer qualifies, or the Ethernet record "
+            "has no DHCP name now"},
     }};
     // Every entry is filled: a short list fails to compile
     static_assert(status_names.back().first != nullptr);
@@ -415,6 +423,15 @@ void entity_tracker::read_wifi(const std::shared_ptr<kis_tracked_device_base>& d
             e |= entity::ev::associated;
 
         w.evidence = e;
+
+        if (link_names) {
+            w.name_src = dev->get_dhcp_name_source();
+            w.real_name = dev->has_real_name();
+            if (w.name_src != dhcp_name::source::none) {
+                w.name = dev->get_devicename();
+                w.name_ts = dev->get_dhcp_name_time();
+            }
+        }
     }
 
     std::stable_sort(recs.begin(), recs.end(), [](const client_rec& a, const client_rec& b) {
@@ -455,6 +472,12 @@ void entity_tracker::read_wired(const std::shared_ptr<kis_tracked_device_base>& 
     w.dev = dev;
     w.n = entity::node{dev->get_key().get_spkey(), dev->get_key().get_dkey()};
     w.iid = dev->get_kis_internal_id();
+
+    if (link_names && dhcp_name::own_source(dev->get_dhcp_name_source())) {
+        w.name_src = dev->get_dhcp_name_source();
+        w.name = dev->get_devicename();
+        w.name_ts = dev->get_dhcp_name_time();
+    }
 
     auto ed = dev->get_sub_as<ethernet_tracked_device>(ethernet_device_id);
     if (ed == nullptr)
@@ -543,6 +566,57 @@ bool entity_tracker::apply_mirror(kis_tracked_device_base& dev, const entity::gr
     }
 
     return changed;
+}
+
+// Inherited names, after the link writes.  Each Wi-Fi record is locked alone and decided again
+// under its lock, since a real or own name may have come since it was read; the Ethernet facts
+// are the pass's read, and a newer Ethernet name queues the MAC for the next pass.
+void entity_tracker::apply_names(const std::vector<reconcile_item>& items) {
+    for (const auto& it : items) {
+        if (!it.wifi.present)
+            continue;
+
+        const dhcp_name::name_state wired{false, it.wired.name_src, it.wired.name, it.wired.name_ts};
+        const dhcp_name::name_state read{it.wifi.real_name, it.wifi.name_src, it.wifi.name, it.wifi.name_ts};
+
+        if (dhcp_name::decide_inherit(read, it.wired.present, wired, it.shares_name) == dhcp_name::inherit::none)
+            continue;
+
+        const auto& dev = it.wifi.dev;
+        kis_device_lock lk(dev, false);
+
+        if (dev->get_removed() || dev->get_kis_internal_id() != it.wifi.iid)
+            continue;
+
+        // A record that became an AP since the read takes no name from the wire
+        const bool ok = it.shares_name && !(dev->get_basic_type_set() & KIS_DEVICE_BASICTYPE_AP);
+        const auto src = dev->get_dhcp_name_source();
+        const std::string cur = src == dhcp_name::source::none ? std::string{} : dev->get_devicename();
+        const dhcp_name::name_state now{dev->has_real_name(), src, cur, dev->get_dhcp_name_time()};
+
+        switch (dhcp_name::decide_inherit(now, it.wired.present, wired, ok)) {
+            case dhcp_name::inherit::set:
+                dev->set_linked_dhcp_name(it.wired.name, it.wired.name_ts);
+                n_names_set.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case dhcp_name::inherit::clear:
+                dev->clear_linked_dhcp_name();
+                n_names_cleared.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case dhcp_name::inherit::none:
+                continue;
+        }
+
+        dev->update_modtime();
+    }
+}
+
+void entity_tracker::name_changed(const mac_addr& mac) {
+    if (!enabled || !link_names || n_indexed.load(std::memory_order_relaxed) == 0)
+        return;
+
+    kis_lock_guard<kis_mutex> lk(index_mutex, "entity_tracker name changed");
+    index->touch(mac.longmac);
 }
 
 // One failed pass (an allocation, a malformed record) mustn't stop linking for the rest of
@@ -727,6 +801,16 @@ void entity_tracker::tick(pass_state& ps) {
                 graph->remove_node(node_for(wired_hash, it.mac));
         }
 
+        // After every upsert, so each edge is final for the pass
+        if (link_names) {
+            for (auto& it : items) {
+                if (!it.wifi.present || !it.wired.present)
+                    continue;
+                const auto e = graph->find_edge(it.wifi.n, it.wired.n);
+                it.shares_name = e.has_value() && entity::shares_name(*e, link_name_min_confidence);
+            }
+        }
+
         graph->take_dirty(dirty);
         mirrors.reserve(dirty.size());
         for (const auto& [n, iid] : dirty)
@@ -768,6 +852,9 @@ void entity_tracker::tick(pass_state& ps) {
             writes++;
         }
     }
+
+    if (link_names)
+        apply_names(items);
 
     const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - started).count());
@@ -813,6 +900,8 @@ std::shared_ptr<tracker_element> entity_tracker::status_endpoint() {
         n_writes.load(std::memory_order_relaxed), last_tick_us.load(std::memory_order_relaxed),
         max_tick_us.load(std::memory_order_relaxed), evidence_per_tick, sweep_per_tick,
         n_rescans.load(std::memory_order_relaxed), max_rescan_us.load(std::memory_order_relaxed),
+        link_names ? link_name_min_confidence : 0u, n_names_set.load(std::memory_order_relaxed),
+        n_names_cleared.load(std::memory_order_relaxed),
     };
     static_assert(std::size(v) == n_status_fields);
 

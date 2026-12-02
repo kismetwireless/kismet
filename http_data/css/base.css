@@ -725,6 +725,7 @@ tr.highlighted .bar-graph { fill: currentColor; }
 .df-edit textarea { min-height: 3.5em; resize: vertical; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.3em 0.5em; }
 .df-editable { cursor: text; border-bottom: 1px dashed var(--border); }
 .df-editable:hover { border-bottom-color: var(--accent); }
+.name-source { font-size: 0.85em; margin-top: 0.2em; overflow-wrap: anywhere; }
 .copy-button { border: none; background: none; padding: 0 0.2em; color: var(--muted); line-height: 1; }
 .copy-button:hover { color: var(--accent); }
 

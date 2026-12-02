@@ -414,6 +414,13 @@ void graph::edges_of(const node& n, std::vector<edge>& out) const {
     }
 }
 
+std::optional<edge> graph::find_edge(const node& a, const node& b) const {
+    const auto ei = edges.find(key_of(a, b));
+    if (ei == edges.end())
+        return std::nullopt;
+    return ei->second;
+}
+
 void graph::sweep(size_t n, std::vector<edge>& out) {
     out.clear();
 

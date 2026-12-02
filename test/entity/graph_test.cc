@@ -225,6 +225,76 @@ static void test_link() {
     CHECK(g.get_stats().linked == 2);
 }
 
+// Which links pass the Ethernet record's DHCP name to the Wi-Fi record
+static void test_shares_name() {
+    graph g(params{}, 9);
+    constexpr uint8_t t = 80;
+    uint64_t next = 0x020000000100ULL;
+
+    const auto link = [&](uint16_t ev_bits, graph& gr) {
+        const uint64_t m = mac(next++);
+        gr.upsert(wifi(m), m, wire(m), m + 1, m, info_of(ev_bits), 100);
+        return gr.find_edge(wire(m), wifi(m));
+    };
+
+    auto e = link(client_ev, g);
+    CHECK(e.has_value() && e->linked && e->info.confidence == 80);
+    CHECK(e.has_value() && shares_name(*e, t));
+    CHECK(e.has_value() && !shares_name(*e, 81));
+
+    e = link(client_ev | ev::local_mac, g);
+    CHECK(e.has_value() && e->linked && !shares_name(*e, t));
+    e = link(client_ev | ev::local_mac | ev::ip_match, g);
+    CHECK(e.has_value() && shares_name(*e, t));
+
+    // Bridged hosts too, once the IPv4 match brings them to the threshold
+    e = link(ev::bridged_from_ds, g);
+    CHECK(e.has_value() && e->linked && !shares_name(*e, t));
+    e = link(ev::bridged_from_ds | ev::ip_match, g);
+    CHECK(e.has_value() && e->info.kind == wifi_kind::bridged && shares_name(*e, t));
+    e = link(ev::bridged_4addr | ev::ip_match, g);
+    CHECK(e.has_value() && shares_name(*e, t));
+
+    // An AP at the threshold is linked but never named from the wire
+    e = link(ev::radio_ap | ev::ip_match, g);
+    CHECK(e.has_value() && e->linked && e->info.confidence == 80 && !shares_name(*e, t));
+    e = link(ev::radio_ap | ev::wds_radio | ev::ip_match, g);
+    CHECK(e.has_value() && !shares_name(*e, t));
+
+    // A possible link never shares, whatever the name threshold
+    e = link(ev::radio_client | ev::ip_match, g);
+    CHECK(e.has_value() && !e->linked && !shares_name(*e, 1));
+
+    // With linking's own threshold lowered, any linked non-AP record at the name threshold shares
+    graph low(params{65536, 16, 32, 1}, 10);
+    e = link(ev::radio_client | ev::ip_match, low);
+    CHECK(e.has_value() && e->linked && shares_name(*e, 55) && !shares_name(*e, t));
+
+    edge c;
+    c.linked = true;
+    c.info.kind = wifi_kind::client;
+    c.info.confidence = 90;
+    CHECK(shares_name(c, t));
+    c.info.conflicted = true;
+    CHECK(!shares_name(c, t));
+    c.info.conflicted = false;
+    c.info.kind = wifi_kind::none;
+    CHECK(!shares_name(c, t));
+
+    // Lookups in either order; nothing once a record is gone
+    const uint64_t m = mac(0x020000000200ULL);
+    CHECK(!g.find_edge(wifi(m), wire(m)).has_value());
+    g.upsert(wifi(m), 1, wire(m), 2, m, info_of(client_ev), 100);
+    const auto ab = g.find_edge(wifi(m), wire(m));
+    const auto ba = g.find_edge(wire(m), wifi(m));
+    CHECK(ab.has_value() && ba.has_value() && ab->a == ba->a && ab->b == ba->b && ab->mac == m);
+    CHECK(!g.find_edge(wifi(m), wifi(m)).has_value());
+    g.remove_node(wire(m));
+    CHECK(!g.find_edge(wifi(m), wire(m)).has_value());
+    CHECK_GRAPH(g);
+    CHECK_GRAPH(low);
+}
+
 static void test_threshold() {
     graph g(params{}, 2);
     std::vector<std::pair<node, uint64_t>> d;
@@ -851,6 +921,7 @@ int main() {
     test_confidence();
     test_ip();
     test_link();
+    test_shares_name();
     test_threshold();
     test_quiet_updates();
     test_recreate_and_remove();

@@ -103,6 +103,8 @@ device_tracker::device_tracker() :
                 tracker_element_factory<kis_tracked_device_base>(),
                 "core device record");
     device_builder = std::make_shared<kis_tracked_device_base>(device_base_id);
+    // Registered with DHCP naming off too, so device rules naming the fields still load
+    kis_tracked_device_base::register_name_fields(entrytracker.get());
     device_list_base_id =
         entrytracker->register_field("kismet.device.list",
                 tracker_element_factory<tracker_element_vector>(),

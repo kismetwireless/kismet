@@ -912,6 +912,9 @@ protected:
 
     bool track_control;
 
+    // dot11_dhcp_names: name non-AP devices from the hostname in their own DHCP DISCOVERs
+    bool dhcp_names = true;
+
     // Inferring clients from control frames: off by default, and only with track_control
     bool infer_clients;
     unsigned int infer_min_frames;
