@@ -1,5 +1,6 @@
 /* Tests for the DHCP device name rules: which names are usable, which option of a message
- * names the device, packet times, and when a new name replaces the current one.
+ * names the device, packet times, when a new name replaces the current one, and the name a
+ * device is listed under.
  *
  *   make test/dhcp_name/name_test && test/dhcp_name/name_test
  */
@@ -428,6 +429,25 @@ static void test_is_mac_name() {
     CHECK(!dhcp_name::is_mac_name("02:00:5e:00:53:0a", ""));
 }
 
+static void test_common_name() {
+    const char *mac = "02:00:5E:00:53:0A";
+
+    // No user name, or a cleared one: the device name from any source, else the MAC
+    CHECK(dhcp_name::common_name("", "", mac) == mac);
+    CHECK(dhcp_name::common_name("", "laptop", mac) == "laptop");
+
+    // A user name wins over both
+    CHECK(dhcp_name::common_name("my laptop", "laptop", mac) == "my laptop");
+    CHECK(dhcp_name::common_name("my laptop", "", mac) == "my laptop");
+
+    // Non-empty names are shown as given, as set_devicename and set_username show them
+    CHECK(dhcp_name::common_name("", " ", mac) == " ");
+    CHECK(dhcp_name::common_name(" ", "laptop", mac) == " ");
+
+    static_assert(dhcp_name::common_name("", "", "m") == "m");
+    static_assert(dhcp_name::common_name("u", "d", "m") == "u");
+}
+
 int main() {
     test_usable();
     test_blank();
@@ -440,6 +460,7 @@ int main() {
     test_decide_own_vs_linked();
     test_decide_inherit();
     test_is_mac_name();
+    test_common_name();
 
     if (failures != 0) {
         fprintf(stderr, "%d failures\n", failures);

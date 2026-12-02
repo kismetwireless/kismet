@@ -659,11 +659,14 @@ void kis_tracked_device_base::clear_linked_dhcp_name() {
 
     drop_dhcp_name();
     set_only_devicename("");
+    reset_commonname();
+}
 
-    if (has_username() && !get_username().empty())
-        set_commonname(get_username());
-    else
-        set_commonname(macaddr->get().mac_to_string());
+void kis_tracked_device_base::reset_commonname() {
+    const auto mac = macaddr->get().mac_to_string();
+    const std::string_view user = has_username() ? std::string_view(username->get()) : std::string_view();
+
+    set_commonname(std::string(dhcp_name::common_name(user, devicename->get(), mac)));
 }
 
 bool kis_tracked_device_base::has_real_name() const {
