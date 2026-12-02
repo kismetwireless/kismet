@@ -334,8 +334,12 @@ TEST_RADIOTAP_WALK_FUZZ = test/radiotap/walk_fuzz
 TEST_RADIOTAP_WALK_FUZZ_O = test/radiotap/walk_fuzz.cc.o
 
 TEST_DOT11_IE_FRAMING = test/dot11_ie/framing_test
+TEST_DOT11_IE_FRAMING_O = test/dot11_ie/framing_test.cc.o dot11_parsers/dot11_ie.cc.o kaitaistream.cc.o
 TEST_DOT11_IE_VENDOR = test/dot11_ie/vendor_test
+TEST_DOT11_IE_VENDOR_O = test/dot11_ie/vendor_test.cc.o dot11_parsers/dot11_ie_150_vendor.cc.o \
+	dot11_parsers/dot11_ie_221_vendor.cc.o kaitaistream.cc.o
 TEST_DOT11_P2P_NOA = test/dot11_p2p/noa_test
+TEST_DOT11_P2P_NOA_O = test/dot11_p2p/noa_test.cc.o
 
 # The 802.11 PHY rate decoder tests and the per-frame dump for the tshark cross-check; built
 # on request.  Without libFuzzer, decode_fuzz runs seeded random fields
@@ -669,14 +673,13 @@ $(TEST_RADIOTAP_WALK):	$(TEST_RADIOTAP_WALK_O)
 $(TEST_RADIOTAP_WALK_FUZZ):	$(TEST_RADIOTAP_WALK_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_WALK_FUZZ_O) $(CXXLIBS)
 
-$(TEST_DOT11_IE_FRAMING): test/dot11_ie/framing_test.cc.o dot11_parsers/dot11_ie.cc.o kaitaistream.cc.o
+$(TEST_DOT11_IE_FRAMING): $(TEST_DOT11_IE_FRAMING_O)
 	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
 
-$(TEST_DOT11_IE_VENDOR): test/dot11_ie/vendor_test.cc.o dot11_parsers/dot11_ie_150_vendor.cc.o \
-		dot11_parsers/dot11_ie_221_vendor.cc.o kaitaistream.cc.o
+$(TEST_DOT11_IE_VENDOR): $(TEST_DOT11_IE_VENDOR_O)
 	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
 
-$(TEST_DOT11_P2P_NOA): test/dot11_p2p/noa_test.cc.o
+$(TEST_DOT11_P2P_NOA): $(TEST_DOT11_P2P_NOA_O)
 	$(LD) $(LDFLAGS) -o $@ $^ $(CXXLIBS)
 
 $(TEST_DOT11_RATE):	$(TEST_DOT11_RATE_O)
