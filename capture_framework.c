@@ -71,7 +71,6 @@
 #endif
 #include "kis_external_packet.h"
 #include "kis_endian.h"
-#include "remote_announcement.h"
 
 #include "mpack/mpack.h"
 
@@ -631,7 +630,6 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     ch->lwsuuid = NULL;
 #endif
 
-	ch->announced_uuid = NULL;
     ch->source_label[0] = 0;
 
     ch->cli_sourcedef = NULL;
@@ -1656,7 +1654,7 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
 
     int retry = 1;
     int daemon = 0;
-	int autodetect = 0;
+    int retired_autodetect = 0;
 
     static struct option longopt[] = {
         { "in-fd", required_argument, 0, 1 },
@@ -1701,7 +1699,8 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
             char version[96];
             cf_version_string(version, sizeof(version));
             printf("%s\n", version);
-            return 0;
+            ret = 0;
+            goto cleanup;
         } else if (r == 'h') {
             ret = -2;
             goto cleanup;
@@ -1753,10 +1752,8 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
             caph->remote_host = strdup(parse_hname);
             caph->remote_port = parse_port;
         } else if (r == 11) {
-            autodetect = 1;
-
-            if (optarg != NULL)
-                caph->announced_uuid = strdup(optarg);
+            /* Retired --autodetect; the argument is never stored or printed */
+            retired_autodetect = 1;
         } else if (r == 12) {
             caph->use_tcp = 1;
         } else if (r == 13) {
@@ -1809,14 +1806,21 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
 #else
             fprintf(stderr, "FATAL: Cannot use SSL certificates when not compiled "
                     "with websockets support\n");
-            return -1;
+            ret = -1;
             goto cleanup;
 #endif
         }
     }
 
+    if (retired_autodetect) {
+        fprintf(stderr, "FATAL: --autodetect is no longer supported; Kismet servers no longer "
+                "announce themselves.  Give the server with --connect host:port.\n");
+        ret = -1;
+        goto cleanup;
+    }
+
     /* Listing waits for cf_handler_loop, after the helper's jail and privilege drop;
-     * it uses no IPC, remote connection or announcement */
+     * it uses no IPC or remote connection */
     if (caph->list_devices) {
         caph->use_ipc = 0;
         caph->use_tcp = 0;
@@ -1842,13 +1846,6 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
         fprintf(stderr, "WARNING: It looks like you're using a legacy TCP remote capture port, but\n"
                 "         did not specify '--tcp'; this probably is not what you want!\n");
     }
-
-    /* Spin looking for the remote announcement */
-    if (autodetect)
-        if (cf_wait_announcement(caph) < 0) {
-            ret = -1;
-            goto cleanup;
-        }
 
     if (caph->remote_host == NULL) {
         if (caph->cli_sourcedef != NULL)
@@ -1899,7 +1896,8 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
         /* Must have a --source to present to the remote host */
         if (caph->cli_sourcedef == NULL) {
             fprintf(stderr, "FATAL: --source option required when connecting to a remote host\n");
-            return -1;
+            ret = -1;
+            goto cleanup;
         }
 
         /* Set retry only when we have a remote host */
@@ -2023,9 +2021,6 @@ void cf_print_help(kis_capture_handler_t *caph, const char *argv0) {
                 " --gps-name [name]            Set an alternate GPS name for this source\n"
                 " --daemonize                  Background the capture tool and enter daemon mode.\n"
                 " --list                       List supported devices detected\n"
-				" --autodetect [uuid:optional] Look for a Kismet server in announcement mode, optionally \n"
-				"                              waiting for a specific server UUID to be seen.  Requires \n"
-				"                              a Kismet server configured for announcement mode.\n"
                 " --version                    Print version and exit.\n",
                 argv0, argv0);
     }
@@ -8246,102 +8241,6 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
 
 void cf_set_verbose(kis_capture_handler_t *caph, int verbosity) {
     caph->verbose = verbosity;
-}
-
-int cf_wait_announcement(kis_capture_handler_t *caph) {
-    struct sockaddr_in lsin;
-    int sock;
-
-	ssize_t r;
-	struct msghdr rcv_msg;
-	struct iovec iov;
-	kismet_remote_announce announcement;
-	struct sockaddr_in recv_addr;
-
-    char uuid[sizeof(announcement.uuid) + 1];
-    char name[sizeof(announcement.name) + 1];
-
-    if (caph->remote_host != NULL) {
-        free(caph->remote_host);
-        caph->remote_host = NULL;
-    }
-
-    caph->remote_port = 0;
-
-    memset(&lsin, 0, sizeof(struct sockaddr_in));
-    lsin.sin_family = AF_INET;
-    lsin.sin_port = htons(2501);
-    lsin.sin_addr.s_addr = INADDR_ANY;
-
-    if ((sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) < 0) {
-        fprintf(stderr, "ERROR:  Could not create listening socket for announcements: %s\n",
-                strerror(errno));
-		return -1;
-    }
-
-    if (bind(sock, (struct sockaddr *) &lsin, sizeof(lsin)) < 0) {
-        fprintf(stderr, "ERROR:  Could not bind to listening socket for announcements: %s\n",
-                strerror(errno));
-        close(sock);
-		return -1;
-    }
-
-    fprintf(stderr, "INFO: Listening for Kismet server announcements...\n");
-
-    while(1) {
-        iov.iov_base = &announcement;
-        iov.iov_len = sizeof(kismet_remote_announce);
-
-        rcv_msg.msg_name = &recv_addr;
-        rcv_msg.msg_namelen = sizeof(recv_addr);
-        rcv_msg.msg_iov = &iov;
-        rcv_msg.msg_iovlen = 1;
-        rcv_msg.msg_control = NULL;
-        rcv_msg.msg_controllen = 0;
-
-        if ((r = recvmsg(sock, &rcv_msg, 0) < 0)) {
-            fprintf(stderr, "ERROR:  Failed receiving announcement: %s\n", strerror(errno));
-            close(sock);
-			return -1;
-        }
-
-        if (r < sizeof(kismet_remote_announce)) {
-            fprintf(stderr, "ERROR:  Received short announcement, ignoring.\n");
-            continue;
-        }
-
-        if (be64toh(announcement.tag) != REMOTE_ANNOUNCE_TAG) {
-            fprintf(stderr, "WARNING:  Corrupt/invalid announcement seen, ignoring.\n");
-            continue;
-        }
-
-        if (caph->announced_uuid != NULL)
-            if (strncmp(caph->announced_uuid, announcement.uuid, 36) != 0)
-                continue;
-
-        caph->remote_host = strdup(inet_ntoa(recv_addr.sin_addr));
-        caph->remote_port = ntohl(announcement.remote_port);
-
-        /* The uuid and name come from any host on the network */
-        memcpy(uuid, announcement.uuid, sizeof(announcement.uuid));
-        uuid[sizeof(announcement.uuid)] = 0;
-        memcpy(name, announcement.name, sizeof(announcement.name));
-        name[sizeof(announcement.name)] = 0;
-
-        flockfile(stderr);
-        fprintf(stderr, "INFO:  Detected Kismet server %s:%u ",
-                caph->remote_host != NULL ? caph->remote_host : "unknown", caph->remote_port);
-        cf_fputs_printable(stderr, uuid, sizeof(uuid));
-        fputs(" (", stderr);
-        cf_fputs_printable(stderr, strlen(name) > 0 ? name : "no name", sizeof(name));
-        fputs(")\n", stderr);
-        funlockfile(stderr);
-
-        close(sock);
-
-        return 1;
-    }
-
 }
 
 /* access() checks the real uid, which is who cf_ipc_exec runs the tool as */

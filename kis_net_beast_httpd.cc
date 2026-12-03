@@ -105,7 +105,7 @@ kis_net_beast_httpd::kis_net_beast_httpd(boost::asio::ip::tcp::endpoint& endpoin
     login_limit_mutex.set_name("kis_net_beast_httpd login limit");
     static_dir_mutex.set_name("kis_net_beast_httpd static dirs");
 
-    // Reported by fetch_port() and fetch_using_ssl(), for the server announcement and the console
+    // Reported by fetch_port() and fetch_using_ssl(), for the console
     port = endpoint.port();
     auth_cookie_name = fmt::format("{}_{}", AUTH_COOKIE, port);
     use_ssl = false;

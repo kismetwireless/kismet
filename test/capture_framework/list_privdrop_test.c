@@ -7,10 +7,14 @@
  * the list callback, parse the options, then jail and drop its privileges (marked
  * here, and done for real with cf_drop_caps_keep when run as root), the remote
  * capture call, and the loop.  The list callback has to run after the drop, once,
- * with --list taking over from IPC, remote and autodetect options given with it,
- * and the output and exit code stay as before.  A warning raised while jailing or
+ * with --list taking over from IPC and remote options given with it, and the
+ * output and exit code stay as before.  A warning raised while jailing or
  * dropping for a --list run is shown on stderr instead of being lost.  Device
  * text and messages reach the terminal escaped, with no control bytes.
+ *
+ * The retired --autodetect is an argument error, with or without --list, and
+ * option parsing frees what it allocated on every exit (the parse-only cases
+ * free the handler and exit normally, so LeakSanitizer checks them).
  */
 
 #ifndef _GNU_SOURCE
@@ -133,12 +137,16 @@ enum list_cb_kind { LIST_CB_ONE, LIST_CB_NONE, LIST_CB_UNSET, LIST_CB_HOSTILE };
 /* Sent as an ALERT message after the warning, if set */
 static const char *alert_msg = NULL;
 
+/* Stop after option parsing: free the handler and exit() so leaks are checked */
+static int parse_only = 0;
+
 /* The fake helper's main; never returns */
 static void fake_helper(int argc, char *argv[], enum list_cb_kind kind, const char *warn) {
     kis_capture_handler_t *caph;
     int r;
 
-    /* --autodetect without the fix waits for an announcement forever */
+    /* Guards against a helper that hangs (the old --autodetect waited for an
+     * announcement forever) */
     alarm(10);
 
     if ((caph = cf_handler_init("listtest")) == NULL)
@@ -154,6 +162,11 @@ static void fake_helper(int argc, char *argv[], enum list_cb_kind kind, const ch
     }
 
     r = cf_handler_parse_opts(caph, argc, argv);
+
+    if (parse_only) {
+        cf_handler_free(caph);
+        exit(r < 0 ? 95 : r);
+    }
 
     if (r == 0)
         _exit(0);
@@ -336,6 +349,43 @@ static const char *expect_out =
     "listtest supported data sources:\n"
     "    test0:opt=1 (Test Radio)\n";
 
+/* --autodetect is refused at once, pointing at --connect; nothing listed or connected */
+static void check_autodetect_removed(const char *name, char *const *args) {
+    struct run_result res;
+
+    fprintf(stderr, "case %s\n", name);
+
+    parse_only = 1;
+    CHECK(run_helper(args, LIST_CB_ONE, NULL, &res) == 0);
+    parse_only = 0;
+    CHECK(exited_with(&res, 95));
+    CHECK(res.report[0] == 0);
+    CHECK(strstr(res.err, "FATAL: --autodetect is no longer supported") != NULL);
+    CHECK(strstr(res.err, "--connect host:port") != NULL);
+    CHECK(strstr(res.err, "supported data sources") == NULL);
+    CHECK(strstr(res.err, "pwn") == NULL);
+    CHECK(term_safe(res.err));
+
+    if (failures)
+        fprintf(stderr, "  status %d report [%s] output [%s]\n", res.status, res.report, res.err);
+}
+
+/* Option parsing alone, freeing the handler: the exit code and no leaks under ASan */
+static void check_parse_exit(const char *name, char *const *args, int code) {
+    struct run_result res;
+
+    fprintf(stderr, "case %s\n", name);
+
+    parse_only = 1;
+    CHECK(run_helper(args, LIST_CB_ONE, NULL, &res) == 0);
+    parse_only = 0;
+    CHECK(exited_with(&res, code));
+    CHECK(strstr(res.err, "LeakSanitizer") == NULL);
+
+    if (failures)
+        fprintf(stderr, "  status %d output [%s]\n", res.status, res.err);
+}
+
 /* Listed once, after the drop, with the usual output and exit code */
 static void check_listed(const char *name, char *const *args) {
     struct run_result res;
@@ -394,11 +444,83 @@ int main(void) {
         check_listed("list-remote-daemon", a);
     }
 
-    /* --autodetect waits for a server's announcement; --list doesn't */
+    /* Servers no longer announce themselves; --autodetect is an argument error */
+    {
+        char *a[] = { (char *) "--autodetect", NULL };
+        check_autodetect_removed("autodetect-removed", a);
+    }
+
+    /* The argument is ignored, never echoed */
+    {
+        char *a[] = { (char *) "--autodetect=\x1b]0;pwn\x07-uuid", NULL };
+        check_autodetect_removed("autodetect-removed-arg", a);
+    }
+
+    /* getopt prefix of --autodetect */
+    {
+        char *a[] = { (char *) "--auto", NULL };
+        check_autodetect_removed("autodetect-removed-prefix", a);
+    }
+
     {
         char *a[] = { (char *) "--list", (char *) "--autodetect", NULL };
-        check_listed("list-autodetect", a);
+        check_autodetect_removed("autodetect-removed-list", a);
     }
+
+    /* Allocations made before the retired option are freed */
+    {
+        char *a[] = { (char *) "--connect", (char *) "127.0.0.1:1", (char *) "--source", (char *) "test0",
+            (char *) "--tcp", (char *) "--fixed-gps", (char *) "1,2", (char *) "--autodetect", NULL };
+        check_autodetect_removed("autodetect-removed-remote", a);
+    }
+
+    /* A remote command line is unaffected: it parses as remote and fails only at the connect */
+    {
+        char *a[] = { (char *) "--connect", (char *) "127.0.0.1:1", (char *) "--source", (char *) "test0",
+            (char *) "--tcp", (char *) "--disable-retry", NULL };
+
+        fprintf(stderr, "case remote-tcp-unaffected\n");
+        CHECK(run_helper(a, LIST_CB_ONE, NULL, &res) == 0);
+        CHECK(exited_with(&res, KIS_EXTERNAL_RETCODE_TCP));
+        CHECK(res.report[0] == 0);
+        CHECK(strstr(res.err, "no longer supported") == NULL);
+        if (failures)
+            fprintf(stderr, "  status %d output [%s]\n", res.status, res.err);
+    }
+
+    {
+        char *a[] = { (char *) "--connect", (char *) "127.0.0.1:1", (char *) "--source", (char *) "test0",
+            (char *) "--tcp", NULL };
+        check_parse_exit("parse-remote-tcp", a, 2);
+    }
+
+    /* Early exits from option parsing free what was parsed before them */
+    {
+        char *a[] = { (char *) "--fixed-gps", (char *) "1,2", (char *) "--version", NULL };
+        check_parse_exit("parse-version-frees", a, 0);
+    }
+
+    {
+        char *a[] = { (char *) "--connect", (char *) "127.0.0.1:1", (char *) "--tcp",
+            (char *) "--fixed-gps", (char *) "1,2", NULL };
+        check_parse_exit("parse-no-source", a, 95);
+    }
+
+#ifdef HAVE_LIBWEBSOCKETS
+    /* Login options parsed before the missing --source */
+    {
+        char *a[] = { (char *) "--connect", (char *) "127.0.0.1:1", (char *) "--tcp",
+            (char *) "--user", (char *) "u", (char *) "--password", (char *) "p", NULL };
+        check_parse_exit("parse-no-source-login", a, 95);
+    }
+#else
+    /* --ssl-certificate without websockets support */
+    {
+        char *a[] = { (char *) "--fixed-gps", (char *) "1,2", (char *) "--ssl-certificate",
+            (char *) "/nonexistent/ca.pem", NULL };
+        check_parse_exit("parse-ssl-cert-no-ws", a, 95);
+    }
+#endif
 
     /* Nothing to list: same message and exit code */
     {
