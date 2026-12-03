@@ -304,6 +304,10 @@ TEST_HTTPD_ABORT = test/httpd_abort/abort_test
 TEST_HTTPD_ABORT_O = \
 	test/httpd_abort/abort_test.cc.o util.cc.o
 
+# The crash signal handlers' alternate stack lives as long as the process; built on request
+TEST_CRASH_SIGNALS = test/crash_signals/altstack_test
+TEST_CRASH_SIGNALS_O = test/crash_signals/altstack_test.cc.o
+
 # The per-address limit on failed web login passwords; built on request
 TEST_HTTPD_LOGIN_LIMIT = test/httpd_login_limit/login_limit_test
 TEST_HTTPD_LOGIN_LIMIT_O = \
@@ -680,6 +684,9 @@ $(TEST_DEVICE_SEARCH):	$(TEST_DEVICE_SEARCH_O)
 
 $(TEST_HTTPD_ABORT):	$(TEST_HTTPD_ABORT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ABORT) $(TEST_HTTPD_ABORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CRASH_SIGNALS):	$(TEST_CRASH_SIGNALS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CRASH_SIGNALS) $(TEST_CRASH_SIGNALS_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_HTTPD_LOGIN_LIMIT):	$(TEST_HTTPD_LOGIN_LIMIT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_LIMIT) $(TEST_HTTPD_LOGIN_LIMIT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -1435,6 +1442,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/util_ipv4/*.o $(TEST_UTIL_IPV4)
 	@-rm -f test/dhcp_name/*.o $(TEST_DHCP_NAME) $(TEST_DHCP_NAME_FUZZ)
 	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)
+	@-rm -f test/crash_signals/*.o $(TEST_CRASH_SIGNALS)
 	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
