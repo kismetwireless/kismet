@@ -29,6 +29,8 @@ test/linuxwifi_channels/freqlist_dump_test
 test/linuxwifi_channels/populate_filter_test
 test/wifi_ht_channels/ht_table_test
 test/datasource_probed/probed_test
+test/datasource_catalog/catalog_test
+test/datasource_catalog/builtin_test
 test/httpd_login_conf/login_conf_test
 test/environment/env_test
 test/util_utf8/utf8_test

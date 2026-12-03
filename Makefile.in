@@ -434,6 +434,19 @@ TEST_DATASOURCE_PROBED_O = \
 	devicerules/dr_sljit.c.o kis_datasource.cc.o kis_external.cc.o kis_external_policy.cc.o mpack/mpack.c.o \
 	version.c.o ipctracker_v2.cc.o environment_report.cc.o
 
+# The datasource catalog kismet_list_sources reads, and its comparison with the builders; built
+# on request
+TEST_DATASOURCE_CATALOG = test/datasource_catalog/catalog_test
+TEST_DATASOURCE_CATALOG_O = \
+	test/datasource_catalog/catalog_test.cc.o datasource_catalog.cc.o
+
+# The catalog against the builders the server registers; built on request, with the server's
+# objects but not its main
+TEST_DATASOURCE_BUILTIN = test/datasource_catalog/builtin_test
+TEST_DATASOURCE_BUILTIN_O = \
+	test/datasource_catalog/builtin_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
 # Saving and reading back the web login config; built on request, with the same objects
 TEST_HTTPD_LOGIN_CONF = test/httpd_login_conf/login_conf_test
 TEST_HTTPD_LOGIN_CONF_O = \
@@ -550,6 +563,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	ipctracker_v2.cc.o \
 	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o kis_external_policy.cc.o \
 	dlttracker.cc.o antennatracker.cc.o datasourcetracker.cc.o kis_datasource.cc.o \
+	datasource_builtin.cc.o datasource_catalog.cc.o \
 	datasource_linux_bluetooth.cc.o datasource_rtl433.cc.o datasource_rtladsb.cc.o datasource_rtlais.cc.o datasource_rtlaisadsb.cc.o \
 	datasource_ti_cc_2540.cc.o datasource_ti_cc_2531.cc.o datasource_ubertooth_one.cc.o datasource_nrf_51822.cc.o \
 	datasource_nxp_kw41z.cc.o datasource_nrf_52840.cc.o datasource_rz_killerbee.cc.o datasource_scan.cc.o \
@@ -772,6 +786,12 @@ $(TEST_DEVICE_RULES_TEXT):	$(TEST_DEVICE_RULES_TEXT_O)
 
 $(TEST_DATASOURCE_PROBED):	$(TEST_DATASOURCE_PROBED_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_PROBED) $(TEST_DATASOURCE_PROBED_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_CATALOG):	$(TEST_DATASOURCE_CATALOG_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_CATALOG_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DATASOURCE_BUILTIN):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_BUILTIN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_BUILTIN_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 $(TEST_HTTPD_LOGIN_CONF):	$(TEST_HTTPD_LOGIN_CONF_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_CONF) $(TEST_HTTPD_LOGIN_CONF_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1445,6 +1465,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
+	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
 	@-rm -f test/httpd_login_conf/*.o $(TEST_HTTPD_LOGIN_CONF)
 	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
