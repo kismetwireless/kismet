@@ -531,13 +531,6 @@ LOGTOOL_BINS = \
 
 CELL_LOGTOOL_BINS = @CELL_LOGTOOL_BINS@
 
-TOOL_KISMET_DISCOVERY = tools/kismet_discovery
-TOOL_KISMET_DISCOVERY_O = \
-	tools/kismet_discovery.cc.o
-
-TOOL_BINS = \
-	$(TOOL_KISMET_DISCOVERY)
-
 TOOL_USBSERIAL = usbserial/kismet_usbserial
 BUILD_USBSERIAL = @BUILD_USBSERIAL@
 USBSERIAL_BINS = @USBSERIAL_BINS@
@@ -574,7 +567,6 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	devicerules/dr_tree.cc.o devicerules/dr_vm.cc.o devicerules/dr_jit.cc.o devicerules/dr_sort.cc.o devicerules/dr_sljit.c.o \
 	json_adapter_v2.cc.o devicetracker_component_v2.cc.o trackedlocation_v2.cc.o \
 	channeltracker_v3.cc.o \
-	kis_server_announce.cc.o \
 	json_adapter.cc.o \
 	plugintracker.cc.o alertracker.cc.o timetracker.cc.o \
 	devicetracker.cc.o devicetracker_httpd.cc.o \
@@ -603,12 +595,12 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 
 PS	= kismet
 
-STD_ALL = Makefile $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(TOOL_BINS) $(USBSERIAL_BINS)
+STD_ALL = Makefile $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(USBSERIAL_BINS)
 DS_ONLY = Makefile $(DATASOURCE_BINS) $(USBSERIAL_BINS)
 
 ALL	= @ALLTARGETS@
 
-INSTBINS = $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(TOOL_BINS) $(USBSERIAL_BINS)
+INSTBINS = $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(USBSERIAL_BINS)
 
 # Detect date from variables or now
 ifdef SOURCE_DATE_EPOCH
@@ -823,11 +815,6 @@ $(LOGTOOL_KISMETDB_CELLLOG):	$(LOGTOOL_KISMETDB_CELLLOG_O) $(patsubst %c.o,%c.d,
 
 $(LOGTOOL_KISMETDB_HDLC):	$(LOGTOOL_KISMETDB_HDLC_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_HDLC_O))
 	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_HDLC) $(LOGTOOL_KISMETDB_HDLC_O) $(LIBS) $(CXXLIBS) -rdynamic
-
-
-
-$(TOOL_KISMET_DISCOVERY): 	$(TOOL_KISMET_DISCOVERY_O) $(patsubst %c.o,%c.d,$(TOOL_KISMET_DISCOVERY_O)) version.c.o
-	$(LD) $(LDFLAGS) -o $(TOOL_KISMET_DISCOVERY) $(TOOL_KISMET_DISCOVERY_O) version.c.o $(LIBS) $(CXXLIBS) -rdynamic
 
 
 
@@ -1111,9 +1098,6 @@ commoninstall: $(INSTBINS)
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_CELLLOG) $(BIN)/`basename $(LOGTOOL_KISMETDB_CELLLOG)`; \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_HDLC) $(BIN)/`basename $(LOGTOOL_KISMETDB_HDLC)`; \
 	fi;
-
-	# Install the other tools
-	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_KISMET_DISCOVERY) $(BIN)/`basename $(TOOL_KISMET_DISCOVERY)`;
 
 	@if test "$(BUILD_USBSERIAL)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_USBSERIAL) $(BIN)/`basename $(TOOL_USBSERIAL)`; \
@@ -1614,9 +1598,6 @@ include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_CELLNDJSON_O)))
 include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_ATLOG_O)))
 include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_CELLLOG_O)))
 include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_HDLC_O)))
-
-
-include $(wildcard $(patsubst %c.o,%c.d,$(TOOL_KISMET_DISCOVERY_O)))
 
 .SUFFIXES: .c .cc .o .d
 

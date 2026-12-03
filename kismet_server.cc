@@ -162,8 +162,6 @@
 #include "entrytracker.h"
 #include "json_adapter.h"
 
-#include "kis_server_announce.h"
-
 #ifdef HAVE_LIBMOSQUITTO
 #include <mosquitto.h>
 #endif
@@ -1069,8 +1067,10 @@ int main(int argc, char *argv[], char *envp[]) {
 
     std::shared_ptr<plugin_tracker> plugintracker;
 
-	// Start the announcement system
-	kis_server_announce::create_server_announce();
+    // The server announce protocol was removed; old configs may still enable it
+    if (globalregistry->kismet_config->fetch_opt_bool("server_announce", false))
+        _MSG_ERROR("server_announce is no longer supported and is ignored.  Remote capture "
+                "tools connect to the server with --connect host:port.");
 
     // Start the plugin handler
     if (plugins) {

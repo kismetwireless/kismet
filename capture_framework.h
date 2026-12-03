@@ -345,9 +345,6 @@ struct kis_capture_handler {
 #endif
 
 
-    /* Announced UUID, if one is required */
-    char *announced_uuid;
-
     /* Names the open source in the framework's own messages; under handler_lock */
     char source_label[65];
 
@@ -1297,9 +1294,6 @@ uint32_t adler32_csum(uint8_t *in_buf, size_t in_len);
 #define CF_FIRMWARE_PATH_LEN    256
 #define CF_FIRMWARE_MAX_DIRS    5
 size_t cf_system_firmware_dirs(char dirs[CF_FIRMWARE_MAX_DIRS][CF_FIRMWARE_PATH_LEN]);
-
-/* Wait for an announcement from a Kismet server, populate the connection info */
-int cf_wait_announcement(kis_capture_handler_t *caph);
 
 /* websockets interface */
 #ifdef HAVE_LIBWEBSOCKETS
