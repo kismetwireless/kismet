@@ -46,7 +46,12 @@ static bool region_mapped(void *p, size_t len) {
     const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     const auto start = reinterpret_cast<uintptr_t>(p) & ~(page - 1);
     const auto end = reinterpret_cast<uintptr_t>(p) + len;
+    // Linux takes unsigned char, macOS and the BSDs char
+#ifdef __linux__
     std::vector<unsigned char> vec((end - start + page - 1) / page);
+#else
+    std::vector<char> vec((end - start + page - 1) / page);
+#endif
 
     return mincore(reinterpret_cast<void *>(start), end - start, vec.data()) == 0;
 }
