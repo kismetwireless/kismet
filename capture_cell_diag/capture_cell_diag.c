@@ -1492,7 +1492,9 @@ static int get_usb_interface_num(const char *port_path) {
  * every one of these bytes. */
 static int read_usb_iface_hex_attr(const char *port_path, const char *attr) {
     char sysfs_path[512];
-    char resolved[512];
+    /* realpath(3) needs PATH_MAX: a smaller buffer aborts every call under
+     * _FORTIFY_SOURCE, however short the path. */
+    char resolved[PATH_MAX];
     char attr_path[1024];
     char buf[32];
     const char *port_name;
