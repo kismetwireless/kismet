@@ -1546,6 +1546,37 @@ void cf_fputs_printable(FILE *f, const char *str, size_t max_len) {
     }
 }
 
+/* A line of callback, device or network text on stderr, escaped and capped.  The
+ * stream stays locked for the line so another thread's output can't split it. */
+static void cf_stderr_printable(const char *prefix, const char *text) {
+    flockfile(stderr);
+    fputs(prefix, stderr);
+    cf_fputs_printable(stderr, text, STATUS_MAX);
+    fputc('\n', stderr);
+    funlockfile(stderr);
+}
+
+/* Verbose print of the message a data or json record carries */
+static void cf_stderr_msg_type(unsigned int msg_type, const char *msg) {
+    switch (msg_type) {
+        case KIS_EXTERNAL_V3_MSG_DEBUG:
+            cf_stderr_printable("DEBUG: ", msg);
+            break;
+        case KIS_EXTERNAL_V3_MSG_INFO:
+            cf_stderr_printable("INFO: ", msg);
+            break;
+        case KIS_EXTERNAL_V3_MSG_ERROR:
+            cf_stderr_printable("ERROR: ", msg);
+            break;
+        case KIS_EXTERNAL_V3_MSG_ALERT:
+            cf_stderr_printable("ALERT: ", msg);
+            break;
+        case KIS_EXTERNAL_V3_MSG_FATAL:
+            cf_stderr_printable("FATAL: ", msg);
+            break;
+    }
+}
+
 void cf_handler_list_devices(kis_capture_handler_t *caph) {
     cf_params_list_interface_t **interfaces = NULL;
 
@@ -1568,11 +1599,8 @@ void cf_handler_list_devices(kis_capture_handler_t *caph) {
     cbret = (*(caph->listdevices_cb))(caph, 0, msgstr, &interfaces);
 
     /* Device and helper text is escaped; it can carry terminal control sequences */
-    if (strlen(msgstr) != 0 && caph->verbose) {
-        fputs(cbret <= 0 ? "ERROR: " : "INFO: ", stderr);
-        cf_fputs_printable(stderr, msgstr, STATUS_MAX);
-        fputs("\n", stderr);
-    }
+    if (strlen(msgstr) != 0 && caph->verbose)
+        cf_stderr_printable(cbret <= 0 ? "ERROR: " : "INFO: ", msgstr);
 
     if (cbret <= 0) {
         fprintf(stderr, "%s - No supported data sources found...\n", caph->capsource_type);
@@ -3829,13 +3857,7 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
             msgstr[0] = 0;
             cbret = (*(caph->listdevices_cb))(caph, seqno, msgstr, &interfaces);
 
-            if (caph->verbose && strlen(msgstr) > 0) {
-                if (cbret >= 0)
-                    fprintf(stderr, "INFO: %s\n", msgstr);
-                else
-                    fprintf(stderr, "ERROR: %s\n", msgstr);
-            }
-
+            /* cf_send_listresp prints msgstr when verbose */
             cf_send_listresp(caph, seqno, cbret >= 0, msgstr, interfaces, cbret < 0 ? 0 : cbret);
 
             if (cbret > 0) {
@@ -4861,8 +4883,8 @@ int cf_handler_tcp_remote_connect(kis_capture_handler_t *caph) {
         cf_params_spectrum_free(cps);
 
     if (cbret <= 0) {
-        fprintf(stderr, "FATAL: Could not probe local source prior to connecting to the "
-                "remote host: %s\n", msgstr);
+        cf_stderr_printable("FATAL: Could not probe local source prior to connecting to the "
+                "remote host: ", msgstr);
 
         if (uuid)
             free(uuid);
@@ -4948,8 +4970,8 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
         cf_params_spectrum_free(cps);
 
     if (cbret <= 0) {
-        fprintf(stderr, "FATAL: Could not probe local source prior to connecting to the "
-                "remote host: %s\n", msgstr);
+        cf_stderr_printable("FATAL: Could not probe local source prior to connecting to the "
+                "remote host: ", msgstr);
         caph->spindown = 1;
         return;
     }
@@ -5021,7 +5043,7 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
             caph->shutdown = 1;
             pthread_mutex_unlock(&caph->handler_lock);
 
-            fprintf(stderr, "FATAL: Datasource could not connect websocket client: %s\n",
+            cf_stderr_printable("FATAL: Datasource could not connect websocket client: ",
                     in != NULL ? (const char *) in : "unknown error");
             lws_cancel_service(caph->lwscontext);
             break;
@@ -6315,10 +6337,8 @@ int cf_send_message(kis_capture_handler_t *caph, const char *msg, unsigned int f
 
     /* A --list run has no server; jail and cap drop warnings go to the user */
     if (caph->list_devices) {
-        fputs((flags & (KIS_EXTERNAL_V3_MSG_ERROR | KIS_EXTERNAL_V3_MSG_ALERT |
-                        KIS_EXTERNAL_V3_MSG_FATAL)) ? "ERROR: " : "INFO: ", stderr);
-        cf_fputs_printable(stderr, msg, STATUS_MAX);
-        fputs("\n", stderr);
+        cf_stderr_printable((flags & (KIS_EXTERNAL_V3_MSG_ERROR | KIS_EXTERNAL_V3_MSG_ALERT |
+                        KIS_EXTERNAL_V3_MSG_FATAL)) ? "ERROR: " : "INFO: ", msg);
         return 1;
     }
 
@@ -6420,16 +6440,8 @@ int cf_send_listresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
     est_len += strlen(version);
 
     /* Send messages independently */
-    if (msg != NULL) {
-        if (success) {
-            if (caph->verbose)
-                fprintf(stderr, "INFO: %s\n", msg);
-        } else {
-            if (caph->verbose)
-                fprintf(stderr, "ERROR: %s\n", msg);
-        }
-
-    }
+    if (msg != NULL && strlen(msg) > 0 && caph->verbose)
+        cf_stderr_printable(success ? "INFO: " : "ERROR: ", msg);
 
     /* Failures go back as a list report with a nonzero code (0 is success for
      * list reports, unlike probe/open/config) and the error text */
@@ -6544,13 +6556,8 @@ int cf_send_proberesp(kis_capture_handler_t *caph, uint32_t seq,
 
     /* Send messages independently */
     if (msg != NULL && strlen(msg) > 0) {
-        if (success) {
-            if (caph->verbose)
-                fprintf(stderr, "INFO: %s\n", msg);
-        } else {
-            if (caph->verbose)
-                fprintf(stderr, "ERROR: %s\n", msg);
-        }
+        if (caph->verbose)
+            cf_stderr_printable(success ? "INFO: " : "ERROR: ", msg);
 
         est_len += strlen(msg);
     }
@@ -6660,13 +6667,8 @@ int cf_send_openresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
     est_len += strlen(version);
 
     if (msg != NULL && strlen(msg) != 0) {
-        if (success) {
-            if (caph->verbose)
-                fprintf(stderr, "INFO: %s\n", msg);
-        } else {
-            if (caph->verbose)
-                fprintf(stderr, "ERROR: %s\n", msg);
-        }
+        if (caph->verbose)
+            cf_stderr_printable(success ? "INFO: " : "ERROR: ", msg);
 
         est_len += strlen(msg);
     }
@@ -6839,25 +6841,8 @@ int cf_send_data(kis_capture_handler_t *caph,
     const int has_gps = gps != NULL || caph->gps_fixed_lat != 0;
 
     if (msg != NULL) {
-        if (caph->verbose) {
-            switch (msg_type) {
-                case KIS_EXTERNAL_V3_MSG_DEBUG:
-                    fprintf(stderr, "DEBUG: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_INFO:
-                    fprintf(stderr, "INFO: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_ERROR:
-                    fprintf(stderr, "ERROR: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_ALERT:
-                    fprintf(stderr, "ALERT: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_FATAL:
-                    fprintf(stderr, "FATAL: %s\n", msg);
-                    break;
-            }
-        }
+        if (caph->verbose)
+            cf_stderr_msg_type(msg_type, msg);
 
         est_len += strlen(msg);
     }
@@ -7085,25 +7070,8 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
     uint32_t synth_original_sz = header_sz + original_sz + footer_sz;
 
     if (msg != NULL) {
-        if (caph->verbose) {
-            switch (msg_type) {
-                case KIS_EXTERNAL_V3_MSG_DEBUG:
-                    fprintf(stderr, "DEBUG: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_INFO:
-                    fprintf(stderr, "INFO: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_ERROR:
-                    fprintf(stderr, "ERROR: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_ALERT:
-                    fprintf(stderr, "ALERT: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_FATAL:
-                    fprintf(stderr, "FATAL: %s\n", msg);
-                    break;
-            }
-        }
+        if (caph->verbose)
+            cf_stderr_msg_type(msg_type, msg);
 
         est_len += strlen(msg);
     }
@@ -7329,25 +7297,8 @@ int cf_send_json(kis_capture_handler_t *caph,
     uint32_t seqno;
 
     if (msg != NULL) {
-        if (caph->verbose) {
-            switch (msg_type) {
-                case KIS_EXTERNAL_V3_MSG_DEBUG:
-                    fprintf(stderr, "DEBUG: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_INFO:
-                    fprintf(stderr, "INFO: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_ERROR:
-                    fprintf(stderr, "ERROR: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_ALERT:
-                    fprintf(stderr, "ALERT: %s\n", msg);
-                    break;
-                case KIS_EXTERNAL_V3_MSG_FATAL:
-                    fprintf(stderr, "FATAL: %s\n", msg);
-                    break;
-            }
-        }
+        if (caph->verbose)
+            cf_stderr_msg_type(msg_type, msg);
 
         est_len += strlen(msg);
     }
@@ -7556,13 +7507,8 @@ int cf_send_configresp(kis_capture_handler_t *caph, unsigned int in_seqno,
 
     /* Send messages independently */
     if (msg != NULL) {
-        if (caph->verbose) {
-            if (success) {
-                fprintf(stderr, "INFO: %s\n", msg);
-            } else {
-                fprintf(stderr, "ERROR: %s\n", msg);
-            }
-        }
+        if (caph->verbose)
+            cf_stderr_printable(success ? "INFO: " : "ERROR: ", msg);
 
         est_len += strlen(msg);
     }
@@ -8312,7 +8258,8 @@ int cf_wait_announcement(kis_capture_handler_t *caph) {
 	kismet_remote_announce announcement;
 	struct sockaddr_in recv_addr;
 
-    char *name;
+    char uuid[sizeof(announcement.uuid) + 1];
+    char name[sizeof(announcement.name) + 1];
 
     if (caph->remote_host != NULL) {
         free(caph->remote_host);
@@ -8375,13 +8322,20 @@ int cf_wait_announcement(kis_capture_handler_t *caph) {
         caph->remote_host = strdup(inet_ntoa(recv_addr.sin_addr));
         caph->remote_port = ntohl(announcement.remote_port);
 
-        name = strndup(announcement.name, 32);
+        /* The uuid and name come from any host on the network */
+        memcpy(uuid, announcement.uuid, sizeof(announcement.uuid));
+        uuid[sizeof(announcement.uuid)] = 0;
+        memcpy(name, announcement.name, sizeof(announcement.name));
+        name[sizeof(announcement.name)] = 0;
 
-        fprintf(stderr, "INFO:  Detected Kismet server %s:%u %.36s (%s)\n",
-                caph->remote_host, caph->remote_port,
-                announcement.uuid, strlen(name) > 0 ? name : "no name");
-
-        free(name);
+        flockfile(stderr);
+        fprintf(stderr, "INFO:  Detected Kismet server %s:%u ",
+                caph->remote_host != NULL ? caph->remote_host : "unknown", caph->remote_port);
+        cf_fputs_printable(stderr, uuid, sizeof(uuid));
+        fputs(" (", stderr);
+        cf_fputs_printable(stderr, strlen(name) > 0 ? name : "no name", sizeof(name));
+        fputs(")\n", stderr);
+        funlockfile(stderr);
 
         close(sock);
 
