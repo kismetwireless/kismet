@@ -93,6 +93,8 @@ test/wired_helper/linkkind_fuzz
 test/wired_helper/ifupreq_fuzz
 test/wired_helper/procids_fuzz
 test/external_policy/policy_test
+test/external_listreport/listreport_test
+test/fd_close/fd_close_test
 test/gpsd_tpv/tpv_test
 test/rtl433_json/rtl433_test
 test/kismetdb_helper/gps_test

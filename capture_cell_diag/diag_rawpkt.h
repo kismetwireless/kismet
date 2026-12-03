@@ -115,7 +115,7 @@
  * so one row per frame would store the stream 2-8x over.
  *
  * DIAG_RAWPKT_PAYLOAD_MAX is bounded by the SERVER, not by pcap. Kismet
- * refuses any IPC frame over MAX_EXTERNAL_FRAME_LEN (16384, kis_external.h) --
+ * refuses any IPC frame over MAX_EXTERNAL_FRAME_LEN (16384, kis_external_packet.h) --
  * and refuses it by erroring the whole SOURCE, not by dropping the frame. A
  * slice rides one frame with the v3 header, the msgpack packet block, this
  * 24-byte header and, if the capture runs with a fixed GPS, a GPS block. 12 KiB

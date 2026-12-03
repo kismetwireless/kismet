@@ -16,9 +16,6 @@
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
-// First, so the SYS_LINUX guard below sees configure's platform define; without
-// it <sys/syscall.h> was never included, SYS_close_range was never defined, and
-// every helper launch closed fds one at a time up to RLIMIT_NOFILE
 #include "config.h"
 
 #include <algorithm>
@@ -31,10 +28,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifdef SYS_LINUX
-#include <sys/syscall.h>
-#endif
-
 #include <array>
 #include <cstring>
 
@@ -46,6 +39,7 @@
 #include "kis_external.h"
 #include "kis_external_packet.h"
 #include "kis_external_policy.h"
+#include "kis_fd_close.h"
 
 #include "endian_magic.h"
 
@@ -709,34 +703,6 @@ bool kis_external_interface::check_ipc(const std::string& in_binary) {
 
 // std::atomic<int> ipc_strand_g(0);
 
-// Closes [first, last] in a forked child, so only async-signal-safe calls
-static void close_fd_range(int first, int last) {
-    if (first > last)
-        return;
-
-#if defined(SYS_LINUX) && defined(SYS_close_range)
-    if (syscall(SYS_close_range, static_cast<unsigned int>(first), static_cast<unsigned int>(last), 0) == 0)
-        return;
-#endif
-
-    long maxfd = sysconf(_SC_OPEN_MAX);
-    if (maxfd < 0 || maxfd > INT_MAX)
-        maxfd = 65536;
-
-    for (int fd = first; fd <= last && fd < maxfd; fd++)
-        ::close(fd);
-}
-
-// Closes everything past stdio except the two descriptors handed to the child
-static void close_inherited_fds(int keep_a, int keep_b) {
-    const int lo = std::min(keep_a, keep_b);
-    const int hi = std::max(keep_a, keep_b);
-
-    close_fd_range(STDERR_FILENO + 1, lo - 1);
-    close_fd_range(lo + 1, hi - 1);
-    close_fd_range(hi + 1, INT_MAX);
-}
-
 bool kis_external_interface::run_ipc() {
     // Close using the strand & wait for it to complete, then fork and launch.
 
@@ -877,7 +843,9 @@ bool kis_external_interface::run_ipc() {
         // The helper gets only its stdio and its own pipe ends; anything else inherited, like
         // the listen sockets or the pipes of other helpers, would outlive the server in it and
         // in anything it runs
-        close_inherited_fds(inpipepair[0], outpipepair[1]);
+        const int keep_fds[] = { inpipepair[0], outpipepair[1] };
+        if (!close_fds_except(keep_fds, std::size(keep_fds)))
+            _exit(255);
 
         execvp(cmdarg[0], cmdarg.data());
 
