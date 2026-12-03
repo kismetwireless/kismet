@@ -536,7 +536,7 @@ int main(int argc, char *argv[], char *envp[]) {
     // Set a backtrace on C++ terminate errors
     if (!debug_mode) {
 #ifndef DISABLE_BACKWARD
-        backward::SignalHandling sh;
+        kis_install_crash_signals();
 
         // Catch C++ exceptions and print a stacktrace
         std::set_terminate(&TerminationHandler);

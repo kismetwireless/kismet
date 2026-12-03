@@ -26,6 +26,15 @@
 
 #ifndef DISABLE_BACKWARD
 #include "backward.h"
+
+// Install the crash signal handlers once, for the life of the process.  They run on the
+// handler object's alternate signal stack, so the object is never destroyed: freeing it
+// would leave aborts and faults on the main thread (LSan's exit check, a crash in static
+// destruction) running on freed memory.
+inline void kis_install_crash_signals() {
+    static const auto *handler = new backward::SignalHandling;
+    (void) handler;
+}
 #endif
 
 #endif
