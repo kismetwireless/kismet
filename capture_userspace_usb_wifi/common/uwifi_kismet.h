@@ -78,4 +78,13 @@ unsigned int uwifi_kis_channel_band(const void *chan);
 int uwifi_kis_set_country(struct uwifi_dev *dev, const char *alpha2);
 int uwifi_kis_start(struct uwifi_dev *dev, uwifi_kis_rx_t rx, void *ctx);
 
+/* Frames the radio flags as failing its FCS or PLCP check are dropped unless passed here, as
+ * Linux monitor interfaces do: their length and contents can't be trusted (mt76x2u sends
+ * bad-FCS CCK frames filled with older frames from its receive buffer). */
+#define UWIFI_KIS_PASS_FCSFAIL  0x1u
+#define UWIFI_KIS_PASS_PLCPFAIL 0x2u
+void uwifi_kis_set_rx_pass(unsigned int pass);
+/* Frames dropped for a failed check since uwifi_kis_start; wraps */
+uint32_t uwifi_kis_rx_failed_drops(void);
+
 #endif

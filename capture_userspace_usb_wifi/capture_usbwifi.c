@@ -28,6 +28,8 @@
  *   firmware=DIR             directory searched first for driver firmware; refused when the
  *                            helper runs setuid, as it reads firmware as root
  *   verbose=true             forward driver informational messages
+ *   fcsfail=true             pass frames that failed the FCS check (default false, as linuxwifi)
+ *   plcpfail=true            pass frames that failed the PLCP check (default false)
  *
  * Installed setuid root, the helper needs root only to open the adapter, then drops to the
  * user who ran it.
@@ -443,6 +445,9 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if ((*uuid = flag_dup(definition, "uuid")) == NULL)
         *uuid = usbwifi_uuid(local->dev);
 
+    uwifi_kis_set_rx_pass((flag_true(definition, "fcsfail", false) ? UWIFI_KIS_PASS_FCSFAIL : 0) |
+            (flag_true(definition, "plcpfail", false) ? UWIFI_KIS_PASS_PLCPFAIL : 0));
+
     if (uwifi_kis_start(local->dev, usbwifi_rx, local) < 0) {
         snprintf(msg, STATUS_MAX, "%s could not enter monitor mode", local->name);
         return -1;
@@ -569,7 +574,8 @@ void capture_thread(kis_capture_handler_t *caph) {
     struct usbwifi_qent *batch, *e;
     char errstr[STATUS_MAX];
     uint64_t drops, reported_drops = 0;
-    time_t last_check = 0, last_drop_report = 0;
+    uint32_t failed, reported_failed = 0;
+    time_t last_check = 0, last_drop_report = 0, last_failed_report = 0;
     struct timespec deadline;
     bool stop;
 
@@ -626,6 +632,16 @@ void capture_thread(kis_capture_handler_t *caph) {
             cf_send_warning(caph, errstr);
             reported_drops = drops;
             last_drop_report = now;
+        }
+
+        /* Damaged frames are routine, so only reported when asked for */
+        failed = uwifi_kis_rx_failed_drops();
+        if (local->verbose && failed != reported_failed && now - last_failed_report >= 10) {
+            snprintf(errstr, sizeof(errstr), "%s dropped %u frames that failed the radio's FCS "
+                    "or PLCP check", local->name, (unsigned int) (failed - reported_failed));
+            cf_send_message(caph, errstr, MSGFLAG_INFO);
+            reported_failed = failed;
+            last_failed_report = now;
         }
     }
 

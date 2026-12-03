@@ -391,6 +391,9 @@ int uwifi_kis_set_country(struct uwifi_dev *dev, const char *alpha2) {
 struct kis_rx_ctx {
     uwifi_kis_rx_t rx;
     void *ctx;
+    /* Atomic: set from the capture binary, read and counted on driver threads */
+    unsigned int pass;
+    uint32_t failed_drops;
 };
 
 static struct kis_rx_ctx kis_rx;
@@ -398,13 +401,29 @@ static struct kis_rx_ctx kis_rx;
 static void kis_rx_frame(void *ctx, struct ieee80211_hw *hw, const struct ieee80211_rx_status *status,
         const u8 *data, size_t len) {
     struct kis_rx_ctx *k = ctx;
+    unsigned int pass = __atomic_load_n(&k->pass, __ATOMIC_RELAXED);
     (void) hw;
-    (void) status;
+
+    if (((status->flag & RX_FLAG_FAILED_FCS_CRC) && !(pass & UWIFI_KIS_PASS_FCSFAIL)) ||
+            ((status->flag & RX_FLAG_FAILED_PLCP_CRC) && !(pass & UWIFI_KIS_PASS_PLCPFAIL))) {
+        __atomic_fetch_add(&k->failed_drops, 1, __ATOMIC_RELAXED);
+        return;
+    }
+
     k->rx(k->ctx, data, len);
+}
+
+void uwifi_kis_set_rx_pass(unsigned int pass) {
+    __atomic_store_n(&kis_rx.pass, pass, __ATOMIC_RELAXED);
+}
+
+uint32_t uwifi_kis_rx_failed_drops(void) {
+    return __atomic_load_n(&kis_rx.failed_drops, __ATOMIC_RELAXED);
 }
 
 int uwifi_kis_start(struct uwifi_dev *dev, uwifi_kis_rx_t rx, void *ctx) {
     kis_rx.rx = rx;
     kis_rx.ctx = ctx;
+    __atomic_store_n(&kis_rx.failed_drops, 0, __ATOMIC_RELAXED);
     return uwifi_start_monitor(dev, kis_rx_frame, &kis_rx);
 }
