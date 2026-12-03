@@ -3,7 +3,7 @@
 
 import { el } from '../core/dom.js';
 import * as servers from '../core/servers.js';
-import { dialog } from './dialog.js';
+import { confirm, dialog } from './dialog.js';
 
 // Whether a server answers this app at all: a server that doesn't allow
 // requests from this app's address looks the same as one that's down
@@ -50,20 +50,22 @@ export function openServers() {
                 status,
                 s && !s.token ? el('div', { class: 'muted' }, 'Not logged in yet') : null,
                 s ? el('label', { class: 'check-item', title: 'A server\'s plugins run inside this app, where they could read its keys for your other servers' },
-                    el('input', { type: 'checkbox', checked: s.trustPlugins === true, onchange: (e) => {
-                        if (e.target.checked && !confirm(`Run ${s.name}'s UI plugins?  Only do this for a server you trust: ` +
-                            'its plugins could read this app\'s keys for your other servers.')) {
-                            e.target.checked = false;
+                    el('input', { type: 'checkbox', checked: s.trustPlugins === true, onchange: async (e) => {
+                        const box = e.target;
+                        if (box.checked && !await confirm({ title: `Run ${s.name}'s UI plugins?`, ok: 'Run plugins',
+                            text: 'Only do this for a server you trust: its plugins could read this app\'s keys for your other servers.' })) {
+                            box.checked = false;
                             return;
                         }
-                        servers.setTrustPlugins(s.id, e.target.checked);
+                        servers.setTrustPlugins(s.id, box.checked);
                         if (isCurrent)
                             location.reload();
                     } }), ' Run its UI plugins') : null),
             el('div', { class: 'server-actions' },
                 isCurrent ? null : el('button', { type: 'button', class: 'primary', onclick: () => servers.select(s ? s.id : null) }, 'Connect'),
                 s ? el('button', { type: 'button', onclick: async () => {
-                    if (!confirm(`Forget ${s.name}?  The app's key there is revoked if the server can be reached.`))
+                    if (!await confirm({ title: `Forget ${s.name}?`, ok: 'Forget', danger: true,
+                        text: 'The app\'s key there is revoked if the server can be reached.' }))
                         return;
                     await servers.remove(s.id);
                     if (isCurrent)

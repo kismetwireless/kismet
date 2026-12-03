@@ -24,7 +24,8 @@ export function register(kismet) {
     }
 
     // Text you can click to edit; save(newValue) sends it to the server.  The
-    // state object keeps the editor open across updates.
+    // state object keeps the editor open across updates.  A failed save opens
+    // the editor again with what was typed and the error under it.
     function editable(cell, state, shown, current, { multiline = false, placeholder = '', save }) {
         // Leave it alone while editing, or when nothing changed
         if (state.editing || (state.shown === shown && cell.childElementCount))
@@ -33,16 +34,22 @@ export function register(kismet) {
 
         const display = el('span', { class: 'df-editable', title: 'Click to edit', tabindex: 0 },
             shown || muted(placeholder));
-        const startEdit = () => {
+        const startEdit = (value = current ?? '', error = '') => {
             state.editing = true;
             const input = multiline ?
-                el('textarea', { value: current ?? '' }) :
-                el('input', { value: current ?? '' });
+                el('textarea', { value }) :
+                el('input', { value });
             const done = (keep) => {
                 state.editing = false;
                 state.shown = keep ? input.value : shown;
-                if (keep && input.value !== (current ?? ''))
-                    save(input.value).catch((err) => alert(`Could not save: ${err.message}`));
+                if (keep && input.value !== (current ?? '')) {
+                    const tried = input.value;
+                    // The newest editor for this field, unless the user is already editing it again
+                    save(tried).catch((err) => {
+                        if (!state.editing && cell.isConnected)
+                            state.startEdit(tried, `Could not save: ${err.message}`);
+                    });
+                }
                 cell.replaceChildren(el('span', { class: 'df-editable' }, keep ? (input.value || muted(placeholder)) : (shown || muted(placeholder))));
             };
             input.addEventListener('keydown', (e) => {
@@ -54,12 +61,17 @@ export function register(kismet) {
                 else if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey))
                     done(true);
             });
-            cell.replaceChildren(el('div', { class: 'df-edit' }, input,
+            const editor = el('div', { class: 'df-edit' }, input,
                 el('button', { type: 'button', class: 'primary', onclick: () => done(true) }, 'Save'),
-                el('button', { type: 'button', onclick: () => done(false) }, 'Cancel')));
+                el('button', { type: 'button', onclick: () => done(false) }, 'Cancel'));
+            if (error)
+                cell.replaceChildren(editor, el('p', { class: 'form-error', role: 'alert' }, error));
+            else
+                cell.replaceChildren(editor);
             input.focus();
         };
-        display.addEventListener('click', startEdit);
+        state.startEdit = startEdit;
+        display.addEventListener('click', () => startEdit());
         display.addEventListener('keydown', (e) => e.key === 'Enter' && startEdit());
 
         dom.replace(cell, display, multiline ? null : copyButton(shown));
@@ -230,8 +242,10 @@ export function register(kismet) {
                             hold ? muted(`; taken out ${who(hold)}, so filters won't add it again`) :
                                 expired ? muted(`; expired from the baseline filter ${expired}`) : '');
                     }
+                    const error = el('span', { class: 'form-error', role: 'alert' });
                     const button = el('button', { type: 'button', onclick: () => {
                         button.disabled = true;
+                        error.textContent = '';
                         const sent = inBaseline ?
                             api.command(`devices/by-key/${key}/delete_tag.cmd`, { tagname: 'baseline' }) :
                             api.command(`devices/by-key/${key}/set_tag.cmd`,
@@ -239,10 +253,10 @@ export function register(kismet) {
                         // Show its move between the baseline views in the device list at once
                         sent.then(() => kismet.widgets.devicetable.refreshAll(), (err) => {
                             button.disabled = false;
-                            alert(`Could not change the baseline: ${err.message}`);
+                            error.textContent = `Could not change the baseline: ${err.message}`;
                         });
                     } }, inBaseline ? 'Remove from baseline' : 'Add to baseline');
-                    cell.replaceChildren(text, ' ', button);
+                    cell.replaceChildren(text, ' ', button, ' ', error);
                 },
             },
             { title: 'MAC address', field: `${base}.macaddr`,
