@@ -1495,7 +1495,7 @@ static int read_usb_iface_hex_attr(const char *port_path, const char *attr) {
     /* realpath(3) needs PATH_MAX: a smaller buffer aborts every call under
      * _FORTIFY_SOURCE, however short the path. */
     char resolved[PATH_MAX];
-    char attr_path[1024];
+    char attr_path[PATH_MAX];
     char buf[32];
     const char *port_name;
 
@@ -1519,7 +1519,9 @@ static int read_usb_iface_hex_attr(const char *port_path, const char *attr) {
         return -1;
     *slash = '\0';
 
-    snprintf(attr_path, sizeof(attr_path), "%s/%s", resolved, attr);
+    int n = snprintf(attr_path, sizeof(attr_path), "%s/%s", resolved, attr);
+    if (n < 0 || (size_t) n >= sizeof(attr_path))
+        return -1;
 
     FILE *f = fopen(attr_path, "r");
     if (!f)
