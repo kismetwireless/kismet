@@ -562,7 +562,11 @@ static void mm8108_stop_capture(local_mm8108_t *local) {
 
     /* A hung helper never gets restarted; exit and let --daemonize start a new one */
     if (r == ETIMEDOUT) {
-        fprintf(stderr, "FATAL: %s capture thread did not stop\n", local->name ? local->name : "mm8108");
+        flockfile(stderr);
+        fputs("FATAL: ", stderr);
+        cf_fputs_printable(stderr, local->name ? local->name : "mm8108", STATUS_MAX);
+        fputs(" capture thread did not stop\n", stderr);
+        funlockfile(stderr);
         _exit(1);
     }
 }

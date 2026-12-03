@@ -635,10 +635,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         free(localchanstr);
 
         if (localchan == NULL) {
-            printf("invalid channel %s\n", placeholder);
-            snprintf(msg, STATUS_MAX, 
-                    "%s %s could not parse channel= option provided in source "
-                    "definition", local_ubertooth->name, local_ubertooth->interface);
+            snprintf(msg, STATUS_MAX,
+                    "%s %s could not parse channel=%.*s provided in source "
+                    "definition", local_ubertooth->name, local_ubertooth->interface,
+                    placeholder_len, placeholder);
             return -1;
         }
     } else {

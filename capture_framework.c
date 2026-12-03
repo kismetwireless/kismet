@@ -6841,7 +6841,7 @@ int cf_send_data(kis_capture_handler_t *caph,
     const int has_gps = gps != NULL || caph->gps_fixed_lat != 0;
 
     if (msg != NULL) {
-        if (caph->verbose)
+        if (caph->verbose && msg[0] != 0)
             cf_stderr_msg_type(msg_type, msg);
 
         est_len += strlen(msg);
@@ -7070,7 +7070,7 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
     uint32_t synth_original_sz = header_sz + original_sz + footer_sz;
 
     if (msg != NULL) {
-        if (caph->verbose)
+        if (caph->verbose && msg[0] != 0)
             cf_stderr_msg_type(msg_type, msg);
 
         est_len += strlen(msg);
@@ -7297,7 +7297,7 @@ int cf_send_json(kis_capture_handler_t *caph,
     uint32_t seqno;
 
     if (msg != NULL) {
-        if (caph->verbose)
+        if (caph->verbose && msg[0] != 0)
             cf_stderr_msg_type(msg_type, msg);
 
         est_len += strlen(msg);
@@ -7507,7 +7507,7 @@ int cf_send_configresp(kis_capture_handler_t *caph, unsigned int in_seqno,
 
     /* Send messages independently */
     if (msg != NULL) {
-        if (caph->verbose)
+        if (caph->verbose && msg[0] != 0)
             cf_stderr_printable(success ? "INFO: " : "ERROR: ", msg);
 
         est_len += strlen(msg);

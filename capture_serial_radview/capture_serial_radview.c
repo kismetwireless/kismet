@@ -494,7 +494,10 @@ void capture_thread(kis_capture_handler_t *caph) {
 
                     if (r < 0) {
                         snprintf(errstr, STATUS_MAX, "%s unable to send JSON frame.", localrad->name);
-                        fprintf(stderr, "%s", errstr);
+                        flockfile(stderr);
+                        cf_fputs_printable(stderr, errstr, STATUS_MAX);
+                        fputc('\n', stderr);
+                        funlockfile(stderr);
                         cf_send_error(caph, 0, errstr);
                         fail = 1;
                         break;

@@ -287,8 +287,13 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
         return 0;
 
     /* An adapter that failed USB setup is otherwise just missing from the list */
-    if (uwifi_kis_unconfigured_hint(NULL, msg, STATUS_MAX) && !caph->verbose)
-        fprintf(stderr, "WARNING: %s\n", msg);
+    if (uwifi_kis_unconfigured_hint(NULL, msg, STATUS_MAX) && !caph->verbose) {
+        flockfile(stderr);
+        fputs("WARNING: ", stderr);
+        cf_fputs_printable(stderr, msg, STATUS_MAX);
+        fputc('\n', stderr);
+        funlockfile(stderr);
+    }
 
     if (uwifi_kis_list(&list, &n) < 0 || n == 0)
         return 0;
@@ -521,7 +526,11 @@ static void usbwifi_stop_capture(local_usbwifi_t *local) {
 
     /* A hung helper never gets restarted; exit and let --daemonize start a new one */
     if (r == ETIMEDOUT) {
-        fprintf(stderr, "FATAL: %s capture thread did not stop\n", local->name ? local->name : "usbwifi");
+        flockfile(stderr);
+        fputs("FATAL: ", stderr);
+        cf_fputs_printable(stderr, local->name ? local->name : "usbwifi", STATUS_MAX);
+        fputs(" capture thread did not stop\n", stderr);
+        funlockfile(stderr);
         _exit(1);
     }
 }

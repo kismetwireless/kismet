@@ -571,8 +571,13 @@ setifchan(const char *ifname, unsigned int chan, int d)
         strlcpy(channel.i_name, ifname, sizeof(channel.i_name));
         channel.i_channel = (u_int16_t)chan;
 	getsock(AF_INET);
-        if (ioctl(sock, SIOCS80211CHANNEL, (caddr_t)&channel) == -1)
-                fprintf(stderr, "setifchan: %s: SIOCS80211CHANNEL", channel.i_name);
+        if (ioctl(sock, SIOCS80211CHANNEL, (caddr_t)&channel) == -1) {
+                flockfile(stderr);
+                fputs("setifchan: ", stderr);
+                cf_fputs_printable(stderr, channel.i_name, sizeof(channel.i_name));
+                fputs(": SIOCS80211CHANNEL\n", stderr);
+                funlockfile(stderr);
+        }
 }
 
 /* Measure timing, returns in ns */
@@ -730,7 +735,11 @@ int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg,
 
 	getsock(AF_INET);
         if (ioctl(sock, SIOCG80211ALLCHANS, &ca) != 0) {
-                fprintf(stderr, "CAPTURE_OPENBSD_WIFI populate_chanlist %s: SIOCG80211ALLCHANS", ca.i_name);
+                flockfile(stderr);
+                fputs("CAPTURE_OPENBSD_WIFI populate_chanlist ", stderr);
+                cf_fputs_printable(stderr, ca.i_name, sizeof(ca.i_name));
+                fputs(": SIOCG80211ALLCHANS\n", stderr);
+                funlockfile(stderr);
                 return -1;
 	}
 	cp = 0;
@@ -1540,9 +1549,15 @@ void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,
                                 header->len,
                                 header->caplen,
                                 (uint8_t *) data)) < 0) {
+            char note[STATUS_MAX];
+
             pcap_breakloop(local_wifi->pd);
-            fprintf(stderr, "%s %s/%s could not send packet to Kismet server, terminating.", 
+            snprintf(note, sizeof(note), "%s %s/%s could not send packet to Kismet server, terminating.",
                     local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
+            flockfile(stderr);
+            cf_fputs_printable(stderr, note, sizeof(note));
+            fputc('\n', stderr);
+            funlockfile(stderr);
             cf_handler_spindown(caph);
         } else if (ret == 0) {
             /* Go into a wait for the write buffer to get flushed */

@@ -314,6 +314,13 @@ static void read_comm(pid_t pid, char *out, size_t outsz) {
         return;
     }
     out[strcspn(out, "\n")] = '\0';
+
+    /* Any local user names its own processes, and the name reaches the
+     * terminal in the skip notes: no control or non-ASCII bytes */
+    for (char *p = out; *p; p++) {
+        if ((unsigned char) *p < 0x20 || (unsigned char) *p >= 0x7F)
+            *p = '?';
+    }
 }
 
 /* The device nodes a scan could probe, and the QMI / MBIM control nodes
@@ -902,6 +909,14 @@ static void test_busy(void) {
     unlink_rel("/proc/4242/fd/3");
     link_rel("/dev/ttyUSB20", "/proc/4242/fd/3");
     check(!busy(1, &b), "a different node held is free");
+
+    /* A process name with terminal controls comes back as plain text */
+    fake_proc(4244, "\x1b[2Jtop\x07\x9b", "/dev/ttyUSB2");
+    check(busy(1, &b) && b.pid == 4244 && strcmp(b.comm, "?[2Jtop??") == 0,
+          "hostile process name is made printable");
+    cell_busy_label(&b, label, sizeof(label));
+    check(strcmp(label, "open in ?[2Jtop?? (pid 4244)") == 0, "hostile name label");
+    unlink_rel("/proc/4244/fd/3");
 
     /* The baseline: a holder seen while privileged, whose fd table can no
      * longer be read */

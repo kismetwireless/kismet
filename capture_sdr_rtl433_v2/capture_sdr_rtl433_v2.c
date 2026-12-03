@@ -183,7 +183,10 @@ int ipc_handle_rx(kis_capture_handler_t *caph, cf_ipc_t *ipc, uint32_t read_sz) 
         if (r < 0) {
             kis_simple_ringbuf_peek_free(ipc->in_ringbuf, buf);
             snprintf(errstr, STATUS_MAX, "%s unable to send JSON frame to Kismet", local433->name);
-            fprintf(stderr, "%s", errstr);
+            flockfile(stderr);
+            cf_fputs_printable(stderr, errstr, STATUS_MAX);
+            fputc('\n', stderr);
+            funlockfile(stderr);
             cf_send_error(caph, 0, errstr);
             fail = 1;
             break;
