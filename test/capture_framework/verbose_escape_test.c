@@ -114,6 +114,7 @@ static void check_output(const char *what, size_t len, size_t expect) {
 }
 
 static int cb_ret = 0;
+static const char *cb_msg = HOSTILE;
 
 static int list_cb(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
         cf_params_list_interface_t ***interfaces) {
@@ -187,7 +188,7 @@ static int control_cb(kis_capture_handler_t *caph, uint32_t seqno, void *privcha
     (void) seqno;
     (void) privchan;
 
-    snprintf(msg, STATUS_MAX, "%s", HOSTILE);
+    snprintf(msg, STATUS_MAX, "%s", cb_msg);
 
     return cb_ret;
 }
@@ -357,6 +358,37 @@ static void data_case(void) {
     free_handler(h);
 }
 
+/* A channel set or record with no message prints nothing, not a bare "INFO: " */
+static void empty_case(void) {
+    kis_capture_handler_t *h = new_handler(1);
+    uint8_t pkt[4] = { 0 };
+    struct timeval ts;
+    size_t len;
+
+    cf_handler_set_chantranslate_cb(h, translate_cb);
+    cf_handler_set_chancontrol_cb(h, control_cb);
+    cf_handler_set_chanfree_cb(h, chanfree_cb);
+    cb_ret = 1;
+    cb_msg = "";
+
+    gettimeofday(&ts, NULL);
+
+    capture_begin();
+    send_str_req(h, KIS_EXTERNAL_V3_KDS_CONFIGREQ, KIS_EXTERNAL_V3_KDS_CONFIGREQ_FIELD_CHANNEL, "6");
+    cf_send_data(h, "", KIS_EXTERNAL_V3_MSG_INFO, NULL, NULL, ts, 0, sizeof(pkt), sizeof(pkt), pkt);
+    cf_send_data_multi(h, "", KIS_EXTERNAL_V3_MSG_INFO, NULL, NULL, ts, 0, sizeof(pkt), pkt,
+            sizeof(pkt), sizeof(pkt), pkt, sizeof(pkt), pkt);
+    cf_send_json(h, "", KIS_EXTERNAL_V3_MSG_INFO, NULL, NULL, ts, "test", "{}");
+    len = capture_end();
+
+    if (len != 0)
+        fprintf(stderr, "case empty: %zu bytes: %s\n", len, captured);
+    CHECK(len == 0);
+
+    cb_msg = HOSTILE;
+    free_handler(h);
+}
+
 /* A remote probes its source before connecting; no connection is made */
 static void remote_probe_case(void) {
     kis_capture_handler_t *h = new_handler(0);
@@ -406,6 +438,7 @@ int main(void) {
     config_case(1);
     config_case(-1);
     data_case();
+    empty_case();
     remote_probe_case();
 
     if (failures) {

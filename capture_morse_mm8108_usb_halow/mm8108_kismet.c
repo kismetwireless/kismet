@@ -84,10 +84,12 @@ int mm_kis_init(const char *const *fw_paths, size_t n_paths, mm_kis_log_t log, v
         return 0;
     }
 
+    /* Before uwifi_init, so messages logged while USB starts reach the binary */
+    uwifi_set_log_cb(mm_kis_log_cb, NULL);
+
     if ((r = uwifi_init(fw_paths, n_paths, max_level)) < 0)
         return r;
 
-    uwifi_set_log_cb(mm_kis_log_cb, NULL);
     inited = true;
     return 0;
 }

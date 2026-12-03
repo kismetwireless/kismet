@@ -628,8 +628,14 @@ int ipc_handle_err(kis_capture_handler_t *caph, cf_ipc_t *ipc, uint32_t read_sz)
             break;
         }
 
+        /* Decoder output is escaped and capped before it reaches the terminal */
         buf[newline] = '\0';
-        fprintf(stderr, "%s decoder stderr: %s\n", local900->name, buf);
+        flockfile(stderr);
+        cf_fputs_printable(stderr, local900->name, STATUS_MAX);
+        fputs(" decoder stderr: ", stderr);
+        cf_fputs_printable(stderr, buf, STATUS_MAX);
+        fputc('\n', stderr);
+        funlockfile(stderr);
         fflush(stderr);
 
         kis_simple_ringbuf_peek_free(ipc->err_ringbuf, buf);

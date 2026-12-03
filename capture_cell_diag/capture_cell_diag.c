@@ -1157,10 +1157,16 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
         if (n > 0)
             at_first_value_line(resp, imei_buf, imei_sz);
         if (!modemident_imei_ok(imei_buf)) {
-            fprintf(stderr, "celldiag: %s: AT+CGSN answered '%s', then '%s' "
+            /* The answers are modem text; escape them for the terminal */
+            char note[STATUS_MAX];
+            snprintf(note, sizeof(note), "celldiag: %s: AT+CGSN answered '%s', then '%s' "
                     "on retry -- not a %d-digit IMEI, so this port is treated "
-                    "as not answering\n", path, first, imei_buf,
+                    "as not answering", path, first, imei_buf,
                     MODEMIDENT_IMEI_DIGITS);
+            flockfile(stderr);
+            cf_fputs_printable(stderr, note, sizeof(note));
+            fputc('\n', stderr);
+            funlockfile(stderr);
             char label[48];
             snprintf(label, sizeof(label), "CGSN=%.24s", first);
             diag_probeclose_note_label(g_scan_badimei, sizeof(g_scan_badimei),

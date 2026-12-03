@@ -49,11 +49,13 @@ int uwifi_kis_init(const char *const *fw_paths, size_t n_paths, uwifi_kis_log_t 
         return 0;
     }
 
+    /* Driver messages go to the capture binary rather than stderr, including any
+     * logged while USB starts up */
+    uwifi_set_log_cb(uwifi_kis_log, NULL);
+
     if ((r = uwifi_init(fw_paths, n_paths, max_level)) < 0)
         return r;
 
-    /* Driver messages go to the capture binary rather than stderr */
-    uwifi_set_log_cb(uwifi_kis_log, NULL);
     inited = true;
     return 0;
 }

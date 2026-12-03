@@ -589,13 +589,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     res = nxp_exit_promisc_mode(caph);
     if (res < 0) {
-        snprintf(msg, STATUS_MAX, "%s failed to send NXP exit_promisc command (%d)\n", localnxp->name, res);
+        snprintf(msg, STATUS_MAX, "%s failed to send NXP exit_promisc command (%d)", localnxp->name, res);
         return -1;
     }
 
     res = nxp_enter_promisc_mode(caph, *localchan);
     if (res < 0) {
-        snprintf(msg, STATUS_MAX, "%s failed to send NXP enter_promisc command (%d)\n", localnxp->name, res);
+        snprintf(msg, STATUS_MAX, "%s failed to send NXP enter_promisc command (%d)", localnxp->name, res);
         return -1;
     }
 

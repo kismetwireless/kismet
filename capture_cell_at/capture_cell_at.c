@@ -1013,10 +1013,16 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
         if (n > 0)
             at_response_value(resp, imei_buf, imei_sz);
         if (!modemident_imei_ok(imei_buf)) {
-            fprintf(stderr, "cellat: %s: AT+CGSN answered '%s', then '%s' on "
+            /* The answers are modem text; escape them for the terminal */
+            char note[STATUS_MAX];
+            snprintf(note, sizeof(note), "cellat: %s: AT+CGSN answered '%s', then '%s' on "
                     "retry -- not a %d-digit IMEI, so no source is named from "
-                    "this port\n", path, first, imei_buf,
+                    "this port", path, first, imei_buf,
                     MODEMIDENT_IMEI_DIGITS);
+            flockfile(stderr);
+            cf_fputs_printable(stderr, note, sizeof(note));
+            fputc('\n', stderr);
+            funlockfile(stderr);
             imei_buf[0] = '\0';
         }
     }
@@ -2620,10 +2626,16 @@ static int list_modem_cb(const char *port, const char *fw,
             modemident_label(id, NULL, label, sizeof(label));
         else
             snprintf(label, sizeof(label), "%s IMEI:%s", fw, imei);
-        fprintf(stderr, "cellat: skip %s: %s refused every cell survey command "
+        /* The label is modem text; escape it for the terminal */
+        char note[STATUS_MAX];
+        snprintf(note, sizeof(note), "cellat: skip %s: %s refused every cell survey command "
                 "(%s) and every registration test form (%s), so a cellat "
-                "source could not open it\n", port, label,
+                "source could not open it", port, label,
                 vendor_probed_cmds(VENDOR_UNKNOWN), GENERIC_REG_TESTS);
+        flockfile(stderr);
+        cf_fputs_printable(stderr, note, sizeof(note));
+        fputc('\n', stderr);
+        funlockfile(stderr);
         return 0;
     }
 

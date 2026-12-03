@@ -1407,7 +1407,7 @@ int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *priv
             }
 
             if (count >= 1000)
-                snprintf(msg, STATUS_MAX, "%s %s/%s couldn't confirm channel set in 1000 checks.\n",
+                snprintf(msg, STATUS_MAX, "%s %s/%s couldn't confirm channel set in 1000 checks.",
                         local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
 
             time_diff = ns_measure_timer_stop(chanset_start_tm);
@@ -3563,9 +3563,15 @@ void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,
         if ((ret = cf_send_data(caph, NULL, 0,
                         NULL, NULL, header->ts, local_wifi->datalink_type,
                         header->len, header->caplen, (uint8_t *) data)) < 0) {
+            char note[STATUS_MAX];
+
             pcap_breakloop(local_wifi->pd);
-            fprintf(stderr, "%s %s/%s could not send packet to Kismet server, terminating.",
+            snprintf(note, sizeof(note), "%s %s/%s could not send packet to Kismet server, terminating.",
                     local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
+            flockfile(stderr);
+            cf_fputs_printable(stderr, note, sizeof(note));
+            fputc('\n', stderr);
+            funlockfile(stderr);
             cf_handler_spindown(caph);
             break;
         } else if (ret == 0) {
@@ -3737,9 +3743,15 @@ int main(int argc, char *argv[]) {
                         if (strcmp(nm_device_get_iface((NMDevice *) d),
                                     local_wifi.interface) == 0) {
                             if (nm_set_managed(nmclient, (NMDevice *) d, TRUE, &nmerror) < 0) {
-                                fprintf(stderr, "%s could not give interface '%s' back to "
-                                        "NetworkManager: %s\n", local_wifi.name, local_wifi.interface,
+                                char note[STATUS_MAX];
+
+                                snprintf(note, sizeof(note), "%s could not give interface '%s' back to "
+                                        "NetworkManager: %s", local_wifi.name, local_wifi.interface,
                                         nmerror != NULL ? nmerror->message : "unknown error");
+                                flockfile(stderr);
+                                cf_fputs_printable(stderr, note, sizeof(note));
+                                fputc('\n', stderr);
+                                funlockfile(stderr);
                                 g_clear_error(&nmerror);
                             }
                             break;

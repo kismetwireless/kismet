@@ -124,7 +124,10 @@ char *radiacode_transport_execute(radiacode_comms_t *comms,
 		snprintf(errstr, STATUS_MAX, "%s failed to write command to usb: %s",
 				localrad->name, libusb_strerror((enum libusb_error) r));
 
-		fprintf(stderr, "%s\n", errstr);
+		flockfile(stderr);
+		cf_fputs_printable(stderr, errstr, STATUS_MAX);
+		fputc('\n', stderr);
+		funlockfile(stderr);
 
 		cf_send_message(localrad->caph, errstr, MSGFLAG_ERROR);
 		*ret_len = -1;
