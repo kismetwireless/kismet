@@ -7,17 +7,25 @@
  *   <scratch>/listreport_fuzz <corpus dir>
  *
  * Seed the corpus with reports like those in listreport_test.cc.
+ *
+ * Built without KIS_UNIT_FUZZ (make test/external_listreport/listreport_fuzz) it runs seeded
+ * random reports instead, for the normal, asan and ubsan flavors.
  */
 
 #include "config.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <string>
 
 #include "kis_external_listreport.h"
+#include "kis_external_packet.h"
 #include "kis_external_text.h"
 #include "util.h"
+
+#include "mp_build.h"
 
 using kis_external_text::capture_id_ok;
 using kis_external_text::capture_text_max_len;
@@ -78,3 +86,61 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     return 0;
 }
+
+#ifndef KIS_UNIT_FUZZ
+// Mostly well-formed reports with hostile and mistyped fields, sometimes cut short
+static std::string random_text(std::mt19937& rng) {
+    static const char pool[] = { 'a', 'Z', '0', ',', ' ', '\\', '"', 0x00, 0x1b, 0x07, 0x7f,
+        static_cast<char>(0xc2), static_cast<char>(0x9b), static_cast<char>(0xe2), static_cast<char>(0x80),
+        static_cast<char>(0xae), static_cast<char>(0xf4), static_cast<char>(0x90), static_cast<char>(0xff) };
+    std::string s;
+    const size_t n = rng() % 8 == 0 ? 1000 + rng() % 40 : rng() % 24;
+    for (size_t i = 0; i < n; i++)
+        s.push_back(pool[rng() % sizeof(pool)]);
+    return s;
+}
+
+static std::string random_value(std::mt19937& rng) {
+    switch (rng() % 10) {
+        case 0: return mp::uint(rng());
+        case 1: return mp::nil();
+        case 2: return mp::bin(random_text(rng));
+        case 3: return mp::arr(1) + mp::str("x");
+        default: return mp::str(random_text(rng));
+    }
+}
+
+int main(int argc, char **argv) {
+    const unsigned runs = argc > 1 ? static_cast<unsigned>(atoi(argv[1])) : 20000;
+    std::mt19937 rng(42);
+
+    for (unsigned r = 0; r < runs; r++) {
+        const size_t n_ifaces = rng() % 6;
+        std::string iflist = mp::arr(n_ifaces);
+        for (size_t i = 0; i < n_ifaces; i++) {
+            iflist += mp::map(4);
+            iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_IFACE) + random_value(rng);
+            iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_FLAGS) + random_value(rng);
+            iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CAPIFACE) + random_value(rng);
+            iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HW) + random_value(rng);
+        }
+
+        std::string payload = mp::map(4);
+        payload += mp::uint(KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_SEQNO) +
+            (rng() % 10 == 0 ? random_value(rng) : mp::uint(rng() % 3));
+        payload += mp::uint(KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_MSG) + random_value(rng);
+        payload += mp::uint(KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_VERSION) + random_value(rng);
+        payload += mp::uint(KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_IFLIST) + iflist;
+
+        if (rng() % 5 == 0)
+            payload.resize(rng() % payload.size());
+
+        std::string input(1, static_cast<char>(rng() % 4));
+        input += payload;
+        LLVMFuzzerTestOneInput(reinterpret_cast<const uint8_t *>(input.data()), input.size());
+    }
+
+    printf("listreport_fuzz: %u seeded runs passed\n", runs);
+    return 0;
+}
+#endif

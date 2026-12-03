@@ -329,6 +329,28 @@ TEST_FD_CLOSE = test/fd_close/fd_close_test
 TEST_FD_CLOSE_O = \
 	test/fd_close/fd_close_test.cc.o kis_fd_close.cc.o
 
+# Seeded random reports through the LISTREPORT decoder (a libFuzzer target under unit.sh); built on request
+TEST_EXTERNAL_LISTREPORT_FUZZ = test/external_listreport/listreport_fuzz
+TEST_EXTERNAL_LISTREPORT_FUZZ_O = \
+	test/external_listreport/listreport_fuzz.cc.o kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+
+# kismet_list_sources: frames, the per-tool state machine and path checks, and its output; built on request
+LIST_SOURCES_UNITS_O = \
+	tools/list_sources_frame.cc.o tools/list_sources_run.cc.o tools/list_sources_output.cc.o
+TEST_LIST_SOURCES_FRAME = test/list_sources/frame_test
+TEST_LIST_SOURCES_FRAME_O = \
+	test/list_sources/frame_test.cc.o tools/list_sources_frame.cc.o mpack/mpack.c.o
+TEST_LIST_SOURCES_RUN = test/list_sources/run_test
+TEST_LIST_SOURCES_RUN_O = \
+	test/list_sources/run_test.cc.o $(LIST_SOURCES_UNITS_O) kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+TEST_LIST_SOURCES_OUTPUT = test/list_sources/output_test
+TEST_LIST_SOURCES_OUTPUT_O = \
+	test/list_sources/output_test.cc.o $(LIST_SOURCES_UNITS_O) kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+# Seeded random frames through the splitter and state machine (a libFuzzer target under unit.sh)
+TEST_LIST_SOURCES_FRAME_FUZZ = test/list_sources/frame_fuzz
+TEST_LIST_SOURCES_FRAME_FUZZ_O = \
+	test/list_sources/frame_fuzz.cc.o $(LIST_SOURCES_UNITS_O) kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+
 # The wired frame decoder and flow table tests; built on request
 TEST_ETHERNET = test/ethernet/l3_parse_test
 TEST_ETHERNET_O = \
@@ -445,6 +467,13 @@ TEST_DATASOURCE_PROBED_O = \
 	kis_external_listreport.cc.o kis_fd_close.cc.o \
 	version.c.o ipctracker_v2.cc.o environment_report.cc.o
 
+# kismet_list_sources --json against the server's own serialization of the same interfaces;
+# built on request, with the same objects
+TEST_LIST_SOURCES_GOLDEN = test/list_sources/golden_test
+TEST_LIST_SOURCES_GOLDEN_O = \
+	test/list_sources/golden_test.cc.o $(LIST_SOURCES_UNITS_O) \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
 # The datasource catalog kismet_list_sources reads, and its comparison with the builders; built
 # on request
 TEST_DATASOURCE_CATALOG = test/datasource_catalog/catalog_test
@@ -559,8 +588,14 @@ TOOL_KISMET_DISCOVERY = tools/kismet_discovery
 TOOL_KISMET_DISCOVERY_O = \
 	tools/kismet_discovery.cc.o
 
+TOOL_KISMET_LIST_SOURCES = tools/kismet_list_sources
+TOOL_KISMET_LIST_SOURCES_O = \
+	tools/kismet_list_sources.cc.o $(LIST_SOURCES_UNITS_O) \
+	kis_external_listreport.cc.o kis_fd_close.cc.o util.cc.o mpack/mpack.c.o
+
 TOOL_BINS = \
-	$(TOOL_KISMET_DISCOVERY)
+	$(TOOL_KISMET_DISCOVERY) \
+	$(TOOL_KISMET_LIST_SOURCES)
 
 TOOL_USBSERIAL = usbserial/kismet_usbserial
 BUILD_USBSERIAL = @BUILD_USBSERIAL@
@@ -730,6 +765,24 @@ $(TEST_EXTERNAL_LISTREPORT):	$(TEST_EXTERNAL_LISTREPORT_O)
 $(TEST_FD_CLOSE):	$(TEST_FD_CLOSE_O)
 	$(LD) $(LDFLAGS) -o $(TEST_FD_CLOSE) $(TEST_FD_CLOSE_O) $(CXXLIBS)
 
+$(TEST_EXTERNAL_LISTREPORT_FUZZ):	$(TEST_EXTERNAL_LISTREPORT_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_LISTREPORT_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_FRAME):	$(TEST_LIST_SOURCES_FRAME_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_FRAME_O) $(CXXLIBS)
+
+$(TEST_LIST_SOURCES_RUN):	$(TEST_LIST_SOURCES_RUN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_RUN_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_OUTPUT):	$(TEST_LIST_SOURCES_OUTPUT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_OUTPUT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_FRAME_FUZZ):	$(TEST_LIST_SOURCES_FRAME_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_FRAME_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_GOLDEN):	$(TEST_LIST_SOURCES_GOLDEN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_GOLDEN_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
 $(TEST_ETHERNET):	$(TEST_ETHERNET_O)
 	$(LD) $(LDFLAGS) -o $(TEST_ETHERNET) $(TEST_ETHERNET_O) $(CXXLIBS)
 
@@ -866,6 +919,9 @@ $(LOGTOOL_KISMETDB_HDLC):	$(LOGTOOL_KISMETDB_HDLC_O) $(patsubst %c.o,%c.d,$(LOGT
 
 $(TOOL_KISMET_DISCOVERY): 	$(TOOL_KISMET_DISCOVERY_O) $(patsubst %c.o,%c.d,$(TOOL_KISMET_DISCOVERY_O)) version.c.o
 	$(LD) $(LDFLAGS) -o $(TOOL_KISMET_DISCOVERY) $(TOOL_KISMET_DISCOVERY_O) version.c.o $(LIBS) $(CXXLIBS) -rdynamic
+
+$(TOOL_KISMET_LIST_SOURCES): 	$(TOOL_KISMET_LIST_SOURCES_O) $(patsubst %c.o,%c.d,$(TOOL_KISMET_LIST_SOURCES_O)) version.c.o
+	$(LD) $(LDFLAGS) -o $(TOOL_KISMET_LIST_SOURCES) $(TOOL_KISMET_LIST_SOURCES_O) version.c.o $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 
 
@@ -1152,6 +1208,7 @@ commoninstall: $(INSTBINS)
 
 	# Install the other tools
 	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_KISMET_DISCOVERY) $(BIN)/`basename $(TOOL_KISMET_DISCOVERY)`;
+	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_KISMET_LIST_SOURCES) $(BIN)/`basename $(TOOL_KISMET_LIST_SOURCES)`;
 
 	@if test "$(BUILD_USBSERIAL)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_USBSERIAL) $(BIN)/`basename $(TOOL_USBSERIAL)`; \
@@ -1509,6 +1566,10 @@ clean: all-plugins-clean depclean
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
 	@-rm -f test/fd_close/*.o $(TEST_FD_CLOSE)
+	@-rm -f $(TEST_EXTERNAL_LISTREPORT_FUZZ)
+	@-rm -f test/list_sources/*.o $(TEST_LIST_SOURCES_FRAME) $(TEST_LIST_SOURCES_RUN) $(TEST_LIST_SOURCES_OUTPUT)
+	@-rm -f $(TEST_LIST_SOURCES_FRAME_FUZZ) $(TEST_LIST_SOURCES_GOLDEN)
+	@-rm -f tools/kismet_list_sources.cc.o $(LIST_SOURCES_UNITS_O) $(TOOL_KISMET_LIST_SOURCES)
 	@-rm -f $(PS)
 	@-rm -f $(CAPTURE_PCAPFILE)
 	@-rm -f $(CAPTURE_KISMETDB)
@@ -1658,6 +1719,7 @@ include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_HDLC_O)))
 
 
 include $(wildcard $(patsubst %c.o,%c.d,$(TOOL_KISMET_DISCOVERY_O)))
+include $(wildcard $(patsubst %c.o,%c.d,$(TOOL_KISMET_LIST_SOURCES_O)))
 
 .SUFFIXES: .c .cc .o .d
 
