@@ -71,45 +71,11 @@
 #include "kis_datasource.h"
 #include "datasourcetracker.h"
 
-#include "datasource_pcapfile.h"
-#include "datasource_kismetdb.h"
-#include "datasource_linux_wifi.h"
-#include "datasource_linux_bluetooth.h"
-#include "datasource_openbsd_wifi.h"
-#include "datasource_osx_corewlan_wifi.h"
-#include "datasource_rtl433.h"
-#include "datasource_rtladsb.h"
-#include "datasource_rtlais.h"
-#include "datasource_rtlaisadsb.h"
-#include "datasource_freaklabs_zigbee.h"
-#include "datasource_zigbee900.h"
-#include "datasource_nrf_mousejack.h"
-#include "datasource_ti_cc_2540.h"
-#include "datasource_nrf_51822.h"
-#include "datasource_nrf_52840.h"
-#include "datasource_ubertooth_one.h"
-#include "datasource_nxp_kw41z.h"
-#include "datasource_ti_cc_2531.h"
-#include "datasource_rz_killerbee.h"
+#include "datasource_builtin.h"
+#include "datasource_catalog.h"
 #include "datasource_virtual.h"
 #include "datasource_dot11_scan.h"
 #include "datasource_bluetooth_scan.h"
-#include "datasource_bladerf_wiphy.h"
-#include "datasource_hak5_wifi_coconut.h"
-#include "datasource_usbwifi.h"
-#include "datasource_mm8108.h"
-#include "datasource_mqtt.h"
-#include "datasource_radview.h"
-#include "datasource_radiacode.h"
-#include "datasource_antsdr_droneid.h"
-#include "datasource_catsniffer_zigbee.h"
-#include "datasource_sniffle_ble.h"
-#include "datasource_wired.h"
-#include "datasource_wch_ble_analyzer_pro.h"
-#include "datasource_cell_at.h"
-#include "datasource_cell_diag.h"
-#include "datasource_cell_qmi.h"
-#include "datasource_lorapipe.h"
 
 #include "logtracker.h"
 #include "kis_ppilogfile.h"
@@ -421,6 +387,22 @@ void Load_Kismet_UUID(global_registry *globalreg) {
     _MSG_INFO("Setting server UUID {}", confuuid.uuid_to_string());
     globalreg->server_uuid->set(confuuid);
     globalreg->server_uuid_hash = confuuid.hash;
+}
+
+// kismet_list_sources takes the built-in source types from datasource_catalog.h, a copy of the
+// builders; report where the copy has drifted.  Not fatal: only that tool is affected.
+static void check_datasource_catalog(const std::vector<shared_datasource_builder>& builtin) {
+    constexpr size_t max_reported = 8;
+
+    const auto mismatches = datasource_catalog_mismatches(observe_datasource_builders(builtin));
+
+    for (size_t i = 0; i < mismatches.size() && i < max_reported; i++)
+        _MSG_ERROR("The datasource catalog (datasource_catalog.h) differs from the built-in sources, "
+                "so kismet_list_sources will list sources wrongly: {}", mismatches[i]);
+
+    if (mismatches.size() > max_reported)
+        _MSG_ERROR("The datasource catalog has {} more differences from the built-in sources",
+                mismatches.size() - max_reported);
 }
 
 static sigset_t core_signal_mask;
@@ -1009,42 +991,11 @@ int main(int argc, char *argv[], char *envp[]) {
     entity_tracker::create_entity_tracker();
 
     // Add the datasources
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_pcapfile_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_kismetdb_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_linux_wifi_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_linux_bluetooth_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_openbsd_wifi_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_osx_corewlan_wifi_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_rtl433_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_rtladsb_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_rtlais_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_rtlaisadsb_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_freaklabs_zigbee_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_zigbee900_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_nrf_mousejack_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_ticc2540_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_nrf51822_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_ubertooth_one_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_nxpkw41z_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_nrf52840_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_rzkillerbee_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_ticc2531_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_bladerf_wiphy_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_hak5_wifi_coconut_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_usbwifi_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_mm8108_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_mqtt_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_radview_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_radiacode_usb_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_antsdr_droneid_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_catsniffer_zigbee_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_sniffle_ble_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_wch_ble_pro_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_cell_at_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_cell_diag_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_cell_qmi_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_lorapipe_builder()));
-    datasourcetracker->register_datasource(shared_datasource_builder(new datasource_wired_builder()));
+    const auto builtin_sources = builtin_datasource_builders();
+    for (const auto& b : builtin_sources)
+        datasourcetracker->register_datasource(b);
+
+    check_datasource_catalog(builtin_sources);
 
     // Virtual sources get a special meta-builder
     datasource_virtual_builder::create_virtualbuilder();

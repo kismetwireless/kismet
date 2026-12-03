@@ -34,6 +34,12 @@
 #define KIS_EXTERNAL_PROTO_SIG    0xDECAFBAD
 #endif
 
+/* Largest single IPC frame, header included; the server errors a source that
+ * sends a larger one */
+#ifndef MAX_EXTERNAL_FRAME_LEN
+#define MAX_EXTERNAL_FRAME_LEN       16384
+#endif
+
 /* Minimal common protocol header to derive version */
 struct kismet_external_frame_stub {
     uint32_t signature;

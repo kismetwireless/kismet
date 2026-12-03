@@ -34,7 +34,7 @@
 /* Linux IFNAMSIZ, including the NUL */
 #define WIRED_IFNAMSIZ          16
 
-/* The server's MAX_EXTERNAL_FRAME_LEN (kis_external.h).  It errors the whole
+/* The server's MAX_EXTERNAL_FRAME_LEN (kis_external_packet.h).  It errors the whole
  * source over a larger IPC frame, and the reopened source sends the same frame
  * again, so no frame may get near it */
 #define WIRED_IPC_FRAME_MAX     16384U

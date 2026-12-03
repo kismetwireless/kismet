@@ -401,7 +401,7 @@ static char *atlog_build_record(uint64_t t0_mono, const char *ts_utc,
 }
 
 /* The largest JSON payload a cellat `data` row (RawAT) may carry. Kismet
- * refuses any IPC frame over MAX_EXTERNAL_FRAME_LEN (16384, kis_external.h);
+ * refuses any IPC frame over MAX_EXTERNAL_FRAME_LEN (16384, kis_external_packet.h);
  * 4 KiB is left for the v3 header, the msgpack map, the type string and any
  * fixed-GPS block, the same budget as DIAG_RAWPKT_PAYLOAD_MAX. */
 #define CELLAT_ROW_JSON_MAX 12288

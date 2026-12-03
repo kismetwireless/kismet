@@ -44,6 +44,7 @@
 #include "ipctracker_v2.h"
 #include "kis_external_packet.h"
 #include "kis_external_policy.h"
+#include "kis_external_text.h"
 #include "kis_net_beast_httpd.h"
 #include "messagebus.h"
 #include "util.h"
@@ -60,9 +61,6 @@ using boost::asio::ip::tcp;
 #include "protobuf_cpp/http.pb.h"
 #include "protobuf_cpp/eventbus.pb.h"
 #endif
-
-// maximum size of a single IPC protocol frame
-#define MAX_EXTERNAL_FRAME_LEN       16384
 
 // Namespace stub and forward class definition to make deps hopefully easier going forward
 namespace KismetExternal {
@@ -401,33 +399,26 @@ public:
     void trigger_error_if_io(const std::shared_ptr<kis_external_io>& in_io,
             const std::string& in_error);
 
-    // Text from a capture tool or remote peer is cut and cleaned before it reaches logs,
-    // messages or tracked fields; the C helpers build theirs in STATUS_MAX (1024) buffers
-    static constexpr size_t capture_text_max_len = 1024;
+    // Capture tool and peer text rules, in kis_external_text.h
+    static constexpr size_t capture_text_max_len = kis_external_text::capture_text_max_len;
 
     static std::string clean_capture_text(std::string_view in_text) {
-        return munge_to_display(in_text, capture_text_max_len);
+        return kis_external_text::clean_capture_text(in_text);
     }
 
     static std::string clean_capture_text(const char *in_text, size_t in_len) {
-        if (in_text == nullptr)
-            return "";
-        return clean_capture_text(std::string_view(in_text, in_len));
+        return kis_external_text::clean_capture_text(in_text, in_len);
     }
 
-    // Channels, interface names and flags go back to the capture tool and are matched
-    // against other sources, so they are used as sent or refused, never escaped.  The
-    // largest channel a helper takes is lorapipe's, in a 128 byte buffer.
+    // The largest channel a helper takes is lorapipe's, in a 128 byte buffer
     static constexpr size_t capture_channel_max_len = 128;
 
     static bool capture_id_ok(std::string_view in_id, size_t in_max_len) {
-        return in_id.length() <= in_max_len && is_printable_utf8(in_id);
+        return kis_external_text::capture_id_ok(in_id, in_max_len);
     }
 
     static bool capture_id_ok(const char *in_id, size_t in_len, size_t in_max_len) {
-        if (in_id == nullptr)
-            return in_len == 0;
-        return capture_id_ok(std::string_view(in_id, in_len), in_max_len);
+        return kis_external_text::capture_id_ok(in_id, in_len, in_max_len);
     }
 
     // A capture tool or remote reports debug, info or error messages; one it marks alert or

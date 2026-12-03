@@ -24,6 +24,7 @@
 #include "datasourcetracker.h"
 #include "entrytracker.h"
 #include "alertracker.h"
+#include "kis_external_listreport.h"
 #include "packetchain.h"
 #include "timetracker.h"
 #include <cerrno>
@@ -2179,167 +2180,59 @@ void kis_datasource::handle_interfaces_report_v3_callback(uint32_t in_seqno, uin
 void kis_datasource::handle_packet_interfaces_report_v3(uint32_t seqno, uint16_t code,
         const std::string_view& in_packet) {
 
+    // Pure decode of the caller's buffer; nothing shared until the lock
+    const auto report = decode_listreport(in_packet, code);
+
     kis_unique_lock<kis_mutex> lock(ext_mutex, std::defer_lock, "datasource handle_packet_interfaces_report_v3");
     lock.lock();
 
-    mpack_tree_raii tree;
-    mpack_node_t root;
-
     std::vector<shared_interface> ifaces;
 
-    mpack_tree_init_data(&tree, in_packet.data(), in_packet.length());
-
-    if (!mpack_tree_try_parse(&tree)) {
-        _MSG_ERROR("Kismet external interface got unparseable v3 LISTREPORT");
-        trigger_error("invalid v3 LISTREPORT");
-        return;
+    switch (report.status) {
+        case kis_listreport_status::unparseable:
+            _MSG_ERROR("Kismet external interface got unparseable v3 LISTREPORT");
+            trigger_error("invalid v3 LISTREPORT");
+            return;
+        case kis_listreport_status::no_seqno:
+            _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
+            trigger_error("invalid v3 LISTREPORT");
+            return;
+        case kis_listreport_status::helper_error:
+            trigger_error(report.msg);
+            set_int_source_error_reason(report.msg);
+            handle_interfaces_report_v3_callback(report.seqno, code, lock, ifaces);
+            return;
+        case kis_listreport_status::malformed:
+        case kis_listreport_status::ok:
+            break;
     }
 
-    root = mpack_tree_root(&tree);
+    // A malformed report still answers with the entries decoded before the bad field
+    for (const auto& li : report.ifaces) {
+        auto intf = std::make_shared<kis_datasource_interface>(listed_interface_entry_id);
+        intf->set_prototype(get_source_builder());
+        intf->set_datasource_version(report.version);
+        intf->populate(li.iface, li.flags);
 
-    auto report_seqno = mpack_node_u32(mpack_node_map_uint(root, KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_SEQNO));
-    if (mpack_tree_error(&tree) != mpack_ok) {
+        if (li.capif)
+            intf->set_cap_interface(*li.capif);
+
+        if (li.hardware)
+            intf->set_hardware(*li.hardware);
+
+        ifaces.push_back(intf);
+    }
+
+    if (report.status == kis_listreport_status::malformed) {
         _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
         trigger_error("invalid v3 LISTREPORT");
+        handle_interfaces_report_v3_callback(report.seqno, 1, lock, ifaces);
         return;
     }
 
-    std::string msg;
-    auto msg_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_MSG);
-    if (!mpack_node_is_missing(msg_n)) {
-        auto msg_len = mpack_node_data_len(msg_n);
-        if (mpack_tree_error(&tree) != mpack_ok) {
-            _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
-            trigger_error("invalid v3 LISTREPORT");
-            handle_interfaces_report_v3_callback(report_seqno, 1, lock, ifaces);
-            return;
-        }
+    handle_interfaces_report_v3_callback(report.seqno, code, lock, ifaces);
 
-        msg = clean_capture_text(mpack_node_data(msg_n), msg_len);
-    }
-
-    // List reports use 0 for success; a failure carries its reason in the msg
-    if (code != 0) {
-        if (msg.empty())
-            msg = "capture tool could not list interfaces";
-        trigger_error(msg);
-        set_int_source_error_reason(msg);
-        handle_interfaces_report_v3_callback(report_seqno, code, lock, ifaces);
-        return;
-    }
-
-    std::string version;
-    auto vr_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_VERSION);
-    if (!mpack_node_is_missing(vr_n)) {
-        auto vr_sz = mpack_node_data_len(vr_n);
-
-        if (mpack_tree_error(&tree) != mpack_ok) {
-            _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
-            trigger_error("invalid v3 LISTREPORT");
-            handle_interfaces_report_v3_callback(report_seqno, 1, lock, ifaces);
-            return;
-        }
-
-        version = clean_capture_text(mpack_node_data(vr_n), vr_sz);
-    }
-
-
-    /* interfaces array */
-    size_t n_refused = 0;
-    auto ifaces_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_LISTREPORT_FIELD_IFLIST);
-    if (!mpack_node_is_missing(ifaces_n)) {
-        auto ifaces_sz = mpack_node_array_length(ifaces_n);
-
-        if (mpack_tree_error(&tree) != mpack_ok) {
-            _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
-            trigger_error("invalid v3 LISTREPORT");
-            handle_interfaces_report_v3_callback(report_seqno, 1, lock, ifaces);
-            return;
-        }
-
-        for (size_t szi = 0; szi < ifaces_sz; szi++) {
-            auto iface_n = mpack_node_array_at(ifaces_n, szi);
-
-            auto intf = std::make_shared<kis_datasource_interface>(listed_interface_entry_id);
-            intf->set_prototype(get_source_builder());
-            intf->set_datasource_version(version);
-
-            std::string ifname, ifflags, capif;
-
-            auto iface_name_n = mpack_node_map_uint_optional(iface_n, KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_IFACE);
-            if (!mpack_node_is_missing(iface_name_n)) {
-                auto iface_name_sz = mpack_node_data_len(iface_name_n);
-
-                if (mpack_tree_error(&tree) != mpack_ok) {
-                    _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
-                    trigger_error("invalid v3 LISTREPORT");
-                    handle_interfaces_report_v3_callback(report_seqno, 1, lock, ifaces);
-                    return;
-                }
-
-                ifname = std::string(mpack_node_data(iface_name_n), iface_name_sz);
-            }
-
-            auto flags_n = mpack_node_map_uint_optional(iface_n, KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_FLAGS);
-            if (!mpack_node_is_missing(flags_n)) {
-                auto flags_sz = mpack_node_data_len(flags_n);
-
-                if (mpack_tree_error(&tree) != mpack_ok) {
-                    _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
-                    trigger_error("invalid v3 LISTREPORT");
-                    handle_interfaces_report_v3_callback(report_seqno, 1, lock, ifaces);
-                    return;
-                }
-
-                ifflags = std::string(mpack_node_data(flags_n), flags_sz);
-            }
-
-            auto capif_n = mpack_node_map_uint_optional(iface_n, KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CAPIFACE);
-            if (!mpack_node_is_missing(capif_n)) {
-                auto capif_sz = mpack_node_data_len(capif_n);
-
-                if (mpack_tree_error(&tree) != mpack_ok) {
-                    _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
-                    trigger_error("invalid v3 LISTREPORT");
-                    handle_interfaces_report_v3_callback(report_seqno, 1, lock, ifaces);
-                    return;
-                }
-
-                capif = std::string(mpack_node_data(capif_n), capif_sz);
-            }
-
-            // An interface that couldn't be opened by the name it was listed under isn't offered
-            if (!capture_id_ok(ifname, capture_text_max_len) || !capture_id_ok(ifflags, capture_text_max_len) ||
-                    !capture_id_ok(capif, capture_text_max_len)) {
-                n_refused++;
-                continue;
-            }
-
-            intf->populate(ifname, ifflags);
-
-            if (!mpack_node_is_missing(capif_n))
-                intf->set_cap_interface(capif);
-
-            auto hw_n = mpack_node_map_uint_optional(iface_n, KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HW);
-            if (!mpack_node_is_missing(hw_n)) {
-                auto hw_sz = mpack_node_data_len(hw_n);
-
-                if (mpack_tree_error(&tree) != mpack_ok) {
-                    _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
-                    trigger_error("invalid v3 LISTREPORT");
-                    handle_interfaces_report_v3_callback(report_seqno, 1, lock, ifaces);
-                    return;
-                }
-
-                intf->set_hardware(clean_capture_text(mpack_node_data(hw_n), hw_sz));
-            }
-
-            ifaces.push_back(intf);
-        }
-    }
-
-
-    handle_interfaces_report_v3_callback(report_seqno, code, lock, ifaces);
+    const auto n_refused = report.n_refused;
 
     if (n_refused > 0) {
         lock.unlock();
