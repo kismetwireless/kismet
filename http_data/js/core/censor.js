@@ -203,6 +203,15 @@ export function text(s) {
     return out;
 }
 
+// The last two octets of a MAC address, which tell devices apart in tight
+// spaces.  The page watcher can't recognize a piece of an address, so callers
+// get it hidden here; both censor levels hide this half.
+export function macTail(mac) {
+    if (typeof mac !== 'string' || !mac)
+        return '';
+    return options.macs ? 'XX:XX' : mac.slice(-5);
+}
+
 // Marked text: SOH kind STX value ETX around each identifying part
 const SOH = '\u0001';
 const STX = '\u0002';

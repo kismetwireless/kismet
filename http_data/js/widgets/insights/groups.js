@@ -10,6 +10,8 @@
 //
 //   condense(r, { seeds, all, page, caps })   the same, trimmed for drawing a busy area
 
+import * as censor from '../../core/censor.js';
+
 const shortManuf = (m) => (m ?? '').replace(/\(.*?\)|,|\b(Inc|Ltd|LLC|Co|Corp|Corporation|Limited|Technologies|Technology|Electronics)\b\.?/gi, '')
     .trim().split(/\s+/).slice(0, 2).join(' ');
 
@@ -27,7 +29,7 @@ export function unitParts(unit) {
     const first = unit.sets?.[0]?.lead ?? [...unit.members].sort((a, b) => (a.mac ?? '').localeCompare(b.mac ?? ''))[0];
     const maker = shortManuf(first.rec?.['kismet.device.base.manuf']);
     return {
-        short: named ? named.rec['kismet.device.base.username'] : (first.mac ?? '').slice(-5),
+        short: named ? named.rec['kismet.device.base.username'] : censor.macTail(first.mac),
         maker: maker && maker !== 'Unknown' ? maker : 'Access point',
         named: !!named,
     };

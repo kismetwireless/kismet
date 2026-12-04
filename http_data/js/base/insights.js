@@ -234,17 +234,73 @@ export function register(kismet) {
                 return document.scrollingElement;
             }
 
-            // Redraw only when the findings change, keeping the reader's place
+            // A finding lists its first few devices; the rest open in place, and
+            // stay open across refreshes
+            const fewDevices = 8;
+            const expanded = new Set();
             let unusualShown = null;
+            const sev = { high: 'High', medium: 'Worth a look', info: 'Good to know' };
+            const rank = { high: 0, medium: 1, info: 2 };
+            const label = (k) => graph?.nodes.get(k)?.label ?? k;
+            const sortedFindings = () => [...found].sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3) ||
+                (b.devices?.length ?? 0) - (a.devices?.length ?? 0) || String(a.id).localeCompare(String(b.id)));
+            const listed = (f) => (f.devices ?? []).slice(0, expanded.has(String(f.id)) ? undefined : fewDevices);
+            const signatureOf = (rows) => JSON.stringify(rows.map((f) => [f.id, f.severity, f.title, f.text,
+                listed(f).map((k) => [k, label(k)]), f.devices?.length ?? 0,
+                f.alert ? alertPcap.offer(f.alert) : null]));
+
+            function deviceButton(f, k) {
+                // access points go by their network's name; the address tells them apart
+                const n = graph?.nodes.get(k);
+                const tail = n?.mac && n.label !== n.mac ? censor.macTail(n.mac) : null;
+                return el('button', { type: 'button', class: 'link-button', title: n?.mac ?? null,
+                    dataset: { focus: `${f.id}\u0001${k}` }, onclick: () => pick(k) },
+                    label(k), tail ? el('span', { class: 'muted' }, ` ${tail}`) : null);
+            }
+
+            function devicesCell(f) {
+                const devs = f.devices ?? [];
+                const cell = el('td', { class: 'in-u-devs' }, ...devs.slice(0, fewDevices).map((k) => deviceButton(f, k)));
+                if (devs.length <= fewDevices)
+                    return cell;
+                const id = String(f.id);
+                const more = `and ${format.count(devs.length - fewDevices)} more`;
+                let rest = [];
+                // opened and closed in place, so the button keeps focus
+                const toggle = el('button', { type: 'button', class: 'link-button in-u-more', dataset: { focus: `${id}\u0001more` },
+                    onclick: () => {
+                        if (expanded.has(id))
+                            expanded.delete(id);
+                        else
+                            expanded.add(id);
+                        show();
+                        unusualShown = signatureOf(sortedFindings());
+                    } });
+                function show() {
+                    const open = expanded.has(id);
+                    for (const b of rest)
+                        b.remove();
+                    // the finding as of the last read: past the first few, its devices
+                    // may have changed without a redraw
+                    const now = found.find((x) => String(x.id) === id)?.devices ?? devs;
+                    rest = open ? now.slice(fewDevices).map((k) => deviceButton(f, k)) : [];
+                    toggle.before(...rest);
+                    toggle.textContent = open ? 'show fewer' : more;
+                    toggle.setAttribute('aria-expanded', String(open));
+                }
+                cell.append(toggle);
+                show();
+                return cell;
+            }
+
+            // Redraw only when the findings change, keeping the reader's place
             function renderUnusual() {
-                const sev = { high: 'High', medium: 'Worth a look', info: 'Good to know' };
-                const rank = { high: 0, medium: 1, info: 2 };
-                const label = (k) => graph?.nodes.get(k)?.label ?? k;
-                const rows = [...found].sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3) ||
-                    (b.devices?.length ?? 0) - (a.devices?.length ?? 0) || String(a.id).localeCompare(String(b.id)));
-                const signature = JSON.stringify(rows.map((f) => [f.id, f.severity, f.title, f.text,
-                    (f.devices ?? []).slice(0, 8).map((k) => [k, label(k)]), f.devices?.length ?? 0,
-                    f.alert ? alertPcap.offer(f.alert) : null]));
+                const rows = sortedFindings();
+                const ids = new Set(rows.map((f) => String(f.id)));
+                for (const id of expanded)
+                    if (!ids.has(id))
+                        expanded.delete(id);
+                const signature = signatureOf(rows);
                 if (signature === unusualShown)
                     return;
                 unusualShown = signature;
@@ -253,6 +309,8 @@ export function register(kismet) {
                 const boxTop = () => (box === document.scrollingElement ? 0 : box.getBoundingClientRect().top);
                 const first = [...unusual.querySelectorAll('tr[data-id]')].find((tr) => tr.getBoundingClientRect().bottom > boxTop());
                 const anchor = first ? { id: first.dataset.id, at: first.getBoundingClientRect().top - boxTop() } : null;
+                // and the button that had focus
+                const focused = unusual.contains(document.activeElement) ? document.activeElement.dataset?.focus : null;
                 if (!found.length) {
                     unusual.replaceChildren(el('p', { class: 'muted' }, 'Nothing unusual among the devices heard in this window.'));
                     return;
@@ -260,26 +318,17 @@ export function register(kismet) {
                 unusual.replaceChildren(el('table', { class: 'in-utable' },
                     el('thead', {}, el('tr', {}, el('th', {}, 'Severity'), el('th', {}, 'Finding'), el('th', { class: 'in-u-text' }, 'Details'),
                         el('th', {}, 'Devices'))),
-                    el('tbody', {}, ...rows.map((f) => {
-                        const devs = f.devices ?? [];
-                        return el('tr', { class: `sev-${f.severity}`, dataset: { id: String(f.id) } },
-                            el('td', { class: 'in-u-sev' }, sev[f.severity] ?? f.severity),
-                            el('td', { class: 'in-u-title' }, f.title, el('span', { class: 'in-u-inline muted' }, f.text),
-                                f.alert ? alertPcap.links(f.alert, { compact: true }) : null),
-                            el('td', { class: 'in-u-text' }, f.text),
-                            el('td', { class: 'in-u-devs' },
-                                ...devs.slice(0, 8).map((k) => {
-                                    // access points go by their network's name; the address tells them apart
-                                    const n = graph?.nodes.get(k);
-                                    const tail = n?.mac && n.label !== n.mac ? n.mac.slice(-5) : null;
-                                    return el('button', { type: 'button', class: 'link-button', title: n?.mac ?? null, onclick: () => pick(k) },
-                                        label(k), tail ? el('span', { class: 'muted' }, ` ${tail}`) : null);
-                                }),
-                                devs.length > 8 ? el('span', { class: 'muted' }, `and ${format.count(devs.length - 8)} more`) : null));
-                    }))));
+                    el('tbody', {}, ...rows.map((f) => el('tr', { class: `sev-${f.severity}`, dataset: { id: String(f.id) } },
+                        el('td', { class: 'in-u-sev' }, sev[f.severity] ?? f.severity),
+                        el('td', { class: 'in-u-title' }, f.title, el('span', { class: 'in-u-inline muted' }, f.text),
+                            f.alert ? alertPcap.links(f.alert, { compact: true }) : null),
+                        el('td', { class: 'in-u-text' }, f.text),
+                        devicesCell(f))))));
                 const again = anchor && [...unusual.querySelectorAll('tr[data-id]')].find((tr) => tr.dataset.id === anchor.id);
                 if (again && box)
                     box.scrollTop += again.getBoundingClientRect().top - boxTop() - anchor.at;
+                if (focused)
+                    [...unusual.querySelectorAll('button[data-focus]')].find((b) => b.dataset.focus === focused)?.focus({ preventScroll: true });
             }
 
             async function read() {

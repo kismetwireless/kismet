@@ -1927,6 +1927,7 @@ button.primary.danger { background: var(--error); border-color: var(--error); co
 .in-u-inline { display: none; font-weight: normal; margin-top: 0.2rem; }
 .in-u-devs { min-width: 9rem; }
 .in-u-devs > * { margin-right: 0.7rem; }
+.in-u-devs .in-u-more { white-space: nowrap; font-style: italic; }
 .in-u-title .alert-pcap { margin-top: 0.3rem; font-weight: normal; }
 @container (max-width: 44rem) {
     .in-utable .in-u-text { display: none; }
