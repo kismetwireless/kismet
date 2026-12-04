@@ -377,6 +377,11 @@ int mbim_provider_split(const char *provider, char mcc[4], char mnc[4]) {
             return 0;
     }
 
+    /* MCC 000 is filler, not a network: E.212 assigns nothing in 0xx but the
+     * 001 test network, and qmi_bcd_plmn() refuses it the same way */
+    if (provider[0] == '0' && provider[1] == '0' && provider[2] == '0')
+        return 0;
+
     memcpy(mcc, provider, 3);
     mcc[3] = '\0';
 

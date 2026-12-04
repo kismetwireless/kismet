@@ -896,14 +896,6 @@ static enum modem_vendor vendor_from_cgmi(const char *resp) {
     return VENDOR_UNKNOWN;
 }
 
-/* The survey commands open_callback tries on a modem of unknown vendor, in
- * its order. Keep the two in step: --list leaves a modem out only when the
- * open would refuse it. */
-static const char *const kUnknownVendorSurveyCmds[] = {
-    "AT+QENG=\"servingcell\"", "AT#RFSTS", "AT!GSTATUS?", "AT+CPSI?",
-    "AT^SCELLINFO", "AT$QCRSRP?", "AT+GTCCINFO?", "AT+XMCI=1",
-};
-
 /* The registration test forms the open tries when no vendor survey command
  * answered, as one string for the messages. Keep in step with
  * STDAT_GENERIC_TEST[0 .. STDAT_GENERIC_REG_N-1]. */
@@ -921,19 +913,18 @@ static int generic_reg_kept(int fd) {
     return 0;
 }
 
-/* 1 when the modem on `fd` explicitly REFUSED (ERROR / +CME ERROR) every
- * survey command an unknown-vendor open tries AND has no registration verb
- * for the generic poll; 0 when any one was accepted, or went unanswered,
- * since silence proves nothing. A short timeout per command keeps --list
- * inside Kismet's list deadline: a modem that answered AT, +CGMR and +CGSN at
- * once answers ERROR at once too. */
+/* 1 when the modem on `fd` answered every survey command an unknown-vendor
+ * open tries without the reply the open needs (STDAT_UNKNOWN_VENDOR_SURVEY)
+ * AND has no registration verb for the generic poll; 0 when any one was
+ * accepted, or went unanswered, since silence proves nothing. A short timeout
+ * per command keeps --list inside Kismet's list deadline: a modem that
+ * answered AT, +CGMR and +CGSN at once answers ERROR at once too. */
 static int survey_all_refused(int fd) {
     char resp[1024];
-    for (size_t i = 0; i < sizeof(kUnknownVendorSurveyCmds) /
-                           sizeof(kUnknownVendorSurveyCmds[0]); i++) {
-        int n = at_command(fd, kUnknownVendorSurveyCmds[i], resp, sizeof(resp),
-                           1500);
-        if (n <= 0 || strstr(resp, "ERROR") == NULL)
+    for (size_t i = 0; i < STDAT_UNKNOWN_VENDOR_SURVEY_N; i++) {
+        const stdat_survey_probe_t *probe = &STDAT_UNKNOWN_VENDOR_SURVEY[i];
+        int n = at_command(fd, probe->cmd, resp, sizeof(resp), 1500);
+        if (!stdat_survey_refused(probe, n, resp))
             return 0;
     }
     return !generic_reg_kept(fd);
@@ -3714,7 +3705,9 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             local->modem_model = strdup("Fibocom");
 
     } else {
-        /* Unknown vendor — try probing for common commands */
+        /* Unknown vendor — try probing for common commands. The commands and
+         * the reply each needs are STDAT_UNKNOWN_VENDOR_SURVEY's, which
+         * --list judges by; keep the two in step. */
         local->modem_model = strdup(fw_buf);
 
         int n = at_command_t(local,"AT+QENG=\"servingcell\"",
