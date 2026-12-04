@@ -17,6 +17,12 @@ CFLAGS		+= -Wall @WNOCFLAGS@ -g -I. -fPIE @CFLAGS@ @NMCFLAGS@ @NLCFLAGS@ @CPPFLA
 CXXFLAGS 	+= -Wall @WNOCXXFLAGS@ -g -I. -fPIE @CXXFLAGS@ -DKS_STR_ENCODING_NONE @PCAPCFLAGS@ @OPENSSL_INCLUDES@
 CPPFLAGS 	+= @CPPFLAGS@
 
+# configure's CFLAGS and CPPFLAGS (optimization, hardening, sanitizers) for code built against
+# kcompat's kernel headers, without include paths; flags whose argument is a separate word are
+# dropped.  Then the kernel's own codegen assumptions, which the user can't undo.
+KC_CONF_CFLAGS = $(filter-out -D -U -mllvm,$(filter -O% -g% -f% -m% -W% -D% -U% -pipe --param=%,@CFLAGS@ @CPPFLAGS@)) \
+	-fno-strict-aliasing -fno-strict-overflow -fno-delete-null-pointer-checks
+
 INSTALL		= @INSTALL@
 INSTALL_DATA = @INSTALL_DATA@
 INSTALL_PROGRAM = @INSTALL_PROGRAM@

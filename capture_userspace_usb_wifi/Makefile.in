@@ -15,8 +15,9 @@ KC_INCLUDES = -I$(V)/kcompat/include -I$(V)/kcompat/upstream -I$(V)/kcompat/upst
 # Each depfile beside its object and naming it; distcc's preprocessor never sees -o
 DEPFLAGS = -MMD -MP -MT $@ -MF $(@:.o=.d)
 
-KC_CFLAGS = -std=gnu11 -pthread $(DEPFLAGS) $(KC_INCLUDES) $(LIBUSBCFLAGS) -O2 -g -fPIE \
-	-ffunction-sections -fdata-sections
+# The optimization level is configure's, as for the rest of Kismet
+KC_CFLAGS = -std=gnu11 -pthread $(DEPFLAGS) $(KC_INCLUDES) $(LIBUSBCFLAGS) -g -fPIE \
+	-ffunction-sections -fdata-sections $(KC_CONF_CFLAGS)
 
 # Our kernel-side code
 OWN_CFLAGS = $(KC_CFLAGS) -Wall -Wextra @USBWIFI_WNOCFLAGS@ \
@@ -264,7 +265,7 @@ $(V)/tools/uwifi.o: $(V)/tools/uwifi.c
 
 # Netlink against the system's Linux headers rather than kcompat's
 $(V)/hwsim/genl.o: $(V)/hwsim/genl.c
-	$(CC) -std=gnu11 -pthread $(DEPFLAGS) -O2 -g -fPIE -Wall -Wextra $(CFLAGS) -c $< -o $@
+	$(CC) -std=gnu11 -pthread $(DEPFLAGS) -g -fPIE -Wall -Wextra $(CFLAGS) -c $< -o $@
 
 # Kernel module names, as the driver reports them
 $(V)/drivers/mt76/mt7921/usb.o: MODNAME = mt7921u
