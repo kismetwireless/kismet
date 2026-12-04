@@ -271,7 +271,7 @@ export function register(kismet) {
                                 ...devs.slice(0, 8).map((k) => {
                                     // access points go by their network's name; the address tells them apart
                                     const n = graph?.nodes.get(k);
-                                    const tail = n?.mac && n.label !== n.mac ? n.mac.slice(-5) : null;
+                                    const tail = n?.mac && n.label !== n.mac ? censor.macTail(n.mac) : null;
                                     return el('button', { type: 'button', class: 'link-button', title: n?.mac ?? null, onclick: () => pick(k) },
                                         label(k), tail ? el('span', { class: 'muted' }, ` ${tail}`) : null);
                                 }),
