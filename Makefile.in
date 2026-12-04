@@ -314,6 +314,7 @@ TEST_HTTPD_LOGIN_LIMIT = test/httpd_login_limit/login_limit_test
 TEST_HTTPD_LOGIN_LIMIT_O = \
 	test/httpd_login_limit/login_limit_test.cc.o kis_net_login_limit.cc.o
 
+# The http request decoders and their limits, and the seeded run of their fuzz harness; built on request
 TEST_HTTPD_DECODE = test/httpd_decode/decode_test
 TEST_HTTPD_DECODE_O = \
 	test/httpd_decode/decode_test.cc.o kis_net_httpd_decode.cc.o

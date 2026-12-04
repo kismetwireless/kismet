@@ -24,8 +24,31 @@
 #include <stddef.h>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
+// Decoding of request URIs, query and form variables, cookies and content types, apart from
+// the web server so it can be tested alone.  Both maps are filled before the login is checked,
+// so each holds a bounded number of entries.
 namespace kis_httpd_decode {
+    using var_map_t = std::unordered_map<std::string, std::string>;
+
+    // Query and form variables together; Kismet's own forms send a few
+    constexpr size_t max_variables = 256;
+    // Browsers send every cookie for the host, whatever the port; Chrome keeps up to 180
+    constexpr size_t max_cookies = 180;
+
+    // Percent-decodes in; query maps '+' to space
+    std::string uri(std::string_view in, bool query);
+
+    // Adds the name=value pairs of raw (split on '&', then each decoded) to var_map.  False,
+    // with var_map holding at most max_entries, when raw would add more names than that.
+    [[nodiscard]] bool variables(std::string_view raw, var_map_t& var_map, bool query,
+            size_t max_entries = max_variables);
+
+    // Adds the cookies of a Cookie header to cookie_map, with the same limit as variables
+    [[nodiscard]] bool cookies(std::string_view raw, var_map_t& cookie_map,
+            size_t max_entries = max_cookies);
+
     // path with each run of slashes made one, so double slashes don't break route matching
     std::string collapse_slashes(std::string_view path);
 

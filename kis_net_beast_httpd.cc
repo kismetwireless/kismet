@@ -770,64 +770,15 @@ int kis_net_beast_httpd::stop_httpd() {
 }
 
 std::string kis_net_beast_httpd::decode_uri(boost::beast::string_view in, bool query) {
-    std::string ret;
-    ret.reserve(in.length());
-
-    std::string::size_type p = 0;
-
-    while (p < in.length()) {
-        if (in[p] == '%' && (p + 2) < in.length() &&
-                std::isxdigit(static_cast<unsigned char>(in[p+1])) &&
-                std::isxdigit(static_cast<unsigned char>(in[p+2]))) {
-            char c1 = in[p+1] - (in[p+1] <= '9' ? '0' : (in[p+1] <= 'F' ? 'A' : 'a') - 10);
-            char c2 = in[p+2] - (in[p+2] <= '9' ? '0' : (in[p+2] <= 'F' ? 'A' : 'a') - 10);
-            ret += char(16 * c1 + c2);
-            p += 3;
-            continue;
-        }
-
-        // Plusses are spaces in queries but not URIs
-        if (query && in[p] == '+') {
-            ret += ' ';
-            p++;
-            continue;
-        }
-
-        ret += in[p++];
-    }
-
-    return ret;
+    return kis_httpd_decode::uri(in, query);
 }
 
-// Split on the raw text and decode each name and value after, so an encoded & or = stays
-// part of its value instead of starting another variable
-void kis_net_beast_httpd::decode_variables(const boost::beast::string_view raw,
+bool kis_net_beast_httpd::decode_variables(const boost::beast::string_view raw,
         http_var_map_t& var_map, bool query) {
-    boost::beast::string_view::size_type pos = 0;
-    while (pos != boost::beast::string_view::npos) {
-        auto next = raw.find("&", pos);
-
-        boost::beast::string_view varline;
-
-        if (next == boost::beast::string_view::npos) {
-            varline = raw.substr(pos, raw.length());
-            pos = next;
-        } else {
-            varline = raw.substr(pos, next - pos);
-            pos = next + 1;
-        }
-
-        auto eqpos = varline.find("=");
-
-        if (eqpos == boost::beast::string_view::npos)
-            var_map[decode_uri(varline, query)] = "";
-        else
-            var_map[decode_uri(varline.substr(0, eqpos), query)] =
-                decode_uri(varline.substr(eqpos + 1, varline.length()), query);
-    }
+    return kis_httpd_decode::variables(raw, var_map, query);
 }
 
-std::string kis_net_beast_httpd::decode_get_variables(const boost::beast::string_view uri,
+std::optional<std::string> kis_net_beast_httpd::decode_get_variables(const boost::beast::string_view uri,
         http_var_map_t& var_map) {
 
     auto q_pos = uri.find_first_of("?");
@@ -835,35 +786,14 @@ std::string kis_net_beast_httpd::decode_get_variables(const boost::beast::string
     if (q_pos == boost::beast::string_view::npos)
         return std::string(uri);
 
-    kis_net_beast_httpd::decode_variables(uri.substr(q_pos + 1, uri.length()), var_map, false);
+    if (!kis_net_beast_httpd::decode_variables(uri.substr(q_pos + 1, uri.length()), var_map, false))
+        return std::nullopt;
 
     return std::string(uri.substr(0, q_pos));
 }
 
-// Like variables, split the raw header and decode each name and value after
-void kis_net_beast_httpd::decode_cookies(const boost::beast::string_view raw, http_cookie_map_t& var_map) {
-    boost::beast::string_view::size_type pos = 0;
-    while (pos != boost::beast::string_view::npos && pos < raw.length()) {
-        if (raw[pos] == ' ') {
-            pos++;
-            continue;
-        }
-
-        auto eq = raw.find("=", pos);
-
-        if (eq == boost::beast::string_view::npos)
-            break;
-
-        auto end = raw.find(";", eq);
-
-        if (end == boost::beast::string_view::npos)
-            end = raw.length();
-
-        var_map[decode_uri(raw.substr(pos, eq - pos), true)] =
-            decode_uri(raw.substr(eq + 1, end - (eq + 1)), true);
-
-        pos = end + 1;
-    }
+bool kis_net_beast_httpd::decode_cookies(const boost::beast::string_view raw, http_cookie_map_t& var_map) {
+    return kis_httpd_decode::cookies(raw, var_map);
 }
 
 void kis_net_beast_httpd::register_mime_type(const std::string& extension, const std::string& type) {

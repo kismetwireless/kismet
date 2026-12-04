@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 #include <sys/socket.h>
@@ -594,12 +595,13 @@ void kis_net_beast_httpd_connection::append_header(const std::string& header, co
     response.set(header, value);
 }
 
-void kis_net_beast_httpd_connection::check_login(
+bool kis_net_beast_httpd_connection::check_login(
         const boost::beast::http::request<boost::beast::http::string_body>& hdr) {
     // Extract the auth cookie
     auto cookie_h = hdr.find(boost::beast::http::field::cookie);
     if (cookie_h != hdr.end()) {
-        httpd->decode_cookies(cookie_h->value(), cookies_);
+        if (!httpd->decode_cookies(cookie_h->value(), cookies_))
+            return false;
 
         auto auth_cookie_k = cookies_.find(httpd->auth_cookie());
         if (auth_cookie_k == cookies_.end())
@@ -678,6 +680,27 @@ void kis_net_beast_httpd_connection::check_login(
             }
         }
     }
+
+    return true;
+}
+
+bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status status,
+        unsigned int version, std::string_view title, std::string_view text) {
+    boost::beast::http::response<boost::beast::http::string_body> res{status, version};
+
+    res.set(boost::beast::http::field::server, "Kismet");
+    res.set(boost::beast::http::field::content_type, "text/html");
+    res.set(boost::beast::http::field::connection, "close");
+    res.body() = fmt::format("<html><head><title>{}</title></head><body><h1>{}</h1><br><p>{}</p>"
+            "</body></html>\n", title, title, text);
+    res.prepare_payload();
+
+    append_cors_headers(res);
+
+    // Closed either way, so a write error changes nothing
+    write_string_response(res);
+
+    return do_close();
 }
 
 bool kis_net_beast_httpd_connection::start() {
@@ -729,8 +752,12 @@ bool kis_net_beast_httpd_connection::start() {
     httpd->strip_uri_prefix(uri_);
     auto decoded_uri = httpd->decode_get_variables(uri_, http_variables_);
 
+    if (!decoded_uri.has_value())
+        return close_with_error(boost::beast::http::status::bad_request, hdr.version(),
+                "400 Too many variables", "The request has too many query variables.");
+
     // Fix any double-slashes which will break the parser/splitter
-    auto trimmed_uri = kis_httpd_decode::collapse_slashes(decoded_uri);
+    auto trimmed_uri = kis_httpd_decode::collapse_slashes(*decoded_uri);
 
     httpd->map_legacy_uri(trimmed_uri);
 
@@ -762,7 +789,9 @@ bool kis_net_beast_httpd_connection::start() {
     size_t body_limit = default_body_limit;
 
     if (!cors_preflight) {
-        check_login(hdr);
+        if (!check_login(hdr))
+            return close_with_error(boost::beast::http::status::bad_request, hdr.version(),
+                    "400 Too many cookies", "The request has too many cookies.");
 
         // Only a route's own logins get its larger body limit
         if (!boost::beast::websocket::is_upgrade(hdr)) {
@@ -1050,7 +1079,9 @@ bool kis_net_beast_httpd_connection::start() {
         auto content_type = request_[boost::beast::http::field::content_type];
 
         if (kis_httpd_decode::is_media_type(content_type, "application/x-www-form-urlencoded")) {
-            httpd->decode_variables(http_post, http_variables_, true);
+            if (!httpd->decode_variables(http_post, http_variables_, true))
+                return close_with_error(boost::beast::http::status::bad_request, request_.version(),
+                        "400 Too many variables", "The request has too many form variables.");
 
             auto j_k = http_variables_.find("json");
             if (j_k != http_variables_.end()) {
