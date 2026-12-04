@@ -435,7 +435,14 @@ public:
 
     using uri_param_t = std::unordered_map<std::string, std::string>;
 
-    bool start();
+    // Reads and answers one request; first_request is the first on its socket
+    bool start(bool first_request);
+
+    // A new connection's TLS handshake and first request headers must arrive in this, so an
+    // idle or slow client can't hold a connection slot for long
+    static constexpr std::chrono::seconds first_request_timeout{10};
+    // Reading later request headers, and every request body
+    static constexpr std::chrono::seconds request_read_timeout{30};
 
     boost::beast::http::request<boost::beast::http::string_body>& request() { return request_; }
     boost::beast::http::verb& verb() { return verb_; }

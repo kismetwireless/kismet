@@ -66,30 +66,41 @@ private:
 };
 
 std::unique_ptr<kis_net_beast_conn_slot> kis_net_beast_httpd::claim_connection(const std::string& addr) {
-    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd claim_connection");
+    // One IPv6 client usually has a whole /64 to connect from, so it counts as one address
+    const auto key = login_failure_limit::addr_key(addr);
 
-    auto ai = conn_by_addr_.find(addr);
-    auto addr_count = ai == conn_by_addr_.end() ? 0 : ai->second;
+    unsigned int addr_count = 0;
+    unsigned int total_count = 0;
 
-    if ((max_connections_ > 0 && conn_count_ >= max_connections_) ||
-            (max_connections_per_addr_ > 0 && addr_count >= max_connections_per_addr_)) {
-        auto now = time(0);
+    {
+        kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd claim_connection");
 
-        if (now - conn_limit_warned_ >= 60) {
-            conn_limit_warned_ = now;
-            _MSG_ERROR("Refusing HTTP connections from {}: too many open connections ({} from "
-                    "this address, {} total; httpd_max_connections_per_ip={}, "
-                    "httpd_max_connections={})", addr, addr_count, conn_count_,
-                    max_connections_per_addr_, max_connections_);
+        auto ai = conn_by_addr_.find(key);
+        addr_count = ai == conn_by_addr_.end() ? 0 : ai->second;
+
+        if ((max_connections_ == 0 || conn_count_ < max_connections_) &&
+                (max_connections_per_addr_ == 0 || addr_count < max_connections_per_addr_)) {
+            conn_count_++;
+            conn_by_addr_[key] = addr_count + 1;
+
+            return std::unique_ptr<kis_net_beast_conn_slot>(new kis_net_beast_conn_slot(shared_from_this(), key));
         }
 
-        return nullptr;
+        auto now = time(0);
+
+        if (now - conn_limit_warned_ < 60)
+            return nullptr;
+
+        conn_limit_warned_ = now;
+        total_count = conn_count_;
     }
 
-    conn_count_++;
-    conn_by_addr_[addr] = addr_count + 1;
+    _MSG_ERROR("Refusing HTTP connections from {}: too many open connections ({} from "
+            "this address, {} total; httpd_max_connections_per_ip={}, "
+            "httpd_max_connections={})", key, addr_count, total_count,
+            max_connections_per_addr_, max_connections_);
 
-    return std::unique_ptr<kis_net_beast_conn_slot>(new kis_net_beast_conn_slot(shared_from_this(), addr));
+    return nullptr;
 }
 
 void kis_net_beast_httpd::attach_connection_fd(kis_net_beast_conn_slot *slot, int fd) {
@@ -228,6 +239,7 @@ void kis_net_beast_httpd::handle_connection(const boost::system::error_code& ec,
                         slot->attach(tcp_socket.socket().native_handle());
 
                         boost::beast::flat_buffer read_buffer;
+                        bool first_request = true;
 
                         while (tcp_socket.socket().is_open()) {
                             // Associate the socket
@@ -235,7 +247,7 @@ void kis_net_beast_httpd::handle_connection(const boost::system::error_code& ec,
                                     read_buffer, shared_from_this());
 
                             // Run the connection
-                            auto retain = conn->start();
+                            auto retain = conn->start(std::exchange(first_request, false));
 
                             if (retain == false)
                                 break;
@@ -310,7 +322,8 @@ void kis_net_beast_httpd::handle_ssl_connection(const boost::system::error_code&
                         try {
                             boost::asio::post(tls->get_executor(), [tls, hs_promise]() {
                                 try {
-                                    boost::beast::get_lowest_layer(*tls).expires_after(std::chrono::seconds(30));
+                                    boost::beast::get_lowest_layer(*tls).expires_after(
+                                            kis_net_beast_httpd_connection::first_request_timeout);
                                     tls->async_handshake(boost::asio::ssl::stream_base::server,
                                             [hs_promise](const boost::system::error_code& ec) {
                                                 hs_promise->set_value(ec);
@@ -338,12 +351,13 @@ void kis_net_beast_httpd::handle_ssl_connection(const boost::system::error_code&
                         }
 
                         boost::beast::flat_buffer read_buffer;
+                        bool first_request = true;
 
                         while (boost::beast::get_lowest_layer(*tls).socket().is_open()) {
                             auto conn = std::make_shared<kis_net_beast_httpd_connection>(*tls,
                                     read_buffer, shared_from_this());
 
-                            if (conn->start() == false)
+                            if (conn->start(std::exchange(first_request, false)) == false)
                                 break;
 
                             read_buffer.shrink_to_fit();
@@ -759,21 +773,23 @@ bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status
     return do_close();
 }
 
-bool kis_net_beast_httpd_connection::start() {
+bool kis_net_beast_httpd_connection::start(bool first_request) {
     // The body limit is set once the headers are read and the route and login are known
     parser_.emplace();
     parser_->body_limit(boost::none);
 
     // The stream and its timer must be accessed through the socket's strand.
     // The connection thread waits while the asynchronous read is in progress.
-    auto read_request = [this](bool header_only) -> bool {
+    auto read_request = [this, first_request](bool header_only) -> bool {
         auto read_promise = std::make_shared<std::promise<boost::beast::error_code>>();
         auto read_future = read_promise->get_future();
 
+        const auto timeout = header_only && first_request ? first_request_timeout : request_read_timeout;
+
         try {
-            boost::asio::post(stream_.get_executor(), [this, read_promise, header_only]() {
+            boost::asio::post(stream_.get_executor(), [this, read_promise, header_only, timeout]() {
                 try {
-                    stream_.expires_after(std::chrono::seconds(30));
+                    stream_.expires_after(timeout);
                     io([&](auto& s) {
                         auto done = [read_promise](boost::beast::error_code ec, std::size_t) {
                             read_promise->set_value(ec);
