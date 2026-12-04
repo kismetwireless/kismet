@@ -118,6 +118,8 @@ static void test_classify(void) {
 static char root[PATH_MAX];
 static char outside[PATH_MAX];
 
+#ifdef __linux__
+
 static void mk(const char *rel) {
     char p[PATH_MAX * 2];
     snprintf(p, sizeof(p), "%s/%s", root, rel);
@@ -315,6 +317,20 @@ static void test_netdev(void) {
     }
 }
 
+#else
+
+/* Without sysfs the netdev lookup is a stub that never gives an id */
+static void test_netdev(void) {
+    CHECK(cf_hwid_netdev("/sys", "wlan0", out, sizeof(out)) < 0 && out[0] == 0);
+}
+
+static int remove_tree(const char *path) {
+    (void) path;
+    return 0;
+}
+
+#endif
+
 int main(void) {
     test_usb();
     test_pci();
@@ -322,12 +338,15 @@ int main(void) {
     test_netdev();
 
     if (failures) {
-        fprintf(stderr, "hwid_test: %d failure(s); fixtures left at %s and %s\n", failures, root,
-                outside);
+        if (root[0])
+            fprintf(stderr, "hwid_test: %d failure(s); fixtures left at %s and %s\n", failures, root,
+                    outside);
+        else
+            fprintf(stderr, "hwid_test: %d failure(s)\n", failures);
         return 1;
     }
 
-    if (remove_tree(root) != 0 || remove_tree(outside) != 0) {
+    if (root[0] && (remove_tree(root) != 0 || remove_tree(outside) != 0)) {
         fprintf(stderr, "hwid_test: could not remove the fixtures at %s and %s\n", root, outside);
         return 1;
     }
