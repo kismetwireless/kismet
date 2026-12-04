@@ -262,7 +262,7 @@ static int rt2x00usb_find_endpoints(struct rt2x00_dev *rt2x00dev) {
     unsigned int i, c, e;
     int a;
 
-    bool found_in, found_out;
+    bool found_in = false, found_out = false;
 
 
     ret = libusb_get_device_descriptor(rt2x00dev->base_dev, &desc);
