@@ -494,7 +494,7 @@ TEST_DATASOURCE_PROBED_O = \
 	trackedlocation.cc.o crc32.cc.o device_rules.cc.o devicetracker_component.cc.o dhcp_name.cc.o \
 	devicetracker_httpd.cc.o devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
 	gpscellmodem.cc.o gpsfake.cc.o gpsgpsd_v3.cc.o gpsmeta.cc.o gpsserial_v3.cc.o \
-	gpstcp_v2.cc.o gpsweb.cc.o kis_database.cc.o kis_gps.cc.o macaddr.cc.o \
+	gpstcp_v2.cc.o gpsweb.cc.o kis_database.cc.o kis_database_journal.cc.o kis_gps.cc.o macaddr.cc.o \
 	manuf.cc.o range_tracker.cc.o streamtracker.cc.o timetracker.cc.o \
 	uuid.cc.o datasourcetracker.cc.o devicerules/dr_compile.cc.o devicerules/dr_jit.cc.o \
 	devicerules/dr_parse.cc.o devicerules/dr_sort.cc.o devicerules/dr_vm.cc.o \

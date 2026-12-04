@@ -27,6 +27,8 @@
 #include <string>
 #include <string_view>
 
+#include <sys/stat.h>
+
 #include <sqlite3.h>
 
 // The kismetdb log's journal: the commit cycle, WAL checkpoints, and finishing a file as a
@@ -93,6 +95,63 @@ constexpr std::chrono::milliseconds mode_busy_budget{250};
 
 // Whether Kismet made the log file it's setting up
 enum class log_file : uint8_t { created, existing };
+
+// How long a new log's setup, its tables made before the journal is, waits for another
+// program that has the file open in its first moments; at startup, and at a rotation (with
+// the writers held, so it's short)
+constexpr std::chrono::milliseconds open_busy_budget{2000};
+constexpr std::chrono::milliseconds rotate_open_busy_budget{250};
+
+enum class create_result : uint8_t { created, exists, failed };
+
+// The file create_log_file made
+struct file_id {
+    dev_t dev = 0;
+    ino_t ino = 0;
+};
+
+// Make a new, empty log file, and say which file it is in made; anything already at path, a
+// link included, is left alone and reported as exists.  err says why it failed.
+create_result create_log_file(const std::string& path, file_id& made, std::string& err);
+
+// What is at a new log's path now: the file Kismet made, with sqlite's tables written to it or
+// still empty, or something else (another file swapped in, a link, or nothing).  Other users
+// can't write to the file Kismet made, so once its tables are, written also says sqlite has
+// that file open, not one swapped in for a moment as sqlite opened the path.
+enum class made_file : uint8_t { written, unwritten, replaced };
+
+made_file made_file_state(const struct stat& st, const file_id& made);
+made_file made_file_state(const std::string& path, const file_id& made);
+
+// Which side files of a new log are allowed: none before its journal is set up, and after
+// that only the ones sqlite made for it (regular files with the log file's owner, and a -wal
+// Kismet hasn't written to yet is empty)
+enum class side_files : uint8_t { none, own };
+
+// Whether a side file could be one sqlite made for the log file: a regular file with the
+// log's owner, which isn't always this process's user (root on a vfat mount, or over NFS
+// with root_squash), and for a -wal, empty
+bool own_side_file(const struct stat& side, const struct stat& log, bool is_wal);
+
+// The -journal, -wal and -shm next to a new log that sqlite would take as part of it when
+// Kismet didn't make them, joined with ", "; "" when there are none.  sqlite replays a -wal
+// or a hot -journal into the log.
+std::string foreign_side_files(const std::string& db_path, side_files allowed);
+
+// Who else could put files in, or move files around, the log's directory: no one, the user
+// who owns it (not root, nor this process's user), or other users it's writable by (every
+// user, or a group other than this process's own)
+enum class dir_risk : uint8_t { none, other_owner, writable };
+
+dir_risk classify_log_dir(const struct stat& st, uid_t euid, gid_t egid);
+
+struct log_dir_exposure {
+    dir_risk risk = dir_risk::none;
+    std::string why;
+};
+
+// The log directory's risk, and why for the log message
+log_dir_exposure dir_exposure(const std::string& db_path);
 
 // Set up a newly opened log's journal and install the busy handler.  WAL falls back to persist
 // where sqlite can't open or write it, but not when the log is only locked by another program

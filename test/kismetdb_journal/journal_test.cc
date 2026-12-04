@@ -1,7 +1,7 @@
 /* Tests for kismetdb_journal (kis_database_journal.h): the kismetdb log's commit cycle while
  * another program reads the log, in persist and WAL mode; WAL checkpoints and restarts;
- * falling back to persist where sqlite can't use a WAL; finishing a log as one file; and the
- * busy wait and report helpers.
+ * falling back to persist where sqlite can't use a WAL; finishing a log as one file; making a
+ * new log and the side files it refuses; and the busy wait and report helpers.
  *
  * --legacy runs the same reader checks through the statements the log used before (unchecked
  * END/BEGIN, no busy handling), which lose the data.
@@ -2028,6 +2028,410 @@ static void test_helpers() {
     CHECK(!exists(p + "-journal"));
 }
 
+// A new log is made exclusively; whatever is at its name already, a dangling link included,
+// is reported and left alone
+static void test_create_log_file() {
+    auto p = fresh("create.kismet");
+    std::string err;
+    file_id made;
+
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    CHECK(file_size(p) == 0);
+    struct stat st;
+    CHECK(lstat(p.c_str(), &st) == 0 && st.st_ino == made.ino && st.st_dev == made.dev);
+    CHECK(made_file_state(p, made) == made_file::unwritten);
+
+    const auto first = made;
+    CHECK(create_log_file(p, made, err) == create_result::exists);
+    CHECK(!err.empty());
+    CHECK(made.ino == first.ino && made.dev == first.dev);
+
+    // A link to a file that isn't there yet; the target isn't made
+    auto l = fresh("create_link.kismet");
+    auto target = fresh("create_target.kismet");
+    CHECK(symlink(target.c_str(), l.c_str()) == 0);
+    err.clear();
+    CHECK(create_log_file(l, made, err) == create_result::exists);
+    CHECK(!exists(target));
+    unlink(l.c_str());
+
+    err.clear();
+    CHECK(create_log_file(dir + "/no_such_dir/create.kismet", made, err) == create_result::failed);
+    CHECK(!err.empty());
+}
+
+static void write_file(const std::string& p, const std::string& content) {
+    auto f = fopen(p.c_str(), "w");
+    CHECK(f != nullptr);
+    if (f == nullptr)
+        return;
+    if (!content.empty())
+        CHECK(fwrite(content.data(), 1, content.size(), f) == content.size());
+    fclose(f);
+}
+
+// Side files next to a new log: none may be there before its journal is set up; after,
+// only sqlite's own, with an empty -wal
+static void test_foreign_side_files() {
+    auto p = fresh("side.kismet");
+    CHECK(foreign_side_files(p, side_files::none).empty());
+    CHECK(foreign_side_files(p, side_files::own).empty());
+
+    // With no log file, nothing next to it is sqlite's own
+    write_file(p + "-shm", "");
+    CHECK(foreign_side_files(p, side_files::own) == "'" + p + "-shm'");
+    unlink((p + "-shm").c_str());
+
+    std::string err;
+    file_id made;
+    CHECK(create_log_file(p, made, err) == create_result::created);
+
+    for (auto suffix : {"-journal", "-wal", "-shm"}) {
+        const auto s = p + suffix;
+
+        write_file(s, "");
+        CHECK(foreign_side_files(p, side_files::none) == "'" + s + "'");
+        CHECK(foreign_side_files(p, side_files::own).empty());
+        unlink(s.c_str());
+
+        // A link, even one to nothing, is never sqlite's own
+        CHECK(symlink((dir + "/side_nowhere").c_str(), s.c_str()) == 0);
+        CHECK(foreign_side_files(p, side_files::none) == "'" + s + "'");
+        CHECK(foreign_side_files(p, side_files::own) == "'" + s + "'");
+        unlink(s.c_str());
+    }
+
+    // A -wal with anything in it, before Kismet has written to the log
+    write_file(p + "-wal", "x");
+    write_file(p + "-shm", "");
+    CHECK(foreign_side_files(p, side_files::own) == "'" + p + "-wal'");
+    CHECK(foreign_side_files(p, side_files::none) == "'" + p + "-wal', '" + p + "-shm'");
+    unlink((p + "-wal").c_str());
+    unlink((p + "-shm").c_str());
+    CHECK(foreign_side_files(p, side_files::none).empty());
+}
+
+// Ownership is the log file's, not this process's: root logging to a vfat mount or over NFS
+// with root_squash gets side files owned by another user, as its log is
+static void test_own_side_file() {
+    struct stat log{}, side{};
+    log.st_mode = S_IFREG | 0644;
+    log.st_uid = 1000;
+    side.st_mode = S_IFREG | 0644;
+    side.st_uid = 1000;
+    side.st_size = 0;
+
+    CHECK(own_side_file(side, log, false));
+    CHECK(own_side_file(side, log, true));
+
+    side.st_size = 32;
+    CHECK(own_side_file(side, log, false));
+    CHECK(!own_side_file(side, log, true));
+    side.st_size = 0;
+
+    side.st_uid = 1001;
+    CHECK(!own_side_file(side, log, false));
+    log.st_uid = 1001;
+    CHECK(own_side_file(side, log, false));
+
+    side.st_mode = S_IFLNK | 0777;
+    CHECK(!own_side_file(side, log, false));
+    side.st_mode = S_IFDIR | 0755;
+    CHECK(!own_side_file(side, log, false));
+    side.st_mode = S_IFREG | 0644;
+
+    log.st_mode = S_IFLNK | 0777;
+    CHECK(!own_side_file(side, log, false));
+}
+
+// A group this process is in that isn't its own, or -1
+static gid_t other_group() {
+    gid_t groups[256];
+    const auto n = getgroups(256, groups);
+    for (int i = 0; i < n; i++)
+        if (groups[i] != getegid())
+            return groups[i];
+    return static_cast<gid_t>(-1);
+}
+
+static void test_dir_exposure() {
+    const auto d = dir + "/exposure";
+    CHECK(mkdir(d.c_str(), 0700) == 0);
+    const auto p = d + "/x.kismet";
+
+    auto none = [&p]() {
+        const auto e = dir_exposure(p);
+        return e.risk == dir_risk::none && e.why.empty();
+    };
+
+    CHECK(chmod(d.c_str(), 0700) == 0);
+    CHECK(none());
+
+    CHECK(chmod(d.c_str(), 0755) == 0);
+    CHECK(none());
+
+    CHECK(chmod(d.c_str(), 0702) == 0);
+    auto e = dir_exposure(p);
+    CHECK(e.risk == dir_risk::writable);
+    CHECK(e.why == "'" + d + "' can be written by every user");
+
+    CHECK(chmod(d.c_str(), 01777) == 0);
+    e = dir_exposure(p);
+    CHECK(e.risk == dir_risk::writable);
+    CHECK(e.why.find("every user") != std::string::npos);
+
+    // Group-writable by this user's own group (user private groups)
+    CHECK(chmod(d.c_str(), 0770) == 0);
+    CHECK(none());
+
+    const auto g = other_group();
+    if (g != static_cast<gid_t>(-1) && chown(d.c_str(), static_cast<uid_t>(-1), g) == 0) {
+        e = dir_exposure(p);
+        CHECK(e.risk == dir_risk::writable);
+        CHECK(e.why == "'" + d + "' can be written by group id " + std::to_string(g));
+        CHECK(chmod(d.c_str(), 0750) == 0);
+        CHECK(none());
+    } else {
+        printf("  skipping the other group case: this user is in no other group\n");
+    }
+
+    // A directory that isn't there is the open's to report; no directory is the current one
+    e = dir_exposure(d + "/missing/x.kismet");
+    CHECK(e.risk == dir_risk::none && e.why.empty());
+    (void) dir_exposure("x.kismet");
+
+    CHECK(chmod(d.c_str(), 0700) == 0);
+    rmdir(d.c_str());
+}
+
+// Only other users who can write to the directory are an error; a directory owned by another
+// user, as with sudo from a home directory, is only noted
+static void test_classify_log_dir() {
+    constexpr uid_t user = 1000, other_user = 1001;
+    constexpr gid_t user_group = 1000;
+
+    auto dir_st = [](uid_t uid, gid_t gid, mode_t mode) {
+        struct stat st{};
+        st.st_mode = S_IFDIR | mode;
+        st.st_uid = uid;
+        st.st_gid = gid;
+        return st;
+    };
+
+    CHECK(classify_log_dir(dir_st(user, user_group, 0755), 0, 0) == dir_risk::other_owner);
+    CHECK(classify_log_dir(dir_st(user, user_group, 0700), 0, 0) == dir_risk::other_owner);
+    CHECK(classify_log_dir(dir_st(other_user, user_group, 0775), user, user_group) == dir_risk::other_owner);
+
+    CHECK(classify_log_dir(dir_st(user, user_group, 0755), user, user_group) == dir_risk::none);
+    CHECK(classify_log_dir(dir_st(user, user_group, 0775), user, user_group) == dir_risk::none);
+    CHECK(classify_log_dir(dir_st(0, 0, 0755), user, user_group) == dir_risk::none);
+    CHECK(classify_log_dir(dir_st(0, 0, 0755), 0, 0) == dir_risk::none);
+
+    // Writable by others wins over the owner
+    CHECK(classify_log_dir(dir_st(user, user_group, 0777), 0, 0) == dir_risk::writable);
+    CHECK(classify_log_dir(dir_st(user, user_group, 01777), user, user_group) == dir_risk::writable);
+    CHECK(classify_log_dir(dir_st(user, user_group, 0775), 0, 0) == dir_risk::writable);
+    CHECK(classify_log_dir(dir_st(0, 0, 0757), user, user_group) == dir_risk::writable);
+}
+
+// A new log's path swapped for another file, after its setup or for a moment as sqlite opened
+// it: the side file checks pass either way, and the file Kismet made doesn't
+static void test_swapped_log() {
+    std::string err;
+    file_id made;
+
+    auto p = fresh("swap_own.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    auto h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    CHECK(made_file_state(p, made) == made_file::written);
+    CHECK(apply_mode(h, journal_mode::wal, log_file::created, err).mode == journal_mode::wal);
+    CHECK(made_file_state(p, made) == made_file::written);
+    sqlite3_close_v2(h);
+
+    // Replaced after its tables were made
+    p = fresh("swap_after.kismet");
+    const auto moved = fresh("swap_after_moved.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    CHECK(rename(p.c_str(), moved.c_str()) == 0);
+    auto other = open_rw(p);
+    exec_ok(other, "CREATE TABLE planted (x TEXT)");
+    sqlite3_close_v2(other);
+    CHECK(foreign_side_files(p, side_files::none).empty());
+    CHECK(foreign_side_files(p, side_files::own).empty());
+    CHECK(made_file_state(p, made) == made_file::replaced);
+    sqlite3_close_v2(h);
+
+    // Swapped before sqlite opened the path, and left there: sqlite's own check for a moved
+    // database file has nothing to see, as the file it has open is the one at the path
+    p = fresh("swap_before.kismet");
+    const auto made_moved = fresh("swap_before_moved.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    CHECK(rename(p.c_str(), made_moved.c_str()) == 0);
+    write_file(p, "");
+    h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    exec_ok(h, "INSERT INTO KISMET VALUES (1)");
+    CHECK(foreign_side_files(p, side_files::none).empty());
+    CHECK(foreign_side_files(p, side_files::own).empty());
+    CHECK(made_file_state(p, made) == made_file::replaced);
+    sqlite3_close_v2(h);
+
+    // Swapped as sqlite opened the path, and put back: sqlite writes to the other file
+    p = fresh("swap_open.kismet");
+    const auto mine = fresh("swap_open_mine.kismet");
+    const auto theirs = fresh("swap_open_theirs.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    CHECK(rename(p.c_str(), mine.c_str()) == 0);
+    write_file(p, "");
+    h = open_rw(p);
+    CHECK(rename(p.c_str(), theirs.c_str()) == 0);
+    CHECK(rename(mine.c_str(), p.c_str()) == 0);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    CHECK(file_size(theirs) > 0);
+    CHECK(foreign_side_files(p, side_files::none).empty());
+    CHECK(foreign_side_files(p, side_files::own).empty());
+    CHECK(made_file_state(p, made) == made_file::unwritten);
+    sqlite3_close_v2(h);
+
+    // A link to the file Kismet made, and nothing at all
+    const auto l = fresh("swap_link.kismet");
+    CHECK(symlink(p.c_str(), l.c_str()) == 0);
+    CHECK(made_file_state(l, made) == made_file::replaced);
+    unlink(l.c_str());
+    unlink(p.c_str());
+    CHECK(made_file_state(p, made) == made_file::replaced);
+
+    struct stat st{};
+    st.st_mode = S_IFREG | 0644;
+    st.st_dev = made.dev;
+    st.st_ino = made.ino;
+    st.st_size = 4096;
+    CHECK(made_file_state(st, made) == made_file::written);
+    st.st_dev = made.dev + 1;
+    CHECK(made_file_state(st, made) == made_file::replaced);
+    st.st_dev = made.dev;
+    st.st_mode = S_IFDIR | 0755;
+    CHECK(made_file_state(st, made) == made_file::replaced);
+}
+
+// The -wal of another database with a committed table in it, as a planted file would be
+static std::string donor_wal() {
+    auto d = fresh("donor.kismet");
+    auto h = open_rw(d);
+    exec_ok(h, "PRAGMA journal_mode=WAL");
+    exec_ok(h, "PRAGMA wal_autocheckpoint=0");
+    exec_ok(h, "CREATE TABLE planted (x TEXT)");
+    exec_ok(h, "INSERT INTO planted VALUES ('planted')");
+
+    std::string bytes;
+    if (auto f = fopen((d + "-wal").c_str(), "rb"); f != nullptr) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+            bytes.append(buf, n);
+        fclose(f);
+    }
+
+    sqlite3_close_v2(h);
+    return bytes;
+}
+
+static bool has_table(sqlite3 *h, const char *name) {
+    sqlite3_stmt *s = nullptr;
+    bool found = false;
+    if (sqlite3_prepare_v2(h, "SELECT 1 FROM sqlite_master WHERE name = ?", -1, &s, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(s, 1, name, -1, SQLITE_STATIC);
+        found = sqlite3_step(s) == SQLITE_ROW;
+    }
+    sqlite3_finalize(s);
+    return found;
+}
+
+// A -wal planted next to a new log once its tables are made is replayed into it when its
+// journal is set up; the checks before and after that setup see it, and pass Kismet's own
+static void test_planted_wal() {
+    const auto wal = donor_wal();
+    CHECK(wal.size() > 32);
+
+    auto p = fresh("planted.kismet");
+    std::string err;
+    file_id made;
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    auto h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    CHECK(foreign_side_files(p, side_files::none).empty());
+
+    write_file(p + "-wal", wal);
+    CHECK(foreign_side_files(p, side_files::none) == "'" + p + "-wal'");
+
+    // The log becomes the other database
+    apply_mode(h, journal_mode::wal, log_file::created, err);
+    CHECK(has_table(h, "planted"));
+    CHECK(foreign_side_files(p, side_files::own).find(p + "-wal") != std::string::npos);
+    sqlite3_close_v2(h);
+
+    p = fresh("own_wal.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    CHECK(foreign_side_files(p, side_files::none).empty());
+    err.clear();
+    CHECK(apply_mode(h, journal_mode::wal, log_file::created, err).mode == journal_mode::wal);
+    CHECK(file_size(p + "-wal") == 0);
+    CHECK(foreign_side_files(p, side_files::own).empty());
+    CHECK(begin(h, err) == SQLITE_OK);
+    CHECK(foreign_side_files(p, side_files::own).empty());
+    sqlite3_close_v2(h);
+
+    p = fresh("own_persist.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    CHECK(apply_mode(h, journal_mode::persist, log_file::created, err).mode == journal_mode::persist);
+    CHECK(foreign_side_files(p, side_files::own).empty());
+    sqlite3_close_v2(h);
+}
+
+// A new log with another program's -shm, where that program has put the log in WAL and holds
+// it exclusively: the persist switch and reading the mode back are busy, and the -wal is that
+// program's, so the log isn't taken as WAL
+static void test_other_process_wal_foreign_shm() {
+    const auto failed_before = failures;
+    auto p = fresh("xp_foreign.kismet");
+    {
+        auto h0 = open_rw(p);
+        exec_ok(h0, "CREATE TABLE packets (n INT, packet BLOB)");
+        exec_ok(h0, "PRAGMA journal_mode=WAL");
+        sqlite3_close_v2(h0);
+    }
+    write_file(p + "-shm", "");
+
+    other_process o;
+    CHECK(o.take(p, "PRAGMA locking_mode=EXCLUSIVE; BEGIN; SELECT count(*) FROM packets"));
+    CHECK(exists(p + "-wal"));
+
+    auto h = open_rw(p);
+    std::string err;
+    auto r = apply_mode(h, journal_mode::wal, log_file::created, err);
+
+    o.let_go();
+
+    CHECK(r.mode == journal_mode::persist);
+    CHECK(r.wal_rc == SQLITE_PROTOCOL);
+    CHECK(err.find("couldn't set the persist journal") != std::string::npos);
+    CHECK(err.find("taken as WAL") == std::string::npos);
+
+    sqlite3_close_v2(h);
+    unlink((p + "-shm").c_str());
+
+    if (failures != failed_before)
+        fprintf(stderr, "  in the other process WAL with a foreign -shm case: mode %s, err '%s'\n",
+                mode_name(r.mode), err.c_str());
+}
+
 static bool keep_files = false;
 
 // The test's files are flat in dir; a -shm a test made a directory is empty
@@ -2081,6 +2485,14 @@ int main(int argc, char **argv) {
         test_interlopers();
         test_other_process_shm();
         test_other_process_exclusive();
+        test_other_process_wal_foreign_shm();
+        test_create_log_file();
+        test_foreign_side_files();
+        test_own_side_file();
+        test_dir_exposure();
+        test_classify_log_dir();
+        test_swapped_log();
+        test_planted_wal();
         test_persist_refused_reports_wal();
         test_wal_file();
         test_busy_scope();

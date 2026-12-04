@@ -17,6 +17,7 @@
 */
 
 #include "kis_database.h"
+#include "kis_database_journal.h"
 #include "configfile.h"
 #include "messagebus.h"
 #include "globalregistry.h"
@@ -64,9 +65,14 @@ bool kis_database::database_open(std::string in_file_path, int in_flags) {
     if (r) {
         _MSG("kis_database unable to open file " + ds_dbfile + ": " +
                 std::string(sqlite3_errmsg(db)), MSGFLAG_ERROR);
+        sqlite3_close(db);
         db = NULL;
         return false;
     }
+
+    // Waits only inside a kismetdb_journal::busy_wait on this thread, such as a new kismetdb
+    // log's setup; otherwise a locked database fails at once, as without a handler
+    sqlite3_busy_handler(db, kismetdb_journal::busy_handler, nullptr);
 
     // Do we have a KISMET table?  If not, this is probably a new database.
     bool k_t_exists = false;

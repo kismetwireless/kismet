@@ -417,8 +417,16 @@ shared_logfile log_tracker::open_log(shared_log_builder in_builder, std::string 
                 in_title, lf->get_builder()->get_log_class(), 1, 0);
 
     if (logpath.length() == 0) {
-        _MSG_ERROR("Failed to resolve a log path for {}", 
-                   lf->get_builder()->get_log_class());
+        const auto tmpl = get_log_template();
+        if (tmpl.find("%i") == std::string::npos && tmpl.find("%I") == std::string::npos)
+            _MSG_ERROR("Failed to resolve a log path for {}: a file is already at the name "
+                    "log_template '{}' makes (or its .gz or .bz2 copy, or a -journal, -wal or "
+                    "-shm a log of that name left); Kismet won't overwrite it.  Move it aside, "
+                    "or add %i to log_template to number the files.",
+                    lf->get_builder()->get_log_class(), tmpl);
+        else
+            _MSG_ERROR("Failed to resolve a log path for {}",
+                    lf->get_builder()->get_log_class());
         return nullptr;
     }
 

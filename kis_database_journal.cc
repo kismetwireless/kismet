@@ -25,6 +25,7 @@
 #include <system_error>
 #include <thread>
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -319,11 +320,13 @@ mode_result apply_mode(sqlite3 *db, journal_mode want, log_file file, std::strin
         append_err(err, "couldn't set the persist journal (" + (e.empty() ? "mode " + m : e) + ")");
 
         // The mode the log is in, so a WAL keeps its checkpoints and the watch.  Still locked,
-        // a -wal says it's WAL, as finish() takes it.
+        // a -wal says it's WAL, as finish() takes it; not next to a new log with another
+        // program's -shm, which was never tried as WAL and whose -wal is that program's.
         std::string actual;
         e.clear();
         const auto read_rc = pragma_text(db, "PRAGMA journal_mode", actual, e);
-        const bool locked_wal = is_busy(read_rc) && wal_file_size(path).has_value();
+        const bool foreign_shm = had_shm && file == log_file::created;
+        const bool locked_wal = is_busy(read_rc) && !foreign_shm && wal_file_size(path).has_value();
 
         if ((read_rc == SQLITE_OK && actual == "wal") || locked_wal) {
             const auto stays = locked_wal ? "the log's journal mode couldn't be read (" + e +
@@ -366,6 +369,115 @@ const char *fallback_cause(int wal_rc) {
         default:
             return "WAL isn't available on this filesystem";
     }
+}
+
+create_result create_log_file(const std::string& path, file_id& made, std::string& err) {
+    // sqlite's own mode for a new database, less the umask.  O_EXCL fails on any link too.
+    constexpr mode_t log_file_mode = 0644;
+    const auto fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, log_file_mode);
+
+    if (fd < 0) {
+        const auto e = errno;
+        err = std::system_category().message(e);
+        return e == EEXIST ? create_result::exists : create_result::failed;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        err = std::system_category().message(errno);
+        close(fd);
+        unlink(path.c_str());
+        return create_result::failed;
+    }
+
+    close(fd);
+    made.dev = st.st_dev;
+    made.ino = st.st_ino;
+    return create_result::created;
+}
+
+made_file made_file_state(const struct stat& st, const file_id& made) {
+    if (!S_ISREG(st.st_mode) || st.st_dev != made.dev || st.st_ino != made.ino)
+        return made_file::replaced;
+    return st.st_size > 0 ? made_file::written : made_file::unwritten;
+}
+
+made_file made_file_state(const std::string& path, const file_id& made) {
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0)
+        return made_file::replaced;
+    return made_file_state(st, made);
+}
+
+bool own_side_file(const struct stat& side, const struct stat& log, bool is_wal) {
+    return S_ISREG(side.st_mode) && S_ISREG(log.st_mode) && side.st_uid == log.st_uid &&
+        (!is_wal || side.st_size == 0);
+}
+
+std::string foreign_side_files(const std::string& db_path, side_files allowed) {
+    std::string found;
+
+    // sqlite makes the side files as the log's owner; with no log file, none is its own
+    struct stat log_st;
+    const bool have_log = allowed == side_files::own && lstat(db_path.c_str(), &log_st) == 0;
+
+    for (const std::string_view suffix : {"-journal", "-wal", "-shm"}) {
+        const auto p = db_path + std::string{suffix};
+        struct stat st;
+
+        if (lstat(p.c_str(), &st) != 0) {
+            const auto e = errno;
+            if (e != ENOENT)
+                append_err(found, "'" + p + "' (can't check it: " +
+                        std::system_category().message(e) + ")");
+            continue;
+        }
+
+        if (have_log && own_side_file(st, log_st, suffix == "-wal"))
+            continue;
+
+        if (!found.empty())
+            found += ", ";
+        found += "'" + p + "'";
+    }
+
+    return found;
+}
+
+dir_risk classify_log_dir(const struct stat& st, uid_t euid, gid_t egid) {
+    if ((st.st_mode & S_IWOTH) || ((st.st_mode & S_IWGRP) && st.st_gid != egid))
+        return dir_risk::writable;
+
+    if (st.st_uid != euid && st.st_uid != 0)
+        return dir_risk::other_owner;
+
+    return dir_risk::none;
+}
+
+log_dir_exposure dir_exposure(const std::string& db_path) {
+    const auto slash = db_path.find_last_of('/');
+    const auto dir = slash == std::string::npos ? std::string{"."} :
+        slash == 0 ? std::string{"/"} : db_path.substr(0, slash);
+    struct stat st;
+
+    // The open reports a directory it can't use
+    if (stat(dir.c_str(), &st) != 0)
+        return {};
+
+    const auto risk = classify_log_dir(st, geteuid(), getegid());
+
+    switch (risk) {
+        case dir_risk::none:
+            return {};
+        case dir_risk::writable:
+            if (st.st_mode & S_IWOTH)
+                return {risk, "'" + dir + "' can be written by every user"};
+            return {risk, "'" + dir + "' can be written by group id " + std::to_string(st.st_gid)};
+        case dir_risk::other_owner:
+            return {risk, "'" + dir + "' belongs to user id " + std::to_string(st.st_uid)};
+    }
+
+    return {};
 }
 
 commit_state classify_commit(int rc, bool in_transaction_after) {
