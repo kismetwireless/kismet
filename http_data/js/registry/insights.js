@@ -50,7 +50,9 @@ export const linkKinds = createRegistry('linkKinds', {
 //   alerts         Kismet alert headers this finding explains, so they aren't
 //                  listed again as plain alerts
 //   find(model) -> [{ id, severity: 'high'|'medium'|'info', title, text,
-//                     devices: [keys], things: [thing ids] }]
+//                     devices: [keys], things: [thing ids], alert }]
+//     alert          optional: the Kismet alert record the finding is about, from
+//                    model.alerts; the list then offers a pcap of the packets around it
 //     model.records   the device records read
 //     model.graph     the graph built from them (nodes, links)
 //     model.now       server time, seconds

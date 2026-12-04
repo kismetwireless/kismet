@@ -19,6 +19,7 @@ const rhythmSpan = (win) => (win > 3600 ? 'day' : 'hour');
 export function register(kismet) {
     const { ui, api, dom, settings, clock, rrd, format, censor } = kismet;
     const { el } = dom;
+    const { alertPcap } = kismet.widgets;
 
     // A device whose signal rose sharply over the last minute is coming closer
     ui.insightFindings.add({
@@ -90,6 +91,7 @@ export function register(kismet) {
                     id: `alert:${id}`, severity: sev >= 15 ? 'high' : sev >= 10 ? 'medium' : 'info',
                     title: `Kismet alert ${last['kismet.alert.header']}` + (g.alerts.length > 1 ? ` (${g.alerts.length} times)` : ''),
                     text: censor.alertText(last), devices: [...g.nodes].map((n) => n.key).filter(Boolean),
+                    alert: last,
                 });
             }
             return out;
@@ -241,7 +243,8 @@ export function register(kismet) {
                 const rows = [...found].sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3) ||
                     (b.devices?.length ?? 0) - (a.devices?.length ?? 0) || String(a.id).localeCompare(String(b.id)));
                 const signature = JSON.stringify(rows.map((f) => [f.id, f.severity, f.title, f.text,
-                    (f.devices ?? []).slice(0, 8).map((k) => [k, label(k)]), f.devices?.length ?? 0]));
+                    (f.devices ?? []).slice(0, 8).map((k) => [k, label(k)]), f.devices?.length ?? 0,
+                    f.alert ? alertPcap.offer(f.alert) : null]));
                 if (signature === unusualShown)
                     return;
                 unusualShown = signature;
@@ -261,7 +264,8 @@ export function register(kismet) {
                         const devs = f.devices ?? [];
                         return el('tr', { class: `sev-${f.severity}`, dataset: { id: String(f.id) } },
                             el('td', { class: 'in-u-sev' }, sev[f.severity] ?? f.severity),
-                            el('td', { class: 'in-u-title' }, f.title, el('span', { class: 'in-u-inline muted' }, f.text)),
+                            el('td', { class: 'in-u-title' }, f.title, el('span', { class: 'in-u-inline muted' }, f.text),
+                                f.alert ? alertPcap.links(f.alert, { compact: true }) : null),
                             el('td', { class: 'in-u-text' }, f.text),
                             el('td', { class: 'in-u-devs' },
                                 ...devs.slice(0, 8).map((k) => {
@@ -333,6 +337,8 @@ export function register(kismet) {
                     showing = true;
                     setView(view);
                     read();
+                    // the pcap links follow the kismetdb log, which can be turned on and off
+                    alertPcap.refreshStatus().then(() => showing && graph && renderUnusual());
                 },
                 hide() {
                     showing = false;
