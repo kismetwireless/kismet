@@ -8,6 +8,10 @@
 // kismet.ui.sourceTypes says how each kind of source and interface is
 // titled and enabled.
 //
+// Interfaces the server reports as one piece of hardware (core/sourcegroups.js)
+// share one card with a choice of capture driver.  While a source uses that
+// hardware, the other drivers are listed on the source's card instead.
+//
 // The sources are read every second and the interfaces every few seconds,
 // only while the window is open and the page visible.  Cards update in place,
 // so an open menu, a half-typed value, or a control being used survives the
@@ -21,17 +25,18 @@ import * as format from '../core/format.js';
 import * as sources from '../core/sources.js';
 import { icon } from '../core/icons.js';
 import { sourceSections, sourceFields, sourceTypes, channelPickers, applies, typeOf, driverOf } from '../registry/sources.js';
+import { groupInterfaces, interfaceKey, inUseBy, hwKey } from '../core/sourcegroups.js';
 import { detailFields } from './detailfields.js';
 import { sparkline } from './sparkline.js';
 import { dialog } from './dialog.js';
 
 const sourceSeconds = 1;
 const interfaceSeconds = 3;
-const noUuid = '00000000-0000-0000-0000-000000000000';
 
 const ds = 'kismet.datasource';
 
 let openWindow = null;
+let groupSerial = 0;
 
 export function sourceState(s) {
     if (s[`${ds}.error`])
@@ -101,7 +106,10 @@ function makeCover() {
 }
 
 class Card {
-    constructor(win, kind, id) {
+    // rememberId: what its open state is kept under; a group card changes it
+    // when its members change
+    constructor(win, kind, id, rememberId = id) {
+        this.rememberId = rememberId;
         this.win = win;
         this.kind = kind;
         this.id = id;
@@ -123,10 +131,10 @@ class Card {
             this.channel,
             kind === 'source' ? el('span', { class: 'ds-activity' }, this.spark.canvas, this.rate) : null);
         const openKey = kind === 'source' ? 'sources.open' : 'sources.openIntf';
-        this.node = el('details', { class: ['ds-card', `ds-${kind}`], open: !!remembered(openKey)[id] },
+        this.node = el('details', { class: ['ds-card', `ds-${kind}`], open: !!remembered(openKey)[rememberId] },
             summary, this.note, el('div', { class: 'ds-content' }, this.body, this.cover.node));
         this.node.addEventListener('toggle', () => {
-            remember(openKey, id, this.node.open);
+            remember(openKey, this.rememberId, this.node.open);
             if (this.node.open)
                 this.win.redraw(this);
         });
@@ -267,8 +275,102 @@ function updateSourceCard(card, s, win) {
     card.renderSections(s, sections);
 }
 
-function interfaceKey(intf) {
-    return `${intf['kismet.datasource.probed.interface']}|${driverOf(intf)}`;
+function interfaceFields(node, intf) {
+    detailFields(node, intf, [
+        { title: 'Interface', field: 'kismet.datasource.probed.interface' },
+        { title: 'Capture driver', value: () => driverOf(intf) },
+        { title: 'Type', field: 'kismet.datasource.type_driver/kismet.datasource.driver.description', hideEmpty: true },
+        { title: 'Hardware', field: 'kismet.datasource.probed.hardware', hideEmpty: true },
+        { title: 'Version', field: 'kismet.datasource.probed.datasource_version', hideEmpty: true },
+    ]);
+}
+
+// The driver's own options form, or a plain Enable button
+function enableControl(card, intf) {
+    const type = typeOf(intf);
+    let form = null;
+    try {
+        form = type?.enableForm?.(intf, card.ctx) ?? null;
+    } catch (err) {
+        console.error(`source type ${type.id} enable form failed:`, err);
+    }
+    const def = `${intf['kismet.datasource.probed.interface']}:type=${driverOf(intf)}`;
+    return el('div', { class: 'ds-enable' }, form ?? el('button', { type: 'button', class: 'primary',
+        onclick: () => card.busy(sources.add(def), 'Opening the source...') }, 'Enable source'));
+}
+
+// One device several capture drivers can use: pick the driver, then enable it
+function updateGroupCard(card, members) {
+    const keys = members.map(interfaceKey);
+    if (!keys.includes(card.selected))
+        card.selected = keys[0];
+    const intf = members[keys.indexOf(card.selected)];
+    card.group = members;
+    card.rec = intf;
+    card.dot.className = 'ds-dot available';
+    card.dot.title = 'Available';
+    card.setIcon(typeOf(members[0])?.icon ?? 'source');
+    let title = '';
+    for (const m of members) {
+        try {
+            title = typeOf(m)?.interfaceTitle?.(m) ?? '';
+        } catch (err) {
+            console.error(`source type ${typeOf(m)?.id} failed:`, err);
+        }
+        if (title)
+            break;
+    }
+    card.name.textContent = title || members.map((m) => m['kismet.datasource.probed.hardware']).find(Boolean) ||
+        members[0]['kismet.datasource.probed.interface'];
+    card.subtitle.textContent = [...new Set(members.map((m) => m['kismet.datasource.probed.interface']))].join(' · ');
+    card.setBadges([...new Set(members.map(driverOf))].map((d) => ({ kind: 'driver', text: d })));
+    card.channel.textContent = '';
+
+    if (!card.node.open)
+        return;
+    card.fieldsEl ??= el('div', { class: 'detail-body' });
+    card.enableSlot ??= el('div');
+    card.enableEls ??= new Map();
+    for (const k of card.enableEls.keys()) {
+        if (!keys.includes(k))
+            card.enableEls.delete(k);
+    }
+    // The radios are rebuilt only when the drivers change, so keyboard focus
+    // stays in the list while the choice moves
+    const shape = keys.join(',');
+    if (card.shape !== shape || !card.body.contains(card.enableSlot)) {
+        card.shape = shape;
+        card.radioName ??= `ds-hw-${++groupSerial}`;
+        const choice = el('div', { class: 'choice ds-hw-choice', role: 'radiogroup', 'aria-label': 'Capture driver' },
+            members.map((m, i) => {
+                const desc = m['kismet.datasource.type_driver']?.['kismet.datasource.driver.description'];
+                const iface = m['kismet.datasource.probed.interface'];
+                return el('label', { class: 'choice-item' },
+                    el('input', { type: 'radio', name: card.radioName, checked: keys[i] === card.selected,
+                        onchange: () => { card.selected = keys[i]; showGroupChoice(card); } }),
+                    el('span', {}, el('strong', {}, driverOf(m)), ' ',
+                        el('span', { class: 'muted' }, desc ? `${desc} · ` : '', el('span', { class: 'ds-hw-iface' }, iface))));
+            }));
+        card.body.replaceChildren(
+            el('p', { class: 'muted ds-hint' }, 'These are one device.  Kismet can capture from it with one of these ' +
+                'drivers at a time; pick one to enable.'),
+            choice, card.fieldsEl, card.enableSlot);
+    }
+    showGroupChoice(card);
+}
+
+// The picked driver's details and Enable control, updated in place
+function showGroupChoice(card) {
+    const intf = card.group.find((m) => interfaceKey(m) === card.selected);
+    if (!intf)
+        return;
+    card.rec = intf;
+    interfaceFields(card.fieldsEl, intf);
+    if (!card.enableEls.has(card.selected))
+        card.enableEls.set(card.selected, enableControl(card, intf));
+    const control = card.enableEls.get(card.selected);
+    if (card.enableSlot.firstChild !== control)
+        card.enableSlot.replaceChildren(control);
 }
 
 function updateInterfaceCard(card, intf) {
@@ -294,22 +396,9 @@ function updateInterfaceCard(card, intf) {
 
     if (!card.node.open)
         return;
-    detailFields(card.fieldsEl ??= el('div', { class: 'detail-body' }), intf, [
-        { title: 'Interface', field: 'kismet.datasource.probed.interface' },
-        { title: 'Capture driver', value: () => driver },
-        { title: 'Type', field: 'kismet.datasource.type_driver/kismet.datasource.driver.description', hideEmpty: true },
-        { title: 'Hardware', field: 'kismet.datasource.probed.hardware', hideEmpty: true },
-        { title: 'Version', field: 'kismet.datasource.probed.datasource_version', hideEmpty: true },
-    ]);
+    interfaceFields(card.fieldsEl ??= el('div', { class: 'detail-body' }), intf);
     if (!card.enableEl) {
-        let form = null;
-        try {
-            form = type?.enableForm?.(intf, card.ctx) ?? null;
-        } catch (err) {
-            console.error(`source type ${type.id} enable form failed:`, err);
-        }
-        card.enableEl = el('div', { class: 'ds-enable' }, form ?? el('button', { type: 'button', class: 'primary',
-            onclick: () => card.busy(sources.add(`${iface}:type=${driver}`), 'Opening the source...') }, 'Enable source'));
+        card.enableEl = enableControl(card, intf);
         card.body.replaceChildren(card.fieldsEl, card.enableEl);
     }
 }
@@ -401,6 +490,8 @@ export function openSources() {
         redraw(card) {
             if (card.kind === 'source' && card.rec)
                 updateSourceCard(card, card.rec, win);
+            else if (card.group)
+                updateGroupCard(card, card.group);
             else if (card.rec)
                 updateInterfaceCard(card, card.rec);
             fitChannels();
@@ -436,6 +527,15 @@ export function openSources() {
         }
     }
 
+    // A running source's record, with the other drivers that could use its
+    // hardware, from the last interface listing
+    let siblings = new Map();
+    const siblingText = (uuid) => (siblings.get(uuid) ?? []).map(interfaceKey).join(',');
+    function withSiblings(s) {
+        const list = siblings.get(s[`${ds}.uuid`]);
+        return list?.length && s[`${ds}.running`] ? { ...s, hwSiblings: list } : s;
+    }
+
     function drawSources(list) {
         win.sources = list;
         const seen = new Set();
@@ -447,7 +547,7 @@ export function openSources() {
                 card = new Card(win, 'source', id);
                 sourceCards.set(id, card);
             }
-            updateSourceCard(card, s, win);
+            updateSourceCard(card, withSiblings(s), win);
         }
         for (const [id, card] of sourceCards) {
             if (!seen.has(id)) {
@@ -472,7 +572,9 @@ export function openSources() {
     }
 
     function drawInterfaces(raw) {
-        let list = raw.filter((i) => !i['kismet.datasource.probed.in_use_uuid'] || i['kismet.datasource.probed.in_use_uuid'] === noUuid);
+        // In-use rows with a hardware key stay, so their hardware's other rows
+        // can be grouped with them
+        let list = raw.filter((i) => !inUseBy(i) || hwKey(i));
         for (const t of sourceTypes.list()) {
             if (!t.interfaces)
                 continue;
@@ -482,20 +584,46 @@ export function openSources() {
                 console.error(`source type ${t.id} interfaces failed:`, err);
             }
         }
-        // An interface that's now a source belongs to that source's card
-        const defined = new Set(win.sources.map((s) => `${s[`${ds}.interface`]}|${driverOf(s)}`));
-        list = list.filter((i) => !defined.has(interfaceKey(i)));
+        // An interface that's now a source, or whose hardware a source holds,
+        // belongs to that source's card
+        const grouped = groupInterfaces(list, win.sources);
+
+        const before = new Map([...sourceCards.keys()].map((id) => [id, siblingText(id)]));
+        siblings = grouped.siblings;
+        for (const s of win.sources) {
+            const card = sourceCards.get(s[`${ds}.uuid`]);
+            if (card && before.get(s[`${ds}.uuid`]) !== siblingText(s[`${ds}.uuid`]))
+                updateSourceCard(card, withSiblings(s), win);
+        }
 
         const seen = new Set();
-        for (const intf of list) {
-            const id = interfaceKey(intf);
+        const wanted = new Set(grouped.cards.map((c) => c.id));
+        for (const { id, members } of grouped.cards) {
             seen.add(id);
             let card = intfCards.get(id);
+            // A device that gained or lost a driver keeps its card, choice and open state
+            if (!card && members.length > 1) {
+                const mine = new Set(members.map(interfaceKey));
+                const old = [...intfCards].find(([oid, c]) => c.group && !wanted.has(oid) && !seen.has(oid) &&
+                    c.group.some((m) => mine.has(interfaceKey(m))));
+                if (old) {
+                    card = old[1];
+                    intfCards.delete(old[0]);
+                    intfCards.set(id, card);
+                    card.id = id;
+                    card.rememberId = id;
+                    if (card.node.open)
+                        remember('sources.openIntf', id, true);
+                }
+            }
             if (!card) {
                 card = new Card(win, 'interface', id);
                 intfCards.set(id, card);
             }
-            updateInterfaceCard(card, intf);
+            if (members.length > 1)
+                updateGroupCard(card, members);
+            else
+                updateInterfaceCard(card, members[0]);
         }
         for (const [id, card] of intfCards) {
             if (!seen.has(id)) {
@@ -512,10 +640,10 @@ export function openSources() {
                 return i['kismet.datasource.probed.interface'];
             }
         };
-        const order = [...list].sort((a, b) => String(key(a)).localeCompare(String(key(b)), undefined, { numeric: true }))
-            .map(interfaceKey);
+        const order = [...grouped.cards].sort((a, b) => String(key(a.members[0])).localeCompare(String(key(b.members[0])),
+            undefined, { numeric: true })).map((c) => c.id);
         place(intfList, intfCards, order);
-        intfStatus.hidden = list.length > 0;
+        intfStatus.hidden = grouped.cards.length > 0;
         intfStatus.textContent = 'No other interfaces found.  Kismet looks again every few seconds; ' +
             'some kinds of source (remote captures, files) are never listed and are added by their definition.';
     }
@@ -571,6 +699,7 @@ export function openSources() {
             win.redraw(c);
         for (const c of intfCards.values()) {
             c.enableEl = null;
+            c.enableEls = null;
             win.redraw(c);
         }
     };
