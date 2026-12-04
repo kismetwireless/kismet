@@ -430,6 +430,13 @@ static void test_scan_batches() {
     }
 }
 
+// Appended, not "p" + to_string(): gcc 12 gives a false -Wrestrict on that
+static std::string dense_name(int i) {
+    std::string s{"p"};
+    s += std::to_string(i);
+    return s;
+}
+
 // Many rows in one second, read across batches from the cursor: each once, in insert order,
 // and a REAL ts_sec (which no Kismet writer stores) neither read twice nor skipped
 static void test_scan_dense_second() {
@@ -437,7 +444,7 @@ static void test_scan_dense_second() {
 
     std::vector<test_row> rows;
     for (int i = 0; i < 1000; i++)
-        rows.push_back({200, (i * 7919) % 1000000, A, B, C, "p" + std::to_string(i)});
+        rows.push_back({200, (i * 7919) % 1000000, A, B, C, dense_name(i)});
     rows.push_back({199, 0, A, A, A, "early"});
     rows.push_back({201, 0, A, A, A, "late"});
     insert(db, rows);
@@ -453,7 +460,7 @@ static void test_scan_dense_second() {
         CHECK(out.packets.size() == 1001);
         bool order = out.packets.size() == 1001;
         for (size_t i = 0; order && i < out.packets.size(); i++)
-            order = out.packets[i] == "p" + std::to_string(i);
+            order = out.packets[i] == dense_name(static_cast<int>(i));
         CHECK(order);
 
         // 200.5 sorts between 200 and 201; read_packet takes its whole second
