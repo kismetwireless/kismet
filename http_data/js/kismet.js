@@ -66,6 +66,7 @@ import * as devicerules from './widgets/devicerules.js';
 import * as loading from './widgets/loading.js';
 import * as panesWidget from './widgets/panes.js';
 import * as datasourcesWindow from './widgets/datasources.js';
+import * as alertPcap from './widgets/alertpcap.js';
 
 export const kismet = {
     api,
@@ -123,6 +124,9 @@ export const kismet = {
         loading,
         panes: panesWidget,
         datasources: datasourcesWindow,
+        // Pcap downloads of the packets around an alert: status(), refreshStatus(),
+        // links(alert, { compact }), note().  See widgets/alertpcap.js.
+        alertPcap,
     },
 
     ui: {

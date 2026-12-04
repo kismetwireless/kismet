@@ -471,6 +471,16 @@ TEST_KISMETDB_JOURNAL = test/kismetdb_journal/journal_test
 TEST_KISMETDB_JOURNAL_O = \
 	test/kismetdb_journal/journal_test.cc.o kis_database_journal.cc.o
 
+# Alert pcap downloads: request parsing, the window, address matching and the scan over the
+# packets table and its time index; built on request
+TEST_ALERT_PCAP = test/alert_pcap/alert_pcap_test
+TEST_ALERT_PCAP_O = \
+	test/alert_pcap/alert_pcap_test.cc.o kismetdb_packet_query.cc.o macaddr.cc.o
+# Seeded random request parameters (a libFuzzer target under unit.sh); built on request
+TEST_ALERT_PCAP_FUZZ = test/alert_pcap/alert_param_fuzz
+TEST_ALERT_PCAP_FUZZ_O = \
+	test/alert_pcap/alert_param_fuzz.cc.o kismetdb_packet_query.cc.o macaddr.cc.o
+
 # The device rules baseline grammar tests; built on request
 TEST_DEVICE_RULES = test/device_rules/baseline_test
 TEST_DEVICE_RULES_O = \
@@ -690,8 +700,8 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	entity_graph.cc.o entity_tracker.cc.o \
 	kis_dissector_ipdata.cc.o dhcp_name.cc.o \
 	manuf.cc.o bluetooth_ids.cc.o adsb_icao.cc.o \
-	logtracker.cc.o kis_ppilogfile.cc.o kis_databaselogfile.cc.o kis_pcapnglogfile.cc.o \
-	kis_pcapng_ring_logfile.cc.o \
+	logtracker.cc.o kis_ppilogfile.cc.o kis_databaselogfile.cc.o kismetdb_packet_query.cc.o \
+	kis_pcapnglogfile.cc.o kis_pcapng_ring_logfile.cc.o \
 	kis_wiglecsvlogfile.cc.o \
 	messagebus_restclient.cc.o \
 	streamtracker.cc.o \
@@ -911,6 +921,12 @@ $(TEST_RTL433_JSON):	$(TEST_RTL433_JSON_O)
 
 $(TEST_KISMETDB_JOURNAL):	$(TEST_KISMETDB_JOURNAL_O)
 	$(LD) $(LDFLAGS) -o $(TEST_KISMETDB_JOURNAL) $(TEST_KISMETDB_JOURNAL_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_ALERT_PCAP):	$(TEST_ALERT_PCAP_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_ALERT_PCAP_FUZZ):	$(TEST_ALERT_PCAP_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_PCAP_FUZZ) $(TEST_ALERT_PCAP_FUZZ_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_DEVICE_RULES):	$(TEST_DEVICE_RULES_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_O) $(LIBS) $(CXXLIBS)
@@ -1627,6 +1643,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/gpsd_tpv/*.o $(TEST_GPSD_TPV)
 	@-rm -f test/rtl433_json/*.o $(TEST_RTL433_JSON)
 	@-rm -f test/kismetdb_journal/*.o $(TEST_KISMETDB_JOURNAL)
+	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
 	@-rm -f test/datasource_hwid/*.o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_FUZZ)

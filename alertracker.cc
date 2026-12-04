@@ -130,12 +130,9 @@ alert_tracker::alert_tracker() : lifetime_global() {
                         auto hash_k = con->uri_params().find(":alertid");
                         auto hash = string_to_n<uint32_t>(hash_k->second);
 
-                        for (const auto& ai : *alert_backlog_vec) {
-                            auto a = std::static_pointer_cast<tracked_alert>(ai);
-
-                            if (a->get_hash() == hash)
-                                return marked ? a->marked_view() : a;
-                        }
+                        auto a = find_backlog_alert(hash);
+                        if (a != nullptr)
+                            return marked ? a->marked_view() : a;
 
                         con->set_status(404);
                         return std::make_shared<tracker_element_map>();
@@ -397,6 +394,10 @@ int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
     info->phy = arec->get_phy();
 
     info->tm = alert_tm;
+
+    // The packet's own clock, which kismetdb logs it under; a replay's capture time
+    if (in_pack != nullptr)
+        info->packet_tm = in_pack->ts;
 
     info->bssid = bssid;
     info->source = source;
@@ -747,6 +748,32 @@ int alert_tracker::find_activated_alert(std::string in_header) {
     }
 
     return -1;
+}
+
+std::shared_ptr<tracked_alert> alert_tracker::find_backlog_alert(uint32_t in_hash) {
+    for (const auto& ai : *alert_backlog_vec) {
+        auto a = std::static_pointer_cast<tracked_alert>(ai);
+
+        if (a->get_hash() == in_hash)
+            return a;
+    }
+
+    return nullptr;
+}
+
+std::optional<alert_tracker::alert_packet_ref> alert_tracker::find_alert_packet_ref(uint32_t in_hash) {
+    kis_lock_guard<kis_mutex> lk(alert_mutex, "alert_tracker find_alert_packet_ref");
+
+    auto a = find_backlog_alert(in_hash);
+    if (a == nullptr)
+        return std::nullopt;
+
+    alert_packet_ref r;
+    r.timestamp = a->get_timestamp();
+    r.packet_timestamp = a->get_packet_timestamp();
+    r.macs = {a->get_transmitter_mac(), a->get_source_mac(), a->get_dest_mac(), a->get_other_mac()};
+
+    return r;
 }
 
 std::shared_ptr<tracker_element>

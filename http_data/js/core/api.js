@@ -235,14 +235,25 @@ export function formBody(params) {
 }
 
 // Fetch without parsing, for status checks: returns the Response, never throws on HTTP errors
+// { busyTries: n } asks again after a 503 with Retry-After, as reads do, and returns
+// the last reply
 export async function probe(path, options = {}) {
-    try {
-        return await fetch(url(path), withAuth({
-            ...options,
-            signal: AbortSignal.timeout(options.timeout ?? 10000),
-        }));
-    } catch (err) {
-        throw new ApiError(0, `Kismet server unreachable (${err.message})`);
+    const tries = options.busyTries ?? 0;
+    for (let attempt = 0; ; attempt++) {
+        let response;
+        try {
+            response = await fetch(url(path), withAuth({
+                ...options,
+                signal: AbortSignal.timeout(options.timeout ?? 10000),
+            }));
+        } catch (err) {
+            throw new ApiError(0, `Kismet server unreachable (${err.message})`);
+        }
+        const after = response.headers.get('Retry-After');
+        if (response.status !== 503 || after === null || attempt >= tries ||
+            !await busyWait(retryAfterMs(after, attempt)))
+            return response;
+        await response.body?.cancel().catch(() => {});
     }
 }
 

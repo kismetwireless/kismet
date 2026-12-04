@@ -23,7 +23,9 @@
 
 #include <stdio.h>
 #include <time.h>
+#include <array>
 #include <list>
+#include <optional>
 #include <map>
 #include <vector>
 #include <algorithm>
@@ -91,6 +93,8 @@ public:
     kis_alert_info() {
         tm.tv_sec = 0;
         tm.tv_usec = 0;
+        packet_tm.tv_sec = 0;
+        packet_tm.tv_usec = 0;
         channel = "0";
 
 		gps.reset();
@@ -105,6 +109,8 @@ public:
     unsigned int severity;
     int phy;
     struct timeval tm;
+    // Capture time of the packet that raised it, zero without one
+    struct timeval packet_tm;
     mac_addr bssid;
     mac_addr source;
     mac_addr dest;
@@ -176,6 +182,7 @@ public:
             __ImportField(severity, p);
             __ImportField(phy, p);
             __ImportField(timestamp, p);
+            __ImportField(packet_timestamp, p);
             __ImportField(transmitter_mac, p);
             __ImportField(source_mac, p);
             __ImportField(dest_mac, p);
@@ -210,6 +217,7 @@ public:
 
     __Proxy(phy, uint32_t, uint32_t, uint32_t, phy);
     __Proxy(timestamp, double, double, double, timestamp);
+    __Proxy(packet_timestamp, double, double, double, packet_timestamp);
 
     __Proxy(transmitter_mac, mac_addr, mac_addr, mac_addr, transmitter_mac);
     __Proxy(source_mac, mac_addr, mac_addr, mac_addr, source_mac);
@@ -245,6 +253,7 @@ public:
         set_severity(info->severity);
         set_phy(info->phy);
         set_timestamp(ts_to_double(info->tm));
+        set_packet_timestamp(ts_to_double(info->packet_tm));
         set_transmitter_mac(info->bssid);
         set_source_mac(info->source);
         set_dest_mac(info->dest);
@@ -305,6 +314,9 @@ protected:
 
         register_field("kismet.alert.phy_id", "ID of phy generating alert", &phy);
         register_field("kismet.alert.timestamp", "Timestamp (sec.ms)", &timestamp);
+        register_field("kismet.alert.packet_timestamp",
+                "Capture time of the packet which raised the alert (sec.us), 0 without one",
+                &packet_timestamp);
         register_field("kismet.alert.transmitter_mac", "Transmitter MAC address", &transmitter_mac);
         register_field("kismet.alert.source_mac", "Source MAC address", &source_mac);
         register_field("kismet.alert.dest_mac", "Destination MAC address", &dest_mac);
@@ -325,6 +337,7 @@ protected:
     std::shared_ptr<tracker_element_uint32> hash;
     std::shared_ptr<tracker_element_uint32> phy;
     std::shared_ptr<tracker_element_double> timestamp;
+    std::shared_ptr<tracker_element_double> packet_timestamp;
     std::shared_ptr<tracker_element_mac_addr> transmitter_mac;
     std::shared_ptr<tracker_element_mac_addr> source_mac;
     std::shared_ptr<tracker_element_mac_addr> dest_mac;
@@ -565,6 +578,17 @@ public:
     // Find an activated alert
     int find_activated_alert(std::string in_header);
 
+    // What a packet download needs from a backlog alert, copied out under the alert lock
+    struct alert_packet_ref {
+        double timestamp = 0;
+        double packet_timestamp = 0;
+        // transmitter, source, dest, other
+        std::array<mac_addr, 4> macs;
+    };
+
+    // The first backlog alert with this kismet.alert.hash, as /alerts/by-id finds it
+    std::optional<alert_packet_ref> find_alert_packet_ref(uint32_t in_hash);
+
     static std::string alert_event() {
         return "ALERT";
     }
@@ -602,6 +626,9 @@ protected:
 
     // Backlog of alerts to be sent
     std::shared_ptr<tracker_element_vector> alert_backlog_vec;
+
+    // The caller holds alert_mutex: the by-id endpoints run under it already
+    std::shared_ptr<tracked_alert> find_backlog_alert(uint32_t in_hash);
 
     // Alert configs we read before we know the alerts themselves
     std::map<std::string, std::unique_ptr<alert_conf_rec>> alert_conf_map;

@@ -43,10 +43,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "globalregistry.h"
@@ -55,6 +57,8 @@
 #include "kis_database_journal.h"
 #include "devicetracker.h"
 #include "alertracker.h"
+#include "concurrency_limit.h"
+#include "kismetdb_packet_query.h"
 #include "logtracker.h"
 #include "packetchain.h"
 #include "pcapng_stream_futurebuf.h"
@@ -66,6 +70,8 @@
 // Kismetdb version; 12 adds the per-file KISMET.db_uuid
 
 #define KISMETDB_LOG_VERSION            12
+
+class pcapng_stream_database;
 
 // This is a bit of a unique case - because so many things plug into this, it has
 // to exist as a global record; we build it like we do any other global record;
@@ -198,6 +204,51 @@ protected:
     // The caller holds a writer guard, so db can't change underneath it
     sqlite3 *acquire_stream_handle();
     void release_stream_handle(sqlite3 *h);
+
+    // A download's reference to the file it started on, released when it goes out of scope
+    class stream_handle_ref {
+    public:
+        stream_handle_ref() = default;
+
+        stream_handle_ref(kis_database_logfile *in_log, sqlite3 *in_h) :
+            log{in_log},
+            h{in_h} { }
+
+        stream_handle_ref(stream_handle_ref&& o) noexcept :
+            log{std::exchange(o.log, nullptr)},
+            h{std::exchange(o.h, nullptr)} { }
+
+        stream_handle_ref& operator=(stream_handle_ref&& o) noexcept {
+            if (this != &o) {
+                reset();
+                log = std::exchange(o.log, nullptr);
+                h = std::exchange(o.h, nullptr);
+            }
+            return *this;
+        }
+
+        stream_handle_ref(const stream_handle_ref&) = delete;
+        stream_handle_ref& operator=(const stream_handle_ref&) = delete;
+
+        ~stream_handle_ref() {
+            reset();
+        }
+
+        sqlite3 *get() const {
+            return h;
+        }
+
+    private:
+        void reset() {
+            if (log != nullptr && h != nullptr)
+                log->release_stream_handle(h);
+            log = nullptr;
+            h = nullptr;
+        }
+
+        kis_database_logfile *log = nullptr;
+        sqlite3 *h = nullptr;
+    };
     // A handle a rotation or close replaces: true when no download reads it, and the caller
     // closes it with close_finished(); otherwise the last download using it does
     bool retire_handle(sqlite3 *h, const std::string& path, const uuid& log_uuid,
@@ -517,6 +568,64 @@ protected:
     // Pcap streaming api
     void pcapng_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
 
+    // A pcapng download of a kismetdb file: the file's datasources as interfaces, registered
+    // with the stream tracker while it runs, and stopped when the client goes away.  The
+    // caller sets every header first, and keeps h until the stream is done.
+    struct db_pcapng_stream {
+        std::shared_ptr<pcapng_stream_database> pcapng;
+        std::unique_ptr<scoped_streamer> reg;
+    };
+    db_pcapng_stream start_db_pcapng(std::shared_ptr<kis_net_beast_httpd_connection> con, sqlite3 *h,
+            const std::string& filename, const std::string& stream_name,
+            const std::string& description);
+
+    // Alert pcap downloads (/alerts/by-id/:alertid/pcap.pcapng) and their limits, read once
+    struct alert_pcap_config {
+        uint32_t window_s;
+        uint32_t max_window_s;
+        uint64_t max_packets;
+        uint64_t max_bytes;
+    };
+    static alert_pcap_config read_alert_pcap_config();
+    const alert_pcap_config alert_pcap_cfg;
+    concurrency_limit alert_pcap_streams;
+    // kis_log_packet_time_index: every file this run creates has the packets_ts index, or none does
+    const bool packet_time_index;
+
+    // The packet times the current file holds: when it was opened (wall clock), whether a
+    // rotation started it, and the last cutoff that deleted older packets
+    std::atomic<int64_t> file_opened_wall{0};
+    std::atomic<bool> file_rotated{false};
+    std::atomic<int64_t> packets_expired_before{0};
+    // kis_log_packets for the open log
+    std::atomic<bool> packets_logged{false};
+
+    // A reference to the current file for an alert download, or why there's none.  With wait
+    // false, nullopt when a rotation or close holds the log instead of waiting for it.
+    struct alert_pcap_source {
+        std::string reason;
+        std::string reason_text;
+        stream_handle_ref h;
+        int64_t covered_since = 0;
+    };
+    std::optional<alert_pcap_source> open_alert_pcap_source(bool wait);
+
+    // status.json's view of the log.  A poll during a rotation or close gets the last answer
+    // instead of tying up an httpd thread until it's done.  alert_pcap_status_mutex is only
+    // ever taken alone.
+    struct alert_pcap_status {
+        bool available = false;
+        std::string reason;
+        std::string reason_text;
+        int64_t covered_since = 0;
+    };
+    alert_pcap_status alert_pcap_status_now();
+    std::mutex alert_pcap_status_mutex;
+    std::optional<alert_pcap_status> alert_pcap_status_last;
+
+    void alert_pcap_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
+    void alert_pcap_status_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
+
     // Device log filter
     std::shared_ptr<class_filter_mac_addr> device_mac_filter;
 
@@ -601,6 +710,11 @@ public:
     // in the pcapng idb list
     virtual void add_database_interface(const std::string& in_uuid, const std::string& in_interface,
             const std::string& in_namet);
+
+    // False once the client went away or the stream was stopped
+    bool stream_running() const {
+        return chainbuf->running();
+    }
 
 protected:
     // Record of all interfaces from the database, assign them pcapng idb indexes and DLT types from the

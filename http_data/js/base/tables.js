@@ -26,7 +26,8 @@ export function register(kismet) {
         defaultSort: { column: 'time', dir: 'desc' },
         // Everything the alert's panel shows comes with the row
         alwaysFields: [`${a}.header`, `${a}.timestamp`, `${a}.text`, `${a}.text_marked`, `${a}.severity`, `${a}.class`, `${a}.device_key`,
-            `${a}.source_mac`, `${a}.dest_mac`, `${a}.transmitter_mac`, `${a}.other_mac`, `${a}.channel`, `${a}.frequency`],
+            `${a}.source_mac`, `${a}.dest_mac`, `${a}.transmitter_mac`, `${a}.other_mac`, `${a}.channel`, `${a}.frequency`,
+            `${a}.hash`, `${a}.packet_timestamp`],
         columns: [
             { id: 'time', title: 'Time', priority: 0, defaultVisible: true, width: '11.5em',
                 fields: [`${a}.timestamp`], sortField: `${a}.timestamp`,
@@ -75,7 +76,7 @@ export function register(kismet) {
     function openAlert(r) {
         const body = el('div');
         kismet.widgets.dialog.dialog({ title: r[`${a}.header`], body, modal: false, className: 'detail-panel' });
-        ui.detailFields(body, r, [
+        const fields = [
             { title: 'Time', field: `${a}.timestamp`, format: (v) => format.time(Math.floor(v)) },
             { title: 'Severity', field: `${a}.severity`, format: (v) => `${severity(v)} (${v})` },
             { title: 'Class', field: `${a}.class`, format: (v) => v.toLowerCase() },
@@ -88,6 +89,18 @@ export function register(kismet) {
             { title: 'Other', field: `${a}.other_mac`, show: (v) => !noMac(v), format: mac },
             { title: 'Channel', field: `${a}.channel`, hideEmpty: true },
             { title: 'Frequency', field: `${a}.frequency`, hideZero: true, format: format.frequency },
-        ]);
+        ];
+        ui.detailFields(body, r, fields);
+
+        // Read again each time, since the kismetdb log can be turned on and off
+        const { alertPcap } = kismet.widgets;
+        alertPcap.refreshStatus().then(() => {
+            const node = body.isConnected ? alertPcap.links(r) ?? alertPcap.note() : null;
+            if (node)
+                ui.detailFields(body, r, [...fields, { id: 'pcap', title: 'Packets', value: () => true, format: () => node,
+                    help: 'A pcapng file of the packets the kismetdb log holds from around the alert, centred on the packet ' +
+                        'that raised it.  "pcap" has the packets to or from the devices the alert names; "all traffic" has ' +
+                        'every packet in that time.' }]);
+        });
     }
 }

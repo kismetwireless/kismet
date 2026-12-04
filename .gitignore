@@ -120,6 +120,8 @@ test/gpsd_tpv/tpv_test
 test/rtl433_json/rtl433_test
 test/kismetdb_helper/gps_test
 test/kismetdb_journal/journal_test
+test/alert_pcap/alert_pcap_test
+test/alert_pcap/alert_param_fuzz
 callgrind*
 *.pcap
 *.pcapng
