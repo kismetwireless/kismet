@@ -450,7 +450,9 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "advertises in its beacons, often the networks nearby clients probed for.  "
                 "This is how karma and mana attacks (such as the Wi-Fi Pineapple) lure clients "
                 "into connecting to an impersonated network; it is also raised for one BSSID "
-                "broadcast-beaconing many different networks (a pool of SSIDs).  Hidden "
+                "broadcast-beaconing many different networks (a pool of SSIDs), and for many "
+                "BSSIDs beaconing with one shared sequence number counter (one radio posing as "
+                "a pool of access points, as a Wi-Fi Pineapple can).  Hidden "
                 "networks, Wi-Fi Direct and multiple BSSID sets are allowed for; old access "
                 "points serving several hidden SSIDs from one BSSID can be listed in "
                 "dot11_karma_ignore_bssids.",
@@ -1082,6 +1084,20 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
             std::make_shared<device_tracker_view>("phydot11_karma",
                     "IEEE802.11 suspected karma APs", karma_filter, karma_filter);
         devicetracker->add_view(karma_view);
+    }
+
+    // One radio beaconing as many BSSIDs, found by their shared sequence counter; about 215 KB
+    // when on
+    if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_karma_seq_detect", true)) {
+        // Stream ids start at random, so ids of different runs (kismetdb device records)
+        // rarely meet
+        std::random_device rd;
+        const uint64_t id_seed = (static_cast<uint64_t>(rd()) << 32) | rd();
+
+        seqstream = std::make_unique<dot11_seqstream::tracker>(
+                Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_karma_seq_min_bssids",
+                    dot11_seqstream::default_min_bssids),
+                dot11_seqstream::first_stream_id(id_seed));
     }
 
     // Register js module for UI
@@ -1730,6 +1746,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
         // BSSs the transmitting AP advertises for others on the same radio
         d11phy->handle_mbssid(in_pack, dot11info);
+
+        d11phy->handle_seq_stream(in_pack, dot11info);
 
         if (dot11info->source_mac != dot11info->bssid_mac &&
                 dot11info->source_mac != Globalreg::globalreg->empty_mac &&
@@ -5646,6 +5664,142 @@ void kis_80211_phy::raise_karma_alert(const std::shared_ptr<kis_tracked_device_b
                 dot11info->dest_mac, dot11info->other_mac,
                 channel, al) == 1)
         karma->state.alerted = true;
+}
+
+void kis_80211_phy::handle_seq_stream(const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info) {
+    // An AP's own beacons as its radio sent them: not ad-hoc peers sharing a BSSID, retries,
+    // or frames with a bad FCS
+    if (seqstream == nullptr || dot11info->subtype != packet_sub_beacon ||
+            dot11info->bssid_dev == nullptr || dot11info->source_mac != dot11info->bssid_mac ||
+            dot11info->distrib == distrib_adhoc || dot11info->ibss || dot11info->retry ||
+            dot11info->frag_number != 0 || (in_pack->crc_ok && !in_pack->checksum_valid))
+        return;
+
+    if (karma_ignored_bssid(dot11info->bssid_mac))
+        return;
+
+    const auto us = dot11_seqstream::capture_us(in_pack->ts.tv_sec, in_pack->ts.tv_usec);
+    const uint32_t freq = in_pack->signal_info.data_ok ?
+        dot11_seqstream::freq_key(in_pack->signal_info.freq_khz) : 0;
+    std::optional<dot11_seqstream::report> r;
+
+    {
+        kis_lock_guard<kis_mutex> lk(seqstream_mutex, "dot11 seqstream");
+        r = seqstream->observe(dot11info->bssid_mac.longmac,
+                static_cast<uint16_t>(dot11info->sequence_number), us, freq);
+    }
+
+    if (r)
+        seq_stream_report(in_pack, dot11info, *r);
+}
+
+void kis_80211_phy::seq_stream_report(const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info, const dot11_seqstream::report& r) {
+    const time_t ts = dot11_karma::sane_time(in_pack->ts.tv_sec);
+    std::vector<mac_addr> marked;
+
+    marked.reserve(r.macs.size());
+
+    for (const auto m : r.macs) {
+        mac_addr mac;
+        mac.longmac = m;
+
+        auto dev = devicetracker->fetch_device(device_key(fetch_phyname_hash(), mac));
+        if (dev == nullptr)
+            continue;
+
+        {
+            kis_device_lock lk(dev, false);
+
+            auto d11 = dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id);
+            if (d11 == nullptr)
+                continue;
+
+            auto karma = d11->get_karma();
+            karma->set_suspect(true);
+            karma->set_reason(karma->get_reason() | static_cast<uint8_t>(dot11_karma::reason::seq_stream));
+            // Ids grow with each new stream: the newest stream to flag the BSSID names it, in
+            // whatever order the reports are applied, with that stream's count
+            if (r.stream_id > karma->get_seq_stream_id()) {
+                karma->set_seq_stream_id(r.stream_id);
+                karma->set_seq_stream_bssids(r.bssids);
+            } else if (r.stream_id == karma->get_seq_stream_id()) {
+                karma->set_seq_stream_bssids(std::max(karma->get_seq_stream_bssids(), r.bssids));
+            }
+
+            karma_mark_evidence(karma, ts);
+
+            // The stream's alert covers the BSSID; karma_evaluate raises no second one
+            karma->state.alerted = true;
+        }
+
+        devicetracker->update_view_device(dev);
+        marked.push_back(mac);
+    }
+
+    // DOT11KARMA not configured: nothing to raise or retry
+    if (!r.alert || alert_karma_ref < 0)
+        return;
+
+    // Rate limited: a later frame of the stream tries again, without building the text
+    if (!alertracker->potential_alert(alert_karma_ref)) {
+        kis_lock_guard<kis_mutex> lk(seqstream_mutex, "dot11 seqstream alert retry");
+        seqstream->alert_failed(r.stream_id);
+        return;
+    }
+
+    // Named after the frame's BSSID when it counts, else the first which does
+    const mac_addr main_bssid = marked.empty() ||
+        std::find(marked.begin(), marked.end(), dot11info->bssid_mac) != marked.end() ?
+        dot11info->bssid_mac : marked.front();
+
+    // A few of the others by name
+    constexpr unsigned int max_listed = 3;
+    censor::marked_string listed;
+    unsigned int nlisted = 0;
+    unsigned int others = 0;
+
+    for (const auto& m : marked) {
+        if (m == main_bssid)
+            continue;
+
+        others++;
+
+        if (nlisted < max_listed) {
+            listed = nlisted == 0 ? censor::format("{}", m) : censor::format("{}, {}", listed, m);
+            nlisted++;
+        }
+    }
+
+    if (others > nlisted)
+        listed = censor::format("{} and {} more", listed, others - nlisted);
+
+    auto al = censor::format("IEEE80211 BSSID {} and {} other BSSIDs{}{}{} beacon with one shared sequence "
+            "number counter, so one radio is posing as at least {} access points; a karma tool beaconing a pool of "
+            "impersonated networks from many BSSIDs, such as a Wi-Fi Pineapple, does this, and so can an "
+            "access point hosting many networks on one radio", main_bssid, others,
+            nlisted > 0 ? " (" : "", listed, nlisted > 0 ? ")" : "", r.bssids);
+
+    std::string channel = dot11info->channel;
+
+    // A beacon with cached tags wasn't parsed again and has no channel; the device's is known
+    if (channel.empty() || channel == "0") {
+        kis_device_lock lk(dot11info->bssid_dev, false);
+        channel = dot11info->bssid_dev->get_channel();
+    }
+
+    // 1 raised, -1 no such alert: done either way
+    if (alertracker->raise_alert(alert_karma_ref, in_pack,
+                dot11info->bssid_mac, dot11info->source_mac,
+                dot11info->dest_mac, dot11info->other_mac,
+                channel, al) != 0)
+        return;
+
+    // Suppressed for this frame's source, or rate limited since the check: a later frame tries
+    // again
+    kis_lock_guard<kis_mutex> lk(seqstream_mutex, "dot11 seqstream alert retry");
+    seqstream->alert_failed(r.stream_id);
 }
 
 void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_base>& basedev,

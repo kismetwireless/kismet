@@ -1610,6 +1610,8 @@ public:
         __ImportField(last_time, p);
         __ImportField(suspect, p);
         __ImportField(reason, p);
+        __ImportField(seq_stream_bssids, p);
+        __ImportField(seq_stream_id, p);
 
         reserve_fields(nullptr);
     }
@@ -1638,6 +1640,8 @@ public:
     __Proxy(last_time, uint64_t, time_t, time_t, last_time);
     __Proxy(suspect, uint8_t, bool, bool, suspect);
     __Proxy(reason, uint8_t, uint8_t, uint8_t, reason);
+    __Proxy(seq_stream_bssids, uint32_t, unsigned int, unsigned int, seq_stream_bssids);
+    __Proxy(seq_stream_id, uint64_t, uint64_t, uint64_t, seq_stream_id);
 
     // Not serialized
     dot11_karma::state state;
@@ -1689,11 +1693,24 @@ protected:
                 "capture time of the last unbeaconed SSID, or of the pool growing (clamped to "
                 "1970-2100)", &last_time);
         register_field("dot11.karma.suspect",
-                "the BSSID answered for enough networks it doesn't advertise, or beaconed enough "
-                "different networks, to suggest a karma or mana impersonation attack", &suspect);
+                "the BSSID answered for enough networks it doesn't advertise, beaconed enough "
+                "different networks, or beaconed with one sequence number counter shared by "
+                "enough other BSSIDs, to suggest a karma or mana impersonation attack", &suspect);
         register_field("dot11.karma.reason",
-                "why the BSSID is suspect: 1 answers for networks it doesn't advertise, 2 a "
-                "beaconed pool of networks, 3 both", &reason);
+                "why the BSSID is suspect, bits: 1 answers for networks it doesn't advertise, 2 "
+                "a beaconed pool of networks (3 both), 4 one of many BSSIDs beaconing with one "
+                "shared sequence number counter (one radio posing as a pool of access points)",
+                &reason);
+        register_field("dot11.karma.seq_stream_bssids",
+                "BSSIDs found sharing this BSSID's sequence number counter, this one included, "
+                "when it was flagged for it (reason 4) on the counter seq_stream_id names; 0 "
+                "otherwise", &seq_stream_bssids);
+        register_field("dot11.karma.seq_stream_id",
+                "opaque id of the shared sequence number counter this BSSID was last flagged on "
+                "(reason 4): BSSIDs with the same id are one radio's pool.  Unique within a "
+                "server run, below 2^53, not derived from any address; a pool found again after "
+                "its counter was lost gets a new id, which its BSSIDs take as they are flagged "
+                "again; 0 otherwise", &seq_stream_id);
     }
 
     std::shared_ptr<tracker_element_uint32> unbeaconed_ssids;
@@ -1709,6 +1726,8 @@ protected:
     std::shared_ptr<tracker_element_uint64> last_time;
     std::shared_ptr<tracker_element_uint8> suspect;
     std::shared_ptr<tracker_element_uint8> reason;
+    std::shared_ptr<tracker_element_uint32> seq_stream_bssids;
+    std::shared_ptr<tracker_element_uint64> seq_stream_id;
 };
 
 // Dot11 device

@@ -24,8 +24,11 @@ const fields = [
 // for the guess made when an older server has no karma detection
 const karmaMinMatched = 3;
 const karmaMinAnswered = 10;
-// dot11.karma.reason: bit 1 answers for networks it doesn't advertise, bit 2 a beaconed pool
+// dot11.karma.reason: bit 1 answers for networks it doesn't advertise, bit 2 a beaconed pool,
+// bit 4 one of many BSSIDs beaconing with one shared sequence number counter
+const karmaReasonAnswers = 1;
 const karmaReasonPool = 2;
+const karmaReasonSeq = 4;
 // The server's default dot11_karma_window: replayed device times further ahead of the
 // server's clock than this are a bad clock, not the capture's present
 const karmaWindow = 600;
@@ -244,6 +247,55 @@ export function registerInsights(kismet) {
     const karmaAdvice = 'An access point normally answers only for its own networks.  One that answers for the names ' +
         'devices look for may be a "karma" or "mana" attack (as a Wi-Fi Pineapple can run), trying to get them to join it.  ' +
         'An old access point serving several hidden networks from one address can look the same.';
+    const seqAdvice = 'Each radio keeps one counter for the frames it sends, so BSSIDs that share one are sent by one radio.  ' +
+        'A karma tool beaconing a pool of impersonated networks from many BSSIDs (as a Wi-Fi Pineapple can) does this, ' +
+        'as can an access point hosting many networks on one radio; dot11_karma_ignore_bssids leaves those out.';
+    // dot11.karma.seq_stream_bssids: the BSSIDs sharing the counter when this one was flagged,
+    // this one included (the stream may have grown since); 0 when the server didn't say
+    const seqBssids = (k) => karmaCount(k, 'seq_stream_bssids');
+    const seqAps = (k) => (seqBssids(k) > 1 ? `at least ${plural(seqBssids(k), 'access point', 'access points')}` : 'many access points');
+    const seqShared = (k) => (seqBssids(k) > 1 ? `shared by at least ${plural(seqBssids(k), 'BSSID', 'BSSIDs')}, this one included` :
+        'shared with other BSSIDs');
+    // dot11.karma.seq_stream_id: the server's opaque id of that counter, one per pool; 0 or
+    // absent when it has none (unflagged, or an older server), and those stay one finding each
+    const seqStream = (k) => {
+        const id = k?.['dot11.karma.seq_stream_id'];
+        return Number.isSafeInteger(id) && id > 0 ? id : 0;
+    };
+
+    // One finding for each pool sharing a counter, naming its BSSIDs
+    const seqPoolFinding = (id, members) => {
+        const mac = (n) => String(n.mac || n.key);
+        members.sort((a, b) => mac(a).localeCompare(mac(b)));
+        const heard = members.length;
+        // each member's count is from when it was flagged; the pool may have grown since
+        const total = members.reduce((m, n) => Math.max(m, seqBssids(n.karma)), heard);
+        const atLeast = total > heard;
+        const ssids = [...new Set(members.map((n) => n.ssid).filter((s) => typeof s === 'string' && s))];
+        const hidden = members.some((n) => n.ssid === '');
+        const also = members.filter((n) => karmaCount(n.karma, 'reason') & (karmaReasonAnswers | karmaReasonPool)).length;
+        const answers = new Set();
+        for (const n of members)
+            for (const s of n.answers ?? [])
+                if (typeof s === 'string' && s && s !== n.ssid && !s.startsWith('DIRECT-'))
+                    answers.add(s);
+        return {
+            id: `karma-seq:${id}`, severity: 'high',
+            title: `${atLeast ? 'At least ' : ''}${plural(total, 'access point', 'access points')} ` +
+                'beaconing from one radio (shared sequence counter)',
+            text: `Kismet saw ${atLeast ? 'at least ' : ''}${plural(total, 'BSSID', 'BSSIDs')} send beacons with one shared ` +
+                'sequence number counter' +
+                (atLeast ? `; ${heard.toLocaleString()} of them ${heard === 1 ? 'was' : 'were'} heard in this time window` : '') +
+                `: ${short(members.map(mac), 6)}.` +
+                (ssids.length ? `  They beacon as ${short(ssids.map((s) => `"${s}"`), 5)}` +
+                    (hidden ? ', and as hidden networks.' : '.') : hidden ? '  They beacon as hidden networks.' : '') +
+                (answers.size ? `  They answered as ${short([...answers].map((s) => `"${s}"`))}.` : '') +
+                (also ? `  ${also === heard ? 'Each of them' : `${also.toLocaleString()} of them`} also answered for ` +
+                    'networks they don\'t advertise or beaconed a pool of network names, and each is listed on its own.' : '') +
+                `  ${seqAdvice}`,
+            devices: members.map((n) => n.key), things: [...answers].map(ssidId),
+        };
+    };
 
     insightFindings.add({
         id: 'dot11-karma',
@@ -271,6 +323,8 @@ export function registerInsights(kismet) {
             }
 
             const out = [];
+            // BSSIDs flagged on a shared counter, by its id
+            const seqPools = new Map();
             for (const n of nodes) {
                 const other = [...(n.answers ?? [])].filter((s) => typeof s === 'string' && s !== n.ssid && !s.startsWith('DIRECT-'));
                 const answered = other.length ? `  It answered as ${short(other.map((s) => `"${s}"`))}.` : '';
@@ -284,8 +338,24 @@ export function registerInsights(kismet) {
                     const directed = karmaCount(n.karma, 'directed_beacons');
                     const pool = karmaCount(n.karma, 'pool_ssids');
                     const answeredPool = Math.min(karmaCount(n.karma, 'answered_pool_ssids'), pool);
-                    // Why the server flagged it, as of the alert
-                    const isPool = (karmaCount(n.karma, 'reason') & karmaReasonPool) !== 0;
+                    // Why the server flagged it, as of the alert.  Older servers flag an
+                    // answering BSSID with no reason bits.
+                    const reason = karmaCount(n.karma, 'reason');
+                    const isPool = (reason & karmaReasonPool) !== 0;
+                    const isSeq = (reason & karmaReasonSeq) !== 0;
+                    const isAnswers = (reason & karmaReasonAnswers) !== 0 || (!isPool && !isSeq);
+                    // A pool on one counter is one finding; its other reasons stay per BSSID
+                    const stream = isSeq ? seqStream(n.karma) : 0;
+                    if (stream) {
+                        if (!seqPools.has(stream))
+                            seqPools.set(stream, []);
+                        seqPools.get(stream).push(n);
+                        if (!isPool && !isAnswers) {
+                            if (!n.flags.includes('karma'))
+                                n.flags.push('karma');
+                            continue;
+                        }
+                    }
                     // The flag stays once set; the counts are of the recent names only
                     if (isPool) {
                         // The counts are of the recent names; a pool it stopped beaconing shrinks
@@ -318,7 +388,7 @@ export function registerInsights(kismet) {
                             (unbeaconed ? `; it also answered for ${plural(unbeaconed, 'name', 'names')} it never sent in broadcast beacons` +
                                 (matched ? `, ${matched === unbeaconed ? 'each' : matched} of them just probed for by devices nearby` : '') : '') +
                             '.  Most access points with several networks use a separate BSSID for each.';
-                    } else {
+                    } else if (isAnswers) {
                         title = unbeaconed ? `${n.mac} answered for ${plural(unbeaconed, 'network', 'networks')} it doesn't advertise` :
                             `${n.mac} answered for networks it didn't advertise`;
                         text = unbeaconed ?
@@ -328,8 +398,15 @@ export function registerInsights(kismet) {
                             (directed ? `; ${directed} of them only in beacons addressed to one device` : '') + '.' :
                             'Kismet saw it answer probe requests for enough network names it didn\'t send in broadcast beacons ' +
                             'to flag it.  It has since advertised them, or answered for them too long ago to count now.';
+                    } else {
+                        title = `${n.mac} is one of ${seqAps(n.karma)} beaconing from one radio (shared sequence counter)`;
+                        text = `Kismet saw it send beacons with a sequence number counter ${seqShared(n.karma)}.`;
                     }
-                    text += `${answered}  ${karmaAdvice}`;
+                    if (isSeq && (isPool || isAnswers))
+                        text += `  It also sends beacons with a sequence number counter ${seqShared(n.karma)}: ` +
+                            `one radio beaconing as ${seqAps(n.karma)}.`;
+                    text += `${answered}  ${isPool || isAnswers ? karmaAdvice : seqAdvice}` +
+                        (isSeq && (isPool || isAnswers) ? `  ${seqAdvice}` : '');
                 } else {
                     // The guess: names other than the one it beacons, less one
                     // for a hidden network (an old hidden name, after a rename)
@@ -342,9 +419,12 @@ export function registerInsights(kismet) {
                         (matched ? `, ${matched} of them names other devices looked for` : '') + `.${answered}  ${karmaAdvice}  ` +
                         'This server doesn\'t check for karma itself, so this is a guess from the names it answered for.';
                 }
-                n.flags.push('karma');
+                if (!n.flags.includes('karma'))
+                    n.flags.push('karma');
                 out.push({ id: `karma:${n.key}`, severity: 'high', title, text, devices: [n.key], things: other.map(ssidId) });
             }
+            for (const [id, members] of seqPools)
+                out.push(seqPoolFinding(id, members));
             return out;
         },
     });

@@ -120,12 +120,14 @@ constexpr bool in_sample(uint32_t hash, uint32_t seed, uint8_t level) {
     return (mix_hash(hash ^ seed) & ((1U << level) - 1)) == 0;
 }
 
-// Why a BSSID is suspect (dot11.karma.reason)
+// Why a BSSID is suspect (dot11.karma.reason), bits; seq_stream is set by the shared sequence
+// counter detection (phy_80211_seqstream.h), the others by fire_reason
 enum class reason : uint8_t {
     none = 0,
     answers = 1,
     pool = 2,
     both = 3,
+    seq_stream = 4,
 };
 
 enum class pool_result : uint8_t {
