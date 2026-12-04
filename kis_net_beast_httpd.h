@@ -401,7 +401,8 @@ protected:
     unsigned int login_lockout_unlogged_{0};
     int login_lockout_alert_ref_{-1};
 
-    bool admin_login_configured();
+    // The admin login check; admin_login_mutex must be held
+    bool compare_admin_login(const std::string& username, const std::string& password);
 
     // Encryption token for JWT
     std::string jwt_auth_key;
