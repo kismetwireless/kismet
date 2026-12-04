@@ -78,6 +78,7 @@ test/radiotap/crc_reuse_test
 test/dot11_ie/framing_test
 test/dot11_ie/vendor_test
 test/dot11_ie/rsn_test
+test/dot11_ie/pmkid_test
 test/dot11_p2p/noa_test
 test/packet_content/content_lock_test
 test/packet_content/pool_lifetime_test

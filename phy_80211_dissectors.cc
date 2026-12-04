@@ -3655,6 +3655,11 @@ kis_80211_phy::packet_dot11_eapol_handshake(kis_packet* in_pack, dot11_tracked_d
                             dot11_ie_221_rsn_pmkid pmkid;
                             pmkid.parse(vendor.vendor_tag());
 
+                            // A short or long PMKID would take the device's one PMKID
+                            // packet slot and can't be cracked
+                            if (!pmkid.pmkid_valid())
+                                continue;
+
                             // Log the pmkid for the decoders
                             eapol->set_rsnpmkid_bytes(pmkid.pmkid());
 

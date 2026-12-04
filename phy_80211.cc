@@ -6834,7 +6834,8 @@ void kis_80211_phy::process_wpa_handshake(const std::shared_ptr<kis_tracked_devi
     auto bssid_map(bssid_dot11->get_wpa_key_map());
 
     // Do we have a pmkid and need one?  set the pmkid packet.
-    if (bssid_dot11->get_pmkid_needed() && eapol->get_rsnpmkid_bytes().length() != 0) {
+    if (bssid_dot11->get_pmkid_needed() &&
+            eapol->get_rsnpmkid_bytes().length() == dot11_ie_221_rsn_pmkid::pmkid_len()) {
         auto pmkid_packet = bssid_dot11->get_pmkid_packet();
         pmkid_packet->copy_packet(eapol->get_eapol_packet());
     }
