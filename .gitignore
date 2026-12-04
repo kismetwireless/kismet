@@ -61,6 +61,8 @@ test/capture_framework/list_hwid_test
 test/firmware_file/fw_privilege_test
 test/serial_baud/baud_test
 test/device_open/device_open_test
+test/capture_hwid/hwid_test
+test/capture_hwid/hwid_fuzz
 test/ethernet/l3_parse_test
 test/ethernet/flow_history_test
 test/ethernet/flow_rates_test

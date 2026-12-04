@@ -38,6 +38,8 @@ struct uwifi_dev;
 struct uwifi_kis_iface {
     char ifname[40];
     char hardware[96];
+    /* libusb bus and port chain, "<bus>-<port>[.<port>]..." */
+    char usb_path[32];
 };
 
 typedef void (*uwifi_kis_log_t)(void *ctx, int level, const char *msg);
@@ -63,6 +65,7 @@ void uwifi_kis_exit(void);
 bool uwifi_kis_alive(struct uwifi_dev *dev);
 const uint8_t *uwifi_kis_mac(struct uwifi_dev *dev);
 void uwifi_kis_hardware(struct uwifi_dev *dev, char *out, size_t len);
+void uwifi_kis_usb_path(struct uwifi_dev *dev, char *out, size_t len);
 
 /* Every supported channel in Kismet names; free each and the array with free() */
 int uwifi_kis_channels(struct uwifi_dev *dev, bool ht, bool vht, char ***list, size_t *n);
