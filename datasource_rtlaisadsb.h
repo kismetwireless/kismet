@@ -88,6 +88,7 @@ public:
     virtual void initialize() override {
         set_source_type("rtlaisadsb");
         set_source_description("rtl-sdr AIS and ADS-B USB SDR, hopping between the two");
+        set_hw_share_group("rtlsdr");
 
         set_probe_capable(true);
         set_list_capable(true);

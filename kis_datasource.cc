@@ -24,6 +24,7 @@
 #include "datasourcetracker.h"
 #include "entrytracker.h"
 #include "alertracker.h"
+#include "datasource_hwid.h"
 #include "kis_external_listreport.h"
 #include "packetchain.h"
 #include "timetracker.h"
@@ -191,6 +192,31 @@ void kis_datasource::set_int_source_channel(const std::string& in_channel) {
     kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
     source_channel->set(in_channel);
     update_channel_spans();
+}
+
+void kis_datasource::set_int_source_hw_key(const std::string& in_key) {
+    kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+
+    if (source_hw_key->get() != in_key)
+        source_hw_key->set(in_key);
+
+    if (!in_key.empty() && source_last_hw_key != in_key)
+        source_last_hw_key = in_key;
+}
+
+void kis_datasource::post_hw_contention_check() {
+    // Opens complete with ext_mutex held, and the tracker takes dst_lock, which orders before it
+    std::weak_ptr<kis_datasource> weak =
+        std::static_pointer_cast<kis_datasource>(shared_from_this());
+
+    boost::asio::post(Globalreg::globalreg->io,
+            [weak]() {
+                auto self = weak.lock();
+                auto datasourcetracker = Globalreg::fetch_global_as<datasource_tracker>();
+
+                if (self != nullptr && datasourcetracker != nullptr)
+                    datasourcetracker->report_hw_contention(self);
+            });
 }
 
 void kis_datasource::set_int_source_hop_list(const std::vector<std::string>& in_chans) {
@@ -380,6 +406,7 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
         in_transaction = next_transaction++;
 
     set_int_source_definition(in_definition);
+    set_int_source_hw_key("");
 
     // Populate our local info about the interface
     if (!parse_source_definition(in_definition)) {
@@ -753,6 +780,7 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
     set_int_source_definition(in_definition);
     set_int_source_error(false);
     set_int_source_error_reason("");
+    set_int_source_hw_key("");
 
     set_source_uuid(uuid);
     provisional_uuid = false;
@@ -967,6 +995,7 @@ void kis_datasource::handle_error(const std::string& in_error) {
     set_int_source_error_reason(in_error);
 
     set_int_source_running(false);
+    set_int_source_hw_key("");
 
     auto evt = eventbus->get_eventbus_event(event_datasource_error());
     evt->get_event_content()->insert(event_datasource_error(), source_uuid);
@@ -983,6 +1012,7 @@ void kis_datasource::handle_error(const std::string& in_error) {
 
 void kis_datasource::close_source() {
 	set_int_source_running(false);
+    set_int_source_hw_key("");
 
     // Ask the capture binary to finish up and close itself; the plain
     // close follows its EOF, or the grace deadline.
@@ -2207,10 +2237,14 @@ void kis_datasource::handle_packet_interfaces_report_v3(uint32_t seqno, uint16_t
             break;
     }
 
+    auto builder = get_source_builder();
+    const auto hw_group = builder == nullptr ? std::string{} :
+        datasource_hwid::key_group(builder->get_hw_share_group(), builder->get_source_type());
+
     // A malformed report still answers with the entries decoded before the bad field
     for (const auto& li : report.ifaces) {
         auto intf = std::make_shared<kis_datasource_interface>(listed_interface_entry_id);
-        intf->set_prototype(get_source_builder());
+        intf->set_prototype(builder);
         intf->set_datasource_version(report.version);
         intf->populate(li.iface, li.flags);
 
@@ -2220,8 +2254,13 @@ void kis_datasource::handle_packet_interfaces_report_v3(uint32_t seqno, uint16_t
         if (li.hardware)
             intf->set_hardware(*li.hardware);
 
+        if (li.hw_id)
+            intf->set_hw_key(datasource_hwid::hw_key(hw_group, *li.hw_id));
+
         ifaces.push_back(intf);
     }
+
+    const bool warn_hwid = report.n_hwid_ignored > 0 && builder != nullptr && builder->claim_hw_id_warning();
 
     if (report.status == kis_listreport_status::malformed) {
         _MSG_ERROR("Kismet datasource got malformed v3 LISTREPORT");
@@ -2233,6 +2272,14 @@ void kis_datasource::handle_packet_interfaces_report_v3(uint32_t seqno, uint16_t
     handle_interfaces_report_v3_callback(report.seqno, code, lock, ifaces);
 
     const auto n_refused = report.n_refused;
+
+    if (warn_hwid) {
+        lock.unlock();
+        _MSG_ERROR("The {} capture tool listed {} interface(s) with a hardware id Kismet doesn't "
+                "accept; they're listed on their own.  This is reported once.",
+                builder->get_source_type(), report.n_hwid_ignored);
+        lock.lock();
+    }
 
     if (n_refused > 0) {
         lock.unlock();
@@ -2618,6 +2665,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     }
 
     if (code == 0) {
+        set_int_source_hw_key("");
         trigger_error(msg);
         set_int_source_error_reason(msg);
         handle_opensource_report_v3_callback(report_seqno, code, lock, msg);
@@ -2693,6 +2741,31 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         }
 
         set_int_source_hardware(clean_capture_text(hw_s, hw_sz));
+    }
+
+    // Only groups sources with listed interfaces, so a bad id is ignored instead of failing the
+    // open; the type is checked first because a failed read leaves the whole tree in error.
+    // Remote sources get no key: another host's usb:1-2 isn't this host's.
+    std::string open_hw_key;
+    bool bad_hw_id = false;
+    auto hwid_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_HWID);
+    if (mpack_tree_error(&tree) != mpack_ok) {
+        _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
+        trigger_error("invalid v3 OPENREPORT");
+        handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+        return;
+    }
+    if (!mpack_node_is_missing(hwid_n)) {
+        const auto builder = get_source_builder();
+
+        if (mpack_node_type(hwid_n) != mpack_type_str ||
+                !datasource_hwid::hw_id_ok(std::string_view(mpack_node_data(hwid_n), mpack_node_data_len(hwid_n)))) {
+            bad_hw_id = builder != nullptr && builder->claim_hw_id_warning();
+        } else if (!get_source_remote() && builder != nullptr) {
+            open_hw_key = datasource_hwid::hw_key(
+                    datasource_hwid::key_group(builder->get_hw_share_group(), builder->get_source_type()),
+                    std::string_view(mpack_node_data(hwid_n), mpack_node_data_len(hwid_n)));
+        }
     }
 
     // set the basic channel and channel hopping parameters from the remote in case we're
@@ -2893,6 +2966,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     set_int_source_running(code != 0);
     set_source_paused(0);
     set_int_source_error(code == 0);
+    set_int_source_hw_key(code != 0 ? open_hw_key : std::string{});
     // A successful open clears a stale reason such as "Source disabled"
     if (code != 0) {
         set_int_source_error_reason("");
@@ -2900,6 +2974,16 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     }
 
     handle_opensource_report_v3_callback(report_seqno, code, lock, msg);
+
+    if (code != 0 && !open_hw_key.empty())
+        post_hw_contention_check();
+
+    if (bad_hw_id) {
+        lock.unlock();
+        _MSG_ERROR("The {} capture tool opened '{}' with a hardware id Kismet doesn't accept; it isn't "
+                "grouped with other interfaces.  This is reported once.",
+                get_source_builder()->get_source_type(), get_source_name());
+    }
 }
 
 bool kis_datasource::handle_sub_gps(mpack_node_t& root, mpack_tree_t *tree,
@@ -4698,6 +4782,8 @@ void kis_datasource::register_fields() {
     register_field("kismet.datasource.interface", "Interface", &source_interface);
     register_field("kismet.datasource.capture_interface", "Interface", &source_cap_interface);
     register_field("kismet.datasource.hardware", "Hardware / chipset", &source_hardware);
+    register_field("kismet.datasource.hw_key",
+            "Hardware key, shared with listed interfaces and sources on the same hardware", &source_hw_key);
 
     register_field("kismet.datasource.hop_group", "Hop group (hopgroup= option)",
             &source_hop_group);

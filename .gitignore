@@ -57,6 +57,7 @@ test/capture_framework/list_privdrop_test
 test/capture_framework/printable_test
 test/capture_framework/printable_fuzz
 test/capture_framework/verbose_escape_test
+test/capture_framework/list_hwid_test
 test/firmware_file/fw_privilege_test
 test/serial_baud/baud_test
 test/device_open/device_open_test
@@ -97,6 +98,8 @@ test/wired_helper/procids_fuzz
 test/external_policy/policy_test
 test/external_listreport/listreport_test
 test/external_listreport/listreport_fuzz
+test/datasource_hwid/hwid_key_test
+test/datasource_hwid/hwid_fuzz
 test/fd_close/fd_close_test
 test/list_sources/frame_test
 test/list_sources/run_test

@@ -1223,6 +1223,9 @@ void cf_params_interface_free(cf_params_interface_t *pi) {
     if (pi->hardware != NULL)
         free(pi->hardware);
 
+    if (pi->hw_id != NULL)
+        free(pi->hw_id);
+
     if (pi->channels != NULL) {
         size_t x = 0;
         for (x = 0; x < pi->channels_len; x++) {
@@ -1232,6 +1235,37 @@ void cf_params_interface_free(cf_params_interface_t *pi) {
     }
 
     free(pi);
+}
+
+void cf_params_list_interface_free(cf_params_list_interface_t *li) {
+    if (li == NULL)
+        return;
+
+    free(li->interface);
+    free(li->flags);
+    free(li->hardware);
+    free(li->hw_id);
+    free(li);
+}
+
+int cf_hwid_ok(const char *hw_id) {
+    size_t i;
+
+    if (hw_id == NULL || hw_id[0] == 0)
+        return 0;
+
+    for (i = 0; hw_id[i] != 0; i++) {
+        unsigned char c = (unsigned char) hw_id[i];
+
+        if (i >= CF_HWID_MAX_LEN)
+            return 0;
+
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == ':' || c == '.' || c == '_' || c == '-'))
+            return 0;
+    }
+
+    return 1;
 }
 
 cf_params_spectrum_t *cf_params_spectrum_new() {
@@ -1624,16 +1658,15 @@ void cf_handler_list_devices(kis_capture_handler_t *caph) {
                     fputs(")", stderr);
                 }
 
+                if (cf_hwid_ok(interfaces[i]->hw_id)) {
+                    fputs(" [", stderr);
+                    fputs(interfaces[i]->hw_id, stderr);
+                    fputs("]", stderr);
+                }
+
                 fprintf(stderr, "\n");
 
-                if (interfaces[i]->interface != NULL)
-                    free(interfaces[i]->interface);
-                if (interfaces[i]->flags != NULL)
-                    free(interfaces[i]->flags);
-                if (interfaces[i]->hardware != NULL)
-                    free(interfaces[i]->hardware);
-
-                free(interfaces[i]);
+                cf_params_list_interface_free(interfaces[i]);
             }
 
         }
@@ -3856,18 +3889,8 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
             cf_send_listresp(caph, seqno, cbret >= 0, msgstr, interfaces, cbret < 0 ? 0 : cbret);
 
             if (cbret > 0) {
-                for (i = 0; i < (size_t) cbret; i++) {
-                    if (interfaces[i] != NULL) {
-                        if (interfaces[i]->interface != NULL)
-                            free(interfaces[i]->interface);
-                        if (interfaces[i]->flags != NULL)
-                            free(interfaces[i]->flags);
-                        if (interfaces[i]->hardware != NULL)
-                            free(interfaces[i]->hardware);
-
-                        free(interfaces[i]);
-                    }
-                }
+                for (i = 0; i < (size_t) cbret; i++)
+                    cf_params_list_interface_free(interfaces[i]);
 
                 free(interfaces);
             }
@@ -6455,7 +6478,8 @@ int cf_send_listresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
         }
     }
 
-    est_len += 4 * len;
+    /* Array header, and per entry a map header plus four keys with str16 headers */
+    est_len += 5 + 20 * len;
 
     /* Calculate the length of all interface data */
     for (i = 0; i < len; i++) {
@@ -6469,6 +6493,15 @@ int cf_send_listresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
 
         if (interfaces[i]->hardware != NULL) {
             est_len += strlen(interfaces[i]->hardware);
+        }
+
+        if (interfaces[i]->hw_id != NULL) {
+            if (cf_hwid_ok(interfaces[i]->hw_id)) {
+                est_len += strlen(interfaces[i]->hw_id);
+            } else if (caph->verbose) {
+                fprintf(stderr, "WARNING: %s listed interface %zu with an invalid hardware id; "
+                        "not sending it\n", caph->capsource_type, i);
+            }
         }
     }
 
@@ -6517,6 +6550,11 @@ int cf_send_listresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
         if (interfaces[i]->hardware != NULL) {
             mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HW);
             mpack_write_cstr(&writer, interfaces[i]->hardware);
+        }
+
+        if (cf_hwid_ok(interfaces[i]->hw_id)) {
+            mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HWID);
+            mpack_write_cstr(&writer, interfaces[i]->hw_id);
         }
 
         mpack_complete_map(&writer);
@@ -6686,6 +6724,16 @@ int cf_send_openresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
         for (i = 0; i < interface->channels_len; i++) {
             est_len += strlen(interface->channels[i]);
         }
+
+        if (interface->hw_id != NULL) {
+            if (cf_hwid_ok(interface->hw_id)) {
+                /* key + str8 header */
+                est_len += 3 + strlen(interface->hw_id);
+            } else if (caph->verbose) {
+                fprintf(stderr, "WARNING: %s opened with an invalid hardware id; not sending it\n",
+                        caph->capsource_type);
+            }
+        }
     }
 
     if (uuid != NULL) {
@@ -6754,6 +6802,11 @@ int cf_send_openresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
         if (interface->hardware != NULL) {
             mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_HARDWARE);
             mpack_write_cstr(&writer, interface->hardware);
+        }
+
+        if (cf_hwid_ok(interface->hw_id)) {
+            mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_HWID);
+            mpack_write_cstr(&writer, interface->hw_id);
         }
 
         if (interface->chanset != NULL) {

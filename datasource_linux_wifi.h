@@ -88,6 +88,7 @@ public:
         set_source_type("linuxwifi");
         set_source_description("Capture from Linux Wi-Fi devices using (old) wireless "
                 "extensions or (new) mac80211 controls");
+        set_hw_share_group("wifi");
 
 #ifdef SYS_LINUX
         // We can probe an interface

@@ -73,6 +73,7 @@ public:
         set_source_type("usbwifi");
         set_source_description("Capture from USB Wi-Fi adapters using Linux drivers in userspace "
                 "via libusb");
+        set_hw_share_group("wifi");
 
         set_probe_capable(true);
         set_list_capable(true);

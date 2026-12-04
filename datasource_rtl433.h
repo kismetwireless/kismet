@@ -82,6 +82,7 @@ public:
     virtual void initialize() override {
         set_source_type("rtl433");
         set_source_description("rtl_433 USB SDR");
+        set_hw_share_group("rtlsdr");
 
         set_probe_capable(true);
         set_list_capable(true);

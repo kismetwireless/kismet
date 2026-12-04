@@ -20,6 +20,8 @@
 
 #include <algorithm>
 
+#include "datasource_catalog.h"
+#include "datasource_hwid.h"
 #include "fmt.h"
 #include "list_sources_output.h"
 #include "nlohmann/json.hpp"
@@ -96,6 +98,9 @@ std::string render_json(const std::vector<helper_result>& results) {
     auto arr = nlohmann::json::array();
 
     for (const auto& r : results) {
+        // As the server keys them; the key is this run's, so keys match only within one output
+        const auto hw_group = datasource_hwid::key_group(datasource_catalog_hw_share_group(r.type), r.type);
+
         for (const auto& i : r.ifaces) {
             // Split as kis_datasource_interface::populate does: on commas, empty tokens dropped
             auto opts = nlohmann::json::array();
@@ -115,6 +120,7 @@ std::string render_json(const std::vector<helper_result>& results) {
                 {"kismet.datasource.probed.in_use_uuid", std::string(unused_uuid)},
                 {"kismet.datasource.probed.hardware", i.hardware.value_or("")},
                 {"kismet.datasource.probed.datasource_version", r.version},
+                {"kismet.datasource.probed.hw_key", i.hw_id ? datasource_hwid::hw_key(hw_group, *i.hw_id) : std::string{}},
                 {"kismet.datasource.type_driver", std::move(driver)},
             });
         }

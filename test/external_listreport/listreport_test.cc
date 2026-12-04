@@ -36,6 +36,7 @@ constexpr uint64_t k_iface = KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_IFACE;
 constexpr uint64_t k_flags = KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_FLAGS;
 constexpr uint64_t k_hw = KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HW;
 constexpr uint64_t k_capif = KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CAPIFACE;
+constexpr uint64_t k_hwid = KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HWID;
 
 // A map from already-encoded key/value pairs
 static std::string mapof(const std::vector<std::pair<uint64_t, std::string>>& kv) {
@@ -332,6 +333,64 @@ static void test_hostile_text() {
     }
 }
 
+// Hardware ids group rows only: a bad one is dropped and counted, its row stays, and the
+// rest of the report still decodes
+static void test_hwid() {
+    const auto hw = [](const std::string& name, const std::string& v) {
+        return mapof({{k_iface, mp::str(name)}, {k_hwid, v}});
+    };
+
+    auto r = decode_listreport(report(80, {
+                hw("a", mp::str("usb:1-2.3")),
+                hw("b", mp::str("pci:0000:03:00.0")),
+                hw("c", mp::str("sys:0123456789abcdef")),
+                hw("d", mp::bin("usb:3-1")),
+                entry("e"),
+                }), 0);
+    CHECK(r.status == st::ok);
+    CHECK(r.n_hwid_ignored == 1);
+    CHECK(r.ifaces.size() == 5);
+    if (r.ifaces.size() == 5) {
+        CHECK(r.ifaces[0].hw_id && *r.ifaces[0].hw_id == "usb:1-2.3");
+        CHECK(r.ifaces[1].hw_id && *r.ifaces[1].hw_id == "pci:0000:03:00.0");
+        CHECK(r.ifaces[2].hw_id && *r.ifaces[2].hw_id == "sys:0123456789abcdef");
+        // Only a msgpack str is an id
+        CHECK(!r.ifaces[3].hw_id);
+        CHECK(!r.ifaces[4].hw_id);
+    }
+
+    // Wrong types and invalid text: every row listed, none with an id, the entry after still decoded
+    r = decode_listreport(report(81, {
+                hw("a", mp::uint(7)),
+                hw("b", mp::nil()),
+                hw("c", mp::arr(0)),
+                hw("d", mp::str("usb:1-2/../3")),
+                hw("e", mp::str("wifi:wlan0")),
+                hw("f", mp::str("usb:1-2\x01")),
+                hw("g", mp::str(std::string("sys:").append(80, 'a'))),
+                hw("h", mp::str("")),
+                hw("i", mp::str("usb:1-2.3")),
+                }), 0);
+    CHECK(r.status == st::ok);
+    CHECK(r.n_hwid_ignored == 8);
+    CHECK(r.ifaces.size() == 9);
+    for (size_t i = 0; i < r.ifaces.size(); i++)
+        CHECK(i == 8 ? r.ifaces[i].hw_id.has_value() : !r.ifaces[i].hw_id.has_value());
+
+    // A row refused for its name is refused before its id is looked at
+    r = decode_listreport(report(82, {hw("bad\x01", mp::str("x"))}), 0);
+    CHECK(r.status == st::ok);
+    CHECK(r.n_refused == 1);
+    CHECK(r.n_hwid_ignored == 0);
+    CHECK(r.ifaces.empty());
+
+    // A duplicated key is a malformed map, as for the other fields
+    r = decode_listreport(report(83, {entry("ok"),
+                mapof({{k_iface, mp::str("x")}, {k_hwid, mp::str("usb:1-1")}, {k_hwid, mp::str("usb:1-2")}})}), 0);
+    CHECK(r.status == st::malformed);
+    CHECK(r.ifaces.size() == 1);
+}
+
 static void test_many() {
     std::vector<std::string> entries;
     for (unsigned int i = 0; i < 10000; i++) {
@@ -362,6 +421,7 @@ int main() {
     test_lengths();
     test_ids_refused();
     test_hostile_text();
+    test_hwid();
     test_many();
 
     if (failures) {

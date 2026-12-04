@@ -101,6 +101,7 @@ public:
     virtual void initialize() override {
         set_source_type("zigbee900sdr");
         set_source_description("Legacy 900MHz IEEE 802.15.4 BPSK Zigbee via RTL-SDR");
+        set_hw_share_group("rtlsdr");
 
         set_probe_capable(true);
         set_list_capable(false);
