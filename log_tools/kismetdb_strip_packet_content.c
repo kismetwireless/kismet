@@ -43,6 +43,35 @@ static int journal_delete_cb(void *aux, int argc, char **data, char **cols) {
     return 0;
 }
 
+/* The first -journal, -wal or -shm already next to path, in *found (to be freed); sqlite
+ * would replay a -journal or -wal into the copy made at path */
+static bool side_file_present(const char *path, char **found) {
+    static const char *suffixes[] = { "-journal", "-wal", "-shm" };
+    const size_t len = strlen(path) + sizeof("-journal");
+    struct stat st;
+    size_t i;
+
+    for (i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char *p = malloc(len);
+
+        if (p == NULL) {
+            fprintf(stderr, "ERROR:  Out of memory\n");
+            exit(1);
+        }
+
+        snprintf(p, len, "%s%s", path, suffixes[i]);
+
+        if (lstat(p, &st) == 0) {
+            *found = p;
+            return true;
+        }
+
+        free(p);
+    }
+
+    return false;
+}
+
 void print_help(char *argv) {
     printf("Kismet packet content strip tool.\n");
     printf("A simple tool for stripping the packet data from a KismetDB log file.\n");
@@ -67,7 +96,7 @@ int main(int argc, char *argv[]) {
     optind = 0;
     opterr = 0;
 
-    char *in_fname = NULL, *out_fname = NULL;
+    char *in_fname = NULL, *out_fname = NULL, *side_fname = NULL;
     bool verbose = false;
     bool force = false;
     bool delete_mode = false;
@@ -122,6 +151,14 @@ int main(int argc, char *argv[]) {
     } else if (force == false) {
         fprintf(stderr, "ERROR:  Output file '%s' exists already; use --force to "
                 "clobber the file.\n", out_fname);
+        exit(1);
+    }
+
+    if (side_file_present(out_fname, &side_fname)) {
+        fprintf(stderr, "ERROR:  '%s' is already next to the output file, and sqlite would "
+                "take it into the stripped log; move it aside first (--force doesn't remove "
+                "it).\n", side_fname);
+        free(side_fname);
         exit(1);
     }
 

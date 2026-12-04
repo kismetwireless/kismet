@@ -673,12 +673,24 @@ std::string config_file::process_log_template(const std::string& path, const std
     return logtemplate;
 }
 
+// A log name is taken by anything at it (a link too), its compressed copies, or the side
+// files a sqlite log leaves, which sqlite would take into a new log of that name
+static bool log_name_taken(const std::string& logfile) {
+    struct stat filstat;
+
+    for (const auto suffix : {"", ".gz", ".bz2", "-journal", "-wal", "-shm"}) {
+        if (lstat((logfile + suffix).c_str(), &filstat) == 0)
+            return true;
+    }
+
+    return false;
+}
+
 std::string config_file::expand_log_path(const std::string& path, const std::string& logname, 
         const std::string& type, int start, int overwrite) {
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file expand_log_path");
 
     auto have_incremental = path.find("%i") != std::string::npos || path.find("%I") != std::string::npos;
-    struct stat filstat;
 
     if (have_incremental) {
         // If we don't have a number we want to use, find the next free
@@ -688,15 +700,7 @@ std::string config_file::expand_log_path(const std::string& path, const std::str
             if (overwrite)
                 return logfile;
 
-            if (stat(logfile.c_str(), &filstat) == 0)
-                continue;
-
-            auto lfgz = logfile + ".gz";
-            if (stat(lfgz.c_str(), &filstat) == 0)
-                continue;
-
-            auto lfbz = logfile + ".bz2";
-            if (stat(lfbz.c_str(), &filstat) == 0)
+            if (log_name_taken(logfile))
                 continue;
 
             return logfile;
@@ -712,15 +716,7 @@ std::string config_file::expand_log_path(const std::string& path, const std::str
     if (overwrite)
         return logfile;
 
-    if (stat(logfile.c_str(), &filstat) == 0)
-        return "";
-
-    auto lfgz = logfile + ".gz";
-    if (stat(lfgz.c_str(), &filstat) == 0)
-        return "";
-
-    auto lfbz = logfile + ".bz2";
-    if (stat(lfbz.c_str(), &filstat) == 0)
+    if (log_name_taken(logfile))
         return "";
 
     return logfile;

@@ -369,10 +369,23 @@ protected:
 
     // kis_log_journal_mode
     kismetdb_journal::journal_mode journal_opt();
-    // Set up a new file's journal and begin its first transaction; the caller has db to
-    // itself.  Returns what went wrong, and in mode whether and why a WAL fell back to
-    // persist, for the caller to report once it holds no locks.
-    std::string start_journal(kismetdb_journal::log_file file, kismetdb_journal::mode_result& mode);
+    // Start logging to a new file whose journal is set up as mode: its state, and its first
+    // transaction.  The caller has db to itself.  Returns what went wrong.
+    std::string start_journal(const kismetdb_journal::mode_result& mode);
+    // Make a new file at path and set it up as db: its tables and journal, waiting up to
+    // busy_budget for another program that has it open as it's made, then start_journal().
+    // Refuses a path that exists, has side files Kismet didn't make, or stops being the file
+    // Kismet made there before the journal is set up.  journal_err says what
+    // went wrong with the journal, and mode whether and why a WAL fell back to persist.  On a
+    // failure db is closed, the file Kismet made is removed, the current file's state is left
+    // alone, and err says why; closing can checkpoint and delete a planted -wal sqlite had
+    // already opened.  Nothing is reported, for callers holding locks.
+    bool open_new_file(const std::string& path, std::chrono::milliseconds busy_budget,
+            kismetdb_journal::mode_result& mode, std::string& journal_err, std::string& err);
+    // Warns once per directory when other users could put files in the log's directory, and
+    // notes one that belongs to another user
+    void check_log_dir(const std::string& path);
+    std::string checked_log_dir;
     static void report_wal_unavailable(const std::string& path,
             const kismetdb_journal::mode_result& mode);
 

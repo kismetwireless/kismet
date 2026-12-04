@@ -238,24 +238,18 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     auto timetracker =
         Globalreg::fetch_mandatory_global_as<time_tracker>("TIMETRACKER");
 
-    struct stat st;
-    const auto file = lstat(in_path.c_str(), &st) == 0 ? kismetdb_journal::log_file::existing :
-        kismetdb_journal::log_file::created;
+    check_log_dir(in_path);
 
-    bool dbr = database_open(in_path, SQLITE_OPEN_FULLMUTEX);
+    // Go into transactional mode where we only commit every 10 seconds.  Each file, rotated
+    // ones too, tries WAL when it's configured, and falls back to persist on its own.
+    journal_cfg = journal_opt();
 
-    if (!dbr) {
-        _MSG_FATAL("Unable to open KismetDB log at '{}'; check that the directory exists "
-                "and that you have write permissions to it.", in_path);
-        Globalreg::globalreg->fatal_condition = true;
-        return false;
-    }
+    kismetdb_journal::mode_result first_journal;
+    std::string journal_err, open_err;
 
-    dbr = database_upgrade_db() > 0;
-
-    if (!dbr) {
-        close_log();
-        _MSG_FATAL("Unable to update existing KismetDB log at {}", in_path);
+    if (!open_new_file(in_path, kismetdb_journal::open_busy_budget, first_journal, journal_err,
+                open_err)) {
+        _MSG_FATAL("Unable to open KismetDB log at '{}': {}", in_path, open_err);
         Globalreg::globalreg->fatal_condition = true;
         return false;
     }
@@ -266,12 +260,6 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     if (!dbuuid.error)
         set_int_log_uuid(dbuuid);
 
-    // Go into transactional mode where we only commit every 10 seconds.  Each file, rotated
-    // ones too, tries WAL when it's configured, and falls back to persist on its own.
-    journal_cfg = journal_opt();
-
-    kismetdb_journal::mode_result first_journal;
-    auto journal_err = start_journal(file, first_journal);
     report_wal_unavailable(in_path, first_journal);
     if (!journal_err.empty())
         _MSG_ERROR("kismetdb log '{}': {}", in_path, journal_err);
@@ -883,10 +871,7 @@ void kis_database_logfile::report_wal_unavailable(const std::string& path,
             kismetdb_journal::fallback_cause(mode.wal_rc), mode.wal_unavailable);
 }
 
-std::string kis_database_logfile::start_journal(kismetdb_journal::log_file file,
-        kismetdb_journal::mode_result& mode) {
-    std::string err;
-    mode = kismetdb_journal::apply_mode(db, journal_cfg, file, err);
+std::string kis_database_logfile::start_journal(const kismetdb_journal::mode_result& mode) {
     journal_active = mode.mode;
     journal_page_size = kismetdb_journal::pragma_int(db, "PRAGMA page_size");
     hold_ended();
@@ -895,9 +880,111 @@ std::string kis_database_logfile::start_journal(kismetdb_journal::log_file file,
 
     std::string begin_err;
     if (kismetdb_journal::begin(db, begin_err) != SQLITE_OK)
-        err += (err.empty() ? "" : "; ") + std::string{"couldn't start a transaction: "} + begin_err;
+        return "couldn't start a transaction: " + begin_err;
 
-    return err;
+    return "";
+}
+
+bool kis_database_logfile::open_new_file(const std::string& path,
+        std::chrono::milliseconds busy_budget, kismetdb_journal::mode_result& mode,
+        std::string& journal_err, std::string& err) {
+    using kismetdb_journal::side_files;
+
+    auto foreign = kismetdb_journal::foreign_side_files(path, side_files::none);
+    if (!foreign.empty()) {
+        err = "Kismet didn't make " + foreign + ", which sqlite would take into the new log; "
+            "move them out of the way";
+        return false;
+    }
+
+    std::string create_err;
+    kismetdb_journal::file_id made_id;
+    switch (kismetdb_journal::create_log_file(path, made_id, create_err)) {
+        case kismetdb_journal::create_result::created:
+            break;
+        case kismetdb_journal::create_result::exists:
+            err = "something is already at that path, and Kismet won't log into it";
+            return false;
+        case kismetdb_journal::create_result::failed:
+            err = "couldn't make the file (" + create_err + "); check that the directory "
+                "exists and that Kismet can write to it";
+            return false;
+    }
+
+    // Closing the last connection to a WAL checkpoints it and deletes the -wal, a planted one
+    // too, into the file that's then removed; other side files Kismet didn't make stay, as
+    // does a file swapped in for Kismet's
+    auto abandon = [this, &path, &err, &made_id](const std::string& why) {
+        if (db != nullptr)
+            sqlite3_close_v2(db);
+        db = nullptr;
+        if (kismetdb_journal::made_file_state(path, made_id) != kismetdb_journal::made_file::replaced)
+            unlink(path.c_str());
+        err = why;
+        return false;
+    };
+
+    constexpr auto replaced_why = "the file Kismet made was moved or replaced as the new log was "
+        "set up; something else is writing to the log directory";
+
+    bool made;
+    {
+        // Another program that opens the file as it's made only holds it for a moment
+        kismetdb_journal::busy_wait w(busy_budget);
+        made = database_open(path, SQLITE_OPEN_FULLMUTEX) && database_upgrade_db() > 0;
+    }
+
+    if (!made)
+        return abandon("couldn't make its tables");
+
+    if (kismetdb_journal::made_file_state(path, made_id) != kismetdb_journal::made_file::written)
+        return abandon(replaced_why);
+
+    // In the default journal mode sqlite has removed its -journal by now, and made no -wal
+    foreign = kismetdb_journal::foreign_side_files(path, side_files::none);
+    if (!foreign.empty())
+        return abandon("Kismet didn't make " + foreign + ", which appeared as the new log was "
+                "made; something else is writing to the log directory");
+
+    journal_err.clear();
+    mode = kismetdb_journal::apply_mode(db, journal_cfg, kismetdb_journal::log_file::created,
+            journal_err);
+
+    // A WAL that holds anything before the first insert came from somewhere else
+    foreign = kismetdb_journal::foreign_side_files(path, side_files::own);
+    if (!foreign.empty())
+        return abandon("Kismet didn't make " + foreign + ", which appeared as the new log was "
+                "made; something else is writing to the log directory");
+
+    // Last, so the side files were checked against the log's own owner
+    if (kismetdb_journal::made_file_state(path, made_id) != kismetdb_journal::made_file::written)
+        return abandon(replaced_why);
+
+    const auto begin_err = start_journal(mode);
+    if (!begin_err.empty())
+        journal_err += (journal_err.empty() ? "" : "; ") + begin_err;
+
+    return true;
+}
+
+void kis_database_logfile::check_log_dir(const std::string& path) {
+    const auto slash = path.find_last_of('/');
+    const auto dir = slash == std::string::npos ? std::string{"."} : path.substr(0, slash + 1);
+
+    if (dir == checked_log_dir)
+        return;
+    checked_log_dir = dir;
+
+    const auto exposure = kismetdb_journal::dir_exposure(path);
+
+    // Such as sudo from a home directory: only its owner could move the logs
+    if (exposure.risk == kismetdb_journal::dir_risk::other_owner)
+        _MSG_INFO("The kismetdb log directory {}, who can move or replace the logs in it.",
+                exposure.why);
+    else if (exposure.risk == kismetdb_journal::dir_risk::writable)
+        _MSG_ERROR("The kismetdb log directory {}.  Other users could change the log, or "
+                "plant files that sqlite takes into it; keep log directories writable only "
+                "by the user running Kismet.", exposure.why);
 }
 
 std::string kis_database_logfile::open_checkpointer(const std::string& path) {
@@ -1667,19 +1754,14 @@ void kis_database_logfile::rotate_log() {
     bool old_close_now = false;
     bool old_dropped = false;
     std::string old_rollback_err;
+    std::string open_err;
 
-    // Only remove the new file on a failure if we made it
-    struct stat st;
-    const bool new_existed = lstat(new_path.c_str(), &st) == 0;
-
-    // database_open() and database_upgrade_db() work on db
+    // open_new_file() works on db
     db = nullptr;
     rotate_stage = rotate_hold::opening;
 
-    if (!new_existed && database_open(new_path, SQLITE_OPEN_FULLMUTEX) &&
-            database_upgrade_db() > 0) {
-        journal_err = start_journal(kismetdb_journal::log_file::created, new_journal);
-
+    if (open_new_file(new_path, kismetdb_journal::rotate_open_busy_budget, new_journal,
+                journal_err, open_err)) {
         // Before the old handle is retired: once it is, a download ending closes it
         if (old_exhausted) {
             kismetdb_journal::connection_lock clk(old_db);
@@ -1699,11 +1781,6 @@ void kis_database_logfile::rotate_log() {
 
         rotated = true;
     } else {
-        if (db != nullptr)
-            sqlite3_close_v2(db);
-        if (!new_existed)
-            unlink(new_path.c_str());
-
         {
             kis_lock_guard<kis_mutex> dlk(ds_mutex, "kismetdb rotate restore");
             db = old_db;
@@ -1711,6 +1788,8 @@ void kis_database_logfile::rotate_log() {
             ds_db_uuid = old_uuid;
         }
 
+        // What went wrong with a new file that was abandoned is in open_err
+        journal_err.clear();
         std::string begin_err;
         if (kismetdb_journal::begin(db, begin_err) != SQLITE_OK)
             journal_err = "couldn't start a transaction: " + begin_err;
@@ -1759,8 +1838,8 @@ void kis_database_logfile::rotate_log() {
         // Such as a full disk; don't try, and complain, every second
         rotate_retry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         rotate_held = rotate_hold::open_failed;
-        _MSG_ERROR("Failed to open new kismetdb log '{}'; continuing to log to '{}', and "
-                "trying again in 60 seconds", new_path, old_path);
+        _MSG_ERROR("Failed to open new kismetdb log '{}' ({}); continuing to log to '{}', and "
+                "trying again in 60 seconds", new_path, open_err, old_path);
         return;
     }
 
@@ -1772,6 +1851,7 @@ void kis_database_logfile::rotate_log() {
     rotate_stage = rotate_hold::none;
 
     _MSG_INFO("Rotating to new kismetdb log '{}'", new_path);
+    check_log_dir(new_path);
 
     if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_ephemeral_dangerous", false))
         unlink(new_path.c_str());
