@@ -66,6 +66,7 @@
 #include "phy_80211_components.h"
 #include "randomized_alias.h"
 #include "phy_80211_ssidtracker.h"
+#include "phy_80211_seqstream.h"
 
 #include "datasource_dot11_scan.h"
 
@@ -739,6 +740,21 @@ protected:
 
     // Widens the karma state's first and last times of evidence to ts
     static void karma_mark_evidence(const std::shared_ptr<dot11_tracked_karma>& karma, time_t ts);
+
+    // Shared sequence counter detection (DOT11KARMA reason 4): feeds a broadcast beacon's
+    // sequence number to the streams; called with no device locks held
+    void handle_seq_stream(const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    // Marks the BSSIDs of a report as karma suspects, one device lock at a time, and raises
+    // its alert with no locks held
+    void seq_stream_report(const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info, const dot11_seqstream::report& r);
+
+    // Null when off.  seqstream_mutex is a leaf: never held with a device lock or while
+    // taking another lock.
+    std::unique_ptr<dot11_seqstream::tracker> seqstream;
+    kis_mutex seqstream_mutex;
 
     // When the BSSID last answered probes for the SSID, if within the window of ts (a second
     // sighting of an SSID it beaconed once), or 0

@@ -18,6 +18,8 @@ test/cell_decisions/decisions_test
 test/randomized_alias/linker_test
 test/btle_corotation/corotation_test
 test/btle_related/related_test
+test/dot11_seqstream/seqstream_test
+test/dot11_seqstream/seqstream_fuzz
 test/btle_expire/expire_test
 test/dot11_karma/karma_test
 test/device_rules/baseline_test
