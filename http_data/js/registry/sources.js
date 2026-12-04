@@ -23,6 +23,9 @@ import { createRegistry } from './registry.js';
 //   running     only while the source is open and running
 //   when(source, type) -> bool   a further test, given the source's sourceTypes entry
 //
+// A running source's record also carries hwSiblings when other drivers could
+// use its hardware: the listed interface records of those drivers.
+//
 // ctx, for sections and the entries below:
 //   ctx.sources            every source, as last read
 //   ctx.busy(promise, text)  cover the card with text until promise settles
@@ -53,7 +56,9 @@ export const sourceFields = createRegistry('sourceFields', {
 //                            place of a plain Enable button; built once per
 //                            interface and kept while it's listed
 //   interfaces(list, ctx) -> list   add or change listed interfaces (for
-//                            drivers whose lister can't see a busy device)
+//                            drivers whose lister can't see a busy device);
+//                            rows in use with a hardware key are passed too,
+//                            so kismet.datasource.probed.in_use_uuid may be set
 //   sortKey(intf)            order interfaces; default the interface name
 export const sourceTypes = createRegistry('sourceTypes', {
     required: [],

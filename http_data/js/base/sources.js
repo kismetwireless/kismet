@@ -72,6 +72,11 @@ export function register(kismet) {
                 format: (v, s) => el('span', {}, v, el('span', { class: 'ds-driver-desc muted' },
                     s[`${ds}.type_driver`]?.[`${ds}.driver.description`] ?? '')) },
             { title: 'Hardware', field: `${ds}.hardware`, hideEmpty: true },
+            { title: 'Also usable as', field: 'hwSiblings', show: (v) => Array.isArray(v) && v.length > 0,
+                format: (v) => [...new Set(v.map((i) => driverField(i, 'type')).filter(Boolean))].join(', '),
+                help: 'Other capture drivers Kismet could use this source\'s hardware with.  Only one can capture from ' +
+                    'it at a time; to use another, close or disable this source, then enable the hardware as that ' +
+                    'driver under Available interfaces.' },
             { title: 'Address', field: `${ds}.remote_ip`, hideEmpty: true,
                 help: 'Where a remote capture is connecting from.' },
             { title: 'Process ID', field: `${ds}.ipc_pid`, hideZero: true,
