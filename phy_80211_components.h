@@ -1708,9 +1708,11 @@ protected:
         register_field("dot11.karma.seq_stream_id",
                 "opaque id of the shared sequence number counter this BSSID was last flagged on "
                 "(reason 4): BSSIDs with the same id are one radio's pool.  Unique within a "
-                "server run, below 2^53, not derived from any address; a pool found again after "
-                "its counter was lost gets a new id, which its BSSIDs take as they are flagged "
-                "again; 0 otherwise", &seq_stream_id);
+                "server run, below 2^53, not derived from any address; a pool found again within "
+                "10 minutes after its counter was lost keeps its id when most of the BSSIDs it "
+                "is found with carried it (BSSIDs of another pool never come to carry it), else "
+                "it gets a new id which its BSSIDs take as they are flagged again; 0 otherwise",
+                &seq_stream_id);
     }
 
     std::shared_ptr<tracker_element_uint32> unbeaconed_ssids;

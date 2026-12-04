@@ -2,8 +2,9 @@
  * 6-byte record is one beacon (BSSID index, sequence number, time step, frequency, whether a
  * raised alert failed).  After every frame the streams are consistent: 2 to max_members
  * members, unique non-zero ids up to max_stream_id (also across their wrap), members unique
- * per frequency, qualified counts and ring entries in range; a report names a running stream,
- * lists at most max_members BSSIDs, and an alert every qualified one.
+ * per frequency, qualified counts and ring entries in range, a reported stream's id fixed
+ * while it runs (one taken back from an ended stream included); a report names a running
+ * stream, lists at most max_members BSSIDs, and an alert every qualified one.
  *
  *   tools/unit.sh <tree> test/dot11_seqstream/seqstream_fuzz.cc --flavor fuzz
  *
@@ -61,6 +62,8 @@ static void run(const uint8_t *data, size_t size) {
     const uint8_t b0 = data != nullptr && size > 0 ? data[0] : 10;
     tracker t(b0 & 0x7f, (b0 & 0x80) ? max_stream_id - 2 : first_stream_id(b0));
     int64_t us = 1'790'000'000LL * 1'000'000;
+    /* The id each running stream reported with */
+    std::vector<uint64_t> reported_ids(max_streams, 0);
 
     for (size_t i = 1; i + 6 <= size; i += 6) {
         const uint8_t *p = data + i;
@@ -87,6 +90,17 @@ static void run(const uint8_t *data, size_t size) {
                 t.alert_failed(r->stream_id);
         }
         consistent(t);
+
+        for (size_t s = 0; s < max_streams; s++) {
+            const auto& st = t.streams()[s];
+            if (!st.used || !st.reported) {
+                reported_ids[s] = 0;
+                continue;
+            }
+            if (reported_ids[s] != 0 && reported_ids[s] != st.id)
+                abort();
+            reported_ids[s] = st.id;
+        }
     }
 }
 

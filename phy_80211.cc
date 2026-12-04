@@ -1086,7 +1086,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         devicetracker->add_view(karma_view);
     }
 
-    // One radio beaconing as many BSSIDs, found by their shared sequence counter; about 215 KB
+    // One radio beaconing as many BSSIDs, found by their shared sequence counter; about 225 KB
     // when on
     if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_karma_seq_detect", true)) {
         // Stream ids start at random, so ids of different runs (kismetdb device records)
@@ -5719,8 +5719,9 @@ void kis_80211_phy::seq_stream_report(const std::shared_ptr<kis_packet>& in_pack
             auto karma = d11->get_karma();
             karma->set_suspect(true);
             karma->set_reason(karma->get_reason() | static_cast<uint8_t>(dot11_karma::reason::seq_stream));
-            // Ids grow with each new stream: the newest stream to flag the BSSID names it, in
-            // whatever order the reports are applied, with that stream's count
+            // The largest id to flag the BSSID names it, in whatever order the reports are
+            // applied, with that stream's count: new streams get larger ids, and a pool found
+            // again takes back the id its BSSIDs already carry
             if (r.stream_id > karma->get_seq_stream_id()) {
                 karma->set_seq_stream_id(r.stream_id);
                 karma->set_seq_stream_bssids(r.bssids);
