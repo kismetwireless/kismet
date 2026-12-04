@@ -409,6 +409,31 @@ made_file made_file_state(const std::string& path, const file_id& made) {
     return made_file_state(st, made);
 }
 
+path_state log_path_state(int lstat_errno, const struct stat& st, const file_id& made) {
+    if (lstat_errno == ENOENT || lstat_errno == ENOTDIR)
+        return path_state::moved;
+    if (lstat_errno != 0)
+        return path_state::unknown;
+    return made_file_state(st, made) == made_file::replaced ? path_state::moved : path_state::ours;
+}
+
+path_state log_path_state(const std::string& path, const file_id& made) {
+    struct stat st{};
+    const int e = lstat(path.c_str(), &st) == 0 ? 0 : errno;
+    return log_path_state(e, st, made);
+}
+
+bool log_file_watch::check(bool unknown_is_moved) {
+    if (!watched_ || moved_ || finished_)
+        return moved_;
+
+    const auto s = log_path_state(path_, made_);
+    if (s == path_state::moved || (s == path_state::unknown && unknown_is_moved))
+        moved_ = true;
+
+    return moved_;
+}
+
 bool own_side_file(const struct stat& side, const struct stat& log, bool is_wal) {
     return S_ISREG(side.st_mode) && S_ISREG(log.st_mode) && side.st_uid == log.st_uid &&
         (!is_wal || side.st_size == 0);
@@ -601,8 +626,9 @@ int step(sqlite3_stmt *stmt, std::chrono::milliseconds retry_budget, std::string
     }
 }
 
-finish_result finish(sqlite3 *db, std::chrono::milliseconds busy_budget) {
+finish_result finish(sqlite3 *db, std::chrono::milliseconds busy_budget, log_path where) {
     finish_result f;
+    const bool at_path = where == log_path::at_path;
     std::string m, e;
 
     const auto deadline = std::chrono::steady_clock::now() + busy_budget;
@@ -625,7 +651,7 @@ finish_result finish(sqlite3 *db, std::chrono::milliseconds busy_budget) {
     } else {
         append_err(f.err, "couldn't read the journal mode: " + e);
         mode_read = false;
-        was_wal = wal_file_size(path).has_value();
+        was_wal = at_path && wal_file_size(path).has_value();
     }
 
     // Waits for readers to finish with the WAL; switching to DELETE then copies nothing more
@@ -634,6 +660,12 @@ finish_result finish(sqlite3 *db, std::chrono::milliseconds busy_budget) {
         if (c.rc != SQLITE_OK)
             append_err(f.err, std::string{"final checkpoint: "} + sqlite3_errstr(c.rc));
     }
+
+    // journal_mode=DELETE removes the -wal and -shm, or the -journal, by name: at a moved
+    // log's path those may be another database's.  sqlite's close then skips its checkpoint
+    // and removes nothing, as the file has moved.
+    if (!at_path)
+        return f;
 
     // Removes the -wal and -shm, or the persist -journal.  Leaving WAL needs the log to
     // itself, and sqlite doesn't wait for that, so try again until the budget runs out.
@@ -723,27 +755,88 @@ std::string remove_unused_wal_files(sqlite3 *db, std::chrono::milliseconds busy_
 }
 
 sqlite3 *open_checkpointer(const std::string& path, std::string& err) {
-    sqlite3 *h = nullptr;
+    auto h = open_second(path, err);
+
+    if (h == nullptr || !second_sees_wal(h.get(), err))
+        return nullptr;
+
+    return h.release();
+}
+
+connection_ptr open_second(const std::string& path, std::string& err) {
+    sqlite3 *raw = nullptr;
 
     // Never creates the file; it's the open log or nothing
-    auto rc = sqlite3_open_v2(path.c_str(), &h, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr);
+    auto rc = sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr);
+    connection_ptr h{raw};
 
     if (rc != SQLITE_OK) {
-        err = h != nullptr ? sqlite3_errmsg(h) : sqlite3_errstr(rc);
-        sqlite3_close_v2(h);
+        err = h != nullptr ? sqlite3_errmsg(h.get()) : sqlite3_errstr(rc);
         return nullptr;
     }
 
-    sqlite3_busy_handler(h, busy_handler, nullptr);
+    rc = sqlite3_db_config(h.get(), SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+    if (rc != SQLITE_OK) {
+        err = std::string{"couldn't keep it from checkpointing as it closes: "} + sqlite3_errstr(rc);
+        return nullptr;
+    }
 
+    sqlite3_busy_handler(h.get(), busy_handler, nullptr);
+    return h;
+}
+
+same_file_result same_file(sqlite3 *db, sqlite3 *other, std::chrono::milliseconds busy_budget,
+        std::string& err) {
+    std::string e;
+    {
+        busy_wait w(busy_budget);
+        if (exec(db, "BEGIN IMMEDIATE", e) != SQLITE_OK) {
+            err = "couldn't lock the log to check its second connection: " + e;
+            return same_file_result::unchecked;
+        }
+    }
+
+    int rc;
+    {
+        // Another file's lock is free at once; this file's never is
+        busy_wait w(std::chrono::milliseconds(0));
+        rc = exec(other, "BEGIN IMMEDIATE", e);
+    }
+
+    auto r = same_file_result::unchecked;
+    if ((rc & 0xff) == SQLITE_BUSY) {
+        r = same_file_result::same;
+    } else if (rc == SQLITE_OK) {
+        r = same_file_result::other;
+        err = "the second connection has another file";
+    } else {
+        err = "the second connection couldn't read the log: " + e;
+    }
+
+    std::string re;
+    if (!sqlite3_get_autocommit(other) && exec(other, "ROLLBACK", re) != SQLITE_OK) {
+        append_err(err, "couldn't end the second connection's transaction: " + re);
+        if (r == same_file_result::same)
+            r = same_file_result::unchecked;
+    }
+
+    if (exec(db, "ROLLBACK", re) != SQLITE_OK) {
+        append_err(err, "couldn't unlock the log: " + re);
+        if (r == same_file_result::same)
+            r = same_file_result::unchecked;
+    }
+
+    return r;
+}
+
+bool second_sees_wal(sqlite3 *h, std::string& err) {
     std::string m, e;
     if (pragma_text(h, "PRAGMA journal_mode", m, e) != SQLITE_OK || m != "wal") {
         err = e.empty() ? "the log isn't in WAL mode (" + m + ")" : e;
-        sqlite3_close_v2(h);
-        return nullptr;
+        return false;
     }
 
-    return h;
+    return true;
 }
 
 unsigned int repeat_report::failed(std::chrono::steady_clock::time_point now) {

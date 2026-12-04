@@ -198,6 +198,7 @@ protected:
         std::string path;
         uuid log_uuid;
         std::string reason;
+        std::shared_ptr<kismetdb_journal::log_file_watch> watch;
     };
     std::map<sqlite3 *, retired_handle> retired_handles;
 
@@ -252,17 +253,29 @@ protected:
     // A handle a rotation or close replaces: true when no download reads it, and the caller
     // closes it with close_finished(); otherwise the last download using it does
     bool retire_handle(sqlite3 *h, const std::string& path, const uuid& log_uuid,
-            const std::string& reason);
+            const std::string& reason, const std::shared_ptr<kismetdb_journal::log_file_watch>& watch);
 
     // A finished file ends as a single .kismet, then closes; nothing else may use the handle.
-    // It doesn't log, so callers report it with report_finished() once they hold no locks.
+    // A file moved from its path is finished only through sqlite's open files.  It doesn't
+    // log, so callers report it with report_finished() once they hold no locks.
     struct finished_file {
         bool closed = false;
+        bool moved = false;
         kismetdb_journal::finish_result finish;
     };
-    finished_file close_finished(sqlite3 *h);
+    finished_file close_finished(sqlite3 *h, const std::shared_ptr<kismetdb_journal::log_file_watch>& watch);
+    // A moved file is reported as moved instead, and isn't announced as finished: what's at
+    // its path isn't Kismet's
     void report_finished(const std::string& path, const uuid& in_log_uuid, const std::string& reason,
-            const finished_file& f);
+            const finished_file& f, const std::shared_ptr<kismetdb_journal::log_file_watch>& watch);
+
+    // The current file's path against the file Kismet made, made with the file; set with db
+    // to itself, read with a writer guard.  Each user keeps the one of the file it has.
+    std::shared_ptr<kismetdb_journal::log_file_watch> file_watch;
+    // kis_log_ephemeral_dangerous: each file is unlinked as it opens
+    bool log_ephemeral = false;
+    // The one report of a file moved from its path, if it was; no locks held
+    static void report_moved(kismetdb_journal::log_file_watch& watch);
 
     class db_writer_guard {
     public:
@@ -430,9 +443,13 @@ protected:
     // went wrong with the journal, and mode whether and why a WAL fell back to persist.  On a
     // failure db is closed, the file Kismet made is removed, the current file's state is left
     // alone, and err says why; closing can checkpoint and delete a planted -wal sqlite had
-    // already opened.  Nothing is reported, for callers holding locks.
+    // already opened.  Nothing is reported, for callers holding locks.  A WAL log also gets
+    // its second connection, made before the WAL and checked to be on the same file, for the
+    // caller to install; second_err says why it has none.  On success file_watch is the new
+    // file's, and an ephemeral file is unlinked.
     bool open_new_file(const std::string& path, std::chrono::milliseconds busy_budget,
-            kismetdb_journal::mode_result& mode, std::string& journal_err, std::string& err);
+            kismetdb_journal::mode_result& mode, std::string& journal_err, std::string& err,
+            kismetdb_journal::connection_ptr& second, std::string& second_err);
     // Warns once per directory when other users could put files in the log's directory, and
     // notes one that belongs to another user
     void check_log_dir(const std::string& path);
@@ -467,8 +484,9 @@ protected:
     sqlite3 *checkpoint_db;
     // A rotation or close has taken it; the tick then skips its catch-up checkpoint
     bool checkpoint_taken;
-    // Opens one for the current file when it's in WAL mode; returns why it couldn't
-    std::string open_checkpointer(const std::string& path);
+    // The current file's, from open_new_file(), or none; never opened by path later, as
+    // another file may be at the path by then
+    void install_checkpointer(kismetdb_journal::connection_ptr h);
     // Takes it from the commit tick, for the caller to close or give back
     sqlite3 *take_checkpointer();
     void restore_checkpointer(sqlite3 *h);
