@@ -48,6 +48,7 @@
 
 #include "../config.h"
 #include "../capture_framework.h"
+#include "../capture_hwid.h"
 #include "../firmware_file.h"
 
 #include "common/uwifi_kismet.h"
@@ -248,6 +249,25 @@ static bool usbwifi_known(const char *ifname, char *hw, size_t hw_len) {
     return found;
 }
 
+/* usb:<bus>-<ports> from the libusb path, the id linuxwifi gives the same adapter */
+static char *usbwifi_hw_id(const char *usb_path) {
+    char id[CF_HWID_BUFSZ];
+
+    if (cf_hwid_usb_name(id, sizeof(id), usb_path) < 0)
+        return NULL;
+
+    return strdup(id);
+}
+
+/* None when another listed interface is on the same adapter: one id must mean one radio */
+static char *usbwifi_list_hw_id(const struct uwifi_kis_iface *list, size_t n, size_t idx) {
+    for (size_t i = 0; i < n; i++)
+        if (i != idx && strcmp(list[i].usb_path, list[idx].usb_path) == 0)
+            return NULL;
+
+    return usbwifi_hw_id(list[idx].usb_path);
+}
+
 /* The UUID is derived from the adapter's MAC so it survives re-plugging */
 static char *usbwifi_uuid(struct uwifi_dev *dev) {
     const uint8_t *mac = uwifi_kis_mac(dev);
@@ -263,6 +283,7 @@ static char *usbwifi_uuid(struct uwifi_dev *dev) {
 static int usbwifi_fill_interface(struct uwifi_dev *dev, const char *ifname, bool ht, bool vht,
         cf_params_interface_t *iface, char *msg) {
     char hw[128];
+    char path[32];
 
     if (uwifi_kis_channels(dev, ht, vht, &iface->channels, &iface->channels_len) < 0 ||
             iface->channels_len == 0) {
@@ -273,6 +294,9 @@ static int usbwifi_fill_interface(struct uwifi_dev *dev, const char *ifname, boo
     uwifi_kis_hardware(dev, hw, sizeof(hw));
     iface->hardware = strdup(hw);
     iface->capif = strdup(ifname);
+
+    uwifi_kis_usb_path(dev, path, sizeof(path));
+    iface->hw_id = usbwifi_hw_id(path);
 
     return 0;
 }
@@ -306,14 +330,28 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
         return 0;
     }
 
+    size_t built = 0;
+
     for (size_t i = 0; i < n; i++) {
-        (*interfaces)[i] = (cf_params_list_interface_t *) calloc(1, sizeof(cf_params_list_interface_t));
-        (*interfaces)[i]->interface = strdup(list[i].ifname);
-        (*interfaces)[i]->hardware = strdup(list[i].hardware);
+        cf_params_list_interface_t *li =
+            (cf_params_list_interface_t *) calloc(1, sizeof(cf_params_list_interface_t));
+        if (li == NULL)
+            continue;
+
+        li->interface = strdup(list[i].ifname);
+        li->hardware = strdup(list[i].hardware);
+        li->hw_id = usbwifi_list_hw_id(list, n, i);
+        (*interfaces)[built++] = li;
     }
 
     free(list);
-    return (int) n;
+
+    if (built == 0) {
+        free(*interfaces);
+        *interfaces = NULL;
+    }
+
+    return (int) built;
 }
 
 /* Probing only matches USB enumeration; loading firmware would outlast the probe timeout,

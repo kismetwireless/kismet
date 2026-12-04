@@ -85,6 +85,7 @@
 #endif
 
 #include "../capture_framework.h"
+#include "../capture_hwid.h"
 
 #include "../interface_control.h"
 #include "linux_wireless_control.h"
@@ -1476,6 +1477,16 @@ int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *priv
     return 1;
 }
 
+
+/* Where the interface's radio is attached, or NULL when that isn't unambiguous */
+static char *linuxwifi_hw_id(const char *ifname) {
+    char id[CF_HWID_BUFSZ];
+
+    if (ifname == NULL || cf_hwid_netdev("/sys", ifname, id, sizeof(id)) < 0)
+        return NULL;
+
+    return strdup(id);
+}
 
 int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         char *msg, char **uuid,
@@ -3419,6 +3430,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     (*ret_interface)->capif = strdup(local_wifi->cap_interface);
 
+    /* The monitor vif shares the radio; it's the fallback when the base interface is gone */
+    (*ret_interface)->hw_id = linuxwifi_hw_id(local_wifi->interface);
+    if ((*ret_interface)->hw_id == NULL)
+        (*ret_interface)->hw_id = linuxwifi_hw_id(local_wifi->cap_interface);
+
     find_radio_temp(local_wifi);
 
     snprintf(errstr2, STATUS_MAX, "%s finished configuring %s/%s, ready to capture",
@@ -3444,6 +3460,7 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
         char *device;
         char *flags;
         char *driver;
+        char *hw_id;
         struct wifi_list *next;
     } wifi_list_t;
 
@@ -3498,14 +3515,21 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
 
         /* if we succeeded (iwconfig) or if we succeeded and have a valid mode (netlink) */
         if (r >= 0) {
-            wifi_list_t *d = (wifi_list_t *) malloc(sizeof(wifi_list_t));
-            num_devs++;
-            d->device = strdup(devfile->d_name);
-            d->flags = NULL;
+            wifi_list_t *d = (wifi_list_t *) calloc(1, sizeof(wifi_list_t));
+            if (d == NULL)
+                continue;
 
+            if ((d->device = strdup(devfile->d_name)) == NULL) {
+                free(d);
+                continue;
+            }
+
+            driver[0] = 0;
             linux_getsysdrv(devfile->d_name, driver);
             d->driver = strdup(driver);
+            d->hw_id = linuxwifi_hw_id(devfile->d_name);
 
+            num_devs++;
             d->next = devs;
             devs = d;
         }
@@ -3522,30 +3546,42 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
     }
 
     *interfaces =
-        (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) * num_devs);
+        (cf_params_list_interface_t **) calloc(num_devs, sizeof(cf_params_list_interface_t *));
 
     i = 0;
 
     while (devs != NULL) {
         wifi_list_t *td = devs->next;
+        cf_params_list_interface_t *li = NULL;
 
-        /* Allocate an interface */
-        (*interfaces)[i] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
-        memset((*interfaces)[i], 0, sizeof(cf_params_list_interface_t));
+        if (*interfaces != NULL)
+            li = (cf_params_list_interface_t *) calloc(1, sizeof(cf_params_list_interface_t));
 
-        /* All these strings were strdup'd already so we assign the pointers and let the
-         * cleanup of the interface list free them */
-        (*interfaces)[i]->interface = devs->device;
-        (*interfaces)[i]->flags = devs->flags;
-        (*interfaces)[i]->hardware = devs->driver;
+        if (li != NULL) {
+            /* The strings were strdup'd already; the interface list's cleanup frees them */
+            li->interface = devs->device;
+            li->flags = devs->flags;
+            li->hardware = devs->driver;
+            li->hw_id = devs->hw_id;
+            (*interfaces)[i++] = li;
+        } else {
+            free(devs->device);
+            free(devs->flags);
+            free(devs->driver);
+            free(devs->hw_id);
+        }
 
         free(devs);
         devs = td;
-
-        i++;
     }
 
-    return num_devs;
+    /* Only the entries that were allocated; none can be NULL */
+    if (i == 0) {
+        free(*interfaces);
+        *interfaces = NULL;
+    }
+
+    return (int) i;
 }
 
 void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,

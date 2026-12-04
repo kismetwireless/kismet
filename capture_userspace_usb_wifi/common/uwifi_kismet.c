@@ -78,6 +78,7 @@ int uwifi_kis_list(struct uwifi_kis_iface **list, size_t *n) {
         snprintf((*list)[i].ifname, sizeof((*list)[i].ifname), "%s", info[i].ifname);
         snprintf((*list)[i].hardware, sizeof((*list)[i].hardware), "%s (%04x:%04x)", info[i].driver,
                 info[i].vid, info[i].pid);
+        snprintf((*list)[i].usb_path, sizeof((*list)[i].usb_path), "%s", info[i].path);
     }
 
     free(info);
@@ -150,6 +151,10 @@ const uint8_t *uwifi_kis_mac(struct uwifi_dev *dev) {
 void uwifi_kis_hardware(struct uwifi_dev *dev, char *out, size_t len) {
     const struct uwifi_dev_info *info = uwifi_info(dev);
     snprintf(out, len, "%s (%04x:%04x) %s", info->driver, info->vid, info->pid, uwifi_product(dev));
+}
+
+void uwifi_kis_usb_path(struct uwifi_dev *dev, char *out, size_t len) {
+    snprintf(out, len, "%s", uwifi_info(dev)->path);
 }
 
 /* Channels */

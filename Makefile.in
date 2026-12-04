@@ -100,7 +100,8 @@ PROTOBUF_CPP_H = \
 # Common pure-c code for capturesource binaries
 DATASOURCE_COMMON_C_O = \
     mpack/mpack.c.o \
-	simple_ringbuf_c.c.o version.c.o capture_framework.c.o firmware_file.c.o device_open.c.o
+	simple_ringbuf_c.c.o version.c.o capture_framework.c.o firmware_file.c.o device_open.c.o \
+	capture_hwid.c.o
 DATASOURCE_COMMON_A = libkismetdatasource.a
 
 # Wi-Fi channel code shared by several capture tools, built here once so their
