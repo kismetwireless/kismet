@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <sstream>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <sys/socket.h>
@@ -64,30 +66,41 @@ private:
 };
 
 std::unique_ptr<kis_net_beast_conn_slot> kis_net_beast_httpd::claim_connection(const std::string& addr) {
-    kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd claim_connection");
+    // One IPv6 client usually has a whole /64 to connect from, so it counts as one address
+    const auto key = login_failure_limit::addr_key(addr);
 
-    auto ai = conn_by_addr_.find(addr);
-    auto addr_count = ai == conn_by_addr_.end() ? 0 : ai->second;
+    unsigned int addr_count = 0;
+    unsigned int total_count = 0;
 
-    if ((max_connections_ > 0 && conn_count_ >= max_connections_) ||
-            (max_connections_per_addr_ > 0 && addr_count >= max_connections_per_addr_)) {
-        auto now = time(0);
+    {
+        kis_lock_guard<kis_mutex> lk(conn_mutex, "beast_httpd claim_connection");
 
-        if (now - conn_limit_warned_ >= 60) {
-            conn_limit_warned_ = now;
-            _MSG_ERROR("Refusing HTTP connections from {}: too many open connections ({} from "
-                    "this address, {} total; httpd_max_connections_per_ip={}, "
-                    "httpd_max_connections={})", addr, addr_count, conn_count_,
-                    max_connections_per_addr_, max_connections_);
+        auto ai = conn_by_addr_.find(key);
+        addr_count = ai == conn_by_addr_.end() ? 0 : ai->second;
+
+        if ((max_connections_ == 0 || conn_count_ < max_connections_) &&
+                (max_connections_per_addr_ == 0 || addr_count < max_connections_per_addr_)) {
+            conn_count_++;
+            conn_by_addr_[key] = addr_count + 1;
+
+            return std::unique_ptr<kis_net_beast_conn_slot>(new kis_net_beast_conn_slot(shared_from_this(), key));
         }
 
-        return nullptr;
+        auto now = time(0);
+
+        if (now - conn_limit_warned_ < 60)
+            return nullptr;
+
+        conn_limit_warned_ = now;
+        total_count = conn_count_;
     }
 
-    conn_count_++;
-    conn_by_addr_[addr] = addr_count + 1;
+    _MSG_ERROR("Refusing HTTP connections from {}: too many open connections ({} from "
+            "this address, {} total; httpd_max_connections_per_ip={}, "
+            "httpd_max_connections={})", key, addr_count, total_count,
+            max_connections_per_addr_, max_connections_);
 
-    return std::unique_ptr<kis_net_beast_conn_slot>(new kis_net_beast_conn_slot(shared_from_this(), addr));
+    return nullptr;
 }
 
 void kis_net_beast_httpd::attach_connection_fd(kis_net_beast_conn_slot *slot, int fd) {
@@ -186,6 +199,11 @@ static void beast_refuse(boost::asio::ip::tcp::socket& socket) {
     socket.close(ec);
 }
 
+namespace {
+    // Something unexpected ended a connection thread; never throws
+    void log_connection_thread_error(const char *what) noexcept;
+}
+
 void kis_net_beast_httpd::start_accept() {
     if (!running)
         return;
@@ -216,23 +234,31 @@ void kis_net_beast_httpd::handle_connection(const boost::system::error_code& ec,
                     tcp_socket = boost::beast::tcp_stream(std::move(socket))]() mutable {
                     thread_set_process_name("BEAST");
 
-                    slot->attach(tcp_socket.socket().native_handle());
+                    // Nothing may leave this detached thread; it would end the server
+                    try {
+                        slot->attach(tcp_socket.socket().native_handle());
 
-                    boost::beast::flat_buffer read_buffer;
+                        boost::beast::flat_buffer read_buffer;
+                        bool first_request = true;
 
-                    while (tcp_socket.socket().is_open()) {
-                        // Associate the socket
-                        auto conn = std::make_shared<kis_net_beast_httpd_connection>(tcp_socket,
-                                read_buffer, shared_from_this());
+                        while (tcp_socket.socket().is_open()) {
+                            // Associate the socket
+                            auto conn = std::make_shared<kis_net_beast_httpd_connection>(tcp_socket,
+                                    read_buffer, shared_from_this());
 
-                        // Run the connection
-                        auto retain = conn->start();
+                            // Run the connection
+                            auto retain = conn->start(std::exchange(first_request, false));
 
-                        if (retain == false)
-                            break;
+                            if (retain == false)
+                                break;
 
-                        // An idle keep-alive socket holds only the pipelined bytes, if any
-                        read_buffer.shrink_to_fit();
+                            // An idle keep-alive socket holds only the pipelined bytes, if any
+                            read_buffer.shrink_to_fit();
+                        }
+                    } catch (const std::exception& e) {
+                        log_connection_thread_error(e.what());
+                    } catch (...) {
+                        log_connection_thread_error("unknown error");
                     }
 
                     try {
@@ -284,53 +310,62 @@ void kis_net_beast_httpd::handle_ssl_connection(const boost::system::error_code&
             std::thread conthread([this, tls, ctx = ssl_ctx, slot = std::move(slot)]() mutable {
                     thread_set_process_name("BEAST-TLS");
 
-                    slot->attach(boost::beast::get_lowest_layer(*tls).socket().native_handle());
-
-                    // The handshake runs on the socket's strand so a stalled client times out
-                    auto hs_promise = std::make_shared<std::promise<boost::system::error_code>>();
-                    auto hs_future = hs_promise->get_future();
-                    boost::system::error_code hs_ec;
-
+                    // Nothing may leave this detached thread; it would end the server
                     try {
-                        boost::asio::post(tls->get_executor(), [tls, hs_promise]() {
-                            try {
-                                boost::beast::get_lowest_layer(*tls).expires_after(std::chrono::seconds(30));
-                                tls->async_handshake(boost::asio::ssl::stream_base::server,
-                                        [hs_promise](const boost::system::error_code& ec) {
-                                            hs_promise->set_value(ec);
-                                        });
-                            } catch (...) {
-                                hs_promise->set_exception(std::current_exception());
-                            }
-                        });
+                        slot->attach(boost::beast::get_lowest_layer(*tls).socket().native_handle());
 
-                        hs_ec = hs_future.get();
-                    } catch (const std::exception&) {
-                        hs_ec = boost::asio::error::operation_aborted;
-                    }
-
-                    // Plain HTTP to the HTTPS port, or a client that doesn't trust the certificate
-                    if (hs_ec) {
-                        slot->detach();
+                        // The handshake runs on the socket's strand so a stalled client times out
+                        auto hs_promise = std::make_shared<std::promise<boost::system::error_code>>();
+                        auto hs_future = hs_promise->get_future();
+                        boost::system::error_code hs_ec;
 
                         try {
-                            boost::beast::get_lowest_layer(*tls).socket().close();
-                        } catch (...) {
-                            ;
+                            boost::asio::post(tls->get_executor(), [tls, hs_promise]() {
+                                try {
+                                    boost::beast::get_lowest_layer(*tls).expires_after(
+                                            kis_net_beast_httpd_connection::first_request_timeout);
+                                    tls->async_handshake(boost::asio::ssl::stream_base::server,
+                                            [hs_promise](const boost::system::error_code& ec) {
+                                                hs_promise->set_value(ec);
+                                            });
+                                } catch (...) {
+                                    hs_promise->set_exception(std::current_exception());
+                                }
+                            });
+
+                            hs_ec = hs_future.get();
+                        } catch (const std::exception&) {
+                            hs_ec = boost::asio::error::operation_aborted;
                         }
-                        return;
-                    }
 
-                    boost::beast::flat_buffer read_buffer;
+                        // Plain HTTP to the HTTPS port, or a client that doesn't trust the certificate
+                        if (hs_ec) {
+                            slot->detach();
 
-                    while (boost::beast::get_lowest_layer(*tls).socket().is_open()) {
-                        auto conn = std::make_shared<kis_net_beast_httpd_connection>(*tls,
-                                read_buffer, shared_from_this());
+                            try {
+                                boost::beast::get_lowest_layer(*tls).socket().close();
+                            } catch (...) {
+                                ;
+                            }
+                            return;
+                        }
 
-                        if (conn->start() == false)
-                            break;
+                        boost::beast::flat_buffer read_buffer;
+                        bool first_request = true;
 
-                        read_buffer.shrink_to_fit();
+                        while (boost::beast::get_lowest_layer(*tls).socket().is_open()) {
+                            auto conn = std::make_shared<kis_net_beast_httpd_connection>(*tls,
+                                    read_buffer, shared_from_this());
+
+                            if (conn->start(std::exchange(first_request, false)) == false)
+                                break;
+
+                            read_buffer.shrink_to_fit();
+                        }
+                    } catch (const std::exception& e) {
+                        log_connection_thread_error(e.what());
+                    } catch (...) {
+                        log_connection_thread_error("unknown error");
                     }
 
                     try {
@@ -465,6 +500,42 @@ namespace {
         else
             _MSG_ERROR("(HTTP) JSON error in an endpoint: {}", err.detail);
     }
+
+    endpoint_error_limiter generator_thread_error_limit;
+
+    // Every request fails the same way while the server is out of threads, so rate limit it
+    void log_generator_thread_error(const std::system_error& e) {
+        unsigned int suppressed = 0;
+
+        if (!generator_thread_error_limit.admit(suppressed))
+            return;
+
+        _MSG_ERROR("(HTTP) Unable to start a thread for a request, the server may be out of threads "
+                "or memory: {} ({} more since the last report)", e.what(), suppressed);
+    }
+
+    endpoint_error_limiter connection_thread_error_limit;
+
+    void log_connection_thread_error(const char *what) noexcept {
+        try {
+            unsigned int suppressed = 0;
+
+            if (!connection_thread_error_limit.admit(suppressed))
+                return;
+
+            constexpr size_t max_log_what = 256;
+            const auto what_v = std::string_view(what);
+            auto what_p = munge_to_printable(what_v.data(), std::min(what_v.size(), max_log_what));
+
+            if (what_p.size() > max_log_what)
+                what_p.resize(max_log_what);
+
+            _MSG_ERROR("(HTTP) Closed a connection after an unexpected error: {} ({} more since the "
+                    "last report)", what_p, suppressed);
+        } catch (...) {
+            ;
+        }
+    }
 }
 
 kis_net_beast_httpd_connection::kis_net_beast_httpd_connection(boost::beast::tcp_stream& socket,
@@ -594,12 +665,13 @@ void kis_net_beast_httpd_connection::append_header(const std::string& header, co
     response.set(header, value);
 }
 
-void kis_net_beast_httpd_connection::check_login(
+bool kis_net_beast_httpd_connection::check_login(
         const boost::beast::http::request<boost::beast::http::string_body>& hdr) {
     // Extract the auth cookie
     auto cookie_h = hdr.find(boost::beast::http::field::cookie);
     if (cookie_h != hdr.end()) {
-        httpd->decode_cookies(cookie_h->value(), cookies_);
+        if (!httpd->decode_cookies(cookie_h->value(), cookies_))
+            return false;
 
         auto auth_cookie_k = cookies_.find(httpd->auth_cookie());
         if (auth_cookie_k == cookies_.end())
@@ -678,23 +750,46 @@ void kis_net_beast_httpd_connection::check_login(
             }
         }
     }
+
+    return true;
 }
 
-bool kis_net_beast_httpd_connection::start() {
+bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status status,
+        unsigned int version, std::string_view title, std::string_view text) {
+    boost::beast::http::response<boost::beast::http::string_body> res{status, version};
+
+    res.set(boost::beast::http::field::server, "Kismet");
+    res.set(boost::beast::http::field::content_type, "text/html");
+    res.set(boost::beast::http::field::connection, "close");
+    res.body() = fmt::format("<html><head><title>{}</title></head><body><h1>{}</h1><br><p>{}</p>"
+            "</body></html>\n", title, title, text);
+    res.prepare_payload();
+
+    append_cors_headers(res);
+
+    // Closed either way, so a write error changes nothing
+    write_string_response(res);
+
+    return do_close();
+}
+
+bool kis_net_beast_httpd_connection::start(bool first_request) {
     // The body limit is set once the headers are read and the route and login are known
     parser_.emplace();
     parser_->body_limit(boost::none);
 
     // The stream and its timer must be accessed through the socket's strand.
     // The connection thread waits while the asynchronous read is in progress.
-    auto read_request = [this](bool header_only) -> bool {
+    auto read_request = [this, first_request](bool header_only) -> bool {
         auto read_promise = std::make_shared<std::promise<boost::beast::error_code>>();
         auto read_future = read_promise->get_future();
 
+        const auto timeout = header_only && first_request ? first_request_timeout : request_read_timeout;
+
         try {
-            boost::asio::post(stream_.get_executor(), [this, read_promise, header_only]() {
+            boost::asio::post(stream_.get_executor(), [this, read_promise, header_only, timeout]() {
                 try {
-                    stream_.expires_after(std::chrono::seconds(30));
+                    stream_.expires_after(timeout);
                     io([&](auto& s) {
                         auto done = [read_promise](boost::beast::error_code ec, std::size_t) {
                             read_promise->set_value(ec);
@@ -727,11 +822,14 @@ bool kis_net_beast_httpd_connection::start() {
     verb_ = hdr.method();
 
     httpd->strip_uri_prefix(uri_);
-    auto trimmed_uri = httpd->decode_get_variables(uri_, http_variables_);
+    auto decoded_uri = httpd->decode_get_variables(uri_, http_variables_);
+
+    if (!decoded_uri.has_value())
+        return close_with_error(boost::beast::http::status::bad_request, hdr.version(),
+                "400 Too many variables", "The request has too many query variables.");
 
     // Fix any double-slashes which will break the parser/splitter
-    std::regex re("/+/");
-    trimmed_uri = std::regex_replace(trimmed_uri, re, "/");
+    auto trimmed_uri = kis_httpd_decode::collapse_slashes(*decoded_uri);
 
     httpd->map_legacy_uri(trimmed_uri);
 
@@ -763,7 +861,9 @@ bool kis_net_beast_httpd_connection::start() {
     size_t body_limit = default_body_limit;
 
     if (!cors_preflight) {
-        check_login(hdr);
+        if (!check_login(hdr))
+            return close_with_error(boost::beast::http::status::bad_request, hdr.version(),
+                    "400 Too many cookies", "The request has too many cookies.");
 
         // Only a route's own logins get its larger body limit
         if (!boost::beast::websocket::is_upgrade(hdr)) {
@@ -1050,9 +1150,10 @@ bool kis_net_beast_httpd_connection::start() {
 
         auto content_type = request_[boost::beast::http::field::content_type];
 
-        if (boost::beast::iequals(content_type, "application/x-www-form-urlencoded") ||
-                boost::beast::iequals(content_type, "application/x-www-form-urlencoded; charset=UTF-8")) {
-            httpd->decode_variables(http_post, http_variables_, true);
+        if (kis_httpd_decode::is_media_type(content_type, "application/x-www-form-urlencoded")) {
+            if (!httpd->decode_variables(http_post, http_variables_, true))
+                return close_with_error(boost::beast::http::status::bad_request, request_.version(),
+                        "400 Too many variables", "The request has too many form variables.");
 
             auto j_k = http_variables_.find("json");
             if (j_k != http_variables_.end()) {
@@ -1063,9 +1164,7 @@ bool kis_net_beast_httpd_connection::start() {
                     ;
                 }
             }
-        } else if (boost::beast::iequals(content_type, "application/json") ||
-                boost::beast::iequals(content_type, "application/json; charset=UTF-8")) {
-
+        } else if (kis_httpd_decode::is_media_type(content_type, "application/json")) {
             try {
                 json_ = nlohmann::json::parse(http_post.data());
             } catch (std::exception& e) {
@@ -1086,7 +1185,8 @@ bool kis_net_beast_httpd_connection::start() {
     auto generator_launched = std::promise<void>();
     auto generator_ft = generator_launched.get_future();
 
-    std::thread tr([this, route, generator_launched = std::move(generator_launched),
+    // Nothing may leave this detached thread; it would end the server
+    auto generator = [this, route, generator_launched = std::move(generator_launched),
             self = shared_from_this()]() mutable {
         thread_set_process_name("BEAST-WAIT");
 
@@ -1095,10 +1195,13 @@ bool kis_net_beast_httpd_connection::start() {
         try {
             route->invoke(self);
         } catch (const std::exception& e) {
-            std::ostream os(&response_stream_);
-            log_endpoint_error(write_endpoint_error(*this, os, e));
+            try {
+                std::ostream os(&response_stream_);
+                log_endpoint_error(write_endpoint_error(*this, os, e));
+            } catch (...) {
+                ;
+            }
         } catch (...) {
-            // Anything else leaving this detached thread would end the server
             try {
                 set_status(500);
             } catch (...) {
@@ -1109,11 +1212,28 @@ bool kis_net_beast_httpd_connection::start() {
             os << "ERROR: unknown error";
         }
 
-        log_list_refused();
+        try {
+            log_list_refused();
+        } catch (...) {
+            ;
+        }
 
-        response_stream_.complete();
-    });
-    tr.detach();
+        try {
+            response_stream_.complete();
+        } catch (...) {
+            ;
+        }
+    };
+
+    try {
+        std::thread tr(std::move(generator));
+        tr.detach();
+    } catch (const std::system_error& e) {
+        log_generator_thread_error(e);
+
+        return close_with_error(boost::beast::http::status::service_unavailable, request_.version(),
+                "503 Server busy", "The server could not start this request; try again shortly.");
+    }
 
     generator_ft.wait();
 

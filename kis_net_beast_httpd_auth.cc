@@ -90,26 +90,21 @@ bool kis_net_beast_httpd::set_admin_login(const std::string& username, const std
 }
 
 bool kis_net_beast_httpd::check_admin_login(const std::string& username, const std::string& password) {
-    constant_time_string_compare_ne compare;
     kis_lock_guard<kis_mutex> lk(admin_login_mutex, "httpd check_admin_login");
+    return compare_admin_login(username, password);
+}
+
+bool kis_net_beast_httpd::compare_admin_login(const std::string& username, const std::string& password) {
+    constant_time_string_compare_ne compare;
     // Both are always compared, so the time taken doesn't show whether the username matched
     const bool user_ok = !compare(username, admin_username);
     const bool pass_ok = !compare(password, admin_password);
     return user_ok & pass_ok;
 }
 
-bool kis_net_beast_httpd::admin_login_configured() {
-    kis_lock_guard<kis_mutex> lk(admin_login_mutex, "httpd admin_login_configured");
-    return admin_password != "";
-}
-
 kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(const std::string& addr,
         const std::string& username, const std::string& password, std::chrono::seconds& retry_after) {
     retry_after = std::chrono::seconds{0};
-
-    // With no login set there's nothing to guess, and first-run setup stays open (ACCESS-006)
-    if (!admin_login_configured())
-        return check_admin_login(username, password) ? password_login::valid : password_login::invalid;
 
     // An IPv6 client is counted by its /64
     const auto key = login_failure_limit::addr_key(addr);
@@ -120,9 +115,13 @@ kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(co
 
     {
         kis_lock_guard<kis_mutex> lk(login_limit_mutex, "httpd check_password_login");
+        // Held from the check for a login through the compare, so a login saved by first-run
+        // setup in between can't be guessed outside the limit
+        kis_lock_guard<kis_mutex> alk(admin_login_mutex, "httpd check_password_login admin");
 
-        if (!login_limit_.enabled())
-            return check_admin_login(username, password) ? password_login::valid : password_login::invalid;
+        // With no login set there's nothing to guess, and first-run setup stays open (ACCESS-006)
+        if (admin_password.empty() || !login_limit_.enabled())
+            return compare_admin_login(username, password) ? password_login::valid : password_login::invalid;
 
         const auto now = login_failure_limit::clock::now();
 
@@ -130,7 +129,7 @@ kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(co
         if (retry_after.count() > 0)
             return password_login::locked_out;
 
-        if (check_admin_login(username, password)) {
+        if (compare_admin_login(username, password)) {
             login_limit_.succeeded(key, now);
             return password_login::valid;
         }

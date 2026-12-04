@@ -29,6 +29,7 @@
 #include <optional>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -48,6 +49,7 @@
 #include "future_chainbuf.h"
 #include "globalregistry.h"
 #include "kis_mutex.h"
+#include "kis_net_httpd_decode.h"
 #include "kis_net_login_limit.h"
 #include "json_adapter_v2.h"
 #include "trackedelement.h"
@@ -102,11 +104,16 @@ public:
     unsigned int fetch_ssl_port() const { return ssl_endpoint.port(); }
 
     static std::string decode_uri(boost::beast::string_view in, bool query);
-    // Split raw (still encoded) variables and decode each; query maps '+' to space
-    static void decode_variables(const boost::beast::string_view raw, http_var_map_t& var_map,
-            bool query);
-    static std::string decode_get_variables(const boost::beast::string_view decoded, http_var_map_t& var_map);
-    static void decode_cookies(const boost::beast::string_view raw, http_cookie_map_t& cookie_map);
+    // Split raw (still encoded) variables and decode each; query maps '+' to space.  False
+    // when the map would hold more than kis_httpd_decode::max_variables.
+    [[nodiscard]] static bool decode_variables(const boost::beast::string_view raw,
+            http_var_map_t& var_map, bool query);
+    // The path, with the query's variables added to var_map; nothing when there are too many
+    static std::optional<std::string> decode_get_variables(const boost::beast::string_view uri,
+            http_var_map_t& var_map);
+    // False when the header has more than kis_httpd_decode::max_cookies cookies
+    [[nodiscard]] static bool decode_cookies(const boost::beast::string_view raw,
+            http_cookie_map_t& cookie_map);
     static std::string escape_html(const boost::beast::string_view& html);
 
     // Register mime types.  These functions are NOT THREAD SAFE and must not be called
@@ -394,7 +401,8 @@ protected:
     unsigned int login_lockout_unlogged_{0};
     int login_lockout_alert_ref_{-1};
 
-    bool admin_login_configured();
+    // The admin login check; admin_login_mutex must be held
+    bool compare_admin_login(const std::string& username, const std::string& password);
 
     // Encryption token for JWT
     std::string jwt_auth_key;
@@ -427,7 +435,14 @@ public:
 
     using uri_param_t = std::unordered_map<std::string, std::string>;
 
-    bool start();
+    // Reads and answers one request; first_request is the first on its socket
+    bool start(bool first_request);
+
+    // A new connection's TLS handshake and first request headers must arrive in this, so an
+    // idle or slow client can't hold a connection slot for long
+    static constexpr std::chrono::seconds first_request_timeout{10};
+    // Reading later request headers, and every request body
+    static constexpr std::chrono::seconds request_read_timeout{30};
 
     boost::beast::http::request<boost::beast::http::string_body>& request() { return request_; }
     boost::beast::http::verb& verb() { return verb_; }
@@ -637,8 +652,13 @@ protected:
 
     bool do_close();
 
-    // Login from the cookie, token, basic auth, or URI credentials in the request headers
-    void check_login(const boost::beast::http::request<boost::beast::http::string_body>& hdr);
+    // Sends a short html error page and closes; returns do_close()
+    bool close_with_error(boost::beast::http::status status, unsigned int version,
+            std::string_view title, std::string_view text);
+
+    // Login from the cookie, token, basic auth, or URI credentials in the request headers;
+    // false, with no login checked, when the Cookie header has too many cookies
+    [[nodiscard]] bool check_login(const boost::beast::http::request<boost::beast::http::string_body>& hdr);
 
     // CORS headers, also on errors, so a client on another origin can read a 401
     template<class Response>

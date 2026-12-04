@@ -1,0 +1,270 @@
+/* Tests for the web server's request decoding: percent decoding, query and form variables,
+ * cookies, the limits on how many of each a request may carry, collapsing slashes in the
+ * path (against the regex it replaced), and Content-Type matching.
+ *
+ *   make test/httpd_decode/decode_test && test/httpd_decode/decode_test
+ */
+
+#include "config.h"
+
+#include <cstdio>
+#include <random>
+#include <regex>
+#include <string>
+
+#include "kis_net_httpd_decode.h"
+
+static int failures = 0;
+
+#define CHECK(c) do { \
+    if (!(c)) { \
+        fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+        failures++; \
+    } \
+} while (0)
+
+using namespace kis_httpd_decode;
+
+// n distinct names, v0=0&v1=1...
+static std::string numbered_vars(size_t n, const std::string& prefix = "v") {
+    std::string r;
+    for (size_t i = 0; i < n; i++) {
+        if (i != 0)
+            r += "&";
+        r += prefix + std::to_string(i) + "=" + std::to_string(i);
+    }
+    return r;
+}
+
+static std::string numbered_cookies(size_t n) {
+    std::string r;
+    for (size_t i = 0; i < n; i++) {
+        if (i != 0)
+            r += "; ";
+        const auto num = std::to_string(i);
+        r += "c";
+        r += num;
+        r += "=";
+        r += num;
+    }
+    return r;
+}
+
+static void test_uri() {
+    CHECK(uri("", false) == "");
+    CHECK(uri("abc", false) == "abc");
+    CHECK(uri("%41%4a%4A", false) == "AJJ");
+    CHECK(uri("a+b", false) == "a+b");
+    CHECK(uri("a+b", true) == "a b");
+    CHECK(uri("%2B", true) == "+");
+    CHECK(uri("%00", false) == std::string(1, '\0'));
+    CHECK(uri("%ff", false) == std::string(1, '\xff'));
+    // Not a whole escape: left as it is
+    CHECK(uri("%", false) == "%");
+    CHECK(uri("%4", false) == "%4");
+    CHECK(uri("%zz", false) == "%zz");
+    CHECK(uri("%4g1", false) == "%4g1");
+    CHECK(uri("ab%41", false) == "abA");
+}
+
+static void test_variables() {
+    var_map_t m;
+    CHECK(variables("a=1&b=two+words&c=%26%3D", m, true));
+    CHECK(m.size() == 3);
+    CHECK(m["a"] == "1");
+    CHECK(m["b"] == "two words");
+    CHECK(m["c"] == "&=");
+
+    // An encoded & or = stays part of its name or value
+    m.clear();
+    CHECK(variables("x%3Dy=1%262", m, false));
+    CHECK(m.size() == 1);
+    CHECK(m["x=y"] == "1&2");
+
+    // A name alone, an empty value, an empty pair, and the last of a repeated name
+    m.clear();
+    CHECK(variables("flag&e=&&r=1&r=2", m, true));
+    CHECK(m.size() == 4);
+    CHECK(m.count("flag") == 1 && m["flag"] == "");
+    CHECK(m.count("e") == 1 && m["e"] == "");
+    CHECK(m.count("") == 1);
+    CHECK(m["r"] == "2");
+
+    // An empty string is one empty name, as before
+    m.clear();
+    CHECK(variables("", m, false));
+    CHECK(m.size() == 1 && m.count("") == 1);
+
+    // Only the first = splits
+    m.clear();
+    CHECK(variables("k=a=b", m, false));
+    CHECK(m["k"] == "a=b");
+}
+
+static void test_variable_limit() {
+    var_map_t m;
+    CHECK(variables(numbered_vars(max_variables), m, false));
+    CHECK(m.size() == max_variables);
+
+    m.clear();
+    CHECK(!variables(numbered_vars(max_variables + 1), m, false));
+    CHECK(m.size() == max_variables);
+
+    // Thousands, as an 8 KB query can carry, stop at the limit
+    m.clear();
+    CHECK(!variables(numbered_vars(3000), m, false));
+    CHECK(m.size() == max_variables);
+
+    // Repeating names already held doesn't count against it
+    m.clear();
+    auto s = numbered_vars(max_variables);
+    CHECK(variables(s + "&" + s + "&v0=again", m, true));
+    CHECK(m.size() == max_variables);
+    CHECK(m["v0"] == "again");
+
+    // Query and form variables share the map, and the limit
+    m.clear();
+    CHECK(variables(numbered_vars(200, "q"), m, false));
+    CHECK(!variables(numbered_vars(100, "p"), m, true));
+    CHECK(m.size() == max_variables);
+
+    // A given limit
+    m.clear();
+    CHECK(variables("a=1&b=2", m, false, 2));
+    CHECK(!variables("c=3", m, false, 2));
+    CHECK(m.size() == 2 && m.count("c") == 0);
+    CHECK(variables("a=9", m, false, 2));
+    CHECK(m["a"] == "9");
+
+    m.clear();
+    CHECK(!variables("a=1", m, false, 0));
+    CHECK(m.empty());
+}
+
+static void test_cookies() {
+    var_map_t m;
+    CHECK(cookies("a=1; b=two+words;c=%3B", m));
+    CHECK(m.size() == 3);
+    CHECK(m["a"] == "1");
+    CHECK(m["b"] == "two words");
+    CHECK(m["c"] == ";");
+
+    // Leading spaces, an empty value, and a trailing piece with no =
+    m.clear();
+    CHECK(cookies("   x=; y=2; junk", m));
+    CHECK(m.size() == 2);
+    CHECK(m.count("x") == 1 && m["x"] == "");
+    CHECK(m["y"] == "2");
+
+    m.clear();
+    CHECK(cookies("", m));
+    CHECK(m.empty());
+
+    m.clear();
+    CHECK(cookies("k=a=b", m));
+    CHECK(m["k"] == "a=b");
+
+    m.clear();
+    CHECK(cookies("d=1; d=2", m));
+    CHECK(m.size() == 1 && m["d"] == "2");
+}
+
+static void test_cookie_limit() {
+    var_map_t m;
+    CHECK(cookies(numbered_cookies(max_cookies), m));
+    CHECK(m.size() == max_cookies);
+
+    m.clear();
+    CHECK(!cookies(numbered_cookies(max_cookies + 1), m));
+    CHECK(m.size() == max_cookies);
+
+    m.clear();
+    CHECK(!cookies(numbered_cookies(2000), m));
+    CHECK(m.size() == max_cookies);
+
+    m.clear();
+    CHECK(cookies(numbered_cookies(max_cookies) + "; c0=again", m));
+    CHECK(m.size() == max_cookies && m["c0"] == "again");
+
+    m.clear();
+    CHECK(!cookies("a=1; b=2", m, 1));
+    CHECK(m.size() == 1 && m["a"] == "1");
+}
+
+// The regex the request path was cleaned with before; collapse_slashes must match it
+static std::string regex_collapse(const std::string& s) {
+    static const std::regex re("/+/");
+    return std::regex_replace(s, re, "/");
+}
+
+static void test_collapse_slashes() {
+    const char *corpus[] = {"", "/", "//", "///", "a", "a/", "a//", "/a", "//a", "/a/b", "//a//b//",
+        "/devices/views/all/devices.json", "/devices//views///all/devices.json",
+        "/system/status.json?x=//y", "a/b//c///d////e", "////////////////", "/%2F/%2f//",
+        "/\\//", "/./..//./", "\x01//\xff//", "/a/ /b//"};
+
+    for (const auto c : corpus)
+        CHECK(collapse_slashes(c) == regex_collapse(c));
+
+    CHECK(collapse_slashes("//devices///all//") == "/devices/all/");
+    CHECK(collapse_slashes(std::string(8000, '/')) == "/");
+    CHECK(collapse_slashes(std::string("a\0//b", 5)) == std::string("a\0/b", 4));
+
+    // Random paths from a small alphabet, mostly slashes
+    std::mt19937 rng(7);
+    const char alphabet[] = {'/', '/', '/', 'a', 'b', '.', '%', '?', '\0'};
+    for (unsigned i = 0; i < 20000; i++) {
+        std::string s(rng() % 64, ' ');
+        for (auto& ch : s)
+            ch = alphabet[rng() % sizeof(alphabet)];
+        CHECK(collapse_slashes(s) == regex_collapse(s));
+    }
+}
+
+static void test_media_type() {
+    constexpr auto form = "application/x-www-form-urlencoded";
+    constexpr auto json = "application/json";
+
+    CHECK(is_media_type("application/x-www-form-urlencoded", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded; charset=UTF-8", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded;charset=UTF-8", form));
+    CHECK(is_media_type("Application/X-WWW-Form-URLEncoded; charset=utf-8", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded ; charset=UTF-8; x=y", form));
+    CHECK(is_media_type("  application/x-www-form-urlencoded\t", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded;", form));
+    CHECK(is_media_type("application/json", json));
+    CHECK(is_media_type("application/json;charset=UTF-8", json));
+    CHECK(is_media_type("\tAPPLICATION/JSON ;charset=UTF-8", json));
+
+    CHECK(!is_media_type("", form));
+    CHECK(!is_media_type(";", json));
+    CHECK(!is_media_type("; application/json", json));
+    CHECK(!is_media_type("application/jsonx", json));
+    CHECK(!is_media_type("application/json-seq", json));
+    CHECK(!is_media_type("application/jso", json));
+    CHECK(!is_media_type("text/application/json", json));
+    CHECK(!is_media_type("application/ json", json));
+    CHECK(!is_media_type("multipart/form-data; boundary=x", form));
+    CHECK(!is_media_type("application/json", form));
+    CHECK(!is_media_type("application/x-www-form-urlencoded", json));
+    CHECK(!is_media_type(std::string_view("application/json\0", 17), json));
+    CHECK(!is_media_type("application/json\r\n", json));
+}
+
+int main() {
+    test_uri();
+    test_variables();
+    test_variable_limit();
+    test_cookies();
+    test_cookie_limit();
+    test_collapse_slashes();
+    test_media_type();
+
+    if (failures != 0) {
+        fprintf(stderr, "decode_test: %d failures\n", failures);
+        return 1;
+    }
+
+    printf("decode_test: all passed\n");
+    return 0;
+}
