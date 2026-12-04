@@ -26,6 +26,8 @@
 
 #ifdef __linux__
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -424,6 +426,83 @@ int cf_hwid_netdev(const char *sysfs_root, const char *ifname, char *out, size_t
     return 0;
 }
 
+/* One sysfs attribute line into out (sz bytes); a missing file is empty.  0 or -1 */
+static int cf_hwid_read_attr(const char *dir, const char *attr, char *out, size_t sz) {
+    char path[PATH_MAX];
+    ssize_t r;
+    size_t got = 0;
+    int fd;
+
+    out[0] = 0;
+
+    r = snprintf(path, sizeof(path), "%s/%s", dir, attr);
+    if (r < 0 || (size_t) r >= sizeof(path))
+        return -1;
+
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) < 0)
+        return errno == ENOENT ? 0 : -1;
+
+    while (got < sz - 1) {
+        r = read(fd, out + got, sz - 1 - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            close(fd);
+            out[0] = 0;
+            return -1;
+        }
+        if (r == 0)
+            break;
+        got += (size_t) r;
+    }
+
+    close(fd);
+    out[got] = 0;
+
+    /* sysfs ends the line with a newline; a NUL inside can't match a descriptor string */
+    if (got > 0 && out[got - 1] == '\n')
+        out[--got] = 0;
+    if (strlen(out) != got) {
+        out[0] = 0;
+        return -1;
+    }
+
+    return 0;
+}
+
+int cf_hwid_usb_sysfs_strings(const char *sysfs_root, const char *usb_name,
+        cf_hwid_usb_strings_t *out) {
+    char id[CF_HWID_BUFSZ];
+    char dir[PATH_MAX];
+    struct stat st;
+    int r;
+
+    if (out == NULL)
+        return -1;
+    memset(out, 0, sizeof(*out));
+
+    if (sysfs_root == NULL || cf_hwid_usb_name(id, sizeof(id), usb_name) < 0)
+        return -1;
+
+    r = snprintf(dir, sizeof(dir), "%s/bus/usb/devices/%s", sysfs_root, usb_name);
+    if (r < 0 || (size_t) r >= sizeof(dir))
+        return -1;
+
+    /* Missing attributes are empty, but a missing device is not a device with no strings */
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))
+        return -1;
+
+    if (cf_hwid_read_attr(dir, "manufacturer", out->manuf, sizeof(out->manuf)) < 0 ||
+            cf_hwid_read_attr(dir, "product", out->product, sizeof(out->product)) < 0 ||
+            cf_hwid_read_attr(dir, "serial", out->serial, sizeof(out->serial)) < 0) {
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
+
+    out->valid = 1;
+    return 0;
+}
+
 #else
 
 int cf_hwid_netdev(const char *sysfs_root, const char *ifname, char *out, size_t sz) {
@@ -432,4 +511,50 @@ int cf_hwid_netdev(const char *sysfs_root, const char *ifname, char *out, size_t
     return cf_hwid_none(out, sz);
 }
 
+int cf_hwid_usb_sysfs_strings(const char *sysfs_root, const char *usb_name,
+        cf_hwid_usb_strings_t *out) {
+    (void) sysfs_root;
+    (void) usb_name;
+    if (out != NULL)
+        memset(out, 0, sizeof(*out));
+    return -1;
+}
+
 #endif
+
+static int cf_hwid_same_strings(const cf_hwid_usb_strings_t *a, const cf_hwid_usb_strings_t *b) {
+    return a->valid && b->valid &&
+        strncmp(a->manuf, b->manuf, sizeof(a->manuf)) == 0 &&
+        strncmp(a->product, b->product, sizeof(a->product)) == 0 &&
+        strncmp(a->serial, b->serial, sizeof(a->serial)) == 0;
+}
+
+int cf_hwid_match_ordinal(const cf_hwid_usb_strings_t *rtl, size_t n_rtl,
+        const cf_hwid_usb_strings_t *usb, size_t n_usb, size_t idx) {
+    size_t k = 0, same = 0, matched = 0;
+    long pick = -1;
+
+    if (rtl == NULL || idx >= n_rtl || !rtl[idx].valid || (usb == NULL && n_usb > 0))
+        return -1;
+
+    for (size_t j = 0; j < n_rtl; j++) {
+        if (!cf_hwid_same_strings(&rtl[j], &rtl[idx]))
+            continue;
+        if (j < idx)
+            k++;
+        same++;
+    }
+
+    for (size_t u = 0; u < n_usb; u++) {
+        if (!cf_hwid_same_strings(&usb[u], &rtl[idx]))
+            continue;
+        if (matched == k)
+            pick = (long) u;
+        matched++;
+    }
+
+    if (matched != same || pick < 0 || pick > INT_MAX)
+        return -1;
+
+    return (int) pick;
+}

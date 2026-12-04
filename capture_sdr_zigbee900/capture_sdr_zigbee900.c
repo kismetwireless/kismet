@@ -63,6 +63,7 @@
 #include <rtl-sdr.h>
 
 #include "../capture_framework.h"
+#include "../capture_hwid_rtlsdr.h"
 #include "../config.h"
 
 #define LINKTYPE_IEEE802_15_4_NOFCS     230
@@ -432,6 +433,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     have_device_strings =
         (rtlsdr_get_device_usb_strings(num_device, manuf_buf, product_buf, serial_buf) == 0);
+
+    /* Open only: zigbee900sdr can't list, but a running one marks the dongle's rtl rows in use */
+    if (have_device_strings)
+        (*ret_interface)->hw_id = cf_hwid_rtlsdr_dup((unsigned int) num_device);
 
     if ((placeholder_len = cf_find_flag(&placeholder, "name", definition)) > 0) {
         local900->name = strndup(placeholder, placeholder_len);

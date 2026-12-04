@@ -61,6 +61,30 @@ int cf_hwid_classify(const char *name, const char *subsystem, const char *parent
  * device can carry independent radios.  Elsewhere always none. */
 int cf_hwid_netdev(const char *sysfs_root, const char *ifname, char *out, size_t sz);
 
+/* A USB device's descriptor strings, as librtlsdr reports them (256-byte buffers, empty when
+ * absent); valid is false when they couldn't be read */
+typedef struct {
+    int valid;
+    char manuf[256];
+    char product[256];
+    char serial[256];
+} cf_hwid_usb_strings_t;
+
+/* librtlsdr names devices by index only.  Index idx maps to the k-th USB device (in list
+ * order) whose strings equal its own, k being how many earlier indices have the same strings.
+ * Strings are only compared, never copied into an id.  -1 when idx's strings weren't read or
+ * the number of USB devices with those strings differs from the number of indices with them
+ * (a device plugged in between the two lists, or strings librtlsdr altered); otherwise the
+ * USB device's position in usb. */
+int cf_hwid_match_ordinal(const cf_hwid_usb_strings_t *rtl, size_t n_rtl,
+        const cf_hwid_usb_strings_t *usb, size_t n_usb, size_t idx);
+
+/* Linux: reads the manufacturer, product and serial of USB device usb_name ("1-2.3") from
+ * sysfs at sysfs_root, without opening the device; a missing attribute reads as empty.
+ * 0, or -1 when the name isn't a USB device name or an attribute can't be read. */
+int cf_hwid_usb_sysfs_strings(const char *sysfs_root, const char *usb_name,
+        cf_hwid_usb_strings_t *out);
+
 #ifdef __cplusplus
 }
 #endif

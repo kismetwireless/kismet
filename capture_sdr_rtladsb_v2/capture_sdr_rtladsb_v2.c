@@ -71,6 +71,7 @@
 #include <rtl-sdr.h>
 
 #include "../capture_framework.h"
+#include "../capture_hwid_rtlsdr.h"
 
 #define ADSB_RATE			        2000000
 #define ADSB_FREQ			        1090000000
@@ -542,23 +543,7 @@ static void *rtlsdr_demod_thread(void *arg) {
 
 int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg, 
         cf_params_list_interface_t ***interfaces) {
-    unsigned int num_radios = rtlsdr_get_device_count();
-    int i;
-    char buf[256];
-
-    *interfaces =
-            (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) *
-                                                           num_radios);
-
-    for (i = 0; i < num_radios; i++) {
-        (*interfaces)[i] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
-        memset((*interfaces)[i], 0, sizeof(cf_params_list_interface_t));
-        snprintf(buf, 256, "rtladsb-%u", i);
-        (*interfaces)[i]->interface = strdup(buf);
-        (*interfaces)[i]->hardware = strdup("rtlsdr");
-    }
-
-    return num_radios;
+    return cf_hwid_rtlsdr_list("rtladsb", interfaces);
 }
 
 /* A device index: digits only, below the number of radios */
@@ -767,6 +752,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return 0;
     }
 
+    (*ret_interface)->hw_id = cf_hwid_rtlsdr_dup((unsigned int) num_device);
+
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
         *uuid = strndup(placeholder, placeholder_len);
     } else {
@@ -934,7 +921,6 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    (*ret_interface)->hardware = strdup("rtlsdr");
     (*ret_interface)->channels = (char **) malloc(sizeof(char *));
     (*ret_interface)->channels[0] = strdup("1090MHz");
     (*ret_interface)->channels_len = 1;

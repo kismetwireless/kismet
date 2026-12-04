@@ -1,7 +1,9 @@
 /* Hardware ids built by capture helpers (capture_hwid.c): the id grammar, the sysfs decision,
  * and cf_hwid_netdev on a fixture sysfs tree.  linuxwifi (from sysfs) and usbwifi (from the
  * libusb path) must produce byte-equal ids for one USB adapter, or the server can't group
- * them.  Every path and name here is synthetic.
+ * them.  The rtl-sdr tools map librtlsdr indices to USB devices by descriptor strings read
+ * from sysfs and their order (cf_hwid_match_ordinal).  Every path, name and string here is
+ * synthetic.
  *
  *   tools/unit.sh <tree> test/capture_hwid/hwid_test.c --src capture_hwid.c --flavor asan
  */
@@ -111,6 +113,89 @@ static void test_classify(void) {
 
     /* FNV-1a 64 of "/devices/a": a known value pins the hash */
     CHECK(cf_hwid_sys(out, sizeof(out), "/devices/a") == 0 && strcmp(out, "sys:83144d3388180b49") == 0);
+}
+
+static cf_hwid_usb_strings_t strs(const char *m, const char *p, const char *s) {
+    cf_hwid_usb_strings_t r;
+
+    memset(&r, 0, sizeof(r));
+    r.valid = 1;
+    snprintf(r.manuf, sizeof(r.manuf), "%s", m);
+    snprintf(r.product, sizeof(r.product), "%s", p);
+    snprintf(r.serial, sizeof(r.serial), "%s", s);
+    return r;
+}
+
+/* librtlsdr index -> USB device, by strings and order */
+static void test_match(void) {
+    const cf_hwid_usb_strings_t a = strs("Realtek", "RTL2838UHIDIR", "00000001");
+    const cf_hwid_usb_strings_t b = strs("Realtek", "RTL2838UHIDIR", "00000002");
+    const cf_hwid_usb_strings_t other = strs("Logitech", "Mouse", "");
+    const cf_hwid_usb_strings_t empty = strs("", "", "");
+    cf_hwid_usb_strings_t bad = a;
+
+    bad.valid = 0;
+
+    /* Unique strings, and twins taken in order */
+    {
+        const cf_hwid_usb_strings_t rtl[] = { a, b, a };
+        const cf_hwid_usb_strings_t usb[] = { other, a, b, a };
+
+        CHECK(cf_hwid_match_ordinal(rtl, 3, usb, 4, 0) == 1);
+        CHECK(cf_hwid_match_ordinal(rtl, 3, usb, 4, 1) == 2);
+        CHECK(cf_hwid_match_ordinal(rtl, 3, usb, 4, 2) == 3);
+        CHECK(cf_hwid_match_ordinal(rtl, 3, usb, 4, 3) < 0);
+    }
+
+    /* Triplets */
+    {
+        const cf_hwid_usb_strings_t rtl[] = { a, a, a };
+        const cf_hwid_usb_strings_t usb[] = { a, other, a, a };
+
+        CHECK(cf_hwid_match_ordinal(rtl, 3, usb, 4, 0) == 0);
+        CHECK(cf_hwid_match_ordinal(rtl, 3, usb, 4, 1) == 2);
+        CHECK(cf_hwid_match_ordinal(rtl, 3, usb, 4, 2) == 3);
+    }
+
+    /* Counts that disagree (a device plugged in between the lists): none for those strings */
+    {
+        const cf_hwid_usb_strings_t rtl[] = { a, b };
+        const cf_hwid_usb_strings_t usb[] = { a, a, b };
+
+        CHECK(cf_hwid_match_ordinal(rtl, 2, usb, 3, 0) < 0);
+        CHECK(cf_hwid_match_ordinal(rtl, 2, usb, 3, 1) == 2);
+        CHECK(cf_hwid_match_ordinal(usb, 3, rtl, 2, 0) < 0);
+    }
+
+    /* An index librtlsdr couldn't read gets none, and leaves its twin ambiguous */
+    {
+        const cf_hwid_usb_strings_t rtl[] = { bad, a };
+        const cf_hwid_usb_strings_t usb[] = { a, a };
+
+        CHECK(cf_hwid_match_ordinal(rtl, 2, usb, 2, 0) < 0);
+        CHECK(cf_hwid_match_ordinal(rtl, 2, usb, 2, 1) < 0);
+    }
+
+    /* An unread USB device isn't counted; empty strings still compare */
+    {
+        const cf_hwid_usb_strings_t rtl[] = { a, empty };
+        const cf_hwid_usb_strings_t usb[] = { bad, a, empty };
+
+        CHECK(cf_hwid_match_ordinal(rtl, 2, usb, 3, 0) == 1);
+        CHECK(cf_hwid_match_ordinal(rtl, 2, usb, 3, 1) == 2);
+    }
+
+    /* Strings librtlsdr turned to '?' never equal the kernel's UTF-8 */
+    {
+        const cf_hwid_usb_strings_t rtl[] = { strs("R?altek", "RTL2838", "1") };
+        const cf_hwid_usb_strings_t usb[] = { strs("R\xc3\xa9" "altek", "RTL2838", "1") };
+
+        CHECK(cf_hwid_match_ordinal(rtl, 1, usb, 1, 0) < 0);
+    }
+
+    CHECK(cf_hwid_match_ordinal(NULL, 1, &a, 1, 0) < 0);
+    CHECK(cf_hwid_match_ordinal(&a, 1, NULL, 1, 0) < 0);
+    CHECK(cf_hwid_match_ordinal(&a, 1, NULL, 0, 0) < 0);
 }
 
 /* Fixture sysfs */
@@ -317,11 +402,87 @@ static void test_netdev(void) {
     }
 }
 
+static void wr(const char *rel, const char *data, size_t len) {
+    char p[PATH_MAX * 2];
+    FILE *f;
+
+    snprintf(p, sizeof(p), "%s/%s", root, rel);
+    if ((f = fopen(p, "w")) == NULL || fwrite(data, 1, len, f) != len) {
+        fprintf(stderr, "write %s: %s\n", p, strerror(errno));
+        exit(2);
+    }
+    fclose(f);
+}
+
+static void busdev(const char *name, const char *devrel) {
+    char rel[PATH_MAX], target[PATH_MAX * 2];
+
+    snprintf(target, sizeof(target), "%s/%s", root, devrel);
+    snprintf(rel, sizeof(rel), "bus/usb/devices/%s", name);
+    ln(target, rel);
+}
+
+/* The descriptor strings the rtl-sdr tools compare, from the tree test_netdev built */
+static void test_usb_strings(void) {
+    cf_hwid_usb_strings_t s;
+    char longer[300];
+
+    mk("bus/usb/devices");
+
+    /* A dongle with all three strings */
+    busdev("1-2.3", DONGLE);
+    wr(DONGLE "/manufacturer", "Realtek\n", 8);
+    wr(DONGLE "/product", "RTL2838UHIDIR\n", 14);
+    wr(DONGLE "/serial", "00000001\n", 9);
+    CHECK(cf_hwid_usb_sysfs_strings(root, "1-2.3", &s) == 0 && s.valid);
+    CHECK(strcmp(s.manuf, "Realtek") == 0 && strcmp(s.product, "RTL2838UHIDIR") == 0 &&
+            strcmp(s.serial, "00000001") == 0);
+
+    /* Missing attributes read as empty, as librtlsdr reports them */
+    busdev("1-4", TWIN);
+    wr(TWIN "/manufacturer", "Generic", 7);
+    CHECK(cf_hwid_usb_sysfs_strings(root, "1-4", &s) == 0 && s.valid);
+    CHECK(strcmp(s.manuf, "Generic") == 0 && s.product[0] == 0 && s.serial[0] == 0);
+
+    /* A long string is cut to the buffer, NUL-terminated */
+    busdev("1-5", USB1 "/1-5");
+    memset(longer, 'x', sizeof(longer));
+    wr(USB1 "/1-5/product", longer, sizeof(longer));
+    CHECK(cf_hwid_usb_sysfs_strings(root, "1-5", &s) == 0 && strlen(s.product) == sizeof(s.product) - 1);
+
+    /* A NUL inside, an attribute that is a link, a bad name or a missing device: unread */
+    mk(USB1 "/1-6");
+    busdev("1-6", USB1 "/1-6");
+    wr(USB1 "/1-6/serial", "ab\0cd\n", 6);
+    CHECK(cf_hwid_usb_sysfs_strings(root, "1-6", &s) < 0 && !s.valid && s.manuf[0] == 0);
+
+    mk(USB1 "/1-7");
+    busdev("1-7", USB1 "/1-7");
+    {
+        char target[PATH_MAX * 2];
+        snprintf(target, sizeof(target), "%s/%s/manufacturer", root, DONGLE);
+        ln(target, USB1 "/1-7/manufacturer");
+    }
+    CHECK(cf_hwid_usb_sysfs_strings(root, "1-7", &s) < 0 && !s.valid);
+
+    CHECK(cf_hwid_usb_sysfs_strings(root, "../1-2.3", &s) < 0);
+    CHECK(cf_hwid_usb_sysfs_strings(root, "usb1", &s) < 0);
+    CHECK(cf_hwid_usb_sysfs_strings(root, "1-2.3/..", &s) < 0);
+    CHECK(cf_hwid_usb_sysfs_strings(root, NULL, &s) < 0);
+    CHECK(cf_hwid_usb_sysfs_strings(NULL, "1-2.3", &s) < 0);
+    CHECK(cf_hwid_usb_sysfs_strings(root, "3-9", &s) < 0 && !s.valid);
+}
+
 #else
 
 /* Without sysfs the netdev lookup is a stub that never gives an id */
 static void test_netdev(void) {
     CHECK(cf_hwid_netdev("/sys", "wlan0", out, sizeof(out)) < 0 && out[0] == 0);
+}
+
+static void test_usb_strings(void) {
+    cf_hwid_usb_strings_t s;
+    CHECK(cf_hwid_usb_sysfs_strings("/sys", "1-2.3", &s) < 0 && !s.valid);
 }
 
 static int remove_tree(const char *path) {
@@ -335,7 +496,9 @@ int main(void) {
     test_usb();
     test_pci();
     test_classify();
+    test_match();
     test_netdev();
+    test_usb_strings();
 
     if (failures) {
         if (root[0])

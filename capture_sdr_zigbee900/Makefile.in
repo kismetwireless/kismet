@@ -1,19 +1,23 @@
 include ../Makefile.inc
 
 MONITOR_OBJS = \
-	capture_sdr_zigbee900.c.o
+	capture_sdr_zigbee900.c.o \
+	capture_hwid_rtlsdr.c.o
 MONITOR_BIN = kismet_cap_sdr_zigbee900
 
 all: $(MONITOR_BIN)
 
 $(MONITOR_BIN):	$(MONITOR_OBJS) $(patsubst %c.o,%c.d,$(MONITOR_OBJS)) ../libkismetdatasource.a
 		$(CCLD) $(LDFLAGS) -o $(MONITOR_BIN) $(MONITOR_OBJS) ../libkismetdatasource.a \
-		    $(DATASOURCE_LIBS) $(LIBRTLLIBS)
+		    $(DATASOURCE_LIBS) $(LIBUSBLIBS) $(LIBRTLLIBS)
 
 clean:
 	@-rm -f $(MONITOR_BIN)
 	@-rm -f *.o
 	@-rm -f *.d
+
+capture_hwid_rtlsdr.c.o: ../capture_hwid_rtlsdr.c capture_hwid_rtlsdr.c.d
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBRTLCFLAGS) -c ../capture_hwid_rtlsdr.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d
