@@ -2424,6 +2424,8 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                     return -1;
                 }
 
+                break;
+
             case 54:
                 try {
                     packinfo->dot11r_mobility.parse(ie_tag.tag_data());
