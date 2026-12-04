@@ -37,6 +37,12 @@ public:
         return 4;
     }
 
+    // A PMKID KDE is the OUI, the type and a 16 byte PMKID (802.11-2020 12.7.2); the PMKID
+    // runs to the end of the KDE, so a 16 byte PMKID also means the KDE length is 20
+    constexpr17 static size_t pmkid_len() {
+        return 16;
+    }
+
     void parse(std::shared_ptr<kaitai::kstream> p_io);
 	void parse(const std::string& data);
 
@@ -48,8 +54,12 @@ public:
         return m_pmkid;
     }
 
+    bool pmkid_valid() const {
+        return m_pmkid.size() == pmkid_len();
+    }
+
 private:
-    uint8_t m_vendor_type;
+    uint8_t m_vendor_type = 0;
     std::string m_pmkid;
 
 };

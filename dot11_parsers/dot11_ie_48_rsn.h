@@ -110,7 +110,17 @@ public:
             mgmt_owe = 18,
             mgmt_ft_psk_sha384 = 19,
             mgmt_psk_sha384 = 20,
-            mgmt_pasn = 21
+            mgmt_pasn = 21,
+            mgmt_ft_dot1x_sha384_v2 = 22,
+            mgmt_dot1x_sha384 = 23,
+            mgmt_sae_ext_key = 24,
+            mgmt_ft_sae_ext_key = 25
+        };
+
+        // AKM suite types under the Wi-Fi Alliance OUI 50:6f:9a
+        enum wfa_rsn_management : uint8_t {
+            wfa_mgmt_osen = 1,
+            wfa_mgmt_dpp = 2
         };
 
         dot11_ie_48_rsn_rsn_management() {
@@ -161,6 +171,7 @@ public:
 
     void parse(std::shared_ptr<kaitai::kstream> p_io);
     void parse(const std::string& data);
+    void parse(kaitai::kstream& p_io);
 
     constexpr17 uint16_t rsn_version() const {
         return m_rsn_version;

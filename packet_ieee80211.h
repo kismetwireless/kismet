@@ -225,7 +225,8 @@ typedef struct {
 #define dot11_crypt_general_wpa1            (1ULL << 2)
 #define dot11_crypt_general_wpa2            (1ULL << 3)
 #define dot11_crypt_general_wpa3            (1ULL << 4)
-#define dot11_crypt_general_reserve1        (1ULL << 5)
+// An RSN or WPA element lists a cipher or AKM suite with an unknown OUI or type
+#define dot11_crypt_general_unknown_suite   (1ULL << 5)
 #define dot11_crypt_general_reserve2        (1ULL << 6)
 
 // multicast ciphers
