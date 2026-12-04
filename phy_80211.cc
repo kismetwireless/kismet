@@ -48,6 +48,7 @@
 #include "devicetracker.h"
 #include "devicetracker_component.h"
 #include "phy_80211.h"
+#include "phy_80211_bssid_list.h"
 #include "packet_filter.h"
 
 #include "kis_httpd_registry.h"
@@ -453,6 +454,18 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "networks, Wi-Fi Direct and multiple BSSID sets are allowed for; old access "
                 "points serving several hidden SSIDs from one BSSID can be listed in "
                 "dot11_karma_ignore_bssids.",
+                phyid);
+    alert_directed_beacon_ref =
+        alertracker->activate_configured_alert("DOT11DIRECTEDBEACON",
+                "SPOOF", kis_alert_severity::medium,
+                "An access point sent beacons addressed to a single station instead of "
+                "broadcast.  Beacons are always broadcast; lure tools such as the Wi-Fi "
+                "Pineapple send them to a client which just probed, for the network it asked "
+                "for ('beacon response' mode), and targeted channel switch attacks send them "
+                "to one client.  The BSSID of a beacon can be spoofed.  Only frames with a "
+                "valid FCS count, or without an FCS, frames not addressed close to broadcast; "
+                "hardware which sends unicast beacons can be listed in "
+                "dot11_directed_beacon_ignore_bssids.",
                 phyid);
     alert_tooloud_ref =
         alertracker->activate_configured_alert("OVERPOWERED",
@@ -999,35 +1012,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         std::random_device rd;
         karma_params.sample_seed = rd();
 
-        bool ignore_full = false;
-
-        for (const auto& l : cfg->fetch_opt_vec("dot11_karma_ignore_bssids")) {
-            if (ignore_full)
-                break;
-
-            for (const auto& m : str_tokenize(l, ",")) {
-                const auto ms = str_strip(m);
-
-                if (ms.empty())
-                    continue;
-
-                mac_addr ma(ms);
-
-                if (ma.state.error) {
-                    _MSG_ERROR("Skipping invalid MAC address '{}' in dot11_karma_ignore_bssids", ms);
-                    continue;
-                }
-
-                if (karma_ignore_bssids.size() >= karma_max_ignore_bssids) {
-                    _MSG_ERROR("Too many dot11_karma_ignore_bssids entries, only the first {} are used",
-                            karma_max_ignore_bssids);
-                    ignore_full = true;
-                    break;
-                }
-
-                karma_ignore_bssids.push_back(ma);
-            }
-        }
+        karma_ignore_bssids = fetch_ignore_bssids("dot11_karma_ignore_bssids");
 
         if (!ssidtracker->get_tracking_enabled())
             _MSG_INFO("Wi-Fi SSID tracking (dot11_view_ssids) is off, so karma detection can't match "
@@ -1035,6 +1020,11 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     "{} or more networks they don't advertise will raise DOT11KARMA.",
                     karma_params.min_unbeaconed);
     }
+
+    directed_beacon_min =
+        dot11_directed_beacon::clamp_min_count(Globalreg::globalreg->kismet_config->fetch_opt_uint(
+                    "dot11_directed_beacon_min", dot11_directed_beacon::default_min_count));
+    directed_beacon_ignore_bssids = fetch_ignore_bssids("dot11_directed_beacon_ignore_bssids");
 
     // access-point view
     if (Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_view_accesspoints", true)) {
@@ -1590,6 +1580,9 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         // below, and is released before the next device is locked
         kis_device_lock dev_held;
 
+        // Raised once the BSSID's lock is released
+        std::optional<directed_beacon_alert> directed_beacon;
+
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
 
@@ -1703,6 +1696,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             // packet...
 
             if (dot11info->subtype == packet_sub_beacon) {
+                // Needs only addr1, so it runs before handle_ssid skips repeated tags
+                directed_beacon = d11phy->directed_beacon_check(dot11info->bssid_dev,
+                        dot11info->bssid_dot11, in_pack, dot11info);
+
                 d11phy->handle_ssid(dot11info->bssid_dev, dot11info->bssid_dot11,
 						in_pack, dot11info);
                 dot11info->bssid_dot11->set_last_beacon_timestamp(in_pack->ts.tv_sec);
@@ -1726,6 +1723,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         }
 
         dev_held.unlock();
+
+        if (directed_beacon)
+            d11phy->raise_directed_beacon_alert(dot11info->bssid_dev, dot11info->bssid_dot11,
+                    in_pack, *directed_beacon);
 
         // BSSs the transmitting AP advertises for others on the same radio
         d11phy->handle_mbssid(in_pack, dot11info);
@@ -5236,8 +5237,68 @@ time_t kis_80211_phy::karma_answered_at(const std::shared_ptr<dot11_tracked_devi
 }
 
 bool kis_80211_phy::karma_ignored_bssid(const mac_addr& mac) const {
-    return std::find(karma_ignore_bssids.begin(), karma_ignore_bssids.end(), mac) !=
-        karma_ignore_bssids.end();
+    return dot11_bssid_list::listed(karma_ignore_bssids, mac);
+}
+
+std::vector<mac_addr> kis_80211_phy::fetch_ignore_bssids(const std::string& option) {
+    auto r = dot11_bssid_list::parse(Globalreg::globalreg->kismet_config->fetch_opt_vec(option),
+            max_ignore_bssids);
+
+    for (const auto& i : r.invalid)
+        _MSG_ERROR("Skipping invalid MAC address '{}' in {}", i, option);
+
+    if (r.truncated)
+        _MSG_ERROR("Too many {} entries, only the first {} are used", option, max_ignore_bssids);
+
+    return std::move(r.macs);
+}
+
+std::optional<kis_80211_phy::directed_beacon_alert> kis_80211_phy::directed_beacon_check(
+        const std::shared_ptr<kis_tracked_device_base>& basedev,
+        const std::shared_ptr<dot11_tracked_device>& dot11dev,
+        const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info) {
+    // Nearly every beacon is broadcast
+    if (!dot11_directed_beacon::directed(dot11info->dest_mac))
+        return std::nullopt;
+
+    if (dot11_bssid_list::listed(directed_beacon_ignore_bssids, basedev->get_macaddr()))
+        return std::nullopt;
+
+    const auto v = dot11_directed_beacon::seen(dot11dev->directed_beacons_,
+            dot11dev->directed_beacon_alerted_, dot11info->dest_mac,
+            in_pack->crc_ok, in_pack->checksum_valid, dot11info->retry != 0, directed_beacon_min);
+
+    if (v != dot11_directed_beacon::verdict::raise ||
+            !alertracker->potential_alert(alert_directed_beacon_ref))
+        return std::nullopt;
+
+    dot11dev->directed_beacon_alerted_ = true;
+
+    // A beacon with cached tags wasn't parsed again and has no channel; the device's is known
+    return directed_beacon_alert{dot11info->bssid_mac, dot11info->source_mac,
+        dot11info->dest_mac, dot11info->other_mac,
+        dot11info->channel.empty() || dot11info->channel == "0" ?
+            basedev->get_channel() : dot11info->channel,
+        dot11dev->directed_beacons_};
+}
+
+void kis_80211_phy::raise_directed_beacon_alert(const std::shared_ptr<kis_tracked_device_base>& basedev,
+        const std::shared_ptr<dot11_tracked_device>& dot11dev,
+        const std::shared_ptr<kis_packet>& in_pack,
+        const directed_beacon_alert& alert) {
+    auto al = censor::format("IEEE80211 BSSID {} sent {} beacons addressed to a single station "
+            "(most recently {}) instead of broadcast; lure tools such as the Wi-Fi Pineapple "
+            "send these in 'beacon response' mode, and targeted channel switch attacks use them",
+            alert.bssid, alert.count, alert.dest);
+
+    if (alertracker->raise_alert(alert_directed_beacon_ref, in_pack,
+                alert.bssid, alert.source, alert.dest, alert.other, alert.channel, al) == 1)
+        return;
+
+    // Rate limited since potential_alert; a later directed beacon tries again
+    kis_device_lock lk(basedev, false);
+    dot11dev->directed_beacon_alerted_ = false;
 }
 
 bool kis_80211_phy::karma_pool_eligible(const dot11_advertised_ssid& adv, time_t ts) const {

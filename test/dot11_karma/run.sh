@@ -1,7 +1,8 @@
 #!/bin/bash
 # Replay the karma / mana test pcaps through a Kismet build and check the DOT11KARMA alerts and
-# the phydot11_karma view against the expected ones.  Each scenario runs in its own Kismet
-# instance; every JSON reply is parsed as strict UTF-8.
+# the phydot11_karma view against the expected ones, and that only beaconresp raises
+# DOT11DIRECTEDBEACON.  Each scenario runs in its own Kismet instance; every JSON reply is
+# parsed as strict UTF-8.
 #
 # Usage: test/dot11_karma/run.sh [kismet build dir] [scenario...]
 # Needs python3, curl and ss; uses port $KARMA_TEST_PORT (2615 by default) on 127.0.0.1, and
@@ -108,6 +109,14 @@ srcopt() {
     esac
 }
 
+# DOT11DIRECTEDBEACON alerts expected: only beaconresp sends unicast beacons
+directed() {
+    case "$1" in
+        beaconresp)     echo 1 ;;
+        *)              echo 0 ;;
+    esac
+}
+
 # Other alerts a scenario must raise
 needalert() {
     case "$1" in
@@ -160,7 +169,7 @@ for sc in ${@:-$ORDER}; do
         http://127.0.0.1:$PORT/devices/views/all/last-time/0/devices.json
     kill $pid; wait $pid 2>/dev/null
 
-    got=$(python3 -I - "$WORK/$sc" "$(needalert "$sc")" $(mincounts "$sc") <<'EOF'
+    got=$(python3 -I - "$WORK/$sc" "$(needalert "$sc")" $(mincounts "$sc") "$(directed "$sc")" <<'EOF'
 import json, sys
 def load(p):
     with open(p, "rb") as f:
@@ -176,6 +185,9 @@ flagged = [v for v in devs if v.get("dot11.device", {}).get("dot11.device.karma"
 wifi = [v for v in devs if "dot11.device" in v]
 missing = [h for h in sys.argv[2].split() if not any(a["kismet.alert.header"] == h for a in all_alerts)]
 minpool, minans, quiet = int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "quiet"
+ndirected = len([a for a in all_alerts if a["kismet.alert.header"] == "DOT11DIRECTEDBEACON"])
+if ndirected != int(sys.argv[6]):
+    missing.append("directed:%d" % ndirected)
 for v in flagged:
     k = v["dot11.device"]["dot11.device.karma"]
     if k["dot11.karma.pool_ssids"] < minpool or k["dot11.karma.answered_pool_ssids"] < minans:

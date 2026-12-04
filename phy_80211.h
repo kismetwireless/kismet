@@ -64,6 +64,7 @@
 #include "devicetracker_component.h"
 #include "kis_net_beast_httpd.h"
 #include "phy_80211_components.h"
+#include "phy_80211_directed_beacon.h"
 #include "randomized_alias.h"
 #include "phy_80211_ssidtracker.h"
 
@@ -751,6 +752,29 @@ protected:
     std::shared_ptr<dot11_tracked_karma> karma_new_state(const std::shared_ptr<dot11_tracked_device>& dot11dev,
             time_t ts, std::optional<uint32_t> skip_hash = std::nullopt);
 
+    // A DOT11DIRECTEDBEACON alert, taken under the BSSID's device lock and raised after it
+    // is released
+    struct directed_beacon_alert {
+        mac_addr bssid, source, dest, other;
+        std::string channel;
+        uint16_t count = 0;
+    };
+
+    // Counts a beacon addressed to a single station; the caller holds the BSSID's device lock.
+    // Returns the alert to raise once the lock is released.
+    std::optional<directed_beacon_alert> directed_beacon_check(
+            const std::shared_ptr<kis_tracked_device_base>& basedev,
+            const std::shared_ptr<dot11_tracked_device>& dot11dev,
+            const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    // Called with no device locks held; a rate limited alert is tried again on a later
+    // directed beacon
+    void raise_directed_beacon_alert(const std::shared_ptr<kis_tracked_device_base>& basedev,
+            const std::shared_ptr<dot11_tracked_device>& dot11dev,
+            const std::shared_ptr<kis_packet>& in_pack,
+            const directed_beacon_alert& alert);
+
     // Create and update the BSSs a transmitting AP advertises in its multiple BSSID
     // elements; called with no device locks held
     void handle_mbssid(const std::shared_ptr<kis_packet>& in_pack,
@@ -880,7 +904,13 @@ protected:
         alert_bad_fixlen_ie, alert_formatstring_ref, alert_dot11_csa_flood_ref,
         alert_dot11_csa_spoof_ref,
         alert_bcmwps_ref, alert_wpsfraglen_ref, alert_wpsfragprobe_ref, alert_mbssid_ref,
-        alert_mbssid_excess_ref, alert_karma_ref;
+        alert_mbssid_excess_ref, alert_karma_ref, alert_directed_beacon_ref;
+
+    // Entries kept from each dot11_*_ignore_bssids option
+    static constexpr size_t max_ignore_bssids = 256;
+
+    // Reads a dot11_*_ignore_bssids option, reporting bad entries
+    static std::vector<mac_addr> fetch_ignore_bssids(const std::string& option);
 
     // Karma / mana detection; settings are fixed at startup
     bool karma_detect;
@@ -888,8 +918,11 @@ protected:
     // BSSIDs (or masks) which answer for several SSIDs they don't beacon, such as old
     // multi-SSID access points
     std::vector<mac_addr> karma_ignore_bssids;
-    static constexpr size_t karma_max_ignore_bssids = 256;
     std::shared_ptr<device_tracker_view> karma_view;
+
+    // Directed beacon detection; settings are fixed at startup
+    unsigned int directed_beacon_min = dot11_directed_beacon::default_min_count;
+    std::vector<mac_addr> directed_beacon_ignore_bssids;
 
     // Most hosted BSSs taken from one frame; real APs host far fewer
     static constexpr size_t mbssid_max_hosted = 64;

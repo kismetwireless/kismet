@@ -2424,6 +2424,10 @@ protected:
     // SSID; new SSIDs are no longer announced, since a device cycling through more names
     // than the list holds would announce every one again
     bool ssids_trimmed = false;
+    // Directed (unicast) beacons counted for this BSSID, and DOT11DIRECTEDBEACON raised;
+    // here they fill padding before last_csa_time
+    uint16_t directed_beacons_ = 0;
+    bool directed_beacon_alerted_ = false;
 	time_t last_csa_time;
 
     dot11_beacon_ref beacon_ref_;
