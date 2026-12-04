@@ -21,11 +21,14 @@
 
 #include "config.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <sys/stat.h>
 
@@ -122,6 +125,48 @@ enum class made_file : uint8_t { written, unwritten, replaced };
 
 made_file made_file_state(const struct stat& st, const file_id& made);
 made_file made_file_state(const std::string& path, const file_id& made);
+
+// Whether a log's path still holds the file Kismet made, after setup: another file, a link or
+// nothing there is moved; an lstat error other than the file being gone is unknown
+enum class path_state : uint8_t { ours, moved, unknown };
+
+// lstat_errno is 0 when the lstat worked, and st its result
+path_state log_path_state(int lstat_errno, const struct stat& st, const file_id& made);
+path_state log_path_state(const std::string& path, const file_id& made);
+
+// The path of a log Kismet is writing, against the file it made.  In WAL mode sqlite doesn't
+// notice its file being moved while it writes it, so the path is checked again as the log
+// runs; once another file (or none) is there, nothing that goes by the path is done for it.
+// Shared by the threads that check it; the path and file never change.
+class log_file_watch {
+public:
+    // An unwatched log (ephemeral, unlinked on purpose) is never moved
+    log_file_watch(std::string in_path, const file_id& in_made, bool in_watched) :
+        path_{std::move(in_path)},
+        made_{in_made},
+        watched_{in_watched} { }
+
+    log_file_watch(const log_file_watch&) = delete;
+    log_file_watch& operator=(const log_file_watch&) = delete;
+
+    // One lstat, until the path is found moved, after which it stays moved (a file put back
+    // isn't trusted again) and nothing is checked.  An unknown state counts as moved only when
+    // asked: the commit tick tries again later, finishing a file can't.  Nothing is checked
+    // once the file is finished, as whatever archives finished logs may move it at once.
+    bool check(bool unknown_is_moved);
+    bool moved() const { return moved_; }
+    void finished() { finished_ = true; }
+    // True once, for the one report of the move
+    bool claim_report() { return !reported_.exchange(true); }
+
+    const std::string& path() const { return path_; }
+
+private:
+    const std::string path_;
+    const file_id made_;
+    const bool watched_;
+    std::atomic<bool> moved_{false}, finished_{false}, reported_{false};
+};
 
 // Which side files of a new log are allowed: none before its journal is set up, and after
 // that only the ones sqlite made for it (regular files with the log file's owner, and a -wal
@@ -237,10 +282,15 @@ struct finish_result {
     std::string err;
 };
 
+// Whether the log's path still holds its file as it's finished
+enum class log_path : uint8_t { at_path, moved };
+
 // End a file as a single .kismet: a final checkpoint, journal_mode=DELETE and, for a log that
 // was in WAL, remove_unused_wal_files(), all within busy_budget.  The caller commits first and
-// is the only user of the handle.
-finish_result finish(sqlite3 *db, std::chrono::milliseconds busy_budget);
+// is the only user of the handle.  A moved log only gets the final checkpoint, through
+// sqlite's open files: nothing at the path is looked at or removed, its journal mode isn't
+// changed, and single_file and wal_left are never set.
+finish_result finish(sqlite3 *db, std::chrono::milliseconds busy_budget, log_path where);
 
 // The -shm, and an empty -wal, that some sqlite builds (Apple's, or a persistent WAL) leave
 // next to a log once it has left WAL mode; nothing uses them in DELETE mode.  They're removed
@@ -260,6 +310,29 @@ int vacuum_if_finished(sqlite3 *db, std::string& skipped, std::string& err);
 // A second connection to a WAL log, for checkpoints that run without the writer's
 // connection mutex; nullptr with err set when it can't open
 sqlite3 *open_checkpointer(const std::string& path, std::string& err);
+
+struct close_connection {
+    void operator()(sqlite3 *h) const { sqlite3_close_v2(h); }
+};
+using connection_ptr = std::unique_ptr<sqlite3, close_connection>;
+
+// The second connection of a new log, opened by path before the log's journal is set up and
+// before it reads anything: a read would take up a -wal at the path.  It never checkpoints as
+// it closes, so closing one that has another file can't copy the log's WAL into that file.
+connection_ptr open_second(const std::string& path, std::string& err);
+
+// Whether other is a connection to db's file, and not another file put at its path: while db
+// holds the write lock, a connection in this process to the same file can't take it, and one
+// to another database can.  unchecked (with err) when db can't take the lock within
+// busy_budget, or other fails some other way, such as a file that isn't a database.  Neither
+// may be in a transaction, and neither is after.
+enum class same_file_result : uint8_t { same, other, unchecked };
+
+same_file_result same_file(sqlite3 *db, sqlite3 *other, std::chrono::milliseconds busy_budget,
+        std::string& err);
+
+// Whether a second connection sees the log in WAL mode, once it's set up
+bool second_sees_wal(sqlite3 *h, std::string& err);
 
 // The first of a run of failures is reported at once and the rest at most once per interval,
 // with how many there were

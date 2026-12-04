@@ -1,7 +1,8 @@
 /* Tests for kismetdb_journal (kis_database_journal.h): the kismetdb log's commit cycle while
  * another program reads the log, in persist and WAL mode; WAL checkpoints and restarts;
  * falling back to persist where sqlite can't use a WAL; finishing a log as one file; making a
- * new log and the side files it refuses; and the busy wait and report helpers.
+ * new log and the side files it refuses; a running log moved from its path; and the busy wait
+ * and report helpers.
  *
  * --legacy runs the same reader checks through the statements the log used before (unchecked
  * END/BEGIN, no busy handling), which lose the data.
@@ -217,7 +218,7 @@ static bool close_log(sqlite3 *h, finish_result *fin = nullptr) {
     }
 
     auto r = commit(h, milliseconds(100));
-    auto f = finish(h, milliseconds(100));
+    auto f = finish(h, milliseconds(100), log_path::at_path);
     if (fin != nullptr)
         *fin = f;
     sqlite3_close_v2(h);
@@ -920,7 +921,7 @@ static void test_finish_retry() {
     });
 
     const auto t0 = steady_clock::now();
-    auto f = finish(h, milliseconds(2000));
+    auto f = finish(h, milliseconds(2000), log_path::at_path);
     const auto waited = steady_clock::now() - t0;
     th.join();
 
@@ -988,7 +989,7 @@ static void test_remove_unused_wal_files() {
     CHECK(left.find("journal mode wal") != std::string::npos);
     CHECK(exists(p + "-wal") && exists(shm));
 
-    auto f = finish(h, milliseconds(100));
+    auto f = finish(h, milliseconds(100), log_path::at_path);
     CHECK(f.single_file && f.err.empty());
     CHECK(!exists(p + "-wal") && !exists(shm));
 
@@ -1028,7 +1029,7 @@ static void test_remove_unused_wal_files() {
     left = remove_unused_wal_files(h, milliseconds(50));
     CHECK(left.find("journal mode wal") != std::string::npos);
     CHECK(file_size(p + "-wal") == 9 && exists(shm));
-    f = finish(h, milliseconds(100));
+    f = finish(h, milliseconds(100), log_path::at_path);
     CHECK(f.single_file && f.err.empty());
     CHECK(!exists(p + "-wal") && !exists(shm));
 
@@ -1109,7 +1110,7 @@ static void test_finish_unreadable() {
     CHECK(wal_before > 0);
 
     sqlite3_set_authorizer(h, deny_journal_pragma, nullptr);
-    auto f = finish(h, milliseconds(100));
+    auto f = finish(h, milliseconds(100), log_path::at_path);
     CHECK(!f.single_file && f.wal_left && !f.err.empty());
     CHECK(exists(p + "-wal"));
     CHECK(file_size(p + "-wal") == wal_before);
@@ -2317,6 +2318,330 @@ static void test_swapped_log() {
     CHECK(made_file_state(st, made) == made_file::replaced);
 }
 
+static std::string read_file(const std::string& p) {
+    std::string bytes;
+    if (auto f = fopen(p.c_str(), "rb"); f != nullptr) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+            bytes.append(buf, n);
+        fclose(f);
+    }
+    return bytes;
+}
+
+// Rename the log and put another database, with a table of its own, at its path.  It's made
+// elsewhere and renamed in: sqlite opening an empty database deletes the -wal next to it.
+static void plant_over(const std::string& p, const std::string& moved) {
+    const auto made = p + ".theirs";
+    unlink(made.c_str());
+    auto other = open_rw(made);
+    exec_ok(other, "CREATE TABLE planted (x TEXT)");
+    exec_ok(other, "INSERT INTO planted VALUES ('planted')");
+    sqlite3_close_v2(other);
+
+    CHECK(rename(p.c_str(), moved.c_str()) == 0);
+    CHECK(rename(made.c_str(), p.c_str()) == 0);
+}
+
+static std::string integrity(const std::string& p) {
+    sqlite3 *h = nullptr;
+    std::string r = "(can't open)";
+    if (sqlite3_open_v2(p.c_str(), &h, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK)
+        r = pragma(h, "PRAGMA integrity_check");
+    sqlite3_close_v2(h);
+    return r;
+}
+
+// A running log's path checked again: a log moved and another file put at its path, a link
+// or nothing there is moved for good; a finished or ephemeral log is never checked
+static void test_log_file_watch() {
+    std::string err;
+    file_id made;
+
+    auto p = fresh("watch.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    auto h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    CHECK(apply_mode(h, journal_mode::wal, log_file::created, err).mode == journal_mode::wal);
+
+    log_file_watch w{p, made, true};
+    CHECK(!w.check(false) && !w.check(true) && !w.moved());
+    CHECK(log_path_state(p, made) == path_state::ours);
+
+    const auto moved = fresh("watch_moved.kismet");
+    plant_over(p, moved);
+    CHECK(log_path_state(p, made) == path_state::moved);
+    CHECK(w.check(false) && w.moved());
+    CHECK(w.claim_report());
+    CHECK(!w.claim_report());
+
+    // Put back: still moved, as it could be swapped again at any time
+    CHECK(rename(moved.c_str(), p.c_str()) == 0);
+    CHECK(log_path_state(p, made) == path_state::ours);
+    CHECK(w.check(false) && w.moved());
+
+    log_file_watch gone{dir + "/watch_none.kismet", made, true};
+    CHECK(gone.check(false));
+
+    const auto l = fresh("watch_link.kismet");
+    CHECK(symlink(p.c_str(), l.c_str()) == 0);
+    log_file_watch linked{l, made, true};
+    CHECK(linked.check(false));
+    unlink(l.c_str());
+
+    // Unlinked on purpose
+    log_file_watch ephemeral{dir + "/watch_none.kismet", made, false};
+    CHECK(!ephemeral.check(true) && !ephemeral.moved());
+
+    // An archiver moving a finished log hasn't moved a running one
+    log_file_watch fin{p, made, true};
+    CHECK(!fin.check(false));
+    fin.finished();
+    CHECK(rename(p.c_str(), moved.c_str()) == 0);
+    CHECK(!fin.check(true) && !fin.moved());
+    CHECK(rename(moved.c_str(), p.c_str()) == 0);
+    sqlite3_close_v2(h);
+
+    struct stat st{};
+    st.st_mode = S_IFREG | 0644;
+    st.st_dev = made.dev;
+    st.st_ino = made.ino;
+    st.st_size = 4096;
+    CHECK(log_path_state(0, st, made) == path_state::ours);
+    CHECK(log_path_state(ENOENT, st, made) == path_state::moved);
+    CHECK(log_path_state(ENOTDIR, st, made) == path_state::moved);
+    CHECK(log_path_state(EACCES, st, made) == path_state::unknown);
+    CHECK(log_path_state(EIO, st, made) == path_state::unknown);
+    st.st_ino = made.ino + 1;
+    CHECK(log_path_state(0, st, made) == path_state::moved);
+
+    // A path that can't be checked counts as moved only when asked (root can always look)
+    if (geteuid() == 0)
+        return;
+
+    const auto sub = dir + "/watch_closed";
+    CHECK(mkdir(sub.c_str(), 0700) == 0);
+    const auto inner = sub + "/inner.kismet";
+    file_id inner_made;
+    CHECK(create_log_file(inner, inner_made, err) == create_result::created);
+    CHECK(chmod(sub.c_str(), 0600) == 0);
+    CHECK(log_path_state(inner, inner_made) == path_state::unknown);
+    log_file_watch closed{inner, inner_made, true};
+    CHECK(!closed.check(false) && !closed.moved());
+    CHECK(closed.check(true) && closed.moved());
+    CHECK(chmod(sub.c_str(), 0700) == 0);
+    unlink(inner.c_str());
+    rmdir(sub.c_str());
+}
+
+// Finishing a log that was moved while in WAL: its frames still go into Kismet's file through
+// sqlite's open files, nothing at the path is looked at, and the file at the path is untouched
+static void test_finish_moved() {
+    if (legacy)
+        return;
+
+    for (const bool deny_mode : {false, true}) {
+        auto p = fresh(deny_mode ? "fmoved_deny.kismet" : "fmoved.kismet");
+        const auto moved = fresh(deny_mode ? "fmoved_deny_moved.kismet" : "fmoved_moved.kismet");
+        inserted = 0;
+        auto h = make_log(p, journal_mode::wal);
+        insert(h, 50);
+        {
+            connection_lock lk(h);
+            CHECK(commit(h, milliseconds(0)).state == commit_state::committed);
+        }
+        CHECK(file_size(p + "-wal") > 0);
+
+        plant_over(p, moved);
+        const auto planted = read_file(p);
+
+        // With the mode unknown, a -wal at the path would count as part of the log
+        if (deny_mode)
+            sqlite3_set_authorizer(h, deny_journal_pragma, nullptr);
+
+        auto f = finish(h, milliseconds(100), log_path::moved);
+        CHECK(!f.wal_left);
+
+        sqlite3_set_authorizer(h, nullptr, nullptr);
+        sqlite3_close_v2(h);
+
+        CHECK(read_file(p) == planted);
+        CHECK(!exists(moved + "-wal"));
+
+        if (!deny_mode) {
+            CHECK(f.err.empty());
+            // Kismet's own -wal, left at the path, is emptied through sqlite's open file
+            // and not removed
+            CHECK(exists(p + "-wal") && file_size(p + "-wal") == 0);
+            CHECK(count_rows(moved) == 50);
+            CHECK(integrity(moved) == "ok");
+            continue;
+        }
+
+        // Nothing was checkpointed, and the frames stay in the -wal at the path: the error
+        // says so, as Kismet can't tell what that file is now
+        CHECK(!f.err.empty());
+        CHECK(file_size(p + "-wal") > 0);
+    }
+
+    // The whole set moved, and another program's live WAL database at the path: its -wal and
+    // -shm aren't removed or changed by the finish or the close
+    auto p = fresh("fmoved_set.kismet");
+    const auto moved = fresh("fmoved_set_moved.kismet");
+    inserted = 0;
+    auto h = make_log(p, journal_mode::wal);
+    insert(h, 50);
+    {
+        connection_lock lk(h);
+        CHECK(commit(h, milliseconds(0)).state == commit_state::committed);
+    }
+    for (auto s : {"", "-wal", "-shm"})
+        CHECK(rename((p + s).c_str(), (moved + s).c_str()) == 0);
+
+    auto other = open_rw(p);
+    exec_ok(other, "PRAGMA journal_mode=WAL");
+    exec_ok(other, "PRAGMA wal_autocheckpoint=0");
+    exec_ok(other, "CREATE TABLE theirs (x INT)");
+    exec_ok(other, "INSERT INTO theirs VALUES (1), (2), (3)");
+    const auto their_wal = read_file(p + "-wal");
+    const auto their_shm = read_file(p + "-shm");
+    CHECK(!their_wal.empty() && !their_shm.empty());
+
+    auto f = finish(h, milliseconds(100), log_path::moved);
+    CHECK(f.err.empty() && !f.wal_left);
+    CHECK(read_file(p + "-wal") == their_wal && read_file(p + "-shm") == their_shm);
+
+    sqlite3_close_v2(h);
+    CHECK(read_file(p + "-wal") == their_wal && read_file(p + "-shm") == their_shm);
+    CHECK(pragma(other, "SELECT count(*) FROM theirs") == "3");
+    sqlite3_close_v2(other);
+
+    CHECK(count_rows(moved) == 50);
+    CHECK(integrity(moved) == "ok");
+}
+
+// The second connection of a new log, made before its journal: Kismet's own file passes,
+// and checkpoints the log once it's in WAL; another file put at the path as it opened is
+// caught; and closing one that has another file, after it read the log's WAL, copies nothing
+static void test_second_connection() {
+    if (legacy)
+        return;
+
+    std::string err;
+    file_id made;
+
+    auto p = fresh("second.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    auto h = open_rw(p);
+    exec_ok(h, "CREATE TABLE packets (n INT, packet BLOB)");
+    auto s = open_second(p, err);
+    CHECK(s != nullptr);
+    CHECK(same_file(h, s.get(), milliseconds(100), err) == same_file_result::same);
+    CHECK(sqlite3_get_autocommit(h) && sqlite3_get_autocommit(s.get()));
+    CHECK(apply_mode(h, journal_mode::wal, log_file::created, err).mode == journal_mode::wal);
+    CHECK(second_sees_wal(s.get(), err));
+    inserted = 0;
+    CHECK(begin(h, err) == SQLITE_OK);
+    insert(h, 20);
+    {
+        connection_lock lk(h);
+        CHECK(commit(h, milliseconds(0)).state == commit_state::committed);
+    }
+    CHECK(checkpoint(s.get(), SQLITE_CHECKPOINT_PASSIVE, milliseconds(0)).complete());
+    s.reset();
+    CHECK(close_log(h));
+    CHECK(count_rows(p) == 20);
+
+    // Swapped as the second connection opened, and put back
+    p = fresh("second_swap.kismet");
+    const auto mine = fresh("second_swap_mine.kismet");
+    const auto theirs = fresh("second_swap_theirs.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    plant_over(p, mine);
+    s = open_second(p, err);
+    CHECK(s != nullptr);
+    CHECK(rename(p.c_str(), theirs.c_str()) == 0);
+    CHECK(rename(mine.c_str(), p.c_str()) == 0);
+    CHECK(log_path_state(p, made) == path_state::ours);
+    err.clear();
+    CHECK(same_file(h, s.get(), milliseconds(100), err) == same_file_result::other && !err.empty());
+    CHECK(sqlite3_get_autocommit(h) && sqlite3_get_autocommit(s.get()));
+    s.reset();
+    sqlite3_close_v2(h);
+
+    // Not a database at all: not proven the same, so not used
+    p = fresh("second_junk.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    const auto junk_mine = fresh("second_junk_mine.kismet");
+    CHECK(rename(p.c_str(), junk_mine.c_str()) == 0);
+    write_file(p, std::string(4096, 'j'));
+    s = open_second(p, err);
+    err.clear();
+    CHECK(s == nullptr ||
+            (same_file(h, s.get(), milliseconds(100), err) == same_file_result::unchecked && !err.empty()));
+    CHECK(sqlite3_get_autocommit(h));
+    s.reset();
+    sqlite3_close_v2(h);
+
+    // The log locked by another program past the budget: unchecked
+    p = fresh("second_locked.kismet");
+    CHECK(create_log_file(p, made, err) == create_result::created);
+    h = open_rw(p);
+    exec_ok(h, "CREATE TABLE KISMET (db_version INT)");
+    s = open_second(p, err);
+    CHECK(s != nullptr);
+    {
+        sqlite3 *locker = nullptr;
+        CHECK(sqlite3_open_v2(p.c_str(), &locker, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        exec_ok(locker, "BEGIN IMMEDIATE");
+        err.clear();
+        CHECK(same_file(h, s.get(), milliseconds(20), err) == same_file_result::unchecked && !err.empty());
+        CHECK(sqlite3_get_autocommit(h) && sqlite3_get_autocommit(s.get()));
+        exec_ok(locker, "ROLLBACK");
+        sqlite3_close_v2(locker);
+    }
+    s.reset();
+    sqlite3_close_v2(h);
+
+    // A WAL log with frames not yet in its file, moved, with another database at its path:
+    // a second connection there reads the log's -wal, and closing it mustn't copy the frames
+    // into that database
+    p = fresh("second_late.kismet");
+    const auto late_moved = fresh("second_late_moved.kismet");
+    inserted = 0;
+    h = make_log(p, journal_mode::wal);
+    insert(h, 40);
+    {
+        connection_lock lk(h);
+        CHECK(commit(h, milliseconds(0)).state == commit_state::committed);
+    }
+    const auto wal_before = file_size(p + "-wal");
+    CHECK(wal_before > 0);
+    plant_over(p, late_moved);
+    const auto planted = read_file(p);
+
+    s = open_second(p, err);
+    CHECK(s != nullptr);
+    if (s != nullptr) {
+        std::string m;
+        second_sees_wal(s.get(), m);
+    }
+    s.reset();
+    CHECK(read_file(p) == planted);
+    CHECK(file_size(p + "-wal") == wal_before);
+
+    auto f = finish(h, milliseconds(100), log_path::moved);
+    CHECK(f.err.empty());
+    sqlite3_close_v2(h);
+    CHECK(count_rows(late_moved) == 40);
+    CHECK(read_file(p) == planted);
+}
+
 // The -wal of another database with a committed table in it, as a planted file would be
 static std::string donor_wal() {
     auto d = fresh("donor.kismet");
@@ -2492,6 +2817,9 @@ int main(int argc, char **argv) {
         test_dir_exposure();
         test_classify_log_dir();
         test_swapped_log();
+        test_log_file_watch();
+        test_finish_moved();
+        test_second_connection();
         test_planted_wal();
         test_persist_refused_reports_wal();
         test_wal_file();

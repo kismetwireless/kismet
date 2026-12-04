@@ -328,12 +328,15 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     // Go into transactional mode where we only commit every 10 seconds.  Each file, rotated
     // ones too, tries WAL when it's configured, and falls back to persist on its own.
     journal_cfg = journal_opt();
+    log_ephemeral =
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_ephemeral_dangerous", false);
 
     kismetdb_journal::mode_result first_journal;
-    std::string journal_err, open_err;
+    std::string journal_err, open_err, second_err;
+    kismetdb_journal::connection_ptr second;
 
     if (!open_new_file(in_path, kismetdb_journal::open_busy_budget, first_journal, journal_err,
-                open_err)) {
+                open_err, second, second_err)) {
         _MSG_FATAL("Unable to open KismetDB log at '{}': {}", in_path, open_err);
         Globalreg::globalreg->fatal_condition = true;
         return false;
@@ -349,11 +352,11 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     if (!journal_err.empty())
         _MSG_ERROR("kismetdb log '{}': {}", in_path, journal_err);
 
-    journal_err = open_checkpointer(in_path);
-    if (!journal_err.empty())
+    install_checkpointer(std::move(second));
+    if (!second_err.empty())
         _MSG_ERROR("kismetdb log '{}' couldn't open a second connection for its WAL "
                 "checkpoints ({}); they'll run on the logging connection instead", in_path,
-                journal_err);
+                second_err);
 
     wal_growth = kismetdb_journal::wal_watch{};
     wal_growth_path = in_path;
@@ -409,11 +412,10 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
         rotate_watch_timer = -1;
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_ephemeral_dangerous", false)) {
+    // open_new_file() has unlinked it
+    if (log_ephemeral)
         _MSG_INFO("KISMETDB LOG IS IN EPHEMERAL MODE.  LOG WILL *** NOT *** BE PRESERVED WHEN "
                 "KISMET EXITS.");
-        unlink(in_path.c_str());
-    }
 
     packet_timeout =
         Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_packet_timeout", 0);
@@ -888,6 +890,7 @@ void kis_database_logfile::close_log() {
     std::string path;
     const auto log_uuid = get_log_uuid();
     const auto journal = journal_active.load();
+    const auto watch = std::exchange(file_watch, nullptr);
     bool close_now;
     sqlite3 *h;
 
@@ -896,12 +899,12 @@ void kis_database_logfile::close_log() {
         h = db;
         db = nullptr;
         path = ds_dbfile;
-        close_now = retire_handle(h, path, log_uuid, "close");
+        close_now = retire_handle(h, path, log_uuid, "close", watch);
     }
 
     finished_file finished;
     if (close_now)
-        finished = close_finished(h);
+        finished = close_finished(h, watch);
 
     lifetime_lk.unlock();
 
@@ -912,18 +915,26 @@ void kis_database_logfile::close_log() {
                     final_commit.rc == SQLITE_BUSY ? " (another program was reading the log)" : ""));
 
     if (close_now)
-        report_finished(path, log_uuid, "close", finished);
+        report_finished(path, log_uuid, "close", finished, watch);
 
     // Files pcapng downloads still read (this one, or one a rotation finished) are made a
     // single file when the last download ends; Kismet exiting first leaves the -wal
-    std::vector<std::string> still_read;
+    std::vector<retired_handle> still_read;
     {
         std::lock_guard<std::mutex> lk(stream_handle_mutex);
         for (const auto& r : retired_handles)
-            still_read.push_back(r.second.path);
+            still_read.push_back(r.second);
     }
 
-    for (const auto& p : still_read) {
+    for (const auto& r : still_read) {
+        const auto& p = r.path;
+
+        // A -wal at the path of a moved file isn't known to be this log's
+        if (r.watch != nullptr && r.watch->check(true)) {
+            report_moved(*r.watch);
+            continue;
+        }
+
         if (!kismetdb_journal::wal_file_size(p).has_value())
             continue;
 
@@ -979,8 +990,12 @@ std::string kis_database_logfile::start_journal(const kismetdb_journal::mode_res
 
 bool kis_database_logfile::open_new_file(const std::string& path,
         std::chrono::milliseconds busy_budget, kismetdb_journal::mode_result& mode,
-        std::string& journal_err, std::string& err) {
+        std::string& journal_err, std::string& err, kismetdb_journal::connection_ptr& second,
+        std::string& second_err) {
     using kismetdb_journal::side_files;
+
+    second.reset();
+    second_err.clear();
 
     auto foreign = kismetdb_journal::foreign_side_files(path, side_files::none);
     if (!foreign.empty()) {
@@ -1005,8 +1020,9 @@ bool kis_database_logfile::open_new_file(const std::string& path,
 
     // Closing the last connection to a WAL checkpoints it and deletes the -wal, a planted one
     // too, into the file that's then removed; other side files Kismet didn't make stay, as
-    // does a file swapped in for Kismet's
-    auto abandon = [this, &path, &err, &made_id](const std::string& why) {
+    // does a file swapped in for Kismet's.  The second connection goes first, so db is the last.
+    auto abandon = [this, &path, &err, &made_id, &second](const std::string& why) {
+        second.reset();
         if (db != nullptr)
             sqlite3_close_v2(db);
         db = nullptr;
@@ -1038,9 +1054,35 @@ bool kis_database_logfile::open_new_file(const std::string& path,
         return abandon("Kismet didn't make " + foreign + ", which appeared as the new log was "
                 "made; something else is writing to the log directory");
 
+    // The WAL's second connection opens the path now, while no -wal holds anything of the
+    // log's, and is used only once its write lock is shown to be the log's own
+    if (journal_cfg == kismetdb_journal::journal_mode::wal) {
+        second = kismetdb_journal::open_second(path, second_err);
+
+        if (second != nullptr) {
+            switch (kismetdb_journal::same_file(db, second.get(), busy_budget, second_err)) {
+                case kismetdb_journal::same_file_result::same:
+                    break;
+                case kismetdb_journal::same_file_result::other:
+                    return abandon(replaced_why);
+                case kismetdb_journal::same_file_result::unchecked:
+                    second.reset();
+                    break;
+            }
+        }
+    }
+
     journal_err.clear();
     mode = kismetdb_journal::apply_mode(db, journal_cfg, kismetdb_journal::log_file::created,
             journal_err);
+
+    // A log that fell back to persist has no use for one
+    if (mode.mode != kismetdb_journal::journal_mode::wal) {
+        second.reset();
+        second_err.clear();
+    } else if (second != nullptr && !kismetdb_journal::second_sees_wal(second.get(), second_err)) {
+        second.reset();
+    }
 
     // A WAL that holds anything before the first insert came from somewhere else
     foreign = kismetdb_journal::foreign_side_files(path, side_files::own);
@@ -1052,9 +1094,16 @@ bool kis_database_logfile::open_new_file(const std::string& path,
     if (kismetdb_journal::made_file_state(path, made_id) != kismetdb_journal::made_file::written)
         return abandon(replaced_why);
 
+    // Right after that check, so another file put there since isn't removed
+    if (log_ephemeral)
+        unlink(path.c_str());
+
     const auto begin_err = start_journal(mode);
     if (!begin_err.empty())
         journal_err += (journal_err.empty() ? "" : "; ") + begin_err;
+
+    // An ephemeral log has no path to check from now on
+    file_watch = std::make_shared<kismetdb_journal::log_file_watch>(path, made_id, !log_ephemeral);
 
     return true;
 }
@@ -1079,24 +1128,17 @@ void kis_database_logfile::check_log_dir(const std::string& path) {
                 "by the user running Kismet.", exposure.why);
 }
 
-std::string kis_database_logfile::open_checkpointer(const std::string& path) {
-    std::string err;
-    sqlite3 *h = nullptr;
-
-    if (journal_active == kismetdb_journal::journal_mode::wal)
-        h = kismetdb_journal::open_checkpointer(path, err);
-
+void kis_database_logfile::install_checkpointer(kismetdb_journal::connection_ptr h) {
     sqlite3 *old;
     {
         std::lock_guard<std::mutex> lk(checkpoint_mutex);
         old = checkpoint_db;
-        checkpoint_db = h;
+        checkpoint_db = h.release();
         checkpoint_taken = false;
     }
 
     // Swapped under the mutex, so the commit timer no longer has it
     sqlite3_close_v2(old);
-    return err;
 }
 
 sqlite3 *kis_database_logfile::take_checkpointer() {
@@ -1213,6 +1255,7 @@ void kis_database_logfile::transaction_tick() {
     cycle_result first;
     std::optional<cycle_result> second;
     std::optional<checkpoint_result> bulk;
+    std::shared_ptr<log_file_watch> watch;
 
     {
         db_writer_guard writer_lk(this);
@@ -1221,8 +1264,13 @@ void kis_database_logfile::transaction_tick() {
 
         path = ds_dbfile;
         journal = journal_active;
+        watch = file_watch;
         first = cycle(false);
     }
+
+    // One lstat a tick: in WAL mode sqlite doesn't notice its file being moved
+    if (watch != nullptr && watch->check(false))
+        report_moved(*watch);
 
     if (journal == journal_mode::wal && first.commit.state != commit_state::held) {
         bool taken;
@@ -1349,6 +1397,10 @@ void kis_database_logfile::transaction_tick() {
     auto growth = wal_watch::verdict::quiet;
 
     if (state.rc == SQLITE_LOCKED && state.log_frames < 0) {
+        // The -wal at a moved log's path isn't known to be its own
+        if (watch != nullptr && watch->moved())
+            return;
+
         const auto sz = wal_file_size(path);
         if (sz.has_value())
             growth = wal_growth.held_back(*sz, now);
@@ -1423,20 +1475,57 @@ void kis_database_logfile::release_stream_handle(sqlite3 *h) {
     }
 
     // The last download of a finished file; nothing else has the handle now
-    report_finished(retired.path, retired.log_uuid, retired.reason, close_finished(h));
+    report_finished(retired.path, retired.log_uuid, retired.reason,
+            close_finished(h, retired.watch), retired.watch);
 }
 
-kis_database_logfile::finished_file kis_database_logfile::close_finished(sqlite3 *h) {
+kis_database_logfile::finished_file kis_database_logfile::close_finished(sqlite3 *h,
+        const std::shared_ptr<kismetdb_journal::log_file_watch>& watch) {
     finished_file f;
 
-    f.finish = kismetdb_journal::finish(h, close_busy_budget);
+    // A path that can't be checked now is taken as moved: there's no later look
+    f.moved = watch != nullptr && watch->check(true);
+    f.finish = kismetdb_journal::finish(h, close_busy_budget,
+            f.moved ? kismetdb_journal::log_path::moved : kismetdb_journal::log_path::at_path);
+
+    if (watch != nullptr)
+        watch->finished();
+
     f.closed = sqlite3_close_v2(h) == SQLITE_OK;
 
     return f;
 }
 
+void kis_database_logfile::report_moved(kismetdb_journal::log_file_watch& watch) {
+    if (!watch.moved() || !watch.claim_report())
+        return;
+
+    close_error(fmt::format("The kismetdb log '{}' was moved or replaced while Kismet was "
+                "writing it; something else is changing files in the log directory.  What "
+                "Kismet logged is in its own file, under whatever name that has now; Kismet "
+                "won't finish, announce or remove anything at '{}', which isn't its log.",
+                watch.path(), watch.path()));
+}
+
 void kis_database_logfile::report_finished(const std::string& path, const uuid& in_log_uuid,
-        const std::string& reason, const finished_file& f) {
+        const std::string& reason, const finished_file& f,
+        const std::shared_ptr<kismetdb_journal::log_file_watch>& watch) {
+    if (f.moved && watch != nullptr) {
+        report_moved(*watch);
+
+        if (!f.finish.err.empty())
+            close_error(fmt::format("The kismetdb log moved from '{}' couldn't be finished ({}).  "
+                        "Part of what it logged may be left in its -wal file, which Kismet "
+                        "doesn't remove: the one moved with it, or '{}-wal' if only the log was "
+                        "moved, where it now goes with whatever is at that path.",
+                        path, f.finish.err, path));
+
+        if (!f.closed)
+            _MSG_ERROR("Failed to close the kismetdb log moved from '{}'", path);
+
+        return;
+    }
+
     if (f.finish.wal_left)
         close_error(fmt::format("The kismetdb log '{}' is still open in another program, so it "
                     "couldn't be made a single file ({}).  Keep '{}-wal' with it: that file "
@@ -1459,14 +1548,15 @@ void kis_database_logfile::report_finished(const std::string& path, const uuid& 
 }
 
 bool kis_database_logfile::retire_handle(sqlite3 *h, const std::string& path,
-        const uuid& log_uuid, const std::string& reason) {
+        const uuid& log_uuid, const std::string& reason,
+        const std::shared_ptr<kismetdb_journal::log_file_watch>& watch) {
     if (h == nullptr)
         return false;
 
     std::lock_guard<std::mutex> lk(stream_handle_mutex);
 
     if (stream_handle_users.find(h) != stream_handle_users.end()) {
-        retired_handles[h] = retired_handle{path, log_uuid, reason};
+        retired_handles[h] = retired_handle{path, log_uuid, reason, watch};
         return false;
     }
 
@@ -1800,6 +1890,7 @@ void kis_database_logfile::rotate_log() {
     auto old_db = db;
     const auto old_uuid = database_get_db_uuid();
     const auto old_log_uuid = get_log_uuid();
+    const auto old_watch = file_watch;
 
     kismetdb_journal::commit_result old_commit;
     std::chrono::steady_clock::duration old_held{};
@@ -1838,22 +1929,25 @@ void kis_database_logfile::rotate_log() {
     // they're prepared again on whichever handle is kept
     finalize_cached();
 
-    // The old file's second connection has to be gone before it can leave WAL mode
-    old_ckpt.close();
-
     std::string journal_err;
     kismetdb_journal::mode_result new_journal;
     bool old_close_now = false;
     bool old_dropped = false;
     std::string old_rollback_err;
-    std::string open_err;
+    std::string open_err, new_second_err;
+    kismetdb_journal::connection_ptr new_second;
 
     // open_new_file() works on db
     db = nullptr;
     rotate_stage = rotate_hold::opening;
 
     if (open_new_file(new_path, kismetdb_journal::rotate_open_busy_budget, new_journal,
-                journal_err, open_err)) {
+                journal_err, open_err, new_second, new_second_err)) {
+        // The old file's second connection has to be gone before it can leave WAL mode, and
+        // before it's retired; when no new file starts, the same one is given back, as the
+        // old path may not hold the old file any more
+        old_ckpt.close();
+
         // Before the old handle is retired: once it is, a download ending closes it
         if (old_exhausted) {
             kismetdb_journal::connection_lock clk(old_db);
@@ -1862,7 +1956,7 @@ void kis_database_logfile::rotate_log() {
 
         // A download still reading the old file finishes and closes it when it ends;
         // otherwise that's done below, once the writers are running again
-        old_close_now = retire_handle(old_db, old_path, old_log_uuid, rotate_reason);
+        old_close_now = retire_handle(old_db, old_path, old_log_uuid, rotate_reason, old_watch);
 
         set_int_log_path(new_path);
 
@@ -1896,7 +1990,10 @@ void kis_database_logfile::rotate_log() {
     tracker_lk.unlock();
 
     // The file being logged to, new or kept
-    const auto ckpt_err = open_checkpointer(rotated ? new_path : old_path);
+    if (rotated)
+        install_checkpointer(std::move(new_second));
+    else
+        restore_checkpointer(std::exchange(old_ckpt.h, nullptr));
 
     const auto old_held_s = std::chrono::duration_cast<std::chrono::seconds>(old_held).count();
 
@@ -1924,10 +2021,10 @@ void kis_database_logfile::rotate_log() {
     if (!journal_err.empty())
         _MSG_ERROR("kismetdb log '{}': {}", rotated ? new_path : old_path, journal_err);
 
-    if (!ckpt_err.empty())
+    if (rotated && !new_second_err.empty())
         _MSG_ERROR("kismetdb log '{}' couldn't open a second connection for its WAL "
                 "checkpoints ({}); they'll run on the logging connection instead",
-                rotated ? new_path : old_path, ckpt_err);
+                new_path, new_second_err);
 
     if (!rotated) {
         open_gate();
@@ -1950,9 +2047,6 @@ void kis_database_logfile::rotate_log() {
     _MSG_INFO("Rotating to new kismetdb log '{}'", new_path);
     check_log_dir(new_path);
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_ephemeral_dangerous", false))
-        unlink(new_path.c_str());
-
     // The datasources go in before the packet writer resumes, so no packet in the new file
     // names a source it doesn't have
     auto datasourcetracker = Globalreg::fetch_global_as<datasource_tracker>();
@@ -1971,7 +2065,8 @@ void kis_database_logfile::rotate_log() {
     // The old file's final checkpoint can wait up to close_busy_budget for its readers, so
     // it's finished once the new file is set up; nothing else uses its handle
     if (old_close_now)
-        report_finished(old_path, old_log_uuid, rotate_reason, close_finished(old_db));
+        report_finished(old_path, old_log_uuid, rotate_reason, close_finished(old_db, old_watch),
+                old_watch);
 
     if (max_size == 0)
         return;
