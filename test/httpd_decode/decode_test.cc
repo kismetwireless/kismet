@@ -48,8 +48,39 @@ static void test_collapse_slashes() {
     }
 }
 
+static void test_media_type() {
+    constexpr auto form = "application/x-www-form-urlencoded";
+    constexpr auto json = "application/json";
+
+    CHECK(is_media_type("application/x-www-form-urlencoded", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded; charset=UTF-8", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded;charset=UTF-8", form));
+    CHECK(is_media_type("Application/X-WWW-Form-URLEncoded; charset=utf-8", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded ; charset=UTF-8; x=y", form));
+    CHECK(is_media_type("  application/x-www-form-urlencoded\t", form));
+    CHECK(is_media_type("application/x-www-form-urlencoded;", form));
+    CHECK(is_media_type("application/json", json));
+    CHECK(is_media_type("application/json;charset=UTF-8", json));
+    CHECK(is_media_type("\tAPPLICATION/JSON ;charset=UTF-8", json));
+
+    CHECK(!is_media_type("", form));
+    CHECK(!is_media_type(";", json));
+    CHECK(!is_media_type("; application/json", json));
+    CHECK(!is_media_type("application/jsonx", json));
+    CHECK(!is_media_type("application/json-seq", json));
+    CHECK(!is_media_type("application/jso", json));
+    CHECK(!is_media_type("text/application/json", json));
+    CHECK(!is_media_type("application/ json", json));
+    CHECK(!is_media_type("multipart/form-data; boundary=x", form));
+    CHECK(!is_media_type("application/json", form));
+    CHECK(!is_media_type("application/x-www-form-urlencoded", json));
+    CHECK(!is_media_type(std::string_view("application/json\0", 17), json));
+    CHECK(!is_media_type("application/json\r\n", json));
+}
+
 int main() {
     test_collapse_slashes();
+    test_media_type();
 
     if (failures != 0) {
         fprintf(stderr, "decode_test: %d failures\n", failures);

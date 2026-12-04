@@ -18,7 +18,15 @@
 
 #include "config.h"
 
+#include <cctype>
+
 #include "kis_net_httpd_decode.h"
+
+namespace {
+    constexpr bool is_ows(char c) {
+        return c == ' ' || c == '\t';
+    }
+}
 
 std::string kis_httpd_decode::collapse_slashes(std::string_view path) {
     std::string ret;
@@ -32,4 +40,24 @@ std::string kis_httpd_decode::collapse_slashes(std::string_view path) {
     }
 
     return ret;
+}
+
+bool kis_httpd_decode::is_media_type(std::string_view content_type, std::string_view media_type) {
+    auto type = content_type.substr(0, content_type.find(';'));
+
+    while (!type.empty() && is_ows(type.front()))
+        type.remove_prefix(1);
+    while (!type.empty() && is_ows(type.back()))
+        type.remove_suffix(1);
+
+    if (type.size() != media_type.size())
+        return false;
+
+    for (size_t i = 0; i < type.size(); i++) {
+        if (std::tolower(static_cast<unsigned char>(type[i])) !=
+                std::tolower(static_cast<unsigned char>(media_type[i])))
+            return false;
+    }
+
+    return true;
 }

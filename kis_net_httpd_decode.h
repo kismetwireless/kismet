@@ -28,6 +28,9 @@
 namespace kis_httpd_decode {
     // path with each run of slashes made one, so double slashes don't break route matching
     std::string collapse_slashes(std::string_view path);
+
+    // Whether a Content-Type header is media_type, ignoring case, whitespace and parameters
+    bool is_media_type(std::string_view content_type, std::string_view media_type);
 }
 
 #endif

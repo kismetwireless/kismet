@@ -1049,8 +1049,7 @@ bool kis_net_beast_httpd_connection::start() {
 
         auto content_type = request_[boost::beast::http::field::content_type];
 
-        if (boost::beast::iequals(content_type, "application/x-www-form-urlencoded") ||
-                boost::beast::iequals(content_type, "application/x-www-form-urlencoded; charset=UTF-8")) {
+        if (kis_httpd_decode::is_media_type(content_type, "application/x-www-form-urlencoded")) {
             httpd->decode_variables(http_post, http_variables_, true);
 
             auto j_k = http_variables_.find("json");
@@ -1062,9 +1061,7 @@ bool kis_net_beast_httpd_connection::start() {
                     ;
                 }
             }
-        } else if (boost::beast::iequals(content_type, "application/json") ||
-                boost::beast::iequals(content_type, "application/json; charset=UTF-8")) {
-
+        } else if (kis_httpd_decode::is_media_type(content_type, "application/json")) {
             try {
                 json_ = nlohmann::json::parse(http_post.data());
             } catch (std::exception& e) {
