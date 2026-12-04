@@ -127,6 +127,51 @@ std::optional<double> tagged_data_num_opt(std::shared_ptr<kis_net_beast_httpd_co
     return d;
 }
 
+// Alert pcap downloads at once, and how long one may take.  Downloads read in batches with no
+// statement open between them, so a slow client holds neither the logging connection nor the
+// WAL; the deadline only bounds the httpd thread and the download slot it ties up.
+constexpr unsigned int alert_pcap_max_streams = 4;
+#ifdef ALERT_PCAP_TEST_DEADLINE_S
+constexpr unsigned int alert_pcap_deadline_s = ALERT_PCAP_TEST_DEADLINE_S;
+#else
+constexpr unsigned int alert_pcap_deadline_s = 600;
+#endif
+// Rows a download reads in its window, matching or not; a few seconds of steps
+constexpr uint64_t alert_pcap_max_rows = 5000000;
+
+// kis_log_alert_pcap_* defaults and ceilings
+constexpr uint64_t alert_pcap_window_dfl = 10;
+constexpr uint64_t alert_pcap_max_window_dfl = 300;
+constexpr uint64_t alert_pcap_max_window_ceiling = 3600;
+constexpr uint64_t alert_pcap_max_packets_dfl = 50000;
+constexpr uint64_t alert_pcap_max_packets_ceiling = 1000000;
+constexpr uint64_t alert_pcap_max_mb_dfl = 64;
+constexpr uint64_t alert_pcap_max_mb_ceiling = 1024;
+constexpr size_t alert_pcap_opt_max_digits = 12;
+
+// A limit from the config, 1 to max; 0 is not "no limit" here
+uint64_t alert_pcap_opt(const std::string& name, uint64_t dfl, uint64_t max) {
+    auto v = Globalreg::globalreg->kismet_config->fetch_opt(name);
+
+    if (v.empty())
+        return dfl;
+
+    auto n = kismetdb_packet_query::parse_decimal(v, alert_pcap_opt_max_digits, max);
+    if (!n || *n == 0) {
+        _MSG_ERROR("Ignoring {}={}; expected a number from 1 to {}, using {}", name, v, max, dfl);
+        return dfl;
+    }
+
+    return *n;
+}
+
+// An expiry cutoff only moves forward, whichever deletes come in which order
+void raise_cutoff(std::atomic<int64_t>& cutoff, int64_t v) {
+    auto cur = cutoff.load();
+    while (cur < v && !cutoff.compare_exchange_weak(cur, v))
+        ;
+}
+
 std::optional<std::string> tagged_data_str_opt(std::shared_ptr<kis_net_beast_httpd_connection> con,
         const std::string& key, bool& bad) {
     const auto& j = con->json();
@@ -153,7 +198,10 @@ std::optional<std::string> tagged_data_str_opt(std::shared_ptr<kis_net_beast_htt
 kis_database_logfile::kis_database_logfile():
     kis_logfile(shared_log_builder(NULL)),
     kis_database("kismetlog"),
-    lifetime_global() {
+    lifetime_global(),
+    alert_pcap_cfg{read_alert_pcap_config()},
+    alert_pcap_streams{alert_pcap_max_streams},
+    packet_time_index{Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_packet_time_index", true) != 0} {
 
     eventbus = Globalreg::fetch_mandatory_global_as<event_bus>();
 
@@ -212,6 +260,43 @@ kis_database_logfile::kis_database_logfile():
 
     message_evt_id = 0;
     alert_evt_id = 0;
+
+    // Here instead of open_log(), so they answer while kismetdb logging is off too
+    auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
+
+    httpd->register_route("/alerts/by-id/:alertid/pcap", {"GET", "POST"}, httpd->RO_ROLE, {"pcapng"},
+            std::make_shared<kis_net_web_function_endpoint>(
+                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    return alert_pcap_endp_handler(con);
+                }));
+
+    httpd->register_route("/alerts/pcap/status", {"GET", "POST"}, httpd->RO_ROLE, {"json"},
+            std::make_shared<kis_net_web_function_endpoint>(
+                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    return alert_pcap_status_endp_handler(con);
+                }));
+}
+
+kis_database_logfile::alert_pcap_config kis_database_logfile::read_alert_pcap_config() {
+    alert_pcap_config c;
+
+    c.max_window_s = static_cast<uint32_t>(alert_pcap_opt("kis_log_alert_pcap_max_seconds",
+                alert_pcap_max_window_dfl, alert_pcap_max_window_ceiling));
+    c.window_s = static_cast<uint32_t>(alert_pcap_opt("kis_log_alert_pcap_seconds",
+                alert_pcap_window_dfl, alert_pcap_max_window_ceiling));
+
+    if (c.window_s > c.max_window_s) {
+        _MSG_ERROR("kis_log_alert_pcap_seconds={} is over kis_log_alert_pcap_max_seconds; using {}",
+                c.window_s, c.max_window_s);
+        c.window_s = c.max_window_s;
+    }
+
+    c.max_packets = alert_pcap_opt("kis_log_alert_pcap_max_packets", alert_pcap_max_packets_dfl,
+            alert_pcap_max_packets_ceiling);
+    c.max_bytes = alert_pcap_opt("kis_log_alert_pcap_max_mb", alert_pcap_max_mb_dfl,
+            alert_pcap_max_mb_ceiling) * 1024 * 1024;
+
+    return c;
 }
 
 thread_local kis_database_logfile *kis_database_logfile::current_writer = nullptr;
@@ -354,14 +439,16 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
                     if (!db_enabled)
                         return 1;
 
-                    auto pkt_delete =
-                        fmt::format("DELETE FROM packets WHERE ts_sec < {}",
-                                time(0) - packet_timeout);
-                    auto data_delete =
-                        fmt::format("DELETE FROM data WHERE ts_sec < {}",
-                                time(0) - packet_timeout);
+                    const int64_t cutoff = time(0) - static_cast<int64_t>(packet_timeout);
 
-                    sqlite3_exec(db, pkt_delete.c_str(), NULL, NULL, NULL);
+                    auto pkt_delete =
+                        fmt::format("DELETE FROM packets WHERE ts_sec < {}", cutoff);
+                    auto data_delete =
+                        fmt::format("DELETE FROM data WHERE ts_sec < {}", cutoff);
+
+                    // Alert downloads don't promise packets from before it
+                    if (sqlite3_exec(db, pkt_delete.c_str(), NULL, NULL, NULL) == SQLITE_OK)
+                        raise_cutoff(packets_expired_before, cutoff);
                     sqlite3_exec(db, data_delete.c_str(), NULL, NULL, NULL);
 
                     return 1;
@@ -680,6 +767,11 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
                     });
     }
 
+    file_opened_wall = time(nullptr);
+    file_rotated = false;
+    packets_expired_before = 0;
+    packets_logged = Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_packets", true);
+
     set_int_log_open(true);
     db_enabled = true;
 
@@ -691,7 +783,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     // lk.unlock();
 
     // Register the log after we have all the filters set and the mutex unlocked
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_packets", true)) {
+    if (packets_logged) {
         _MSG("Saving packets to the Kismet database log.", MSGFLAG_INFO);
 
         {
@@ -1692,6 +1784,11 @@ void kis_database_logfile::rotate_log() {
 
         set_int_log_path(new_path);
 
+        // With the handle, so an alert download reads these for the file it gets
+        file_opened_wall = time(nullptr);
+        file_rotated = true;
+        packets_expired_before = 0;
+
         // Like the first file, the log record carries the current file's uuid
         auto dbuuid = database_get_db_uuid();
         if (!dbuuid.error)
@@ -1890,62 +1987,26 @@ int kis_database_logfile::database_upgrade_db() {
         return -1;
     }
 
-    sql =
-        "CREATE TABLE packets ("
-
-        "ts_sec INT, " // Timestamps
-        "ts_usec INT, "
-
-        "phyname TEXT, " // Packet phy
-
-        "sourcemac TEXT, " // Source, dest, and network addresses
-        "destmac TEXT, "
-        "transmac TEXT, "
-
-        "frequency REAL, " // Freq in khz
-
-        "devkey TEXT, " // Device key
-
-        "lat REAL, " // location of kismet when the packet was seen
-        "lon REAL, "
-        "alt REAL, "
-        "speed REAL, "
-        "heading REAL, "
-
-        "reported_lat REAL, " // location the device reported in the packet, 0 if none
-        "reported_lon REAL, "
-        "reported_alt REAL, "
-        "reported_speed REAL, "
-        "reported_heading REAL, "
-
-        "packet_len INT, " // Packet length
-
-        "signal INT, " // Signal level
-
-        "datasource TEXT, " // UUID of data source
-
-        "dlt INT, " // pcap data - datalinktype and packet bin
-        "packet BLOB, "
-
-        "error INT, " // Packet was flagged as invalid
-
-        "tags TEXT, "  // Arbitrary packet tags
-
-        "datarate REAL, " // datarate, if known
-
-        "hash INT, " // crc32 hash
-        "packetid INT, " // packet id (shared with duplicate packets)
-
-        "packet_full_len INT" // original full length
-        ")";
-
-    r = sqlite3_exec(db, sql.c_str(),
+    // Shared with the unit tests, so their schema can't drift from the log's
+    r = sqlite3_exec(db, kismetdb_packet_query::packets_table_sql,
             [] (void *, int, char **, char **) -> int { return 0; }, NULL, &sErrMsg);
 
     if (r != SQLITE_OK) {
         _MSG("Kismet log was unable to create packet table in " + ds_dbfile + ": " +
                 std::string(sErrMsg), MSGFLAG_ERROR);
         return -1;
+    }
+
+    // Every file is created here, so with the option on every log Kismet writes has it
+    if (packet_time_index) {
+        r = sqlite3_exec(db, kismetdb_packet_query::packets_ts_index_sql, nullptr, nullptr, &sErrMsg);
+
+        if (r != SQLITE_OK) {
+            _MSG_ERROR("Kismet log was unable to create the packet time index in {}: {}", ds_dbfile,
+                    sErrMsg != nullptr ? sErrMsg : sqlite3_errstr(r));
+            sqlite3_free(sErrMsg);
+            return -1;
+        }
     }
 
     sql =
@@ -3018,26 +3079,22 @@ void kis_database_logfile::pcapng_endp_handler(std::shared_ptr<kis_net_beast_htt
 	// The download keeps its own reference to the file it started on instead of holding the
 	// database; a rotation or close goes ahead, and the last download of a finished file
 	// closes it.  Declared first, so it's released after the queries below are finalized.
-	struct stream_handle {
-		kis_database_logfile *log;
-		sqlite3 *h;
-		~stream_handle() { log->release_stream_handle(h); }
-	} sh{this, nullptr};
+	stream_handle_ref sh;
 
 	{
 		db_writer_guard writer_lk(this);
 		if (db_enabled)
-			sh.h = acquire_stream_handle();
+			sh = stream_handle_ref(this, acquire_stream_handle());
 	}
 
-	if (sh.h == nullptr) {
+	if (sh.get() == nullptr) {
 		std::ostream ostream(&con->response_stream());
 		con->set_status(400);
 		ostream << "Illegal request: kismetdb log not enabled\n";
 		return;
 	}
 
-	auto sdb = sh.h;
+	auto sdb = sh.get();
 
 	auto query = _SELECT(sdb, "packets", {"ts_sec", "ts_usec", "datasource", "dlt", "packet"});
 
@@ -3127,22 +3184,48 @@ void kis_database_logfile::pcapng_endp_handler(std::shared_ptr<kis_net_beast_htt
 
 	con->clear_timeout();
 
-	auto pcapng = std::make_shared<pcapng_stream_database>(&con->response_stream());
+	auto stream = start_db_pcapng(con, sdb, fmt::format("{}.pcapng", con->uri_params()[":title"]),
+			"kismet-dblog.pcapng", "pcapng of from dblog");
+	auto pcapng = stream.pcapng;
 
-	con->set_target_file(fmt::format("{}.pcapng", con->uri_params()[":title"]));
+	// Database handler registers itself as timing out so this should be OK to just blitz through
+	// now, we'll block as necessary.  0 is a write the stream dropped, as it does once the
+	// client has gone away.
+	for (auto p : query) {
+		if (pcapng->pcapng_write_database_packet(
+					sqlite3_column_as<std::uint64_t>(p, 0),
+					sqlite3_column_as<std::uint64_t>(p, 1),
+					sqlite3_column_as<std::string>(p, 2),
+					sqlite3_column_as<unsigned int>(p, 3),
+					sqlite3_column_as<std::string>(p, 4)) <= 0) {
+			return;
+		}
+	}
+
+}
+
+kis_database_logfile::db_pcapng_stream kis_database_logfile::start_db_pcapng(
+		std::shared_ptr<kis_net_beast_httpd_connection> con, sqlite3 *h, const std::string& filename,
+		const std::string& stream_name, const std::string& description) {
+	using namespace kissqlite3;
+
+	db_pcapng_stream s;
+	s.pcapng = std::make_shared<pcapng_stream_database>(&con->response_stream());
+
+	auto pcapng = s.pcapng;
+
+	con->set_target_file(filename);
 	con->set_closure_cb([pcapng]() { pcapng->stop_stream("http connection lost"); });
 
 	auto streamtracker = Globalreg::fetch_mandatory_global_as<stream_tracker>();
-	scoped_streamer stream_reg(streamtracker, pcapng, fmt::format("kismet-dblog.pcapng"),
-				"pcapng", "httpd",
-				fmt::format("pcapng of from dblog"));
-
+	s.reg = std::make_unique<scoped_streamer>(streamtracker, pcapng, stream_name, "pcapng", "httpd",
+			description);
 
 	pcapng->start_stream();
 
 	// Get the list of all the interfaces we know about in the database and push them into the
 	// pcapng handler
-	auto datasource_query = _SELECT(sdb, "datasources", {"uuid", "name", "interface"});
+	auto datasource_query = _SELECT(h, "datasources", {"uuid", "name", "interface"});
 
 	for (auto ds : datasource_query)  {
 		pcapng->add_database_interface(sqlite3_column_as<std::string>(ds, 0),
@@ -3150,19 +3233,257 @@ void kis_database_logfile::pcapng_endp_handler(std::shared_ptr<kis_net_beast_htt
 				sqlite3_column_as<std::string>(ds, 2));
 	}
 
-	// Database handler registers itself as timing out so this should be OK to just blitz through
-	// now, we'll block as necessary
-	for (auto p : query) {
-		if (pcapng->pcapng_write_database_packet(
-					sqlite3_column_as<std::uint64_t>(p, 0),
-					sqlite3_column_as<std::uint64_t>(p, 1),
-					sqlite3_column_as<std::string>(p, 2),
-					sqlite3_column_as<unsigned int>(p, 3),
-					sqlite3_column_as<std::string>(p, 4)) < 0) {
+	return s;
+}
+
+std::optional<kis_database_logfile::alert_pcap_source> kis_database_logfile::open_alert_pcap_source(bool wait) {
+	std::optional<alert_pcap_source> out{std::in_place};
+	auto& s = *out;
+	bool refused = false;
+	bool rotated = false;
+	int64_t opened = 0;
+	int64_t expired_before = 0;
+
+	// Under the lifetime lock: a rotation sets the file's times with the handle while it holds
+	// the lock exclusively
+	auto take = [&]() {
+		// Refused before any query: unindexed, even MIN(ts_sec) scans the table
+		auto why = kismetdb_packet_query::source_unavailable(db_enabled, packets_logged,
+				packet_time_index);
+		if (why) {
+			s.reason = why->reason;
+			s.reason_text = why->text;
+			refused = true;
 			return;
 		}
+
+		s.h = stream_handle_ref(this, acquire_stream_handle());
+		opened = file_opened_wall;
+		rotated = file_rotated;
+		expired_before = packets_expired_before;
+	};
+
+	if (wait) {
+		db_writer_guard writer_lk(this);
+		take();
+	} else {
+		// Taken only if it's free now; this thread never closes the log, so the writer guard's
+		// close handling isn't needed
+		std::shared_lock<std::shared_mutex> lk(db_lifetime_mutex, std::try_to_lock);
+		if (!lk.owns_lock())
+			return std::nullopt;
+		take();
 	}
 
+	if (refused)
+		return out;
+
+	if (s.h.get() == nullptr) {
+		const auto why = kismetdb_packet_query::source_unavailable(false, false, false);
+		s.reason = why->reason;
+		s.reason_text = why->text;
+		return out;
+	}
+
+	// An index read; the expiry cutoff may move on meanwhile, which only means a few more seconds
+	// claimed than remain.  Nothing logged before a rotation or an expiry cutoff is counted,
+	// whatever MIN(ts_sec) says.
+	s.covered_since = kismetdb_packet_query::coverage_start(
+			kismetdb_packet_query::oldest_packet(s.h.get()), opened, rotated, expired_before);
+
+	return out;
+}
+
+kis_database_logfile::alert_pcap_status kis_database_logfile::alert_pcap_status_now() {
+	auto status_of = [](const alert_pcap_source& src) {
+		alert_pcap_status st;
+		st.available = src.h.get() != nullptr;
+		st.reason = src.reason;
+		st.reason_text = src.reason_text;
+		st.covered_since = st.available ? src.covered_since : 0;
+		return st;
+	};
+
+	// The source, and its handle, are released before the status lock is taken
+	std::optional<alert_pcap_status> st;
+	if (auto src = open_alert_pcap_source(false))
+		st = status_of(*src);
+
+	if (st.has_value()) {
+		std::lock_guard<std::mutex> lk(alert_pcap_status_mutex);
+		alert_pcap_status_last = *st;
+		return *st;
+	}
+
+	// A rotation or close has the log: its last answer, or wait for the first one
+	{
+		std::lock_guard<std::mutex> lk(alert_pcap_status_mutex);
+		if (alert_pcap_status_last.has_value())
+			return *alert_pcap_status_last;
+	}
+
+	return status_of(*open_alert_pcap_source(true));
+}
+
+void kis_database_logfile::alert_pcap_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+	using namespace kismetdb_packet_query;
+
+	std::ostream os(&con->response_stream());
+
+	// Errors are one line of text, written before any pcapng
+	auto fail = [&](unsigned int status, const std::string& msg) {
+		con->set_status(status);
+		con->set_mime_type("text/plain");
+		os << msg << "\n";
+	};
+
+	std::optional<uint32_t> alert_id;
+	auto id_k = con->uri_params().find(":alertid");
+	if (id_k != con->uri_params().end())
+		alert_id = parse_alert_id(id_k->second);
+	if (!alert_id)
+		return fail(400, "the alert id is the decimal kismet.alert.hash");
+
+	auto half = alert_pcap_cfg.window_s;
+	auto window_k = con->http_variables().find("window");
+	if (window_k != con->http_variables().end()) {
+		auto w = parse_half_window(window_k->second, alert_pcap_cfg.max_window_s);
+		if (!w)
+			return fail(400, fmt::format("window is a number of seconds from 1 to {}",
+						alert_pcap_cfg.max_window_s));
+		half = *w;
+	}
+
+	auto filter = alert_filter::devices;
+	auto filter_k = con->http_variables().find("filter");
+	if (filter_k != con->http_variables().end()) {
+		auto f = parse_alert_filter(filter_k->second);
+		if (!f)
+			return fail(400, "filter is devices or all");
+		filter = *f;
+	}
+
+	// Copied out under the alert lock, which is released before any kismetdb lock is taken
+	auto alertracker = Globalreg::fetch_global_as<alert_tracker>();
+	if (alertracker == nullptr)
+		return fail(503, "alerts are not available");
+
+	const auto alert = alertracker->find_alert_packet_ref(*alert_id);
+	if (!alert)
+		return fail(404, "alert not in the alert backlog");
+
+	const auto macs = alert_match_macs(alert->macs);
+	if (filter == alert_filter::devices && macs.count == 0)
+		return fail(400, "alert has no addresses; use filter=all");
+
+	auto slot = alert_pcap_streams.try_acquire();
+	if (!slot.held()) {
+		con->append_header("Retry-After", "10");
+		return fail(429, "too many alert pcap downloads running");
+	}
+
+	auto src_opt = open_alert_pcap_source(true);
+	auto& src = *src_opt;
+	if (src.h.get() == nullptr)
+		return fail(503, src.reason_text);
+
+	const auto window = alert_window(alert_centre(alert->packet_timestamp, alert->timestamp), half,
+			static_cast<int64_t>(time(nullptr)));
+	if (!window)
+		return fail(500, "the alert has no usable timestamp");
+
+	// One index seek, only for a window before the file's coverage; a read error isn't "gone"
+	std::optional<bool> has_packets = false;
+	if (window->end < src.covered_since)
+		has_packets = window_has_packets(src.h.get(), *window);
+	if (!has_packets) {
+		con->append_header("Retry-After", "10");
+		return fail(503, "the kismetdb log couldn't be read for this alert's time; try again");
+	}
+
+	const auto coverage = window_covered(*window, src.covered_since, *has_packets);
+
+	if (coverage == window_coverage::gone)
+		return fail(410, "the current kismetdb log has no packets from this alert's time "
+				"(rotated or expired)");
+
+	con->append_header("X-Kismet-Alert-Pcap-Window", fmt::format("{}-{}", window->start, window->end));
+	con->append_header("X-Kismet-Alert-Pcap-Window-Clamped", window->clamped ? "1" : "0");
+	con->append_header("X-Kismet-Alert-Pcap-Partial", coverage == window_coverage::partial ? "1" : "0");
+
+	// No clear_timeout(): a client that stops reading for the write timeout is dropped, which
+	// stops the stream long before the deadline
+	auto stream = start_db_pcapng(con, src.h.get(), fmt::format("kismet-alert-{}.pcapng", *alert_id),
+			"kismet-alert.pcapng", fmt::format("pcapng of alert {} from the kismetdb log", *alert_id));
+	auto pcapng = stream.pcapng;
+
+	// Declared after the stream: removed, waiting out a callback in progress, before it goes
+	struct deadline_timer {
+		std::shared_ptr<time_tracker> tt;
+		int id = -1;
+
+		~deadline_timer() {
+			if (tt != nullptr && id >= 0)
+				tt->remove_timer(id);
+		}
+	} deadline;
+
+	auto deadline_hit = std::make_shared<std::atomic<bool>>(false);
+	std::weak_ptr<pcapng_stream_database> weak_pcapng = pcapng;
+
+	deadline.tt = Globalreg::fetch_global_as<time_tracker>();
+	if (deadline.tt != nullptr)
+		deadline.id = deadline.tt->register_timer(std::chrono::seconds(alert_pcap_deadline_s), 0,
+				[weak_pcapng, deadline_hit](int) -> int {
+					auto p = weak_pcapng.lock();
+					if (p != nullptr) {
+						*deadline_hit = true;
+						p->stop_stream("alert pcap deadline");
+					}
+					return 0;
+				});
+
+	const scan_limits limits{alert_pcap_cfg.max_packets, alert_pcap_cfg.max_bytes, alert_pcap_max_rows,
+		batch_limits{}};
+
+	const auto r = scan_window(src.h.get(), *window, filter, macs, limits,
+			[&pcapng]() { return pcapng->stream_running(); },
+			[&pcapng](const packet_row& p) {
+				return pcapng->pcapng_write_database_packet(p.ts_sec, p.ts_usec, p.datasource,
+						p.dlt, p.packet);
+			});
+
+	// Nothing locked here
+	if (r.stop == scan_stop::error)
+		_MSG_ERROR("kismetdb pcap of alert {} stopped after {} packets: {}", *alert_id, r.packets,
+				r.error);
+	else if (stopped_by_deadline(r.stop, *deadline_hit))
+		_MSG_INFO("kismetdb pcap of alert {} stopped at the {} second limit after {} packets",
+				*alert_id, alert_pcap_deadline_s, r.packets);
+	else if (r.stop == scan_stop::rows)
+		_MSG_INFO("kismetdb pcap of alert {} stopped after reading {} packets in its window; use a "
+				"smaller window", *alert_id, r.rows);
+}
+
+void kis_database_logfile::alert_pcap_status_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+	std::ostream os(&con->response_stream());
+	con->set_mime_type("application/json");
+
+	const auto st = alert_pcap_status_now();
+
+	os << nlohmann::json{
+		{"available", st.available},
+		{"reason", st.reason},
+		{"reason_text", st.reason_text},
+		{"window_s", alert_pcap_cfg.window_s},
+		{"max_window_s", alert_pcap_cfg.max_window_s},
+		{"max_packets", alert_pcap_cfg.max_packets},
+		{"max_bytes", alert_pcap_cfg.max_bytes},
+		{"max_streams", alert_pcap_max_streams},
+		{"running", alert_pcap_streams.active()},
+		{"deadline_s", alert_pcap_deadline_s},
+		{"covered_since", st.covered_since},
+	}.dump();
 }
 
 void kis_database_logfile::packet_drop_endpoint_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
@@ -3183,6 +3504,8 @@ void kis_database_logfile::packet_drop_endpoint_handler(std::shared_ptr<kis_net_
         return;
     }
 
+        // Never runs: a kissqlite3 query is only stepped by begin().  A fix must also
+        // raise_cutoff(packets_expired_before, drop_before + 1) once the delete succeeds.
         auto drop_query =
             _DELETE(db, "packets", _WHERE("ts_sec", LE, con->json()["drop_before"].get<uint64_t>()));
 
@@ -3675,6 +3998,11 @@ void pcapng_stream_database::add_database_interface(const std::string& in_uuid, 
 
 int pcapng_stream_database::pcapng_write_database_packet(uint64_t time_s, uint64_t time_us,
         const std::string& interface_uuid, unsigned int dlt, const std::string& data) {
+
+    // A cancelled stream drops writes, and pcapng_write_packet only says 0; the downloads
+    // stop on this instead of reading the rest of their query
+    if (!chainbuf->running())
+        return -1;
 
     auto pcap_intf_i = db_uuid_intf_map.find(interface_uuid);
 
