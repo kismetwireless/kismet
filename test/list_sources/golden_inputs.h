@@ -32,13 +32,41 @@ namespace golden {
 
         auto a = result_for("linuxwifi");
         a.version = "fake-1.0 \"q\" <x> & \\u001b";
-        a.ifaces.push_back({"wlan9", "", std::nullopt, std::nullopt});
-        a.ifaces.push_back({"fake0", "a,,b,", std::string("fake0mon"), std::string("Hw <&> \"q\" \xc3\xa9")});
+        a.ifaces.push_back({"wlan9", "", std::nullopt, std::nullopt, std::nullopt});
+        a.ifaces.push_back({"fake0", "a,,b,", std::string("fake0mon"), std::string("Hw <&> \"q\" \xc3\xa9"),
+                std::nullopt});
         rs.push_back(std::move(a));
 
         auto b = result_for("rtl433");
-        b.ifaces.push_back({"rtl433-0", "", std::string(""), std::string("Generic")});
+        b.ifaces.push_back({"rtl433-0", "", std::string(""), std::string("Generic"), std::nullopt});
         rs.push_back(std::move(b));
+
+        return rs;
+    }
+
+    // Hardware ids as they leave decode_listreport (already valid).  Their keys are seeded per
+    // run, so these are compared between the server and the tool, not with golden_json.h.
+    inline std::vector<list_sources::helper_result> hwid_inputs() {
+        std::vector<list_sources::helper_result> rs;
+
+        auto a = result_for("linuxwifi");
+        a.ifaces.push_back({"wlan0", "", std::nullopt, std::nullopt, std::string("usb:1-2.3")});
+        a.ifaces.push_back({"wlan1", "", std::nullopt, std::nullopt, std::string("pci:0000:03:00.0")});
+        rs.push_back(std::move(a));
+
+        auto b = result_for("usbwifi");
+        b.ifaces.push_back({"mt7921-0", "", std::nullopt, std::nullopt, std::string("usb:1-2.3")});
+        rs.push_back(std::move(b));
+
+        auto c = result_for("rtl433");
+        c.ifaces.push_back({"rtl433-0", "", std::nullopt, std::nullopt, std::string("usb:1-2.3")});
+        rs.push_back(std::move(c));
+
+        // No share group: keyed by its own type
+        auto d = result_for("wired");
+        d.ifaces.push_back({"eth0", "", std::nullopt, std::nullopt, std::string("usb:1-2.3")});
+        d.ifaces.push_back({"eth1", "", std::nullopt, std::nullopt, std::string("usb:1-2.3")});
+        rs.push_back(std::move(d));
 
         return rs;
     }

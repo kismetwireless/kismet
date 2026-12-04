@@ -399,6 +399,11 @@ public:
     // Optional completion function will be called with list of possible sources.
     void list_interfaces(const std::function<void (std::vector<shared_interface>)>& in_cb);
 
+    // Says when a source just opened uses the hardware another local source is running on, or
+    // was until it failed; only one of them can capture from it.  Takes dst_lock: call it with
+    // no datasource locks held.
+    void report_hw_contention(const shared_datasource& in_source);
+
     // Operate on all data sources currently defined.  The datasource tracker is locked
     // during this operation, making it thread safe.
     void iterate_datasources(datasource_tracker_worker *in_worker);

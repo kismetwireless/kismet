@@ -3,7 +3,7 @@
  *
  *   SAN="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
  *   clang++ -std=c++20 $SAN -fsanitize=fuzzer -I. test/external_listreport/listreport_fuzz.cc \
- *       kis_external_listreport.cc util.cc mpack/mpack.c -o <scratch>/listreport_fuzz
+ *       kis_external_listreport.cc datasource_hwid.cc util.cc mpack/mpack.c -o <scratch>/listreport_fuzz
  *   <scratch>/listreport_fuzz <corpus dir>
  *
  * Seed the corpus with reports like those in listreport_test.cc.
@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 
+#include "datasource_hwid.h"
 #include "kis_external_listreport.h"
 #include "kis_external_packet.h"
 #include "kis_external_text.h"
@@ -82,6 +83,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             abort();
         if (i.hardware)
             check_text(*i.hardware);
+        if (i.hw_id && !datasource_hwid::hw_id_ok(*i.hw_id))
+            abort();
     }
 
     return 0;
@@ -118,11 +121,15 @@ int main(int argc, char **argv) {
         const size_t n_ifaces = rng() % 6;
         std::string iflist = mp::arr(n_ifaces);
         for (size_t i = 0; i < n_ifaces; i++) {
-            iflist += mp::map(4);
+            static const char *ids[] = { "usb:1-2.3", "pci:0000:03:00.0", "sys:0123456789abcdef",
+                "usb:0-1", "usb:1-2.3.4.5.6.7.8.9", "pci:0000:03:00.8" };
+            iflist += mp::map(5);
             iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_IFACE) + random_value(rng);
             iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_FLAGS) + random_value(rng);
             iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CAPIFACE) + random_value(rng);
             iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HW) + random_value(rng);
+            iflist += mp::uint(KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HWID) +
+                (rng() % 2 ? mp::str(ids[rng() % (sizeof(ids) / sizeof(ids[0]))]) : random_value(rng));
         }
 
         std::string payload = mp::map(4);

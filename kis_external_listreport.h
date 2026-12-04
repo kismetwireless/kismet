@@ -49,6 +49,8 @@ struct kis_listreport_iface {
     std::optional<std::string> capif;
     // Cleaned with clean_capture_text; nullopt when not sent
     std::optional<std::string> hardware;
+    // Passes datasource_hwid::hw_id_ok; nullopt when not sent or not valid
+    std::optional<std::string> hw_id;
 };
 
 struct kis_listreport {
@@ -60,6 +62,8 @@ struct kis_listreport {
     std::vector<kis_listreport_iface> ifaces;
     // Entries whose name, flags or capture interface failed capture_id_ok, left out of ifaces
     size_t n_refused = 0;
+    // Hardware ids of the wrong type or not valid; their entries are listed without one
+    size_t n_hwid_ignored = 0;
 };
 
 // The reason given for a failed list that carries no msg of its own

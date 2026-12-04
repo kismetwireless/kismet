@@ -323,10 +323,22 @@ TEST_EXTERNAL_POLICY = test/external_policy/policy_test
 TEST_EXTERNAL_POLICY_O = \
 	test/external_policy/policy_test.cc.o kis_external_policy.cc.o
 
+# The LISTREPORT decoder and the hardware id rules it uses, for links without the server's objects
+LISTREPORT_O = kis_external_listreport.cc.o datasource_hwid.cc.o
+
+# Hardware attachment ids from capture tools and the keys shown for them; built on request
+TEST_DATASOURCE_HWID = test/datasource_hwid/hwid_key_test
+TEST_DATASOURCE_HWID_O = \
+	test/datasource_hwid/hwid_key_test.cc.o datasource_hwid.cc.o
+# Seeded random ids through the grammar (a libFuzzer target under unit.sh); built on request
+TEST_DATASOURCE_HWID_FUZZ = test/datasource_hwid/hwid_fuzz
+TEST_DATASOURCE_HWID_FUZZ_O = \
+	test/datasource_hwid/hwid_fuzz.cc.o datasource_hwid.cc.o
+
 # A capture tool's LISTREPORT decoded as the server and kismet_list_sources take it; built on request
 TEST_EXTERNAL_LISTREPORT = test/external_listreport/listreport_test
 TEST_EXTERNAL_LISTREPORT_O = \
-	test/external_listreport/listreport_test.cc.o kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+	test/external_listreport/listreport_test.cc.o $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
 
 # Closing inherited descriptors in a forked child; built on request
 TEST_FD_CLOSE = test/fd_close/fd_close_test
@@ -336,7 +348,7 @@ TEST_FD_CLOSE_O = \
 # Seeded random reports through the LISTREPORT decoder (a libFuzzer target under unit.sh); built on request
 TEST_EXTERNAL_LISTREPORT_FUZZ = test/external_listreport/listreport_fuzz
 TEST_EXTERNAL_LISTREPORT_FUZZ_O = \
-	test/external_listreport/listreport_fuzz.cc.o kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+	test/external_listreport/listreport_fuzz.cc.o $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
 
 # kismet_list_sources: frames, the per-tool state machine and path checks, and its output; built on request
 LIST_SOURCES_UNITS_O = \
@@ -346,14 +358,14 @@ TEST_LIST_SOURCES_FRAME_O = \
 	test/list_sources/frame_test.cc.o tools/list_sources_frame.cc.o mpack/mpack.c.o
 TEST_LIST_SOURCES_RUN = test/list_sources/run_test
 TEST_LIST_SOURCES_RUN_O = \
-	test/list_sources/run_test.cc.o $(LIST_SOURCES_UNITS_O) kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+	test/list_sources/run_test.cc.o $(LIST_SOURCES_UNITS_O) $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
 TEST_LIST_SOURCES_OUTPUT = test/list_sources/output_test
 TEST_LIST_SOURCES_OUTPUT_O = \
-	test/list_sources/output_test.cc.o $(LIST_SOURCES_UNITS_O) kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+	test/list_sources/output_test.cc.o $(LIST_SOURCES_UNITS_O) $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
 # Seeded random frames through the splitter and state machine (a libFuzzer target under unit.sh)
 TEST_LIST_SOURCES_FRAME_FUZZ = test/list_sources/frame_fuzz
 TEST_LIST_SOURCES_FRAME_FUZZ_O = \
-	test/list_sources/frame_fuzz.cc.o $(LIST_SOURCES_UNITS_O) kis_external_listreport.cc.o util.cc.o mpack/mpack.c.o
+	test/list_sources/frame_fuzz.cc.o $(LIST_SOURCES_UNITS_O) $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
 
 # The wired frame decoder and flow table tests; built on request
 TEST_ETHERNET = test/ethernet/l3_parse_test
@@ -468,7 +480,7 @@ TEST_DATASOURCE_PROBED_O = \
 	devicerules/dr_parse.cc.o devicerules/dr_sort.cc.o devicerules/dr_vm.cc.o \
 	gpsframer_v1.cc.o gpsnmea_v3.cc.o gpssirf_v1.cc.o gpsubx_v1.cc.o webhooks.cc.o \
 	devicerules/dr_sljit.c.o kis_datasource.cc.o kis_external.cc.o kis_external_policy.cc.o mpack/mpack.c.o \
-	kis_external_listreport.cc.o kis_fd_close.cc.o \
+	$(LISTREPORT_O) kis_fd_close.cc.o \
 	version.c.o ipctracker_v2.cc.o environment_report.cc.o
 
 # kismet_list_sources --json against the server's own serialization of the same interfaces;
@@ -591,7 +603,7 @@ CELL_LOGTOOL_BINS = @CELL_LOGTOOL_BINS@
 TOOL_KISMET_LIST_SOURCES = tools/kismet_list_sources
 TOOL_KISMET_LIST_SOURCES_O = \
 	tools/kismet_list_sources.cc.o $(LIST_SOURCES_UNITS_O) \
-	kis_external_listreport.cc.o kis_fd_close.cc.o util.cc.o mpack/mpack.c.o
+	$(LISTREPORT_O) kis_fd_close.cc.o util.cc.o mpack/mpack.c.o
 
 TOOL_BINS = \
 	$(TOOL_KISMET_LIST_SOURCES)
@@ -607,7 +619,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	battery.cc.o \
 	ipctracker_v2.cc.o \
 	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o kis_external_policy.cc.o \
-	kis_external_listreport.cc.o kis_fd_close.cc.o \
+	kis_external_listreport.cc.o datasource_hwid.cc.o kis_fd_close.cc.o \
 	dlttracker.cc.o antennatracker.cc.o datasourcetracker.cc.o kis_datasource.cc.o \
 	datasource_builtin.cc.o datasource_catalog.cc.o \
 	datasource_linux_bluetooth.cc.o datasource_rtl433.cc.o datasource_rtladsb.cc.o datasource_rtlais.cc.o datasource_rtlaisadsb.cc.o \
@@ -759,6 +771,12 @@ $(TEST_HTTPD_ENDPOINT):	$(TEST_HTTPD_ENDPOINT_O)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_HWID):	$(TEST_DATASOURCE_HWID_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_HWID_FUZZ):	$(TEST_DATASOURCE_HWID_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_HWID_FUZZ) $(TEST_DATASOURCE_HWID_FUZZ_O) $(CXXLIBS)
 
 $(TEST_EXTERNAL_LISTREPORT):	$(TEST_EXTERNAL_LISTREPORT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_LISTREPORT) $(TEST_EXTERNAL_LISTREPORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -1563,6 +1581,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/kismetdb_journal/*.o $(TEST_KISMETDB_JOURNAL)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
+	@-rm -f test/datasource_hwid/*.o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_FUZZ)
 	@-rm -f test/fd_close/*.o $(TEST_FD_CLOSE)
 	@-rm -f $(TEST_EXTERNAL_LISTREPORT_FUZZ)
 	@-rm -f test/list_sources/*.o $(TEST_LIST_SOURCES_FRAME) $(TEST_LIST_SOURCES_RUN) $(TEST_LIST_SOURCES_OUTPUT)

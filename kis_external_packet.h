@@ -378,6 +378,10 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CHANNEL         5
 /* array[string] */
 #define KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CHAN_LIST       6
+/* string, optional: where the hardware is attached right now, the same for every capture
+ * tool which can drive it: usb:<bus>-<port>[.<port>...], pci:<domain>:<bus>:<dev>.<fn>,
+ * or sys:<16 hex digits>; at most 64 bytes.  Sent in LISTREPORT entries. */
+#define KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HWID            7
 
 
 /* Spectrum sub block TBD */
@@ -533,6 +537,8 @@ typedef struct kismet_external_frame_v3 {
  * most this many ms to finish it.  Absent = not supported; the server then keeps
  * the plain close (pipe close + SIGTERM) for this source. */
 #define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CLOSEGRACE         11
+/* string, optional: the opened hardware's attachment, as KDS_SUB_INTERFACE_FIELD_HWID */
+#define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_HWID               12
 
 
 

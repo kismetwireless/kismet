@@ -2065,16 +2065,21 @@ void datasource_tracker::list_interfaces(const std::function<void (std::vector<s
         }
 
         // Figure out what interfaces are in use by active sources and amend their
-        // UUID records in the listing
+        // UUID records in the listing; by name, or by hardware key across types
         for (const auto& il : f_interfaces) {
+            const auto il_hw_key = il->get_hw_key();
+
             for (const auto& s : *datasource_vec) {
                 shared_datasource sds = std::static_pointer_cast<kis_datasource>(s);
 
-                if (!sds->get_source_remote() && sds->get_source_running() &&
-                        (il->get_interface() == sds->get_source_interface() ||
-                         il->get_interface() == sds->get_source_cap_interface() ||
-                         il->get_cap_interface() == sds->get_source_interface() ||
-                         il->get_cap_interface() == sds->get_source_cap_interface())) {
+                if (sds->get_source_remote() || !sds->get_source_running())
+                    continue;
+
+                if (il->get_interface() == sds->get_source_interface() ||
+                        il->get_interface() == sds->get_source_cap_interface() ||
+                        il->get_cap_interface() == sds->get_source_interface() ||
+                        il->get_cap_interface() == sds->get_source_cap_interface() ||
+                        (!il_hw_key.empty() && il_hw_key == sds->get_source_hw_key())) {
                     il->set_in_use_uuid(sds->get_source_uuid());
                     break;
                 }
@@ -2095,6 +2100,40 @@ void datasource_tracker::list_interfaces(const std::function<void (std::vector<s
             schedule_cleanup();
         }
     });
+}
+
+void datasource_tracker::report_hw_contention(const shared_datasource& in_source) {
+    if (in_source == nullptr || in_source->get_source_remote())
+        return;
+
+    const auto key = in_source->get_source_hw_key();
+    if (key.empty())
+        return;
+
+    std::string others;
+
+    {
+        kis_lock_guard<kis_mutex> lk(dst_lock, "dst report_hw_contention");
+
+        for (const auto& s : *datasource_vec) {
+            auto sds = std::static_pointer_cast<kis_datasource>(s);
+
+            if (sds == in_source || sds->get_source_remote() || sds->get_source_last_hw_key() != key)
+                continue;
+
+            // A source closed on purpose has let go of the hardware
+            if (!sds->get_source_running() && !sds->get_source_error())
+                continue;
+
+            if (!others.empty())
+                others += "', '";
+            others += sds->get_source_name();
+        }
+    }
+
+    if (!others.empty())
+        _MSG_INFO("Data source '{}' uses the same hardware as source(s) '{}'; only one of them can "
+                "capture from it at a time.", in_source->get_source_name(), others);
 }
 
 void datasource_tracker::schedule_cleanup() {

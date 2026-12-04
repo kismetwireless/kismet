@@ -129,6 +129,16 @@ public:
     // Maximum hops per second, 0 for unlimited
     __Proxy(max_hop_rate, double, double, double, max_hop_rate);
 
+    // Types whose capture tools can drive the same hardware ("wifi", "rtlsdr"); their listed
+    // interfaces and sources with the same hardware id get the same hw_key.  Empty compares a
+    // type only with itself.
+    __Proxy(hw_share_group, std::string, std::string, std::string, hw_share_group);
+
+    // True the first time it's called, so bad hardware ids are reported once per type per run
+    bool claim_hw_id_warning() {
+        return !hw_id_warned.exchange(true);
+    }
+
 protected:
     virtual void register_fields() override {
         tracker_component::register_fields();
@@ -168,6 +178,9 @@ protected:
 
         register_field("kismet.datasource.driver.max_hop_rate",
                 "Maximum channel hop rate (hops/sec), 0 for unlimited", &max_hop_rate);
+
+        register_field("kismet.datasource.driver.hw_share_group",
+                "Group of types which can drive the same hardware", &hw_share_group);
     }
 
     virtual void reserve_fields(std::shared_ptr<tracker_element_map> e) override {
@@ -193,6 +206,9 @@ protected:
     std::shared_ptr<tracker_element_uint8> tune_capable;
     std::shared_ptr<tracker_element_uint8> hop_capable;
     std::shared_ptr<tracker_element_double> max_hop_rate;
+    std::shared_ptr<tracker_element_string> hw_share_group;
+
+    std::atomic<bool> hw_id_warned{false};
 };
 
 // Channel change timing and hop sync, from the datasource's hop reports.  Times
@@ -611,6 +627,16 @@ public:
     __ProxyGetM(source_interface, std::string, std::string, source_interface, data_mutex);
     __ProxyGetM(source_cap_interface, std::string, std::string, source_cap_interface, data_mutex);
     __ProxyGetM(source_hardware, std::string, std::string, source_hardware, data_mutex);
+
+    // The hardware key of a running local source, as on its listed interfaces; empty when the
+    // capture tool sent no hardware id, while not running, and for remote sources
+    __ProxyGetM(source_hw_key, std::string, std::string, source_hw_key, data_mutex);
+
+    // The key from the last open, kept after the source stops; empty if it never had one
+    std::string get_source_last_hw_key() {
+        kis_shared_lock<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+        return source_last_hw_key;
+    }
 
     // hopgroup= name, and how the source is hopping with the rest of its group; the
     // state is set by the datasource tracker
@@ -1307,7 +1333,13 @@ protected:
     __ProxySetM(int_source_passive, uint8_t, bool, source_passive, data_mutex);
     std::shared_ptr<tracker_element_uint8> source_passive;
 
-    __ProxySetM(int_source_running, uint8_t, bool, source_running, data_mutex);
+    // Every path that stops a source comes through here, so the hardware key goes with it
+    void set_int_source_running(bool in_running) {
+        kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+        set_tracker_value<uint8_t>(source_running, in_running);
+        if (!in_running && source_hw_key != nullptr && !source_hw_key->get().empty())
+            source_hw_key->set("");
+    }
     std::shared_ptr<tracker_element_uint8> source_running;
 
     __ProxySetM(int_source_ipc_binary, std::string, std::string, source_ipc_binary, data_mutex);
@@ -1375,6 +1407,15 @@ protected:
     void expire_deferred_handshake(uint64_t in_gen);
     void cancel_handshake_timer();
 
+    // Hardware key of the open hardware; both under data_mutex
+    std::shared_ptr<tracker_element_string> source_hw_key;
+    std::string source_last_hw_key;
+
+    // Sets the key, and the last key when it isn't empty; written only when it changes
+    void set_int_source_hw_key(const std::string& in_key);
+
+    // Reports, from the io context, other local sources using the hardware this one opened
+    void post_hw_contention_check();
 };
 
 typedef std::shared_ptr<kis_datasource> shared_datasource;
@@ -1424,6 +1465,8 @@ public:
     __Proxy(hardware, std::string, std::string, std::string, hardware);
     __Proxy(cap_interface, std::string, std::string, std::string, cap_interface);
     __Proxy(datasource_version, std::string, std::string, std::string, version);
+    // Opaque: equal on rows and sources that use the same hardware, in this run only
+    __Proxy(hw_key, std::string, std::string, std::string, hw_key);
 
     void populate(std::string in_interface, std::string in_options) {
         std::vector<std::string> optvec = str_tokenize(in_options, ",");
@@ -1464,6 +1507,8 @@ protected:
         register_field("kismet.datasource.probed.datasource_version",
                 "datasource binary version", &version);
 
+        register_field("kismet.datasource.probed.hw_key",
+                "Hardware key, shared with other interfaces and sources on the same hardware", &hw_key);
     }
 
     std::shared_ptr<tracker_element_string> interface;
@@ -1476,6 +1521,8 @@ protected:
     std::shared_ptr<tracker_element_string> hardware;
 
     std::shared_ptr<tracker_element_string> version;
+
+    std::shared_ptr<tracker_element_string> hw_key;
 
     int options_entry_id;
 };

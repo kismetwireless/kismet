@@ -89,6 +89,11 @@ std::vector<std::string> datasource_catalog_mismatches(const std::vector<datasou
         if (reg.description != cat.description)
             r.push_back("type " + quoted(reg.type) + ": description \"" + reg.description +
                     "\" registered, catalog has \"" + std::string(cat.description) + "\"");
+
+        const auto group = datasource_catalog_hw_share_group(reg.type);
+        if (reg.hw_share_group != group)
+            r.push_back("type " + quoted(reg.type) + ": hw_share_group " + quoted(reg.hw_share_group) +
+                    " registered, catalog has " + quoted(group));
     }
 
     for (size_t i = 0; i < catalog_len; i++) {

@@ -36,7 +36,7 @@ static std::vector<datasource_catalog_observed> observed_from(const datasource_c
     std::vector<datasource_catalog_observed> r;
     for (size_t i = 0; i < len; i++)
         r.push_back({std::string(cat[i].type), std::string(cat[i].binary), std::string(cat[i].description),
-                cat[i].list_capable});
+                cat[i].list_capable, std::string(datasource_catalog_hw_share_group(cat[i].type))});
     return r;
 }
 
@@ -73,7 +73,7 @@ static void test_description_differs() {
 
 static void test_registered_only() {
     auto reg = observed_from(small_catalog, small_len);
-    reg.push_back({"delta", "kismet_cap_delta", "Delta", true});
+    reg.push_back({"delta", "kismet_cap_delta", "Delta", true, ""});
     CHECK_LINES(compare_small(reg), {"type 'delta' is registered but not in the catalog"});
 }
 
@@ -119,6 +119,35 @@ static void test_list_capable_differs() {
     CHECK_LINES(compare_small(reg), {"type 'alpha': list_capable false registered, catalog has true"});
 }
 
+// kismet_list_sources keys hardware by these groups, so a builder that changes one is caught
+static void test_share_group_differs() {
+    auto reg = observed_from(small_catalog, small_len);
+    reg[0].hw_share_group = "wifi";
+    CHECK_LINES(compare_small(reg), {"type 'alpha': hw_share_group 'wifi' registered, catalog has ''"});
+
+    auto real = observed_from(datasource_catalog.data(), datasource_catalog.size());
+    for (auto& o : real) {
+        if (o.type == "usbwifi")
+            o.hw_share_group = "";
+        if (o.type == "pcapfile")
+            o.hw_share_group = "rtlsdr";
+    }
+    CHECK_LINES(datasource_catalog_mismatches(real), {
+            "type 'pcapfile': hw_share_group 'rtlsdr' registered, catalog has ''",
+            "type 'usbwifi': hw_share_group '' registered, catalog has 'wifi'",
+            });
+}
+
+static void test_share_group_table() {
+    CHECK(datasource_catalog_hw_share_group("linuxwifi") == "wifi");
+    CHECK(datasource_catalog_hw_share_group("usbwifi") == "wifi");
+    CHECK(datasource_catalog_hw_share_group("rtl433") == "rtlsdr");
+    CHECK(datasource_catalog_hw_share_group("zigbee900sdr") == "rtlsdr");
+    CHECK(datasource_catalog_hw_share_group("wired").empty());
+    CHECK(datasource_catalog_hw_share_group("").empty());
+    CHECK(datasource_catalog_rules::share_groups_ok());
+}
+
 // Same types, other order: the first out-of-place type is named once, positions from 1
 static void test_order_differs() {
     auto reg = observed_from(small_catalog, small_len);
@@ -132,7 +161,7 @@ static void test_several() {
     reg[0].binary = "kismet_cap_other";
     reg[2].list_capable = true;
     reg.erase(reg.begin() + 1);
-    reg.push_back({"delta", "", "Delta", false});
+    reg.push_back({"delta", "", "Delta", false, ""});
     CHECK_LINES(compare_small(reg), {
             "type 'alpha': helper 'kismet_cap_other' registered, catalog has 'kismet_cap_alpha'",
             "type 'gamma': list_capable true registered, catalog has false",
@@ -217,6 +246,8 @@ int main() {
     test_catalog_twice();
     test_binary_differs();
     test_list_capable_differs();
+    test_share_group_differs();
+    test_share_group_table();
     test_order_differs();
     test_several();
     test_empty();

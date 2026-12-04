@@ -114,6 +114,7 @@ std::vector<datasource_catalog_observed> observe_datasource_builders(
         o.type = b->get_source_type();
         o.description = b->get_source_description();
         o.list_capable = b->get_list_capable();
+        o.hw_share_group = b->get_hw_share_group();
 
         // A builder that builds nothing reports no helper, which the comparison flags
         auto ds = b->build_datasource(b);

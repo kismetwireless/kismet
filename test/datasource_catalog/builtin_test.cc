@@ -53,6 +53,7 @@ static void test_drift_detected(const std::vector<datasource_catalog_observed>& 
         if (o.type == "linuxwifi") {
             o.binary = "kismet_cap_linux_wifi2";
             o.list_capable = !o.list_capable;
+            o.hw_share_group = "rtlsdr";
         }
         if (o.type == "pcapfile")
             o.description = "Pre-recorded pcap file";
@@ -63,6 +64,7 @@ static void test_drift_detected(const std::vector<datasource_catalog_observed>& 
         "type 'linuxwifi': helper 'kismet_cap_linux_wifi2' registered, catalog has 'kismet_cap_linux_wifi'",
         std::string("type 'linuxwifi': list_capable ") + (datasource_catalog_linux ? "false" : "true") +
             " registered, catalog has " + (datasource_catalog_linux ? "true" : "false"),
+        "type 'linuxwifi': hw_share_group 'rtlsdr' registered, catalog has 'wifi'",
     };
 
     const auto m = datasource_catalog_mismatches(changed);

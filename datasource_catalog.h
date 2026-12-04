@@ -108,6 +108,29 @@ inline constexpr std::array<datasource_catalog_entry, 36> datasource_catalog {{
     { "wired", "kismet_cap_wired", "Capture from Linux Ethernet interfaces", datasource_catalog_linux },
 }};
 
+// Each builder's hw_share_group, for the types that declare one; every other type has none
+struct datasource_catalog_share_group {
+    std::string_view type;
+    std::string_view group;
+};
+
+inline constexpr std::array<datasource_catalog_share_group, 7> datasource_catalog_share_groups {{
+    { "linuxwifi", "wifi" },
+    { "usbwifi", "wifi" },
+    { "rtl433", "rtlsdr" },
+    { "rtladsb", "rtlsdr" },
+    { "rtlais", "rtlsdr" },
+    { "rtlaisadsb", "rtlsdr" },
+    { "zigbee900sdr", "rtlsdr" },
+}};
+
+constexpr std::string_view datasource_catalog_hw_share_group(std::string_view in_type) {
+    for (const auto& g : datasource_catalog_share_groups)
+        if (g.type == in_type)
+            return g.group;
+    return {};
+}
+
 // Compile-time checks on the table: a type or binary name that could not be a plain file name or
 // command-line word fails the build, not a run
 namespace datasource_catalog_rules {
@@ -164,7 +187,33 @@ namespace datasource_catalog_rules {
         }
         return true;
     }
+
+    // Each share group names a catalog type once, with a group spelled like a type
+    constexpr bool share_groups_ok() {
+        for (size_t i = 0; i < datasource_catalog_share_groups.size(); i++) {
+            const auto& g = datasource_catalog_share_groups[i];
+            bool found = false;
+
+            if (!type_ok(g.group))
+                return false;
+
+            for (const auto& e : datasource_catalog)
+                if (e.type == g.type)
+                    found = true;
+
+            for (size_t j = i + 1; j < datasource_catalog_share_groups.size(); j++)
+                if (datasource_catalog_share_groups[j].type == g.type)
+                    return false;
+
+            if (!found)
+                return false;
+        }
+        return true;
+    }
 }
+
+static_assert(datasource_catalog_rules::share_groups_ok(),
+        "datasource_catalog_share_groups: unknown or repeated type, or a bad group name");
 
 static_assert(datasource_catalog_rules::entries_ok(),
         "datasource_catalog: bad type or binary name, empty description, or a list-capable type without a binary");
@@ -176,10 +225,12 @@ struct datasource_catalog_observed {
     std::string binary;
     std::string description;
     bool list_capable = false;
+    std::string hw_share_group;
 };
 
 // Every difference between the registered builders and a catalog, one line each; empty when
-// they agree on the types, their order, binaries, list_capable and descriptions.
+// they agree on the types, their order, binaries, list_capable and descriptions, and each
+// builder's hw_share_group is the one datasource_catalog_share_groups gives its type.
 std::vector<std::string> datasource_catalog_mismatches(const std::vector<datasource_catalog_observed>& registered,
         const datasource_catalog_entry *catalog, size_t catalog_len);
 

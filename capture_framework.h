@@ -562,13 +562,20 @@ struct cf_params_interface {
     char **channels;
     size_t channels_len;
     char *hardware;
+    /* Optional hardware attachment, see cf_hwid_ok; sent in the open report */
+    char *hw_id;
 };
 
 struct cf_params_list_interface {
     char *interface;
     char *flags;
     char *hardware;
+    /* Optional hardware attachment, see cf_hwid_ok */
+    char *hw_id;
 };
+
+/* Longest hardware attachment id a helper may send */
+#define CF_HWID_MAX_LEN     64
 
 struct cf_params_spectrum {
     uint64_t start_mhz;
@@ -750,6 +757,14 @@ cf_params_interface_t *cf_params_interface_new();
 
 /* Destroy an interface parameter and it's internal fields */
 void cf_params_interface_free(cf_params_interface_t *pi);
+
+/* Destroy a listed interface and its fields; NULL is ignored */
+void cf_params_list_interface_free(cf_params_list_interface_t *li);
+
+/* Whether a hardware attachment id may be sent: 1 to CF_HWID_MAX_LEN bytes of
+ * [A-Za-z0-9:._-].  The server checks the full grammar; this keeps a helper bug from
+ * sending text, or more than the frame estimate allows for. */
+int cf_hwid_ok(const char *hw_id);
 
 /* Initialize a spectrum param
  *

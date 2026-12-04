@@ -20,6 +20,7 @@
 
 #include <utility>
 
+#include "datasource_hwid.h"
 #include "kis_external_listreport.h"
 #include "kis_external_packet.h"
 #include "kis_external_text.h"
@@ -139,6 +140,19 @@ kis_listreport decode_listreport(std::string_view in_content, uint16_t in_code) 
                 return report;
             if (hw_r == field_read::present)
                 intf.hardware = clean_capture_text(hw);
+
+            // Only groups rows, so a bad one is dropped instead of failing the report; the type is
+            // checked first because a failed read leaves the whole tree in error
+            auto hwid_n = mpack_node_map_uint_optional(iface_n, KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HWID);
+            if (mpack_tree_error(&tree) != mpack_ok)
+                return report;
+            if (!mpack_node_is_missing(hwid_n)) {
+                if (mpack_node_type(hwid_n) == mpack_type_str &&
+                        datasource_hwid::hw_id_ok(std::string_view(mpack_node_data(hwid_n), mpack_node_data_len(hwid_n))))
+                    intf.hw_id = std::string(mpack_node_data(hwid_n), mpack_node_data_len(hwid_n));
+                else
+                    report.n_hwid_ignored++;
+            }
 
             report.ifaces.push_back(std::move(intf));
         }
