@@ -2286,6 +2286,18 @@ static void test_mbim_base_stations(void) {
     CHECK(mbim_obs_build(NULL, &bs, NULL, NULL, 1.0, rows, MBIM_OBS_MAX, &st) == 0,
           "bsi obs: no PLMN and no proven EARFCN is no row");
 
+    /* An all-zero provider is filler, not a network: the registration's
+     * provider, else a PCI + EARFCN row */
+    n = bsi_build(b, "000000", 0xABCDE1, 65636, 1, 0x1234, -87, -6, NULL, 0);
+    CHECK(mbim_base_stations_parse(b, n, &bs) &&
+          mbim_obs_build(&reg, &bs, NULL, NULL, 1.0, rows, MBIM_OBS_MAX, &st) == 1 &&
+          strstr(rows[0], "\"mcc\":\"001\",\"mnc\":\"010\"") != NULL,
+          "bsi obs: provider 000000 falls back to REGISTER_STATE: %s", rows[0]);
+    CHECK(mbim_obs_build(NULL, &bs, NULL, NULL, 1.0, rows, MBIM_OBS_MAX, &st) == 1 &&
+          strstr(rows[0], "\"mcc\"") == NULL && strstr(rows[0], "\"cell_id\"") == NULL &&
+          strstr(rows[0], "\"pci\":1,\"earfcn\":65636") != NULL,
+          "bsi obs: provider 000000 alone is no PLMN: %s", rows[0]);
+
     CHECK(mbim_lte_rsrp_x10(-1) == INT32_MIN && mbim_lte_rsrq_x10(-1) == INT32_MIN &&
           mbim_lte_rsrp_x10(0) == -1410 && mbim_lte_rsrp_x10(97) == -440 &&
           mbim_lte_rsrq_x10(0) == -200 && mbim_lte_rsrq_x10(34) == -30 &&
@@ -2368,6 +2380,18 @@ static void test_mbim_register_atds(void) {
           mbim_provider_split("00101", mcc, mnc) && strcmp(mcc, "001") == 0 &&
           strcmp(mnc, "01") == 0 && !mbim_provider_split("3101", mcc, mnc) &&
           !mbim_provider_split("00a101", mcc, mnc), "provider split");
+    CHECK(!mbim_provider_split("000000", mcc, mnc) && mcc[0] == '\0' && mnc[0] == '\0' &&
+          !mbim_provider_split("00000", mcc, mnc) && mcc[0] == '\0' && mnc[0] == '\0' &&
+          mbim_provider_split("00101", mcc, mnc) && !mbim_provider_split("000010", mcc, mnc),
+          "provider split: MCC 000 is filler, not a network");
+
+    /* ATDS: a registration naming 000000 places no cell */
+    strcpy(reg.provider, "000000");
+    reg.state = MBIM_REG_HOME;
+    loc.tac = 0x1234;
+    loc.cell_id = 0xABCDE1;
+    CHECK(mbim_obs_build(&reg, NULL, &loc, &sig, 2.0, rows, MBIM_OBS_MAX, &st) == 0,
+          "atds obs: provider 000000 is no PLMN");
 }
 
 /* A fake native-MBIM node on a pty: answers DEVICE_SERVICES (after

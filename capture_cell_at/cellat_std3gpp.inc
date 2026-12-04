@@ -543,6 +543,42 @@ static int stdat_reg_test_kept(int n, const char *resp) {
     return n > 0 && stdat_test_classify(resp) == STDAT_TEST_KEPT;
 }
 
+/* --- Unknown-vendor survey probes ---
+ * The survey commands open_callback tries on a modem of unknown vendor, in
+ * its order, each with the reply text the open takes as the capability. Keep
+ * the two in step: --list leaves a modem out only when the open would refuse
+ * it, so both judge a reply by the same marker. */
+typedef struct {
+    const char *cmd;
+    const char *marker;
+} stdat_survey_probe_t;
+
+static const stdat_survey_probe_t STDAT_UNKNOWN_VENDOR_SURVEY[] = {
+    { "AT+QENG=\"servingcell\"", "+QENG:" },
+    { "AT#RFSTS",                "#RFSTS:" },
+    { "AT!GSTATUS?",             "!GSTATUS:" },
+    { "AT+CPSI?",                "+CPSI:" },
+    { "AT^SCELLINFO",            "^SCELLINFO" },
+    { "AT$QCRSRP?",              "$QCRSRP" },
+    { "AT+GTCCINFO?",            "+GTCCINFO:" },
+    { "AT+XMCI=1",               "+XMCI:" },
+};
+
+#define STDAT_UNKNOWN_VENDOR_SURVEY_N \
+    (sizeof(STDAT_UNKNOWN_VENDOR_SURVEY) / sizeof(STDAT_UNKNOWN_VENDOR_SURVEY[0]))
+
+/* 1 when the reply to `probe` (n is at_command's return) means the open
+ * would not take the modem on it: an answer without the marker, whether
+ * ERROR, a bare OK (an unknown modem's OK proves nothing about the verb) or
+ * other text. No answer is not a refusal, nor is a timed-out reply holding
+ * only unsolicited lines (+CEREG, RING): it must end in OK / ERROR /
+ * +CME ERROR, and a transient CME error proves nothing either. */
+static int stdat_survey_refused(const stdat_survey_probe_t *probe, int n,
+                                const char *resp) {
+    return n > 0 && resp != NULL && strstr(resp, probe->marker) == NULL &&
+           stdat_test_classify(resp) != STDAT_TEST_TRANSIENT;
+}
+
 /* --- Generic 3GPP serving-cell merge ---
  * The fallback for a modem with NO engineering command (no QENG/RFSTS/CPSI/...).
  * Merges the standard reads into ONE serving observation: cell identity + RAT

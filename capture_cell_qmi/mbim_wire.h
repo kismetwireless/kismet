@@ -181,7 +181,7 @@ int mbim_atds_signal_parse(const uint8_t *info, size_t len, mbim_atds_signal_t *
  * MNC, five are MCC + 2 digits.  Some firmware drops a 3-digit MNC's
  * leading zero (a T700 on MBIM 1.0 sends "310" + "001" as "31001"); in the
  * North American MCCs, whose MNCs are all three digits, a 5-digit id is
- * padded back.  0 if the id is not 5 or 6 digits. */
+ * padded back.  0 if the id is not 5 or 6 digits, or its MCC is 000. */
 int mbim_provider_split(const char *provider, char mcc[4], char mnc[4]);
 
 #ifdef __cplusplus

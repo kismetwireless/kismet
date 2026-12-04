@@ -294,6 +294,47 @@ int main(void) {
           "serial error with stale OK text -> not kept");
     check(!stdat_reg_test_kept(14, "\r\n+CEREG: (0-2)\r\n"),
           "no terminal line (cut off) -> not kept");
+
+    printf("== list: an unknown-vendor survey probe counts only where the open would ==\n");
+    {
+        const stdat_survey_probe_t *qcrsrp = NULL, *xmci = NULL, *scell = NULL;
+        for (size_t i = 0; i < STDAT_UNKNOWN_VENDOR_SURVEY_N; i++) {
+            if (strcmp(STDAT_UNKNOWN_VENDOR_SURVEY[i].cmd, "AT$QCRSRP?") == 0)
+                qcrsrp = &STDAT_UNKNOWN_VENDOR_SURVEY[i];
+            else if (strcmp(STDAT_UNKNOWN_VENDOR_SURVEY[i].cmd, "AT+XMCI=1") == 0)
+                xmci = &STDAT_UNKNOWN_VENDOR_SURVEY[i];
+            else if (strcmp(STDAT_UNKNOWN_VENDOR_SURVEY[i].cmd, "AT^SCELLINFO") == 0)
+                scell = &STDAT_UNKNOWN_VENDOR_SURVEY[i];
+        }
+        check(STDAT_UNKNOWN_VENDOR_SURVEY_N == 8 && qcrsrp && xmci && scell,
+              "eight probes, QCRSRP, XMCI and SCELLINFO among them");
+        if (qcrsrp && xmci && scell) {
+            check(stdat_survey_refused(xmci, 6, "\r\nOK\r\n"),
+                  "XMCI bare OK -> refused (the open needs a +XMCI: row)");
+            check(stdat_survey_refused(qcrsrp, 6, "\r\nOK\r\n"),
+                  "QCRSRP bare OK -> refused (the open needs $QCRSRP)");
+            check(stdat_survey_refused(xmci, 20, "\r\n+CME ERROR: 4\r\n"),
+                  "XMCI CME ERROR -> refused");
+            check(stdat_survey_refused(xmci, 18, "\r\nNO CARRIER\r\nOK\r\n"),
+                  "XMCI other text -> refused");
+            check(!stdat_survey_refused(xmci, 13, "\r\n+CEREG: 1\r\n"),
+                  "XMCI URC only, timed out -> not refused");
+            check(!stdat_survey_refused(xmci, 20, "\r\n+CME ERROR: 14\r\n"),
+                  "XMCI SIM busy -> not refused (transient)");
+            check(!stdat_survey_refused(xmci, 40,
+                                        "\r\n+XMCI: 5,000,000,\"0xFFFE\"\r\nOK\r\n"),
+                  "XMCI row -> not refused");
+            check(!stdat_survey_refused(qcrsrp, 30,
+                                        "\r\n$QCRSRP: 001,1950,\"-115.80\"\r\nOK\r\n"),
+                  "QCRSRP row -> not refused");
+            check(!stdat_survey_refused(scell, 30, "\r\n^SCELLINFO: 1\r\nOK\r\n"),
+                  "SCELLINFO row -> not refused");
+            check(!stdat_survey_refused(xmci, 0, ""),
+                  "timeout -> not refused (silence proves nothing)");
+            check(!stdat_survey_refused(qcrsrp, -1, NULL),
+                  "serial error -> not refused");
+        }
+    }
     {
         /* CESQ (4) busy on round 1, refused on round 2; the rest answer OK. */
         stdat_generic_t g;

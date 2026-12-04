@@ -77,6 +77,12 @@
  * 3. NEIGHBOUR ROWS CARRY ONLY RADIO FIELDS. Their PLMN, TAC and CI are the
  *    unknown sentinels, so a neighbour is an EARFCN + PCI + signal observation.
  *    A sentinel is never emitted as a value.
+ *
+ * 4. A ROW CAN CARRY NO IDENTITY AT ALL. Sentinels, out-of-range values or
+ *    empty fields ("+XMCI: 5,,,,,,,,,,,,,") can leave a row with neither a
+ *    global identity (PLMN + cell ID) nor a PCI + EARFCN pair, the two keys
+ *    Kismet places a cell on. Such a row is skipped rather than sent as an
+ *    LTE observation of nothing.
  */
 
 #define XMCI_LTE_FIELDS 14
@@ -138,6 +144,10 @@ static int parse_xmci(const char *response, char json_out[][JSON_BUF_MAX],
         int h_rsrp = gtcc_rsrp_dbm(rsrp_idx, h_ri, &rsrp);
         int h_rsrq = gtcc_rsrq_db(rsrq_idx, h_qi, &rsrq);
         int h_snr = gtcc_rssnr_db(snr_v, h_sv, &snr);
+
+        /* Trap 4: a row places a cell only by PLMN + cell ID or PCI + EARFCN */
+        if (!(h_mcc && h_mnc && h_cell_id && cell_id > 0) && !(h_pci && h_earfcn))
+            continue;
 
         /* sized for any long so newer compilers can't see a truncation; values are 0..999 */
         char mcc_buf[24] = "", mnc_buf[24] = "";

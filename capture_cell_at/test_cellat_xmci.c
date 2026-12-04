@@ -105,10 +105,33 @@ static const char *XMCI_UNKNOWN_SIGNAL =
     "\"0x000046B4\",\"0xFFFFFFFF\",255,255,255,\"0x7FFFFFFF\",\"0x00000000\"\r\n"
     "OK\r\n";
 
-/* Out-of-range identities: a 29-bit cell ID, PCI 504, EARFCN past 262143. */
+/* Out-of-range identities: a 29-bit cell ID on a row PCI + EARFCN still
+ * place, then PCI 504 and EARFCN past 262143 on a row the cell ID places. */
 static const char *XMCI_OUT_OF_RANGE =
+    "+XMCI: 4,001,01,\"0x1234\",\"0x1FFFFFFF\",\"0x0001\",\"0x00000064\","
+    "\"0x000046B4\",\"0xFFFFFFFF\",50,21,26,\"0x00000003\",\"0x00000000\"\r\n"
+    "+XMCI: 4,001,01,\"0x1234\",\"0x00ABCDE1\",\"0x01F8\",\"0x00040000\","
+    "\"0x000046B4\",\"0xFFFFFFFF\",50,21,26,\"0x00000003\",\"0x00000000\"\r\n"
+    "OK\r\n";
+
+/* Every identity out of range: nothing left to place the cell on. */
+static const char *XMCI_ALL_OUT_OF_RANGE =
     "+XMCI: 4,001,01,\"0x1234\",\"0x1FFFFFFF\",\"0x01F8\",\"0x00040000\","
     "\"0x000046B4\",\"0xFFFFFFFF\",50,21,26,\"0x00000003\",\"0x00000000\"\r\n"
+    "OK\r\n";
+
+/* LTE rows with every field empty: no identity at all. */
+static const char *XMCI_EMPTY_FIELDS =
+    "+XMCI: 5,,,,,,,,,,,,,\r\n"
+    "+XMCI: 4,,,,,,,,,,,,,\r\n"
+    "OK\r\n";
+
+/* A cell ID with no PLMN, and a PCI with no EARFCN: neither places a cell. */
+static const char *XMCI_PARTIAL_IDENTITY =
+    "+XMCI: 4,000,000,\"0x1234\",\"0x00ABCDE1\",\"0xFFFF\",\"0xFFFFFFFF\","
+    "\"0xFFFFFFFF\",\"0xFFFFFFFF\",50,21,26,\"0x00000003\",\"0x00000000\"\r\n"
+    "+XMCI: 5,000,000,\"0xFFFE\",\"0xFFFFFFFF\",\"0x0002\",\"0xFFFFFFFF\","
+    "\"0xFFFFFFFF\",\"0xFFFFFFFF\",40,15,255,\"0x7FFFFFFF\",\"0x00000000\"\r\n"
     "OK\r\n";
 
 /* GSM (TYPE 0, 11 fields) and UMTS (TYPE 2, 12 fields) rows, then an LTE
@@ -121,8 +144,11 @@ static const char *XMCI_OTHER_RATS =
     "\"0xFFFFFFFF\",\"0xFFFFFFFF\",40,15,255,\"0x7FFFFFFF\",\"0x00000000\"\r\n"
     "OK\r\n";
 
-/* DL EARFCN 0xFFFF is the unknown marker, not channel 65535. */
+/* DL EARFCN 0xFFFF is the unknown marker, not channel 65535: the serving row
+ * keeps its global identity, the neighbour is left with no channel. */
 static const char *XMCI_EARFCN_UNKNOWN =
+    "+XMCI: 4,001,01,\"0x1234\",\"0x00ABCDE1\",\"0x0002\",\"0x0000FFFF\","
+    "\"0xFFFFFFFF\",\"0xFFFFFFFF\",50,21,26,\"0x00000003\",\"0x00000000\"\r\n"
     "+XMCI: 5,000,000,\"0xFFFE\",\"0xFFFFFFFF\",\"0x0002\",\"0x0000FFFF\","
     "\"0xFFFFFFFF\",\"0xFFFFFFFF\",40,15,255,\"0x7FFFFFFF\",\"0x00000000\"\r\n"
     "OK\r\n";
@@ -195,16 +221,21 @@ int main(void) {
         check_has(obs[0], "\"pci\":5", "pci still decoded");
     }
 
-    printf("\n[7] out-of-range identities are dropped, the row is kept\n");
+    printf("\n[7] out-of-range identities are dropped, a row still placed is kept\n");
     n = parse_xmci(XMCI_OUT_OF_RANGE, obs, MAX_OBS);
-    check(n == 1, "one observation");
-    if (n == 1) {
+    check(n == 2, "two observations");
+    if (n == 2) {
         check_lacks(obs[0], "\"cell_id\"", "29-bit cell id rejected");
-        check_lacks(obs[0], "\"pci\"", "pci 504 rejected");
-        check_lacks(obs[0], "\"earfcn\"", "earfcn 262144 rejected");
-        check_has(obs[0], "\"tac\":4660", "tac still decoded");
-        check_has(obs[0], "\"rsrp\":-91", "rsrp still decoded");
+        check_has(obs[0], "\"pci\":1", "pci + earfcn place the first row");
+        check_has(obs[0], "\"earfcn\":100", "earfcn still decoded");
+        check_lacks(obs[1], "\"pci\"", "pci 504 rejected");
+        check_lacks(obs[1], "\"earfcn\"", "earfcn 262144 rejected");
+        check_has(obs[1], "\"cell_id\":11259361", "plmn + cell id place the second row");
+        check_has(obs[1], "\"tac\":4660", "tac still decoded");
+        check_has(obs[1], "\"rsrp\":-91", "rsrp still decoded");
     }
+    check(parse_xmci(XMCI_ALL_OUT_OF_RANGE, obs, MAX_OBS) == 0,
+          "every identity out of range -> no observation");
 
     printf("\n[8] GSM and UMTS rows are skipped, an LTE row after them is not\n");
     n = parse_xmci(XMCI_OTHER_RATS, obs, MAX_OBS);
@@ -219,11 +250,18 @@ int main(void) {
 
     printf("\n[10] earfcn 0xFFFF is unknown, not channel 65535\n");
     n = parse_xmci(XMCI_EARFCN_UNKNOWN, obs, MAX_OBS);
-    check(n == 1, "one observation");
+    check(n == 1, "one observation: the neighbour has nothing left to place it");
     if (n == 1) {
         check_lacks(obs[0], "\"earfcn\"", "earfcn 0xFFFF not emitted");
         check_has(obs[0], "\"pci\":2", "pci still decoded");
+        check_has(obs[0], "\"observation_type\":\"serving\"", "the serving row is kept");
     }
+
+    printf("\n[11] rows with no identity yield nothing\n");
+    check(parse_xmci(XMCI_EMPTY_FIELDS, obs, MAX_OBS) == 0,
+          "every field empty -> no observation");
+    check(parse_xmci(XMCI_PARTIAL_IDENTITY, obs, MAX_OBS) == 0,
+          "cell id without plmn, pci without earfcn -> no observation");
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;
