@@ -1759,6 +1759,7 @@ static int scan_modems(modem_scan_cb cb, void *ctx, const char *want_imei,
     }
 
     char done_devs[64][64];
+    _Static_assert(sizeof(done_devs[0]) == sizeof(usb_devs[0]), "usb dev id rows");
     int n_done = 0;
     int busy_idx[64];
     int n_busy = 0;
@@ -1812,7 +1813,7 @@ static int scan_modems(modem_scan_cb cb, void *ctx, const char *want_imei,
              * us nothing about the device, and skipping on it would make a
              * modem whose first-tried function is mute undiscoverable. */
             if (mismatch && usb_devs[i][0] && n_done < 64) {
-                strncpy(done_devs[n_done], usb_devs[i], 63);
+                memcpy(done_devs[n_done], usb_devs[i], sizeof(done_devs[n_done]));
                 done_devs[n_done][63] = '\0';
                 n_done++;
             }
@@ -1822,7 +1823,7 @@ static int scan_modems(modem_scan_cb cb, void *ctx, const char *want_imei,
         }
 
         if (usb_devs[i][0] && n_done < 64) {
-            strncpy(done_devs[n_done], usb_devs[i], 63);
+            memcpy(done_devs[n_done], usb_devs[i], sizeof(done_devs[n_done]));
             done_devs[n_done][63] = '\0';
             n_done++;
         }
@@ -1861,7 +1862,7 @@ static int scan_modems(modem_scan_cb cb, void *ctx, const char *want_imei,
                     continue;
                 }
                 if (usb_devs[i][0] && n_done < 64) {
-                    strncpy(done_devs[n_done], usb_devs[i], 63);
+                    memcpy(done_devs[n_done], usb_devs[i], sizeof(done_devs[n_done]));
                     done_devs[n_done][63] = '\0';
                     n_done++;
                 }

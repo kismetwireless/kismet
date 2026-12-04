@@ -265,7 +265,17 @@ got_file:
 
     *blob_len = statbuf.st_size;
 
-    fread((*firmware_blob), *blob_len, 1, fwfile);
+    if (fread((*firmware_blob), *blob_len, 1, fwfile) != 1) {
+        fclose(fwfile);
+        free(*firmware_blob);
+        *firmware_blob = NULL;
+        *blob_len = 0;
+
+        userspace_wifi_error(context, NULL, -EIO, "Could not read firmware file '%s'",
+                file_name);
+
+        return -EIO;
+    }
 
     fclose(fwfile);
 

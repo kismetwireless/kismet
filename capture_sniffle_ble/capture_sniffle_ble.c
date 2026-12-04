@@ -307,6 +307,7 @@ static void sniffle_send_cmd(local_sniffle_t *localsniffle, const uint8_t *cmd_b
     uint8_t full[64];
     char encoded[128];
     int full_len, enc_len;
+    ssize_t off = 0, w;
 
     if (cmd_len + 1 > (int) sizeof(full))
         return; // shouldn't happen -- every command we send is well under this
@@ -320,7 +321,15 @@ static void sniffle_send_cmd(local_sniffle_t *localsniffle, const uint8_t *cmd_b
     encoded[enc_len++] = '\n';
 
     pthread_mutex_lock(&(localsniffle->serial_mutex));
-    write(localsniffle->fd, encoded, enc_len);
+    while (off < enc_len) {
+        w = write(localsniffle->fd, encoded + off, enc_len - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        /* A dead port shows up on the read side */
+        if (w <= 0)
+            break;
+        off += w;
+    }
     pthread_mutex_unlock(&(localsniffle->serial_mutex));
 }
 

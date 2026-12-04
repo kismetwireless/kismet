@@ -2415,6 +2415,7 @@ static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
 
     /* Track which USB devices we've already identified */
     char done_devs[64][64];
+    _Static_assert(sizeof(done_devs[0]) == sizeof(usb_devs[0]), "usb dev id rows");
     int n_done = 0;
     int busy_idx[64];
     int n_busy = 0;
@@ -2459,7 +2460,7 @@ static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
 
         /* This port responded — mark its USB device as done */
         if (usb_devs[i][0] && n_done < 64) {
-            strncpy(done_devs[n_done], usb_devs[i], 63);
+            memcpy(done_devs[n_done], usb_devs[i], sizeof(done_devs[n_done]));
             done_devs[n_done][63] = '\0';
             n_done++;
         }
@@ -2499,7 +2500,7 @@ static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
                     continue;
                 }
                 if (usb_devs[i][0] && n_done < 64) {
-                    strncpy(done_devs[n_done], usb_devs[i], 63);
+                    memcpy(done_devs[n_done], usb_devs[i], sizeof(done_devs[n_done]));
                     done_devs[n_done][63] = '\0';
                     n_done++;
                 }
