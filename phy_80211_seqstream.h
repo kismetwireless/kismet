@@ -97,7 +97,8 @@ constexpr unsigned int clamp_min_bssids(unsigned int v) {
 inline constexpr int64_t alert_retry_us = 1'000'000;
 
 // Stream ids are opaque, not secret: a random start per run, then one more per stream, so no
-// id depends on a MAC and none repeats while a device can still hold it.  They stay below 2^53,
+// id depends on a MAC and none is handed out twice while a device can still hold it (a pool
+// found again takes back its own, below).  They stay below 2^53,
 // exact as JSON numbers in JavaScript; a start below first_id_span leaves at least 2^52
 // streams before the ids wrap to 1.
 inline constexpr uint64_t max_stream_id = (1ULL << 53) - 1;
@@ -106,6 +107,14 @@ inline constexpr uint64_t first_id_span = 1ULL << 52;
 constexpr uint64_t first_stream_id(uint64_t random) {
     return random % first_id_span + 1;
 }
+
+// A pool whose counter was lost (its stream ended) and found again keeps its id: BSSIDs which
+// carried a stream's id are remembered as they leave it, max_former of them (four full
+// streams), for former_keep_us after their last frame.  A stream's first report takes the id
+// most of its BSSIDs carried, when no running stream has it.  Only BSSIDs which carried the id
+// before are remembered with it again, so an id never spreads to BSSIDs of another pool.
+inline constexpr size_t max_former = 256;
+inline constexpr int64_t former_keep_us = 600'000'000;
 
 // Capture time in microseconds, the seconds clamped to 1970-2100 as karma detection does
 // (dot11_karma::sane_time), so hostile times can't overflow
@@ -134,6 +143,9 @@ struct member {
     int64_t last_us = 0;
     uint16_t last_seq = 0;
     uint8_t hits = 0;
+    // Named in a report of the stream, so its device carries the stream's id, and remembered
+    // with it when it leaves (tracker::mark)
+    bool marked = false;
 };
 
 struct stream {
@@ -143,7 +155,8 @@ struct stream {
     int64_t last_us = 0;
     int64_t prune_us = 0;
     int64_t retry_us = 0;
-    // Set when the stream starts; kept when it starts over (resync)
+    // Set when the stream starts, and at its first report to the id of an ended stream most
+    // of its BSSIDs carried (adopt_id); kept when it starts over (resync)
     uint64_t id = 0;
     uint32_t freq = 0;
     uint16_t newest = 0;
@@ -153,6 +166,10 @@ struct stream {
     uint8_t newest_owner = no_member;
     bool used = false;
     bool alerted = false;
+    // A report has named the stream's id; it no longer changes
+    bool reported = false;
+    // The id is an ended stream's, taken back at the first report
+    bool adopted = false;
 };
 
 // What a frame did: an alert to raise, or BSSIDs to mark on a stream which already alerted
@@ -173,7 +190,8 @@ public:
         min_bssids_{clamp_min_bssids(min_bssids)},
         next_id_{std::clamp<uint64_t>(first_id, 1, max_stream_id)},
         streams_(max_streams),
-        slots_(seq_mod) { }
+        slots_(seq_mod),
+        formers_(max_former) { }
 
     // A broadcast beacon from BSSID mac (longmac, non-zero) with sequence number seq at
     // capture time us (capture_us), received on freq (freq_key).  A BSSID is a member of at
@@ -265,6 +283,14 @@ private:
 
     struct slot {
         uint64_t mac = 0;
+        int64_t us = 0;
+        uint32_t freq = 0;
+    };
+
+    // A BSSID which left a stream it was named on: the stream's id and the BSSID's last frame
+    struct former {
+        uint64_t mac = 0;
+        uint64_t id = 0;
         int64_t us = 0;
         uint32_t freq = 0;
     };
@@ -474,14 +500,31 @@ private:
 
     static uint8_t add_member(stream& s, uint64_t mac) {
         const auto mi = s.count++;
-        s.members[mi] = member{mac, 0, 0, 0};
+        s.members[mi] = member{};
+        s.members[mi].mac = mac;
         return mi;
+    }
+
+    // Remembers a member leaving the stream when it carries the stream's id, in place of an
+    // older entry for it, else in the oldest entry
+    void remember(const stream& s, const member& m) {
+        if (!m.marked)
+            return;
+
+        for (auto& f : formers_)
+            if (f.mac == m.mac && f.freq == s.freq)
+                f = former{};
+
+        formers_[former_next_] = former{m.mac, s.id, m.last_us, s.freq};
+        former_next_ = (former_next_ + 1) % max_former;
     }
 
     // Removes member mi, moving the last member into its place; a stream left with one
     // member is freed
-    static void remove_member(stream& s, uint8_t mi) {
+    void remove_member(stream& s, uint8_t mi) {
         const uint8_t last = s.count - 1;
+
+        remember(s, s.members[mi]);
 
         for (auto& r : s.ring) {
             if (r == mi + 1)
@@ -499,12 +542,15 @@ private:
         else if (s.newest_owner == last)
             s.newest_owner = mi;
 
-        if (s.count < 2)
+        if (s.count < 2) {
+            if (s.count == 1)
+                remember(s, s.members[0]);
             s.used = false;
+        }
     }
 
     // Drops members without frames for member_expire_us, at most once per prune_interval_us
-    static void prune(stream& s, int64_t us) {
+    void prune(stream& s, int64_t us) {
         if (us - s.prune_us < prune_interval_us)
             return;
 
@@ -533,6 +579,7 @@ private:
             if (!just_qualified)
                 return std::nullopt;
 
+            mark(s, s.members[mi], us);
             return report{s.id, s.qualified, false, {mac}};
         }
 
@@ -542,14 +589,91 @@ private:
         s.alerted = true;
         s.retry_us = us + alert_retry_us;
 
-        report r{s.id, s.qualified, true, {}};
+        report r{0, s.qualified, true, {}};
         r.macs.reserve(s.qualified);
 
         for (uint8_t m = 0; m < s.count; m++)
             if (s.members[m].hits >= min_member_hits)
                 r.macs.push_back(s.members[m].mac);
 
+        if (!s.reported)
+            adopt_id(s, r.macs, us);
+
+        s.reported = true;
+
+        for (uint8_t m = 0; m < s.count; m++)
+            if (s.members[m].hits >= min_member_hits)
+                mark(s, s.members[m], us);
+
+        r.stream_id = s.id;
         return r;
+    }
+
+    // Whether a running stream has id
+    bool id_running(uint64_t id) const {
+        return std::any_of(streams_.begin(), streams_.end(),
+                [id](const stream& s) { return s.used && s.id == id; });
+    }
+
+    // The entry of mac on freq whose BSSID's last frame is within former_keep_us of us
+    const former* former_of(uint64_t mac, uint32_t freq, int64_t us) const {
+        const auto f = std::find_if(formers_.begin(), formers_.end(), [&](const former& x) {
+                return x.mac == mac && x.freq == freq && abs_diff(us, x.us) <= former_keep_us;
+            });
+
+        return f == formers_.end() ? nullptr : &*f;
+    }
+
+    // A member named in a report.  On a stream which took back an ended stream's id only a
+    // BSSID which carried that id is remembered with it, so spoofed frames mixing a pool's
+    // BSSIDs with others can't pass the pool's id on to the others.
+    void mark(const stream& s, member& m, int64_t us) const {
+        if (m.marked)
+            return;
+
+        if (!s.adopted) {
+            m.marked = true;
+            return;
+        }
+
+        const auto f = former_of(m.mac, s.freq, us);
+        m.marked = f != nullptr && f->id == s.id;
+    }
+
+    // At a stream's first report, the id more than half its BSSIDs (macs) carried on a stream
+    // which ended within former_keep_us, when none runs with it: the most carried, then the
+    // newest of those.  The report names only the first min_bssids_ to count, so this can't
+    // ask for most of a big pool.  Once per stream; no id is ever on two running streams.
+    void adopt_id(stream& s, const std::vector<uint64_t>& macs, int64_t us) {
+        std::array<std::pair<uint64_t, unsigned int>, max_members> votes{};
+        size_t nvotes = 0;
+
+        for (const auto mac : macs) {
+            const auto f = former_of(mac, s.freq, us);
+
+            if (f == nullptr)
+                continue;
+
+            const auto v = std::find_if(votes.begin(), votes.begin() + nvotes,
+                    [&](const auto& x) { return x.first == f->id; });
+
+            if (v != votes.begin() + nvotes)
+                v->second++;
+            else if (nvotes < votes.size())
+                votes[nvotes++] = {f->id, 1};
+        }
+
+        std::sort(votes.begin(), votes.begin() + nvotes, [](const auto& a, const auto& b) {
+                return std::tie(a.second, a.first) > std::tie(b.second, b.first);
+            });
+
+        for (size_t i = 0; i < nvotes && votes[i].second * 2 > macs.size(); i++) {
+            if (!id_running(votes[i].first)) {
+                s.id = votes[i].first;
+                s.adopted = true;
+                return;
+            }
+        }
     }
 
     // How far seq is from the nearest recorded frame of a member of the stream other than
@@ -644,12 +768,18 @@ private:
             uint64_t mac_b, uint16_t seq_b, int64_t us_b) {
         auto& s = streams_[victim(std::max(us_a, us_b))];
 
+        if (s.used)
+            for (uint8_t m = 0; m < s.count; m++)
+                remember(s, s.members[m]);
+
         s.freq = freq;
         s.ring.fill(0);
         s.count = 0;
         s.qualified = 0;
         s.used = true;
         s.alerted = false;
+        s.reported = false;
+        s.adopted = false;
         s.retry_us = 0;
         s.id = next_id_;
         next_id_ = next_id_ >= max_stream_id ? 1 : next_id_ + 1;
@@ -700,6 +830,9 @@ private:
     std::vector<stream> streams_;
     // The last beacon at each sequence number, for starting streams
     std::vector<slot> slots_;
+    // BSSIDs which left a stream they were named on, for adopt_id; the next entry to write
+    std::vector<former> formers_;
+    size_t former_next_ = 0;
 };
 
 }

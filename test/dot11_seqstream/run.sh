@@ -35,6 +35,7 @@ expect() {
         twosource)  echo "1 10 1" ;;    # two sources hearing every frame
         radiotap)   echo "1 10 1" ;;    # with the receiver's frequency known
         twopool)    echo "2 20 2" ;;    # two pools of 12 on two channels at once
+        relearn)    echo "2 12 1" ;;    # the pool's counter restarts elsewhere; one id still
         pool9)      echo "0 0 0" ;;     # 9 BSSIDs: under dot11_karma_seq_min_bssids
         vap8)       echo "0 0 0" ;;     # an AP with 8 networks on one radio and one counter
         staircase)  echo "0 0 0" ;;     # 40 idle APs with counters one apart, beaconing in turn
@@ -44,7 +45,7 @@ expect() {
         off)        echo "0 0 0" ;;     # dot11_karma_seq_detect=false
     esac
 }
-ORDER="pool12 hostile twosource radiotap twopool pool9 vap8 staircase dense split ignored off"
+ORDER="pool12 hostile twosource radiotap twopool relearn pool9 vap8 staircase dense split ignored off"
 
 extra() {
     case "$1" in

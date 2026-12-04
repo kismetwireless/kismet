@@ -83,6 +83,11 @@ def build(name, outdir):
         write(outdir + "/a.pcap", [(t, b, 2437 if b[15] & 1 else 2462) for t, b, f in frames], dlt=127)
     elif name == "radiotap":
         write(outdir + "/a.pcap", pool(0x100, 12, 40, 100, 8 * MS, freq=2437), dlt=127)
+    elif name == "relearn":
+        # the pool's radio restarts its counter far away, one BSSID silent since: the pool is
+        # found again on the new counter and keeps its id
+        write(outdir + "/a.pcap", pool(0x100, 12, 8, 100, 8 * MS) +
+              pool(0x100, 11, 40, 2100, 8 * MS, start=12 * 8 * 8 * MS))
     elif name == "twopool":
         # two radios, a pool each on its own channel and counter, heard at once
         write(outdir + "/a.pcap", pool(0x100, 12, 40, 100, 8 * MS, freq=2437) +

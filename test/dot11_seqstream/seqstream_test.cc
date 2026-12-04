@@ -75,12 +75,16 @@ struct outcome {
 // frequency
 static bool consistent(const tracker& t) {
     std::set<std::pair<uint64_t, uint32_t>> seen;
+    std::set<uint64_t> ids;
 
     for (const auto& s : t.streams()) {
         if (!s.used)
             continue;
 
         if (s.count < 2 || s.count > max_members)
+            return false;
+
+        if (!ids.insert(s.id).second)
             return false;
 
         unsigned int q = 0;
@@ -640,6 +644,235 @@ static void test_stream_id_order() {
             CHECK(s.id == 1);
 }
 
+// The id each BSSID's device ends up with, merging reports as seq_stream_report does: the
+// largest id wins, whatever the order
+static std::map<uint64_t, uint64_t> device_ids(tracker& t, std::vector<frame> frames, std::vector<uint64_t>& alert_ids,
+        bool check = false) {
+    std::map<uint64_t, uint64_t> dev;
+    size_t i = 0;
+
+    std::stable_sort(frames.begin(), frames.end(), [](const frame& a, const frame& b) { return a.us < b.us; });
+
+    for (const auto& f : frames) {
+        auto r = t.observe(f.mac, f.seq, f.us, f.freq);
+
+        if (check && (i++ % 7) == 0 && !consistent(t)) {
+            fprintf(stderr, "inconsistent state at %lld us\n", static_cast<long long>(f.us - T0));
+            failures++;
+            check = false;
+        }
+
+        if (!r)
+            continue;
+
+        if (r->alert)
+            alert_ids.push_back(r->stream_id);
+
+        for (const auto m : r->macs)
+            dev[m] = std::max(dev[m], r->stream_id);
+    }
+
+    return dev;
+}
+
+static std::set<uint64_t> distinct(const std::map<uint64_t, uint64_t>& dev) {
+    std::set<uint64_t> ids;
+    for (const auto& [mac, id] : dev)
+        ids.insert(id);
+    return ids;
+}
+
+// Pairs of chance neighbours, one a second from start on, starting a stream each: more than
+// max_streams of them take over every stream which ran out (stream_expire_us)
+static std::vector<frame> chance_pairs(int64_t start, uint32_t freq = CH6, unsigned int first = 0x5000) {
+    std::vector<frame> out;
+
+    for (unsigned int p = 0; p < max_streams + 6; p++) {
+        const auto seq = static_cast<uint16_t>((p * 50) & 0xfff);
+        out.push_back(frame{bss(first + 2 * p), seq, start + p * 1000 * MS, freq});
+        out.push_back(frame{bss(first + 1 + 2 * p), static_cast<uint16_t>(seq + 1), start + p * 1000 * MS + MS, freq});
+    }
+
+    return out;
+}
+
+// The pool's radio restarts its counter far from where it was: the BSSIDs leave the stream one
+// by one and form a new one, which takes back the pool's id; a BSSID silent since keeps it too
+static void test_relearn_jump() {
+    tracker t(default_min_bssids, 5000);
+    auto frames = pool(0x100, 12, 8, 100, T0, 8 * MS);
+    auto later = pool(0x100, 11, 20, 2100, T0 + 12 * 8 * 8 * MS, 8 * MS);
+
+    frames.insert(frames.end(), later.begin(), later.end());
+
+    std::vector<uint64_t> alert_ids;
+    auto dev = device_ids(t, frames, alert_ids, true);
+
+    CHECK(alert_ids.size() == 2);
+    CHECK(dev.size() == 12);
+    CHECK(distinct(dev).size() == 1);
+    CHECK(alert_ids.size() == 2 && alert_ids[0] == alert_ids[1]);
+    CHECK(dev.count(bss(0x10b)) == 1 && dev[bss(0x10b)] == 5000);
+}
+
+// The pool's stream ran out while the source was away and another took its place; the pool
+// is found again 4 minutes later and keeps its id.  Pools of twice min_bssids and more too,
+// though the first report names only min_bssids of them.
+static void test_relearn_evicted() {
+    struct evict_case {
+        unsigned int min_bssids;
+        unsigned int bssids;
+        unsigned int back;
+    };
+
+    for (const auto& c : {evict_case{default_min_bssids, 12, 11}, evict_case{default_min_bssids, 20, 20},
+            evict_case{default_min_bssids, 24, 24}, evict_case{min_min_bssids, 12, 12},
+            evict_case{min_min_bssids, 16, 16}}) {
+        tracker t(c.min_bssids, 5000);
+        auto frames = pool(0x100, c.bssids, 8, 100, T0, 8 * MS);
+        auto pairs = chance_pairs(T0 + 130'000 * MS);
+        auto later = pool(0x100, c.back, 12, 900, T0 + 240'000 * MS, 8 * MS);
+
+        frames.insert(frames.end(), pairs.begin(), pairs.end());
+        frames.insert(frames.end(), later.begin(), later.end());
+
+        std::vector<uint64_t> alert_ids;
+        auto dev = device_ids(t, frames, alert_ids, true);
+
+        CHECK(alert_ids.size() == 2);
+        CHECK(dev.size() == c.bssids);
+        CHECK(distinct(dev) == std::set<uint64_t>{5000});
+    }
+}
+
+// A new id instead when the pool is found again after former_keep_us, on another frequency,
+// or with only a minority of the old pool's BSSIDs
+static void test_relearn_fresh() {
+    struct relearn_case {
+        int64_t back_us;
+        uint32_t freq;
+        unsigned int old_bssids;
+    };
+
+    for (const auto& c : {relearn_case{former_keep_us + 60'000 * MS, CH6, 12},
+            relearn_case{240'000 * MS, CH11, 12}, relearn_case{240'000 * MS, CH6, 4}}) {
+        tracker t(default_min_bssids, 5000);
+        auto frames = pool(0x100, 12, 8, 100, T0, 8 * MS);
+        auto pairs = chance_pairs(T0 + 130'000 * MS);
+        // The old pool's first old_bssids, then new ones
+        auto later = pool(0x100 + 12 - c.old_bssids, 12, 12, 900, T0 + c.back_us, 8 * MS);
+
+        for (auto& f : later)
+            f.freq = c.freq;
+
+        frames.insert(frames.end(), pairs.begin(), pairs.end());
+        frames.insert(frames.end(), later.begin(), later.end());
+
+        std::vector<uint64_t> alert_ids;
+        device_ids(t, frames, alert_ids, true);
+
+        CHECK(alert_ids.size() == 2);
+        CHECK(alert_ids.size() == 2 && alert_ids[0] == 5000 && alert_ids[1] > 5000);
+    }
+
+    // A majority is enough: 8 of the old 12 and 4 new
+    tracker t(default_min_bssids, 5000);
+    auto frames = pool(0x100, 12, 8, 100, T0, 8 * MS);
+    auto pairs = chance_pairs(T0 + 130'000 * MS);
+    auto later = pool(0x104, 12, 12, 900, T0 + 240'000 * MS, 8 * MS);
+
+    frames.insert(frames.end(), pairs.begin(), pairs.end());
+    frames.insert(frames.end(), later.begin(), later.end());
+
+    std::vector<uint64_t> alert_ids;
+    device_ids(t, frames, alert_ids, true);
+
+    CHECK(alert_ids.size() == 2 && alert_ids[0] == 5000 && alert_ids[1] == 5000);
+}
+
+// Most of a pool moves to a new counter while two of its BSSIDs keep the old stream running:
+// the new stream can't take the running one's id, so no id is on two streams
+static void test_relearn_running() {
+    tracker t(default_min_bssids, 5000);
+    auto frames = pool(0x100, 12, 8, 100, T0, 8 * MS);
+    int64_t ts = T0 + 12 * 8 * 8 * MS;
+    uint16_t moved = 2100;
+    uint16_t stayed = 100 + 12 * 8;
+
+    for (unsigned int r = 0; r < 20; r++) {
+        for (unsigned int i = 0; i < 12; i++) {
+            const bool stays = i >= 10;
+            frames.push_back(frame{bss(0x100 + i), static_cast<uint16_t>((stays ? stayed++ : moved++) & 0xfff), ts});
+            ts += 8 * MS;
+        }
+    }
+
+    std::vector<uint64_t> alert_ids;
+    device_ids(t, frames, alert_ids, true);
+
+    unsigned int running = 0;
+    for (const auto& s : t.streams())
+        if (s.used && s.id == 5000)
+            running++;
+
+    CHECK(alert_ids.size() == 2);
+    CHECK(running == 1);
+    CHECK(alert_ids.size() == 2 && alert_ids[0] == 5000 && alert_ids[1] != 5000);
+    CHECK(consistent(t));
+}
+
+// Spoofed frames can't move a pool's id to other BSSIDs: pool P (12, id 5000) runs out; an
+// attacker beacons some of P's BSSIDs and pool Q's on one counter, which runs out too; the
+// real Q and then the real P are heard again.  Q never gets P's id, and P keeps it.
+static void test_relearn_hijack() {
+    struct hijack_case {
+        unsigned int spoofed_p;
+        unsigned int q;
+    };
+
+    for (const auto& c : {hijack_case{12, 11}, hijack_case{6, 30}}) {
+        tracker t(default_min_bssids, 5000);
+        auto frames = pool(0x100, 12, 8, 100, T0, 8 * MS);
+        auto add = [&frames](const std::vector<frame>& f) { frames.insert(frames.end(), f.begin(), f.end()); };
+
+        add(chance_pairs(T0 + 130'000 * MS));
+
+        // P's first spoofed_p, then Q's, on the attacker's counter
+        std::vector<frame> spoofed;
+        uint16_t seq = 1000;
+        int64_t ts = T0 + 240'000 * MS;
+
+        for (unsigned int r = 0; r < 10; r++) {
+            for (unsigned int i = 0; i < c.spoofed_p + c.q; i++) {
+                const auto n = i < c.spoofed_p ? 0x100 + i : 0x200 + i - c.spoofed_p;
+                spoofed.push_back(frame{bss(n), static_cast<uint16_t>(seq++ & 0xfff), ts});
+                ts += 8 * MS;
+            }
+        }
+
+        add(spoofed);
+        add(chance_pairs(T0 + 370'000 * MS, CH6, 0x6000));
+        add(pool(0x200, c.q, 12, 3000, T0 + 480'000 * MS, 8 * MS));
+        add(pool(0x100, 12, 12, 200, T0 + 482'000 * MS, 8 * MS));
+
+        std::vector<uint64_t> alert_ids;
+        auto dev = device_ids(t, frames, alert_ids, true);
+
+        std::set<uint64_t> pid;
+        std::set<uint64_t> qid;
+
+        for (unsigned int i = 0; i < 12; i++)
+            pid.insert(dev[bss(0x100 + i)]);
+        for (unsigned int i = 0; i < c.q; i++)
+            qid.insert(dev[bss(0x200 + i)]);
+
+        CHECK(qid.count(5000) == 0);
+        CHECK(pid == std::set<uint64_t>{5000});
+        CHECK(qid.size() == 1);
+        CHECK(consistent(t));
+    }
+}
+
 // Random frames from a few counters and many BSSIDs, with the state checked throughout
 static void test_random_sweep() {
     for (unsigned int seed = 1; seed <= 6; seed++) {
@@ -661,9 +894,11 @@ static void test_random_sweep() {
         feed(t, frames, false, true);
         CHECK(consistent(t));
 
-        // A stream slot taken over gets an id newer than any before it
+        // A stream slot taken over gets an id newer than any before it, or at its first report
+        // the id of an ended stream
         tracker u(min_min_bssids);
         std::vector<uint64_t> slot_ids(max_streams, 0);
+        std::set<uint64_t> handed_out;
         uint64_t newest_id = 0;
         unsigned int fresh = 0;
 
@@ -676,10 +911,14 @@ static void test_random_sweep() {
                 if (!s.used || s.id == slot_ids[i])
                     continue;
 
-                CHECK(s.id > newest_id);
-                newest_id = std::max(newest_id, s.id);
+                if (!s.reported || handed_out.count(s.id) == 0) {
+                    CHECK(s.id > newest_id);
+                    newest_id = std::max(newest_id, s.id);
+                    fresh++;
+                }
+
+                handed_out.insert(s.id);
                 slot_ids[i] = s.id;
-                fresh++;
             }
         }
 
@@ -708,6 +947,11 @@ int main() {
     test_stream_ids();
     test_stream_id_stable();
     test_stream_id_order();
+    test_relearn_jump();
+    test_relearn_evicted();
+    test_relearn_fresh();
+    test_relearn_running();
+    test_relearn_hijack();
     test_random_sweep();
 
     if (failures) {
