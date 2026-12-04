@@ -1,7 +1,8 @@
 include ../Makefile.inc
 
 MONITOR_OBJS = \
-	capture_sdr_rtl433_v2.c.o
+	capture_sdr_rtl433_v2.c.o \
+	capture_hwid_rtlsdr.c.o
 MONITOR_BIN = kismet_cap_sdr_rtl433
 
 all: $(MONITOR_BIN)
@@ -14,6 +15,9 @@ clean:
 	@-rm -f $(MONITOR_BIN)
 	@-rm -f *.o
 	@-rm -f *.d
+
+capture_hwid_rtlsdr.c.o: ../capture_hwid_rtlsdr.c capture_hwid_rtlsdr.c.d
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBRTLCFLAGS) -c ../capture_hwid_rtlsdr.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d

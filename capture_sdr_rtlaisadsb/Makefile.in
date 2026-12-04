@@ -6,7 +6,8 @@ AIS_DIR = ../capture_sdr_rtlais
 MONITOR_OBJS = \
 	capture_sdr_rtlaisadsb.c.o \
 	adsb_demod.c.o \
-	ais_demod.c.o
+	ais_demod.c.o \
+	capture_hwid_rtlsdr.c.o
 MONITOR_BIN = kismet_cap_sdr_rtlaisadsb
 
 all: $(MONITOR_BIN)
@@ -22,6 +23,9 @@ clean:
 
 ais_demod.c.o: $(AIS_DIR)/ais_demod.c ais_demod.c.d
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I$(AIS_DIR) -c $(AIS_DIR)/ais_demod.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
+
+capture_hwid_rtlsdr.c.o: ../capture_hwid_rtlsdr.c capture_hwid_rtlsdr.c.d
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBRTLCFLAGS) -c ../capture_hwid_rtlsdr.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d

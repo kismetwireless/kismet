@@ -63,6 +63,7 @@ test/serial_baud/baud_test
 test/device_open/device_open_test
 test/capture_hwid/hwid_test
 test/capture_hwid/hwid_fuzz
+test/capture_hwid/rtlglue_test
 test/ethernet/l3_parse_test
 test/ethernet/flow_history_test
 test/ethernet/flow_rates_test

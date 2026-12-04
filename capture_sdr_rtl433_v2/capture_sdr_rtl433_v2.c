@@ -30,6 +30,7 @@
 #include <zlib.h>
 
 #include "../capture_framework.h"
+#include "../capture_hwid_rtlsdr.h"
 #include "../simple_ringbuf_c.h"
 
 typedef struct {
@@ -214,23 +215,7 @@ void ipc_handle_terminate(kis_capture_handler_t *caph, cf_ipc_t *ipc, int rc) {
 
 int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
                   cf_params_list_interface_t ***interfaces) {
-    unsigned int num_radios = rtlsdr_get_device_count();
-    int i;
-    char buf[256];
-
-    *interfaces =
-        (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) *
-                num_radios);
-
-    for (i = 0; i < num_radios; i++) {
-        (*interfaces)[i] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
-        memset((*interfaces)[i], 0, sizeof(cf_params_list_interface_t));
-        snprintf(buf, 256, "rtl433-%u", i);
-        (*interfaces)[i]->interface = strdup(buf);
-        (*interfaces)[i]->hardware = strdup("rtlsdr");
-    }
-
-    return num_radios;
+    return cf_hwid_rtlsdr_list("rtl433", interfaces);
 }
 
 int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
@@ -414,6 +399,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         snprintf(msg, STATUS_MAX, "Unable to find rtl433 device");
         return 0;
     }
+
+    (*ret_interface)->hw_id = cf_hwid_rtlsdr_dup((unsigned int) num_device);
 
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
         *uuid = strndup(placeholder, placeholder_len);

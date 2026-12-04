@@ -58,6 +58,7 @@
 #include <rtl-sdr.h>
 
 #include "../capture_framework.h"
+#include "../capture_hwid_rtlsdr.h"
 
 #include "adsb_demod.h"
 #include "ais_demod.h"
@@ -596,28 +597,7 @@ static void chanfree_cb(void *privchan) {
 
 int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
         cf_params_list_interface_t ***interfaces) {
-    unsigned int num_radios = rtlsdr_get_device_count();
-    unsigned int i;
-    char buf[256];
-
-    if (num_radios == 0)
-        return 0;
-
-    *interfaces =
-            (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) *
-                                                           num_radios);
-    if (*interfaces == NULL)
-        return 0;
-
-    for (i = 0; i < num_radios; i++) {
-        (*interfaces)[i] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
-        memset((*interfaces)[i], 0, sizeof(cf_params_list_interface_t));
-        snprintf(buf, 256, "rtlaisadsb-%u", i);
-        (*interfaces)[i]->interface = strdup(buf);
-        (*interfaces)[i]->hardware = strdup("rtlsdr");
-    }
-
-    return num_radios;
+    return cf_hwid_rtlsdr_list("rtlaisadsb", interfaces);
 }
 
 /* Resolve an rtlaisadsb interface definition to a device index; returns the
@@ -798,6 +778,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     if (populate_interface(num_device, definition, msg, uuid, *ret_interface) <= 0)
         return -1;
+
+    (*ret_interface)->hw_id = cf_hwid_rtlsdr_dup((unsigned int) num_device);
 
     if (parse_int_flag("gain", definition, &gain) < 0) {
         snprintf(msg, STATUS_MAX, "%s: expected gain=X", (*ret_interface)->capif);

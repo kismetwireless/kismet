@@ -1,6 +1,7 @@
 /* Helper-side hardware ids (capture_hwid.c) against the server's grammar: any id a helper
  * builds from sysfs names, subsystems and paths passes datasource_hwid::hw_id_ok, fits the
- * buffer, and a USB device name round-trips unchanged.
+ * buffer, and a USB device name round-trips unchanged.  The rtl-sdr ordinal matcher only
+ * pairs an index with a device whose strings are equal, and never two indices with one device.
  *
  *   tools/unit.sh <tree> test/capture_hwid/hwid_fuzz.cc --src capture_hwid.c datasource_hwid.cc \
  *       --flavor fuzz
@@ -60,6 +61,32 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     r = cf_hwid_sys(id, sizeof(id), f[4].c_str());
     check_id(r, id);
+
+    // Ordinal matching: each byte picks a string set (or an unread one) for an rtl index or a
+    // USB device; a pick has equal strings and no two indices get the same device
+    {
+        static const char *serials[] = { "1", "2", "", "1" };
+        std::vector<cf_hwid_usb_strings_t> rtl, usb;
+        for (size_t i = 0; i < size && i < 24; i++) {
+            cf_hwid_usb_strings_t s;
+            memset(&s, 0, sizeof(s));
+            s.valid = (data[i] & 0x08) == 0;
+            snprintf(s.manuf, sizeof(s.manuf), "%s", (data[i] & 0x04) ? "Realtek" : "");
+            snprintf(s.serial, sizeof(s.serial), "%s", serials[data[i] & 0x03]);
+            ((data[i] & 0x10) ? rtl : usb).push_back(s);
+        }
+
+        std::vector<int> used(usb.size(), 0);
+        for (size_t i = 0; i < rtl.size(); i++) {
+            const int u = cf_hwid_match_ordinal(rtl.data(), rtl.size(), usb.data(), usb.size(), i);
+            if (u < 0)
+                continue;
+            if (static_cast<size_t>(u) >= usb.size() || !rtl[i].valid || !usb[u].valid ||
+                    strcmp(usb[u].manuf, rtl[i].manuf) != 0 || strcmp(usb[u].serial, rtl[i].serial) != 0 ||
+                    used[u]++ != 0)
+                abort();
+        }
+    }
 
     // Short buffers never overflow and give no id
     char small[9];
