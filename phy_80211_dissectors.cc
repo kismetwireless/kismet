@@ -34,6 +34,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <string_view>
 
 #include "endian_magic.h"
 #include "phy_80211.h"
@@ -293,6 +294,73 @@ static const uint32_t dot11_wep_crc32_table[256] = {
     0x2d02ef8dL
 };
 
+namespace {
+    // Suite selector OUIs: IEEE 802.11 (9.4.2.24.2), Wi-Fi Alliance, and Microsoft for the
+    // WPA1 vendor element
+    constexpr std::string_view ieee80211_suite_oui{"\x00\x0f\xac", 3};
+    constexpr std::string_view wfa_suite_oui{"\x50\x6f\x9a", 3};
+    constexpr std::string_view ms_wpa_suite_oui{"\x00\x50\xf2", 3};
+
+    // A suite in an RSN or WPA element we can't name still means WPA
+    constexpr uint64_t dot11_crypt_unknown_wpa_suite =
+        dot11_crypt_general_wpa | dot11_crypt_general_unknown_suite;
+}
+
+uint64_t kis_80211_phy::wpa_rsn_pairwise_conv(const ie48_rsn_cipher_suite& suite) {
+    if (suite.cipher_suite_oui() != ieee80211_suite_oui)
+        return dot11_crypt_unknown_wpa_suite;
+
+    return wpa_rsn_pairwise_conv(suite.cipher_type());
+}
+
+uint64_t kis_80211_phy::wpa_rsn_group_conv(const ie48_rsn_cipher_suite& suite) {
+    if (suite.cipher_suite_oui() != ieee80211_suite_oui)
+        return dot11_crypt_unknown_wpa_suite;
+
+    return wpa_rsn_group_conv(suite.cipher_type());
+}
+
+uint64_t kis_80211_phy::wpa_rsn_auth_conv(const ie48_rsn_akm_suite& suite) {
+    if (suite.management_suite_oui() == ieee80211_suite_oui)
+        return wpa_rsn_auth_conv(suite.management_type());
+
+    if (suite.management_suite_oui() == wfa_suite_oui) {
+        switch (static_cast<uint8_t>(suite.management_type())) {
+            case ie48_rsn_akm_suite::wfa_mgmt_osen:
+                // Hotspot 2.0 online sign-up, anonymous 802.1X
+                return dot11_crypt_general_wpa | dot11_crypt_akm_1x;
+            case ie48_rsn_akm_suite::wfa_mgmt_dpp:
+                // Device Provisioning Protocol (Easy Connect) has no AKM bit of its own
+                return dot11_crypt_general_wpa | dot11_crypt_general_wpa3;
+            default:
+                break;
+        }
+    }
+
+    return dot11_crypt_unknown_wpa_suite;
+}
+
+uint64_t kis_80211_phy::wfa_pairwise_conv(const ie221_wfa_suite& suite) {
+    if (suite.oui() != ms_wpa_suite_oui)
+        return dot11_crypt_unknown_wpa_suite;
+
+    return wfa_pairwise_conv(static_cast<ie221_wfa_cipher>(suite.cipher_type()));
+}
+
+uint64_t kis_80211_phy::wfa_group_conv(const ie221_wfa_suite& suite) {
+    if (suite.oui() != ms_wpa_suite_oui)
+        return dot11_crypt_unknown_wpa_suite;
+
+    return wfa_group_conv(static_cast<ie221_wfa_cipher>(suite.cipher_type()));
+}
+
+uint64_t kis_80211_phy::wfa_auth_conv(const ie221_wfa_suite& suite) {
+    if (suite.oui() != ms_wpa_suite_oui)
+        return dot11_crypt_unknown_wpa_suite;
+
+    return wfa_auth_conv(static_cast<ie221_wfa_mgmt>(suite.cipher_type()));
+}
+
 uint64_t kis_80211_phy::wpa_rsn_pairwise_conv(ie48_rsn_cipher cipher) {
     uint64_t ret = 0;
 
@@ -347,6 +415,9 @@ uint64_t kis_80211_phy::wpa_rsn_pairwise_conv(ie48_rsn_cipher cipher) {
             break;
         case ie48_rsn_cipher::rsn_cipher_none:
         case ie48_rsn_cipher::rsn_no_group:
+            break;
+        default:
+            ret |= dot11_crypt_unknown_wpa_suite;
             break;
     }
 
@@ -407,6 +478,9 @@ uint64_t kis_80211_phy::wpa_rsn_group_conv(ie48_rsn_cipher cipher) {
             break;
         case ie48_rsn_cipher::rsn_cipher_none:
         case ie48_rsn_cipher::rsn_no_group:
+            break;
+        default:
+            ret |= dot11_crypt_unknown_wpa_suite;
             break;
     }
 
@@ -510,8 +584,29 @@ uint64_t kis_80211_phy::wpa_rsn_auth_conv(ie48_rsn_mgmt cipher) {
             ret |= dot11_crypt_general_wpa3;
             ret |= dot11_crypt_akm_psk_sha384;
             break;
+        case ie48_rsn_mgmt::mgmt_ft_dot1x_sha384_v2:
+            ret |= dot11_crypt_general_wpa;
+            ret |= dot11_crypt_akm_1x_ft;
+            break;
+        case ie48_rsn_mgmt::mgmt_dot1x_sha384:
+            ret |= dot11_crypt_general_wpa;
+            ret |= dot11_crypt_akm_1x;
+            break;
+        case ie48_rsn_mgmt::mgmt_sae_ext_key:
+            ret |= dot11_crypt_general_wpa;
+            ret |= dot11_crypt_general_wpa3;
+            ret |= dot11_crypt_akm_sae;
+            break;
+        case ie48_rsn_mgmt::mgmt_ft_sae_ext_key:
+            ret |= dot11_crypt_general_wpa;
+            ret |= dot11_crypt_general_wpa3;
+            ret |= dot11_crypt_akm_sae_ft;
+            break;
         case ie48_rsn_mgmt::mgmt_pasn:
         case ie48_rsn_mgmt::mgmt_none:
+            break;
+        default:
+            ret |= dot11_crypt_unknown_wpa_suite;
             break;
     }
 
@@ -549,6 +644,9 @@ uint64_t kis_80211_phy::wfa_pairwise_conv(ie221_wfa_cipher cipher) {
         case ie221_wfa_cipher::wfa_none:
         case ie221_wfa_cipher::wfa_no_group:
             break;
+        default:
+            ret |= dot11_crypt_unknown_wpa_suite;
+            break;
     }
 
     return ret;
@@ -585,6 +683,9 @@ uint64_t kis_80211_phy::wfa_group_conv(ie221_wfa_cipher cipher) {
         case ie221_wfa_cipher::wfa_none:
         case ie221_wfa_cipher::wfa_no_group:
             break;
+        default:
+            ret |= dot11_crypt_unknown_wpa_suite;
+            break;
     }
 
     return ret;
@@ -618,6 +719,9 @@ uint64_t kis_80211_phy::wfa_auth_conv(ie221_wfa_mgmt cipher) {
             ret |= dot11_crypt_akm_tdls;
             break;
         case ie221_wfa_mgmt::wfa_mgmt_none:
+            break;
+        default:
+            ret |= dot11_crypt_unknown_wpa_suite;
             break;
     }
 
@@ -2374,16 +2478,16 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                 try {
                     packinfo->rsn.parse(ie_tag.tag_data());
 
-                    packinfo->cryptset |= wpa_rsn_group_conv(packinfo->rsn.group_cipher().cipher_type());
+                    packinfo->cryptset |= wpa_rsn_group_conv(packinfo->rsn.group_cipher());
 
-                    for (auto i : packinfo->rsn.pairwise_ciphers()) {
-                        packinfo->cryptset |= wpa_rsn_pairwise_conv(i.cipher_type());
+                    for (const auto& i : packinfo->rsn.pairwise_ciphers()) {
+                        packinfo->cryptset |= wpa_rsn_pairwise_conv(i);
                     }
 
                     // Merge the authkey types
-                    for (auto i : packinfo->rsn.akm_ciphers()) {
+                    for (const auto& i : packinfo->rsn.akm_ciphers()) {
                         packinfo->cryptset |= dot11_crypt_general_wpa;
-                        packinfo->cryptset |= wpa_rsn_auth_conv(i.management_type());
+                        packinfo->cryptset |= wpa_rsn_auth_conv(i);
                     }
 
                     in_pack->common_info.basic_crypt_set |= KIS_DEVICE_BASICCRYPT_ENCRYPTED;
@@ -2666,17 +2770,16 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                                     wpa.parse(vendor.vendor_tag());
 
                                     // Merge the group cipher
-                                    packinfo->cryptset |=
-                                        wfa_group_conv(static_cast<ie221_wfa_cipher>(wpa.multicast_cipher()->cipher_type()));
+                                    packinfo->cryptset |= wfa_group_conv(*wpa.multicast_cipher());
 
                                     // Merge the unicast ciphers
-                                    for (auto i : *(wpa.unicast_ciphers())) {
-                                        packinfo->cryptset |= wfa_pairwise_conv(static_cast<ie221_wfa_cipher>(i->cipher_type()));
+                                    for (const auto& i : *(wpa.unicast_ciphers())) {
+                                        packinfo->cryptset |= wfa_pairwise_conv(*i);
                                     }
 
                                     // Merge the authkey types
-                                    for (auto i : *(wpa.akm_ciphers())) {
-                                        packinfo->cryptset |= wfa_auth_conv(static_cast<ie221_wfa_mgmt>(i->cipher_type()));
+                                    for (const auto& i : *(wpa.akm_ciphers())) {
+                                        packinfo->cryptset |= wfa_auth_conv(*i);
                                     }
 
                                     if (wpa.wpa_version() == 1)

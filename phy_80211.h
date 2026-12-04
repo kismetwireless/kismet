@@ -518,6 +518,10 @@ public:
     // Strong constructor
     kis_80211_phy(int in_phyid);
 
+    using ie48_rsn_cipher_suite = dot11_ie_48_rsn::dot11_ie_48_rsn_rsn_cipher;
+    using ie48_rsn_akm_suite = dot11_ie_48_rsn::dot11_ie_48_rsn_rsn_management;
+    using ie221_wfa_suite = dot11_ie_221_wfa_wpa::wpa_v1_cipher;
+
     static uint64_t wpa_rsn_pairwise_conv(ie48_rsn_cipher cipher);
     static uint64_t wpa_rsn_group_conv(ie48_rsn_cipher cipher);
     static uint64_t wpa_rsn_auth_conv(ie48_rsn_mgmt cipher);
@@ -525,6 +529,15 @@ public:
     static uint64_t wfa_pairwise_conv(ie221_wfa_cipher cipher);
     static uint64_t wfa_group_conv(ie221_wfa_cipher cipher);
     static uint64_t wfa_auth_conv(ie221_wfa_mgmt cipher);
+
+    // The same for a whole suite selector, checking its OUI first
+    static uint64_t wpa_rsn_pairwise_conv(const ie48_rsn_cipher_suite& suite);
+    static uint64_t wpa_rsn_group_conv(const ie48_rsn_cipher_suite& suite);
+    static uint64_t wpa_rsn_auth_conv(const ie48_rsn_akm_suite& suite);
+
+    static uint64_t wfa_pairwise_conv(const ie221_wfa_suite& suite);
+    static uint64_t wfa_group_conv(const ie221_wfa_suite& suite);
+    static uint64_t wfa_auth_conv(const ie221_wfa_suite& suite);
 
 
     // Dot11 decoders, wep decryptors, etc

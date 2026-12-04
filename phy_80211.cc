@@ -2485,10 +2485,11 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
     return 1;
 }
 
-// WPS isn't encryption, and only scan reports carry it in the crypt set, so a scan
-// report and a beacon from the same AP must not look like an encryption change
+// WPS isn't encryption, and only scan reports carry it in the crypt set; only beacons
+// carry the unknown suite flag.  A scan report and a beacon from the same AP must not
+// look like an encryption change.
 static constexpr uint64_t crypt_for_change_alert(uint64_t crypt) {
-    return crypt & ~static_cast<uint64_t>(dot11_crypt_akm_wps);
+    return crypt & ~static_cast<uint64_t>(dot11_crypt_akm_wps | dot11_crypt_general_unknown_suite);
 }
 
 // Crypt bits for one Android ScanResult capabilities element (without the
@@ -2560,6 +2561,14 @@ static uint64_t dot11_android_capability_crypt(std::string element) {
             ret |= dot11_crypt_general_wpa3 | dot11_crypt_akm_sae;
         else if (a == "FT/SAE")
             ret |= dot11_crypt_general_wpa3 | dot11_crypt_akm_sae_ft;
+        else if (a == "SAE_EXT_KEY")
+            ret |= dot11_crypt_general_wpa3 | dot11_crypt_akm_sae;
+        else if (a == "FT/SAE_EXT_KEY")
+            ret |= dot11_crypt_general_wpa3 | dot11_crypt_akm_sae_ft;
+        else if (a == "OSEN")
+            ret |= dot11_crypt_akm_1x;
+        else if (a == "DPP")
+            ret |= dot11_crypt_general_wpa3;
         else if (a == "OWE")
             ret |= dot11_crypt_general_wpa3 | dot11_crypt_akm_owe;
         else if (a == "EAP_SUITE_B_192")
@@ -3987,7 +3996,7 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
         }
 
         ssid->set_crypt_set(dot11info->cryptset);
-        ssid->set_crypt_set_old(dot11info->cryptset);
+        ssid->set_crypt_set_old(crypt_to_legacy_bitset(dot11info->cryptset));
 
         auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
         ssid->set_crypt_string(crypt_s);
@@ -4932,7 +4941,7 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         }
 
         ssid->set_crypt_set(dot11info->cryptset);
-        ssid->set_crypt_set_old(dot11info->cryptset);
+        ssid->set_crypt_set_old(crypt_to_legacy_bitset(dot11info->cryptset));
 
         auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
         ssid->set_crypt_string(crypt_s);
@@ -5675,7 +5684,7 @@ void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_
 
             // Update the crypt set if any
             probessid->set_crypt_set(dot11info->cryptset);
-            probessid->set_crypt_set_old(dot11info->cryptset);
+            probessid->set_crypt_set_old(crypt_to_legacy_bitset(dot11info->cryptset));
 
             auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
             probessid->set_crypt_string(crypt_s);
@@ -7055,7 +7064,10 @@ uint64_t kis_80211_phy::crypt_to_legacy_bitset(uint64_t cryptset) {
         ret |= crypt_psk;
 
     if ((cryptset & dot11_crypt_akm_sae) || (cryptset & dot11_crypt_akm_sae_ft))
-        cryptset |= crypt_sae;
+        ret |= crypt_sae;
+
+    if (cryptset & dot11_crypt_general_unknown_suite)
+        ret |= crypt_unknown_protected;
 
     if ((cryptset & dot11_crypt_akm_1x) ||
             (cryptset & dot11_crypt_akm_1x_ft) ||
@@ -7199,6 +7211,9 @@ std::string kis_80211_phy::crypt_to_string(uint64_t cryptset) {
         ret = string_append(ret, "AES-BIP-GMAC256");
     if ((cryptset & dot11_crypt_pairwise_bip_cmac256) || (cryptset & dot11_crypt_group_bip_cmac256))
         ret = string_append(ret, "AES-BIP-CMAC256");
+
+    if (cryptset & dot11_crypt_general_unknown_suite)
+        ret = string_append(ret, "UNKNOWN-SUITE");
 
     return ret;
 }
