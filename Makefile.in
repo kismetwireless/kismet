@@ -314,6 +314,13 @@ TEST_HTTPD_LOGIN_LIMIT = test/httpd_login_limit/login_limit_test
 TEST_HTTPD_LOGIN_LIMIT_O = \
 	test/httpd_login_limit/login_limit_test.cc.o kis_net_login_limit.cc.o
 
+TEST_HTTPD_DECODE = test/httpd_decode/decode_test
+TEST_HTTPD_DECODE_O = \
+	test/httpd_decode/decode_test.cc.o kis_net_httpd_decode.cc.o
+TEST_HTTPD_DECODE_FUZZ = test/httpd_decode/decode_fuzz
+TEST_HTTPD_DECODE_FUZZ_O = \
+	test/httpd_decode/decode_fuzz.cc.o kis_net_httpd_decode.cc.o
+
 # Whether each http endpoint constructor takes the endpoint mutex; built on request
 TEST_HTTPD_ENDPOINT = test/httpd_endpoint/endpoint_init_test
 TEST_HTTPD_ENDPOINT_O = \
@@ -468,6 +475,7 @@ TEST_DATASOURCE_PROBED_O = \
 	test/datasource_probed/probed_test.cc.o \
 	entrytracker.cc.o globalregistry.cc.o trackedelement.cc.o trackedcomponent.cc.o \
 	censor.cc.o eventbus.cc.o json_adapter.cc.o kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o \
+	kis_net_httpd_decode.cc.o \
 	kis_net_beast_httpd_auth.cc.o kis_net_beast_httpd_connection.cc.o \
 	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
 	util.cc.o alertracker.cc.o configfile.cc.o json_adapter_v2.cc.o kis_httpd_ssl.cc.o \
@@ -631,7 +639,8 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	datasource_sniffle_ble.cc.o \
 	datasource_lorapipe.cc.o \
 	datasource_wired.cc.o \
-	kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o kis_httpd_registry.cc.o kis_httpd_ssl.cc.o \
+	kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o kis_net_httpd_decode.cc.o \
+	kis_httpd_registry.cc.o kis_httpd_ssl.cc.o \
 	kis_net_beast_httpd_auth.cc.o kis_net_beast_httpd_connection.cc.o \
 	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
 	system_monitor.cc.o environment.cc.o environment_report.cc.o \
@@ -766,6 +775,12 @@ $(TEST_CRASH_SIGNALS):	$(TEST_CRASH_SIGNALS_O)
 
 $(TEST_HTTPD_LOGIN_LIMIT):	$(TEST_HTTPD_LOGIN_LIMIT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_LIMIT) $(TEST_HTTPD_LOGIN_LIMIT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_HTTPD_DECODE):	$(TEST_HTTPD_DECODE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_DECODE) $(TEST_HTTPD_DECODE_O) $(CXXLIBS)
+
+$(TEST_HTTPD_DECODE_FUZZ):	$(TEST_HTTPD_DECODE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_DECODE_FUZZ) $(TEST_HTTPD_DECODE_FUZZ_O) $(CXXLIBS)
 
 $(TEST_HTTPD_ENDPOINT):	$(TEST_HTTPD_ENDPOINT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ENDPOINT) $(TEST_HTTPD_ENDPOINT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -1565,6 +1580,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)
 	@-rm -f test/crash_signals/*.o $(TEST_CRASH_SIGNALS)
 	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
+	@-rm -f test/httpd_decode/*.o $(TEST_HTTPD_DECODE) $(TEST_HTTPD_DECODE_FUZZ)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP)

@@ -40,6 +40,8 @@ test/util_ipv4/ipv4_text_test
 test/httpd_abort/abort_test
 test/crash_signals/altstack_test
 test/httpd_login_limit/login_limit_test
+test/httpd_decode/decode_test
+test/httpd_decode/decode_fuzz
 test/httpd_endpoint/endpoint_init_test
 test/ringbuf_c/ringbuf_wrap_test
 test/ringbuf_c/ringbuf_reserve_test

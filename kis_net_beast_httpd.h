@@ -48,6 +48,7 @@
 #include "future_chainbuf.h"
 #include "globalregistry.h"
 #include "kis_mutex.h"
+#include "kis_net_httpd_decode.h"
 #include "kis_net_login_limit.h"
 #include "json_adapter_v2.h"
 #include "trackedelement.h"

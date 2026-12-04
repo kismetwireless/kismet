@@ -727,11 +727,10 @@ bool kis_net_beast_httpd_connection::start() {
     verb_ = hdr.method();
 
     httpd->strip_uri_prefix(uri_);
-    auto trimmed_uri = httpd->decode_get_variables(uri_, http_variables_);
+    auto decoded_uri = httpd->decode_get_variables(uri_, http_variables_);
 
     // Fix any double-slashes which will break the parser/splitter
-    std::regex re("/+/");
-    trimmed_uri = std::regex_replace(trimmed_uri, re, "/");
+    auto trimmed_uri = kis_httpd_decode::collapse_slashes(decoded_uri);
 
     httpd->map_legacy_uri(trimmed_uri);
 
