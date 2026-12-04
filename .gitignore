@@ -20,6 +20,7 @@ test/btle_corotation/corotation_test
 test/btle_related/related_test
 test/btle_expire/expire_test
 test/dot11_karma/karma_test
+test/dot11_directed_beacon/directed_beacon_test
 test/device_rules/baseline_test
 test/device_rules/text_test
 test/device_search/search_fields_test
