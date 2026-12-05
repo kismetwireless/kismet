@@ -170,6 +170,7 @@ int plugin_tracker::scan_directory(DIR *in_dir, std::string in_path) {
 
         // Load the plugin manifest
         config_file cf;
+        cf.set_config_names(false);
 
         std::string manifest = in_path + "/" + plugfile->d_name + "/manifest.conf";
 

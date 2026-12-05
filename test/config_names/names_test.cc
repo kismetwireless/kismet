@@ -1,0 +1,263 @@
+/* Tests for the config option name table: its shape, its lookups, and that it covers
+ * exactly the option names master reads (legacy.txt).
+ *
+ *   make test/config_names/names_test && test/config_names/names_test [legacy.txt]
+ */
+
+#include "config.h"
+
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "config_names.h"
+
+static int failures = 0;
+
+#define CHECK(c) do { \
+    if (!(c)) { \
+        fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+        failures++; \
+    } \
+} while (0)
+
+#define CHECK_NAME(c, n) do { \
+    if (!(c)) { \
+        fprintf(stderr, "%s:%d: CHECK(%s) failed for %s\n", __FILE__, __LINE__, #c, \
+                std::string{n}.c_str()); \
+        failures++; \
+    } \
+} while (0)
+
+static_assert(find_legacy_config_name("channel_hop")->name == "kismet.channels.hop");
+static_assert(!find_legacy_config_name("kismet.channels.hop"));
+static_assert(*legacy_config_name("httpd.port") == "httpd_port");
+static_assert(!legacy_config_name("httpd_port"));
+
+// Names master reads that aren't old names in the table: retired, or still a key of their own
+static const std::set<std::string> not_aliased{
+    "server_announce",
+    "device_location_signal_threshold",
+    "dontbeevil",
+    "kis_log_datasource_rate",
+    "packet_log_warning",
+    "servername",
+    "system_thermal_history",
+    "system_thermal_max_sensors",
+};
+
+// Lowercase segments of [a-z0-9_] joined by dots, at least two, none starting with a digit
+static bool good_name(std::string_view n) {
+    size_t segments = 0;
+    size_t seglen = 0;
+
+    for (size_t i = 0; i <= n.size(); i++) {
+        if (i == n.size() || n[i] == '.') {
+            if (seglen == 0)
+                return false;
+            segments++;
+            seglen = 0;
+            continue;
+        }
+
+        const auto c = n[i];
+
+        if (seglen == 0 && c >= '0' && c <= '9')
+            return false;
+
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+
+        seglen++;
+    }
+
+    return segments >= 2;
+}
+
+static bool good_legacy(std::string_view n) {
+    if (n.empty())
+        return false;
+
+    for (const auto c : n) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+    }
+
+    return true;
+}
+
+static void test_good_name() {
+    CHECK(good_name("kismet.server.name"));
+    CHECK(good_name("dot11.country_ie_full"));
+    CHECK(!good_name("kismet"));
+    CHECK(!good_name("kismet..name"));
+    CHECK(!good_name(".kismet.name"));
+    CHECK(!good_name("kismet.name."));
+    CHECK(!good_name("dot11.11d"));
+    CHECK(!good_name("Kismet.name"));
+    CHECK(!good_name("kismet.na-me"));
+}
+
+static void test_shape() {
+    std::map<std::string_view, std::vector<config_name_alias>> by_name;
+
+    for (size_t i = 0; i < config_name_aliases.size(); i++) {
+        const auto& a = config_name_aliases[i];
+
+        if (i > 0)
+            CHECK_NAME(config_name_aliases[i - 1].legacy < a.legacy, a.legacy);
+
+        CHECK_NAME(good_legacy(a.legacy), a.legacy);
+        CHECK_NAME(good_name(a.name), a.name);
+        CHECK_NAME(a.legacy != a.name, a.legacy);
+
+        by_name[a.name].push_back(a);
+    }
+
+    // No old name is also a new name, and no new name is both a leaf and a namespace
+    for (const auto& a : config_name_aliases) {
+        CHECK_NAME(by_name.find(a.legacy) == by_name.end(), a.legacy);
+
+        const auto prefix = std::string{a.name} + ".";
+        auto ni = by_name.lower_bound(prefix);
+        CHECK_NAME(ni == by_name.end() || ni->first.substr(0, prefix.size()) != prefix, a.name);
+    }
+
+    // Old names that share a name agree on its kind, and exactly one is written back
+    for (const auto& [name, rows] : by_name) {
+        size_t preferred = 0;
+
+        for (const auto& r : rows) {
+            CHECK_NAME(r.kind == rows[0].kind, r.legacy);
+            if (r.preferred)
+                preferred++;
+        }
+
+        CHECK_NAME(preferred == 1, name);
+    }
+
+    // The four directives keep their names
+    CHECK(find_legacy_config_name("include")->name == "config.include");
+    CHECK(find_legacy_config_name("opt_include")->name == "config.opt_include");
+    CHECK(find_legacy_config_name("opt_override")->name == "config.opt_override");
+    CHECK(find_legacy_config_name("opt_override_dir")->name == "config.opt_override_dir");
+
+    size_t directives = 0;
+    for (const auto& a : config_name_aliases) {
+        if (a.kind == config_name_kind::directive)
+            directives++;
+    }
+    CHECK(directives == 4);
+}
+
+static void test_lookups() {
+    for (const auto& a : config_name_aliases) {
+        // Look up through a temporary; the result must point into the table, not the argument
+        const auto row = find_legacy_config_name(std::string{a.legacy});
+        CHECK_NAME(row.has_value(), a.legacy);
+
+        if (row) {
+            CHECK_NAME(row->legacy.data() == a.legacy.data(), a.legacy);
+            CHECK_NAME(row->name.data() == a.name.data(), a.legacy);
+            CHECK_NAME(row->kind == a.kind, a.legacy);
+        }
+
+        // A new name is never an old one
+        CHECK_NAME(!find_legacy_config_name(std::string{a.name}), a.name);
+
+        const auto legacy = legacy_config_name(std::string{a.name});
+        CHECK_NAME(legacy.has_value(), a.name);
+
+        if (legacy) {
+            CHECK_NAME(find_legacy_config_name(*legacy)->name == a.name, a.name);
+            if (a.preferred)
+                CHECK_NAME(legacy->data() == a.legacy.data(), a.name);
+        }
+    }
+
+    // The table is lowercase; config_file lowercases keys before looking them up
+    CHECK(!find_legacy_config_name("Channel_Hop"));
+    CHECK(!find_legacy_config_name(""));
+    CHECK(!find_legacy_config_name("channel_ho"));
+    CHECK(!find_legacy_config_name("channel_hopx"));
+    CHECK(!find_legacy_config_name("zzzz"));
+    CHECK(!find_legacy_config_name(std::string_view{"channel_hop\0", 12}));
+    CHECK(!legacy_config_name(""));
+    CHECK(!legacy_config_name("kismet"));
+    CHECK(!legacy_config_name("kismet.channels"));
+}
+
+// legacy.txt: every name master reads, with its kind and its new name
+static void test_master_names(const std::string& path) {
+    std::ifstream f(path);
+    CHECK_NAME(f.good(), path);
+    if (!f.good())
+        return;
+
+    std::set<std::string> seen;
+    std::string line;
+
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#')
+            continue;
+
+        std::istringstream ls(line);
+        std::string name, kind, newname;
+        ls >> name >> kind >> newname;
+
+        CHECK_NAME(seen.insert(name).second, name);
+
+        const auto row = find_legacy_config_name(name);
+
+        if (not_aliased.count(name)) {
+            CHECK_NAME(!row, name);
+            continue;
+        }
+
+        CHECK_NAME(row.has_value(), name);
+        if (!row)
+            continue;
+
+        const auto expect = kind == "multi" ? config_name_kind::multi :
+            kind == "directive" ? config_name_kind::directive : config_name_kind::single;
+        CHECK_NAME(kind == "single" || kind == "multi" || kind == "directive", name);
+        CHECK_NAME(row->kind == expect, name);
+
+        // The approved mapping, kept apart from the table so an edit to one shows in the other
+        CHECK_NAME(row->name == newname, name);
+    }
+
+    // None missing and none extra
+    CHECK(seen.size() == config_name_aliases.size() + not_aliased.size());
+
+    for (const auto& a : config_name_aliases)
+        CHECK_NAME(seen.count(std::string{a.legacy}), a.legacy);
+
+    for (const auto& n : not_aliased)
+        CHECK_NAME(seen.count(n), n);
+}
+
+static std::string default_fixture() {
+    std::string f{__FILE__};
+    auto slash = f.rfind('/');
+    return (slash == std::string::npos ? std::string{"."} : f.substr(0, slash)) + "/legacy.txt";
+}
+
+int main(int argc, char *argv[]) {
+    test_good_name();
+    test_shape();
+    test_lookups();
+    test_master_names(argc > 1 ? argv[1] : default_fixture());
+
+    if (failures) {
+        fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+
+    printf("config_names: all tests passed (%zu names)\n", config_name_aliases.size());
+    return 0;
+}

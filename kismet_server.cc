@@ -1023,6 +1023,9 @@ int main(int argc, char *argv[], char *envp[]) {
         _MSG_ERROR("server_announce is no longer supported and is ignored.  Remote capture "
                 "tools connect to the server with --connect host:port.");
 
+    // After the REST message client exists, so the web UI sees it too
+    globalregistry->kismet_config->report_legacy_names();
+
     // Start the plugin handler
     if (plugins) {
         plugintracker = plugin_tracker::create_plugintracker();

@@ -48,6 +48,8 @@ test/httpd_login_limit/login_limit_test
 test/httpd_decode/decode_test
 test/httpd_decode/decode_fuzz
 test/httpd_endpoint/endpoint_init_test
+test/config_names/names_test
+test/config_names/config_test
 test/ringbuf_c/ringbuf_wrap_test
 test/ringbuf_c/ringbuf_reserve_test
 test/capture_framework/capture_exit_test

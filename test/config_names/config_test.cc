@@ -1,0 +1,600 @@
+/* Tests for config option names in config_file: every old name and its namespaced name read,
+ * set, override, include and save alike; the old-name warning and the conflict message never
+ * hold a value.
+ *
+ *   make test/config_names/config_test && test/config_names/config_test [legacy.txt]
+ */
+
+#include "config.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "configfile.h"
+#include "entrytracker.h"
+#include "eventbus.h"
+#include "globalregistry.h"
+#include "kis_net_beast_httpd.h"
+#include "messagebus.h"
+#include "timetracker.h"
+
+// The web server isn't linked; the entry tracker and event bus only register their routes
+// with it once it starts, which it never does here
+const std::string kis_net_beast_httpd::RO_ROLE{"readonly"};
+
+void kis_net_beast_httpd::register_route(const std::string&, const std::list<std::string>&,
+        const std::string&, const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>) {
+    abort();
+}
+
+void kis_net_beast_httpd::register_websocket_route(const std::string&, const std::string&,
+        const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>) {
+    abort();
+}
+
+void kis_net_web_function_endpoint::handle_request(std::shared_ptr<kis_net_beast_httpd_connection>) { abort(); }
+void kis_net_web_websocket_endpoint::handle_request(std::shared_ptr<kis_net_beast_httpd_connection>) { abort(); }
+void kis_net_web_websocket_endpoint::close() { abort(); }
+void kis_net_web_websocket_endpoint::close_impl() { abort(); }
+void kis_net_web_websocket_endpoint::start_read(std::shared_ptr<kis_net_web_websocket_endpoint>) { abort(); }
+void kis_net_web_websocket_endpoint::on_write(const std::string&) { abort(); }
+
+static int failures = 0;
+
+#define CHECK(c) do { \
+    if (!(c)) { \
+        fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+        failures++; \
+    } \
+} while (0)
+
+#define CHECK_NAME(c, n) do { \
+    if (!(c)) { \
+        fprintf(stderr, "%s:%d: CHECK(%s) failed for %s\n", __FILE__, __LINE__, #c, \
+                std::string{n}.c_str()); \
+        failures++; \
+    } \
+} while (0)
+
+static std::string tmpdir;
+static unsigned int file_seq = 0;
+
+static std::string path_of(const std::string& name) {
+    return tmpdir + "/" + name;
+}
+
+static void write_file(const std::string& path, const std::string& text) {
+    std::ofstream f(path);
+    f << text;
+}
+
+// A new file in the test dir holding text
+static std::string conf(const std::string& text) {
+    auto p = path_of(fmt::format("c{}.conf", file_seq++));
+    write_file(p, text);
+    return p;
+}
+
+static std::string read_file(const std::string& path) {
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+static bool contains(const std::string& s, const std::string& what) {
+    return s.find(what) != std::string::npos;
+}
+
+static std::string all_reports(config_file& cf) {
+    std::string r;
+    for (const auto& m : cf.legacy_name_reports(true))
+        r += m + "\n";
+    return r;
+}
+
+using vec = std::vector<std::string>;
+
+// Every getter reads an option under either name
+static void check_getters(const config_name_alias& a, const std::string& lname, const std::string& nname) {
+    {
+        config_file cf;
+        cf.parse_config(conf(lname + "=true\n"));
+        CHECK_NAME(cf.fetch_opt_bool(std::string{a.legacy}, 0) == 1, a.legacy);
+        CHECK_NAME(cf.fetch_opt_bool(std::string{a.name}, 0) == 1, a.legacy);
+        CHECK_NAME(cf.fetch_opt_as<std::string>(std::string{a.name}, "") == "true", a.legacy);
+    }
+
+    {
+        config_file cf;
+        cf.parse_config(conf(nname + "=42\n"));
+        CHECK_NAME(cf.fetch_opt_uint(std::string{a.legacy}, 0) == 42, a.legacy);
+        CHECK_NAME(cf.fetch_opt_ulong(std::string{a.name}, 0) == 42, a.legacy);
+        CHECK_NAME(cf.fetch_opt_int(std::string{a.legacy}, 0) == 42, a.legacy);
+        CHECK_NAME(cf.fetch_opt_as<double>(std::string{a.name}, 0) == 42.0, a.legacy);
+        CHECK_NAME(cf.fetch_opt_dirty(std::string{a.legacy}) == 1, a.legacy);
+        CHECK_NAME(cf.fetch_opt_dirty(std::string{a.name}) == 1, a.legacy);
+    }
+
+    {
+        config_file cf;
+        cf.parse_config(conf(lname + "=/var/tmp/x\n"));
+        CHECK_NAME(cf.fetch_opt_path(std::string{a.name}, "/dfl") == "/var/tmp/x", a.legacy);
+        CHECK_NAME(cf.fetch_opt_dfl(std::string{a.legacy}, "dfl") == "/var/tmp/x", a.legacy);
+    }
+}
+
+// For every row of the table, generated from the table itself
+static void test_every_row() {
+    for (const auto& a : config_name_aliases) {
+        if (a.kind == config_name_kind::directive)
+            continue;
+
+        const std::string lname{a.legacy};
+        const std::string nname{a.name};
+
+        // Read under either name, fetched under either name
+        for (const auto& written : {lname, nname}) {
+            config_file cf;
+            cf.parse_config(conf(written + "=v1\n"));
+            CHECK_NAME(cf.fetch_opt(lname) == "v1", written);
+            CHECK_NAME(cf.fetch_opt(nname) == "v1", written);
+            CHECK_NAME(cf.fetch_opt_vec(lname) == vec{"v1"}, written);
+
+            const auto src = cf.fetch_opt_vec_sourced(nname);
+            CHECK_NAME(src.size() == 1 && src[0].key == written && src[0].line == 1, written);
+        }
+
+        check_getters(a, lname, nname);
+
+        if (a.kind == config_name_kind::single) {
+            // An override under one name replaces the base value under the other
+            for (const auto& [base, over] : {std::pair{lname, nname}, std::pair{nname, lname}}) {
+                config_file cf;
+                const auto o = conf(over + "=b\n");
+                cf.parse_config(conf(base + "=a\nopt_override=" + o + "\n"));
+                CHECK_NAME(cf.fetch_opt(lname) == "b", base);
+                CHECK_NAME(cf.fetch_opt_vec(nname) == vec{"b"}, base);
+            }
+        } else {
+            // A list under both names holds every value, in load order
+            for (const auto& [first, second] : {std::pair{lname, nname}, std::pair{nname, lname}}) {
+                config_file cf;
+                const auto inc = conf(second + "=b\n");
+                cf.parse_config(conf(first + "=a\ninclude=" + inc + "\n" + first + "=c\n"));
+                CHECK_NAME(cf.fetch_opt_vec(lname) == (vec{"a", "b", "c"}), first);
+                CHECK_NAME(cf.fetch_opt_vec(nname) == (vec{"a", "b", "c"}), first);
+
+                // An append-only override under the other name appends
+                config_file ap;
+                const auto o = conf(second + "+=d\n" + second + " += e\n");
+                ap.parse_config(conf(first + "=a\nopt_override=" + o + "\n"));
+                CHECK_NAME(ap.fetch_opt_vec(nname) == (vec{"a", "d", "e"}), first);
+            }
+        }
+
+        // Set under one name, read and dirty under the other
+        {
+            config_file cf;
+            cf.set_opt(lname, std::string{"s"}, 1);
+            CHECK_NAME(cf.fetch_opt(nname) == "s", lname);
+            CHECK_NAME(cf.fetch_opt_dirty(nname) == 1, lname);
+            cf.set_opt_dirty(nname, 0);
+            CHECK_NAME(cf.fetch_opt_dirty(lname) == 0, lname);
+            cf.set_opt(nname, 7, 1);
+            CHECK_NAME(cf.fetch_opt_uint(lname, 0) == 7, lname);
+            cf.set_opt_vec(lname, vec{"x", "y"}, 1);
+            CHECK_NAME(cf.fetch_opt_vec(nname) == (vec{"x", "y"}), lname);
+        }
+    }
+}
+
+// The four directives work under either name; a plain file refuses both
+static void test_directives() {
+    for (const auto& name : {"include", "config.include"}) {
+        config_file cf;
+        const auto inc = conf("marker=1\n");
+        cf.parse_config(conf(std::string{name} + "=" + inc + "\n"));
+        CHECK_NAME(cf.fetch_opt("marker") == "1", name);
+    }
+
+    for (const auto& name : {"opt_include", "config.opt_include"}) {
+        config_file cf;
+        const auto inc = conf("marker=2\n");
+        cf.parse_config(conf(std::string{name} + "=" + inc + "\n"));
+        CHECK_NAME(cf.fetch_opt("marker") == "2", name);
+    }
+
+    for (const auto& name : {"opt_override", "config.opt_override"}) {
+        config_file cf;
+        const auto o = conf("marker=over\n");
+        cf.parse_config(conf("marker=base\n" + std::string{name} + "=" + o + "\n"));
+        CHECK_NAME(cf.fetch_opt("marker") == "over", name);
+    }
+
+    for (const auto& name : {"opt_override_dir", "config.opt_override_dir"}) {
+        config_file cf;
+        const auto dir = path_of(fmt::format("d{}", file_seq++));
+        CHECK(mkdir(dir.c_str(), 0700) == 0);
+        write_file(dir + "/10-a.conf", "marker=dir\n");
+        cf.parse_config(conf("marker=base\n" + std::string{name} + "=" + dir + "\n"));
+        CHECK_NAME(cf.fetch_opt("marker") == "dir", name);
+        unlink((dir + "/10-a.conf").c_str());
+        rmdir(dir.c_str());
+    }
+
+    // A plain file (the saved login) refuses every directive under either name
+    for (const auto& name : {"include", "config.include", "opt_include", "config.opt_include",
+            "opt_override", "config.opt_override", "opt_override_dir", "config.opt_override_dir"}) {
+        config_file cf;
+        cf.set_plain(true);
+        const auto inc = conf("marker=3\n");
+        cf.parse_config(conf(std::string{name} + "=" + inc + "\nhttpd_username=u\n"));
+        CHECK_NAME(cf.fetch_opt("marker") == "", name);
+        CHECK_NAME(cf.fetch_opt("httpd.username") == "u", name);
+    }
+
+    // Directives match as written, as before: Include= is an ordinary key that does nothing
+    for (const auto& name : {"Include", "Config.Include", "OPT_INCLUDE"}) {
+        config_file cf;
+        const auto inc = conf("marker=4\n");
+        cf.parse_config(conf(std::string{name} + "=" + inc + "\n"));
+        CHECK_NAME(cf.fetch_opt("marker") == "", name);
+    }
+}
+
+// Mixed case, spaces, and per-source options inside a value
+static void test_parse_side() {
+    config_file cf;
+    const auto o = conf("log_types += wiglecsv\n");
+    cf.parse_config(conf("Channel_Hop=false\nKISMET.Channels.Hop_Speed=5/sec\n"
+                "logging.types=kismet\n"
+                "source=wlan0:channel_hop=false,name=Foo,channels=\"1,6,11\"\n"
+                "opt_override=" + o + "\n"));
+
+    CHECK(cf.fetch_opt_bool("kismet.channels.hop", 1) == 0);
+    CHECK(cf.fetch_opt_bool("CHANNEL_HOP", 1) == 0);
+    CHECK(cf.fetch_opt("channel_hop_speed") == "5/sec");
+    CHECK(cf.fetch_opt_vec("log_types") == (vec{"kismet", "wiglecsv"}));
+
+    // The value is never touched, even where it names a source option that is also an old name
+    CHECK(cf.fetch_opt_vec("kismet.source") == vec{"wlan0:channel_hop=false,name=Foo,channels=\"1,6,11\""});
+
+    const auto src = cf.fetch_opt_vec_sourced("source");
+    CHECK(src.size() == 1 && src[0].key == "source");
+
+    const auto hop = cf.fetch_opt_vec_sourced("kismet.channels.hop");
+    CHECK(hop.size() == 1 && hop[0].key == "Channel_Hop");
+
+    // Keys that aren't in the table are unchanged
+    config_file other;
+    other.parse_config(conf("Some_Plugin_Key=1\n"));
+    CHECK(other.fetch_opt("some_plugin_key") == "1");
+}
+
+// Plugin manifests and other files that aren't Kismet configs keep their keys
+static void test_names_off() {
+    config_file cf;
+    cf.set_config_names(false);
+    const auto inc = conf("marker=5\n");
+    const auto inc2 = conf("marker2=6\n");
+    cf.parse_config(conf("name=Plugin\nversion=1.0\nsource=x\nchannel_hop=false\n"
+                "include=" + inc + "\nconfig.include=" + inc2 + "\n"));
+
+    CHECK(cf.fetch_opt("name") == "Plugin");
+    CHECK(cf.fetch_opt("version") == "1.0");
+    CHECK(cf.fetch_opt("source") == "x");
+    CHECK(cf.fetch_opt("kismet.source") == "");
+    CHECK(cf.fetch_opt("kismet.channels.hop") == "");
+    CHECK(cf.fetch_opt("marker") == "5");
+    CHECK(cf.fetch_opt("marker2") == "");
+    CHECK(cf.fetch_opt("config.include") == inc2);
+    CHECK(cf.legacy_name_reports(true).empty());
+
+    // Saved as written
+    const auto p = path_of("names_off_save.conf");
+    config_file sv;
+    sv.set_config_names(false);
+    sv.set_opt("kismet.source", std::string{"y"}, 1);
+    CHECK(sv.save_config(p) == 1);
+    CHECK(read_file(p) == "kismet.source=y\n");
+    unlink(p.c_str());
+}
+
+// legacy.txt: every name master reads reads the same under its old and its new name
+static void test_master_names(const std::string& path) {
+    std::ifstream f(path);
+    CHECK_NAME(f.good(), path);
+
+    std::string line;
+    size_t n = 0;
+
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#')
+            continue;
+
+        std::istringstream ls(line);
+        std::string name, kind, newname;
+        ls >> name >> kind >> newname;
+
+        if (kind == "directive")
+            continue;
+
+        const auto value = fmt::format("value-{}", n++);
+        config_file cf;
+        cf.parse_config(conf(name + "=" + value + "\n"));
+
+        CHECK_NAME(cf.fetch_opt(name) == value, name);
+
+        if (find_legacy_config_name(name))
+            CHECK_NAME(cf.fetch_opt(newname) == value, name);
+    }
+
+    CHECK(n > 290);
+}
+
+static void test_legacy_warning() {
+    // Old names, listed once each with the first place they were used, and never a value
+    {
+        config_file cf;
+        const auto inc = conf("channel_hop=false\nserver_name=Box\nkismet.channels.hop_speed=5\n");
+        const auto main = conf("# comment\nhttpd.port=2501\nchannel_hop=true\nhttpd_password=pw-secret-1\n"
+                "httpd_jwt_key=jwt-secret-2\n"
+                "webhook_endpoint=hook:url=http://192.0.2.1/,secret=hook-secret-3\n"
+                "include=" + inc + "\n");
+        cf.parse_config(main);
+
+        const auto r = cf.legacy_name_reports(true);
+        CHECK(r.size() == 1);
+
+        const auto m = r.empty() ? std::string{} : r[0];
+        CHECK(contains(m, "uses 6 old option names"));
+        CHECK(contains(m, fmt::format("channel_hop -> kismet.channels.hop ({}:3)", main)));
+        CHECK(contains(m, fmt::format("httpd_password -> httpd.password ({}:4)", main)));
+        CHECK(contains(m, fmt::format("httpd_jwt_key -> httpd.jwt.key ({}:5)", main)));
+        CHECK(contains(m, fmt::format("webhook_endpoint -> webhooks.endpoint ({}:6)", main)));
+        CHECK(contains(m, fmt::format("include -> config.include ({}:7)", main)));
+        CHECK(contains(m, fmt::format("server_name -> kismet.server.name ({}:2)", inc)));
+        CHECK(!contains(m, inc + ":1"));
+        CHECK(!contains(m, "httpd.port ("));
+        CHECK(!contains(m, "hop_speed"));
+        CHECK(!contains(m, "more"));
+
+        for (const auto& secret : {"pw-secret-1", "jwt-secret-2", "hook-secret-3", "Box", "192.0.2.1"})
+            CHECK_NAME(!contains(m, secret), secret);
+
+        // One report per startup
+        CHECK(cf.legacy_name_reports(true).empty());
+    }
+
+    // Ten names shown, then a count
+    {
+        std::string text;
+        size_t count = 0;
+        for (const auto& a : config_name_aliases) {
+            if (a.kind == config_name_kind::directive || !a.preferred)
+                continue;
+            text += std::string{a.legacy} + "=1\n";
+            if (++count == 14)
+                break;
+        }
+
+        config_file cf;
+        cf.parse_config(conf(text));
+        const auto m = all_reports(cf);
+        CHECK(contains(m, "uses 14 old option names"));
+        CHECK(contains(m, ", and 4 more."));
+
+        size_t arrows = 0;
+        for (size_t p = m.find(" -> "); p != std::string::npos; p = m.find(" -> ", p + 1))
+            arrows++;
+        CHECK(arrows == config_file::max_reported_legacy_names);
+    }
+
+    // One old name
+    {
+        config_file cf;
+        cf.parse_config(conf("channel_hop=true\n"));
+        CHECK(contains(all_reports(cf), "uses 1 old option name.  It still works"));
+    }
+
+    // Nothing for a config with only new names
+    {
+        config_file cf;
+        const auto o = conf("httpd.port=2502\n");
+        cf.parse_config(conf("kismet.channels.hop=true\nhttpd.port=2501\nconfig.opt_override=" + o + "\n"));
+        CHECK(cf.legacy_name_reports(true).empty());
+    }
+
+    // Nothing for the saved login (plain) or the server uuid (read silently)
+    {
+        config_file login;
+        login.set_plain(true);
+        login.parse_config(conf("httpd_username=u\nhttpd_password=p\n"));
+        CHECK(login.legacy_name_reports(true).empty());
+
+        config_file uuid;
+        uuid.parse_config_silent(conf("server_uuid=00000000-0000-0000-0000-000000000000\n"));
+        CHECK(uuid.legacy_name_reports(true).empty());
+    }
+
+    // Old names used only in an override are reported too
+    {
+        config_file cf;
+        const auto o = conf("tracker_max_devices=10\n");
+        cf.parse_config(conf("tracker.devices.max=5\nopt_override=" + o + "\n"));
+        const auto m = all_reports(cf);
+        CHECK(contains(m, "tracker_max_devices -> tracker.devices.max (" + o + ":1)"));
+        CHECK(contains(m, "opt_override -> config.opt_override"));
+        CHECK(!contains(m, "set more than once"));
+    }
+
+    // The warning is off until the shipped configs use the new names; conflicts still report
+    {
+        config_file cf;
+        cf.parse_config(conf("channel_hop=true\n"));
+        CHECK(cf.legacy_name_reports(false).empty());
+    }
+}
+
+static void test_conflicts() {
+    // A single-value option under two names with different values: named, never valued
+    {
+        config_file cf;
+        const auto inc = conf("httpd.password=pw-two\n");
+        const auto main = conf("httpd_password=pw-one\ninclude=" + inc + "\n");
+        cf.parse_config(main);
+
+        CHECK(cf.fetch_opt("httpd.password") == "pw-one");
+
+        const auto r = cf.legacy_name_reports(false);
+        CHECK(r.size() == 1);
+        const auto m = r.empty() ? std::string{} : r[0];
+        CHECK(m == fmt::format("Config option httpd.password is set more than once with different "
+                    "values (as httpd_password at {}:1 and as httpd.password at {}:1); using the first.",
+                    main, inc));
+        CHECK(!contains(m, "pw-one"));
+        CHECK(!contains(m, "pw-two"));
+    }
+
+    // Lists, the same name twice, and the same value twice aren't conflicts
+    for (const auto& text : {"source=a\nkismet.source=b\n", "channel_hop=true\nchannel_hop=false\n",
+            "channel_hop=true\nkismet.channels.hop=true\n", "Channel_Hop=true\nchannel_hop=false\n"}) {
+        config_file cf;
+        cf.parse_config(conf(text));
+        CHECK_NAME(cf.legacy_name_reports(false).empty(), text);
+    }
+
+    // Checked on the final config: an override that replaced both leaves no conflict
+    {
+        config_file cf;
+        const auto o = conf("channel_hop=true\n");
+        cf.parse_config(conf("channel_hop=true\nkismet.channels.hop=false\nopt_override=" + o + "\n"));
+        CHECK(cf.legacy_name_reports(true).size() == 1);
+    }
+
+    // ... and an override can make one
+    {
+        config_file cf;
+        const auto o = conf("kismet.channels.hop=false\nchannel_hop=true\n");
+        const auto main = conf("channel_hop=true\nopt_override=" + o + "\n");
+        cf.parse_config(main);
+        const auto m = all_reports(cf);
+        CHECK(contains(m, fmt::format("(as kismet.channels.hop at {}:1 and as channel_hop at {}:2)", o, o)));
+        CHECK(cf.fetch_opt_bool("channel_hop", 1) == 0);
+    }
+
+    // Not in a file without option names
+    {
+        config_file cf;
+        cf.set_config_names(false);
+        cf.parse_config(conf("channel_hop=true\nkismet.channels.hop=false\n"));
+        CHECK(cf.legacy_name_reports(true).empty());
+    }
+}
+
+// Saved files keep the old names, so the master reader (and an older Kismet) reads them
+static void test_saved_files() {
+    const auto p = path_of("login.conf");
+
+    config_file out;
+    out.set_opt("httpd_username", std::string{"admin"}, 1);
+    out.set_opt("httpd.password", std::string{"pw"}, 1);
+    out.set_opt("unrelated_key", std::string{"1"}, 1);
+    CHECK(out.save_config(p) == 1);
+
+    const auto text = read_file(p);
+    CHECK(text == "httpd_password=pw\nhttpd_username=admin\nunrelated_key=1\n");
+
+    config_file in;
+    in.set_plain(true);
+    in.parse_config(p);
+    CHECK(in.fetch_opt("httpd_username") == "admin");
+    CHECK(in.fetch_opt("httpd.password") == "pw");
+
+    // Saving it again, as set_admin_login does, still writes the old names
+    in.set_opt("httpd_password", std::string{"pw2"}, 1);
+    CHECK(in.save_config(p) == 1);
+    CHECK(read_file(p) == "httpd_password=pw2\nhttpd_username=admin\nunrelated_key=1\n");
+
+    // A login file written with new names reads the same
+    config_file nn;
+    nn.set_plain(true);
+    nn.parse_config(conf("httpd.username=admin\nhttpd.password=pw\n"));
+    CHECK(nn.fetch_opt("httpd_username") == "admin");
+    CHECK(nn.fetch_opt("httpd_password") == "pw");
+
+    // The server uuid file
+    const auto u = path_of("uuid.conf");
+    config_file uo;
+    uo.parse_config_silent(u);
+    uo.set_opt("server_uuid", std::string{"00000000-0000-0000-0000-000000000001"}, 1);
+    CHECK(uo.save_config(u) == 1);
+    CHECK(read_file(u) == "server_uuid=00000000-0000-0000-0000-000000000001\n");
+
+    config_file ui;
+    ui.parse_config_silent(u);
+    CHECK(ui.fetch_opt("kismet.server.uuid") == "00000000-0000-0000-0000-000000000001");
+
+    unlink(p.c_str());
+    unlink(u.c_str());
+}
+
+static std::string default_fixture() {
+    std::string f{__FILE__};
+    auto slash = f.rfind('/');
+    return (slash == std::string::npos ? std::string{"."} : f.substr(0, slash)) + "/legacy.txt";
+}
+
+int main(int argc, char *argv[]) {
+    Globalreg::globalreg = new global_registry;
+
+    // Config errors are reported through the message bus
+    auto entrytracker = entry_tracker::create_entrytracker();
+    auto timetracker = time_tracker::create_timetracker();
+    auto eventbus = event_bus::create_eventbus();
+    Globalreg::globalreg->messagebus = message_bus::create_messagebus();
+
+    char tmpl[] = "/tmp/kis_config_names_XXXXXX";
+    if (mkdtemp(tmpl) == nullptr) {
+        perror("mkdtemp");
+        return 1;
+    }
+    tmpdir = tmpl;
+
+    test_every_row();
+    test_directives();
+    test_parse_side();
+    test_names_off();
+    test_master_names(argc > 1 ? argv[1] : default_fixture());
+    test_legacy_warning();
+    test_conflicts();
+    test_saved_files();
+
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed; files left in %s\n", failures, tmpdir.c_str());
+        return 1;
+    }
+
+    // Only the files this test made are in its own directory
+    if (auto d = opendir(tmpdir.c_str())) {
+        while (auto e = readdir(d)) {
+            std::string n = e->d_name;
+            if (n != "." && n != "..")
+                unlink(path_of(n).c_str());
+        }
+        closedir(d);
+    }
+    rmdir(tmpdir.c_str());
+
+    printf("config_names config_file: all tests passed\n");
+    return 0;
+}

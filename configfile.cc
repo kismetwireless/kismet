@@ -20,6 +20,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <string>
 #include <unordered_set>
@@ -170,11 +171,17 @@ int config_file::parse_config(const char *in_fname,
                 continue;
             }
 
-            if (plain && (directive == "include" || directive == "opt_include" ||
-                        directive == "opt_override" || directive == "opt_override_dir")) {
+            const auto kind = directive_of(directive);
+
+            if (kind != config_directive::none) {
+                if (const auto a = find_legacy_config_name(directive))
+                    note_legacy_name(*a, in_fname, lineno);
+            }
+
+            if (plain && kind != config_directive::none) {
                 _MSG_ERROR("Config file '{}' line {}: ignoring '{}', which isn't allowed in this file",
                         in_fname, lineno, directive);
-            } else if (directive == "include") {
+            } else if (kind == config_directive::include) {
                 value = expand_log_path(value, "", "", 0, 1);
 
                 sstream << "Including sub-config file: " << value;
@@ -185,21 +192,29 @@ int config_file::parse_config(const char *in_fname,
                     fclose(configf);
                     return -1;
                 }
-            } else if (directive == "opt_include") {
+            } else if (kind == config_directive::opt_include) {
                 if (parse_opt_include(expand_log_path(value, "", "", 0, 1), target_map, 
                             target_map_dirty) < 0) {
                     fclose(configf);
                     return -1;
                 }
-            } else if (directive == "opt_override") {
+            } else if (kind == config_directive::opt_override) {
                 // Store the override for parsing at the end
                 config_override_file_list.push_back({expand_log_path(value, "", "", 0, 1), true});
-            } else if (directive == "opt_override_dir") {
+            } else if (kind == config_directive::opt_override_dir) {
                 queue_override_dir(expand_log_path(value, "", "", 0, 1));
             } else {
-                config_entity e(value, in_fname, append, lineno, value_col);
-                target_map[str_lower(directive)].push_back(e);
-                target_map_dirty[str_lower(directive)] = 1;
+                // Values are stored under the namespaced name, whichever name the line used
+                const auto a = use_names ? find_legacy_config_name(str_lower(directive)) : std::nullopt;
+
+                if (a && a->kind != config_name_kind::directive)
+                    note_legacy_name(*a, in_fname, lineno);
+
+                const auto key = a ? std::string{a->name} : str_lower(directive);
+
+                config_entity e(value, in_fname, append, lineno, value_col, directive);
+                target_map[key].push_back(e);
+                target_map_dirty[key] = 1;
             }
         }
     }
@@ -207,6 +222,149 @@ int config_file::parse_config(const char *in_fname,
     fclose(configf);
 
     return 1;
+}
+
+std::string config_file::option_name(const std::string& in_key) const {
+    auto key = str_lower(in_key);
+
+    if (use_names) {
+        if (const auto a = find_legacy_config_name(key))
+            return std::string{a->name};
+    }
+
+    return key;
+}
+
+config_file::config_directive config_file::directive_of(const std::string& in_key) const {
+    struct directive_name {
+        std::string_view legacy;
+        std::string_view name;
+        config_directive directive;
+    };
+
+    static constexpr std::array<directive_name, 4> directives{{
+        {"include", "config.include", config_directive::include},
+        {"opt_include", "config.opt_include", config_directive::opt_include},
+        {"opt_override", "config.opt_override", config_directive::opt_override},
+        {"opt_override_dir", "config.opt_override_dir", config_directive::opt_override_dir},
+    }};
+
+    // Matched as written, without lowercasing; in a Kismet config an old name is renamed
+    // first, so both names act alike
+    std::string_view key = in_key;
+
+    if (use_names) {
+        if (const auto a = find_legacy_config_name(key))
+            key = a->name;
+    }
+
+    for (const auto& d : directives) {
+        if (key == (use_names ? d.name : d.legacy))
+            return d.directive;
+    }
+
+    return config_directive::none;
+}
+
+void config_file::note_legacy_name(const config_name_alias& in_alias, const char *in_fname,
+        int in_line) {
+    // Saved files (plain, or read silently) are written by Kismet itself, not the user
+    if (!use_names || plain || silent)
+        return;
+
+    for (const auto& u : legacy_names) {
+        if (u.legacy == in_alias.legacy)
+            return;
+    }
+
+    legacy_names.push_back({in_alias.legacy, in_alias.name, in_fname, in_line});
+}
+
+std::vector<std::string> config_file::legacy_name_reports(bool in_legacy_names) {
+    struct spelling {
+        std::string key;
+        std::string file;
+        int line;
+    };
+
+    struct conflict {
+        std::string name;
+        spelling first;
+        spelling other;
+    };
+
+    std::vector<legacy_name_use> uses;
+    std::vector<conflict> conflicts;
+
+    {
+        kis_lock_guard<kis_mutex> lk(config_locker, "config_file legacy_name_reports");
+
+        if (legacy_reported)
+            return {};
+
+        legacy_reported = true;
+
+        if (in_legacy_names)
+            uses = legacy_names;
+
+        // A single-value option set under two names with different values uses the first in
+        // load order; checked on the final config, so an override that replaced both is fine
+        for (const auto& [key, entries] : config_map) {
+            const auto row = use_names ? find_config_name(key) : std::nullopt;
+
+            if (!row || row->kind != config_name_kind::single || entries.size() < 2)
+                continue;
+
+            const auto& first = entries[0];
+            const auto first_key = str_lower(first.key_as_written);
+
+            for (size_t i = 1; i < entries.size(); i++) {
+                const auto& e = entries[i];
+
+                if (e.value != first.value && str_lower(e.key_as_written) != first_key) {
+                    conflicts.push_back({key, {first.key_as_written, first.sourcefile, first.line},
+                            {e.key_as_written, e.sourcefile, e.line}});
+                    break;
+                }
+            }
+        }
+    }
+
+    // Names, files and lines only; values can be passwords and keys
+    std::vector<std::string> ret;
+
+    if (!uses.empty()) {
+        std::string list;
+
+        for (size_t i = 0; i < uses.size() && i < max_reported_legacy_names; i++) {
+            list += fmt::format("{}{} -> {} ({}:{})", i == 0 ? "" : ", ",
+                    uses[i].legacy, uses[i].name, uses[i].file, uses[i].line);
+        }
+
+        if (uses.size() > max_reported_legacy_names)
+            list += fmt::format(", and {} more", uses.size() - max_reported_legacy_names);
+
+        const auto one = uses.size() == 1;
+
+        ret.push_back(fmt::format("Kismet's config uses {} old option name{}.  {} still work{}, but "
+                    "the shipped config files now use namespaced names; rename {} in your files: {}.  "
+                    "See https://www.kismetwireless.net/docs/readme/configuring/config_names/",
+                    uses.size(), one ? "" : "s", one ? "It" : "They", one ? "s" : "",
+                    one ? "it" : "them", list));
+    }
+
+    for (const auto& c : conflicts) {
+        ret.push_back(fmt::format("Config option {} is set more than once with different values "
+                    "(as {} at {}:{} and as {} at {}:{}); using the first.", c.name,
+                    c.first.key, c.first.file, c.first.line, c.other.key, c.other.file, c.other.line));
+    }
+
+    return ret;
+}
+
+void config_file::report_legacy_names() {
+    for (const auto& m : legacy_name_reports(report_legacy_config_names))
+        _MSG_ERROR("{}", m);
 }
 
 int config_file::parse_opt_include(const std::string path,
@@ -387,6 +545,13 @@ int config_file::save_config(const char *in_fname) {
 
     std::string text;
     for (auto x = config_map.begin(); x != config_map.end(); ++x) {
+        auto key = x->first;
+
+        if (save_legacy_config_names && use_names) {
+            if (const auto legacy = legacy_config_name(key))
+                key = std::string{*legacy};
+        }
+
         for (unsigned int y = 0; y < x->second.size(); y++) {
             const auto& value = x->second[y].value;
 
@@ -396,13 +561,13 @@ int config_file::save_config(const char *in_fname) {
 
             // Never write a line that would read back as something else; the value
             // may be a password, so it isn't logged
-            if (!line_safe(x->first, value)) {
+            if (!line_safe(key, value)) {
                 _MSG_ERROR("Could not write config file {} - the value of '{}' can't be saved "
-                        "in a config file", in_fname, x->first);
+                        "in a config file", in_fname, key);
                 return -1;
             }
 
-            text += fmt::format("{}={}\n", x->first, value);
+            text += fmt::format("{}={}\n", key, value);
         }
     }
 
@@ -417,9 +582,11 @@ int config_file::save_config(const char *in_fname) {
 }
 
 std::string config_file::fetch_opt(std::string in_key) {
+    const auto key = option_name(in_key);
+
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file fetch_opt");
 
-    auto cmitr = config_map.find(str_lower(in_key));
+    auto cmitr = config_map.find(key);
     // No such key
     if (cmitr == config_map.end())
         return "";
@@ -443,12 +610,14 @@ std::string config_file::fetch_opt_dfl(std::string in_key, std::string in_dfl) {
 }
 
 std::vector<std::string> config_file::fetch_opt_vec(std::string in_key) {
+    const auto key = option_name(in_key);
+
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file fetch_opt_vec");
 
     // Empty vec to return
     std::vector<std::string> eretvec;
 
-    auto cmitr = config_map.find(str_lower(in_key));
+    auto cmitr = config_map.find(key);
     // No such key
     if (cmitr == config_map.end())
         return eretvec;
@@ -461,16 +630,18 @@ std::vector<std::string> config_file::fetch_opt_vec(std::string in_key) {
 }
 
 std::vector<config_file::sourced_value> config_file::fetch_opt_vec_sourced(const std::string& in_key) {
+    const auto key = option_name(in_key);
+
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file fetch_opt_vec_sourced");
 
     std::vector<sourced_value> ret;
 
-    auto cmitr = config_map.find(str_lower(in_key));
+    auto cmitr = config_map.find(key);
     if (cmitr == config_map.end())
         return ret;
 
     for (const auto& e : cmitr->second)
-        ret.push_back({e.value, e.sourcefile, e.line, e.col});
+        ret.push_back({e.value, e.sourcefile, e.line, e.col, e.key_as_written});
 
     return ret;
 }
@@ -502,7 +673,8 @@ std::string config_file::fetch_opt_path(const std::string& in_key, const std::st
 void config_file::report_invalid_number(const std::string& in_key, const config_entity& ent,
         const std::string& dvalue) {
     _MSG_ERROR("Config option {}={} ({}:{}) is not a valid number; using the default, {}",
-            in_key, ent.value, ent.sourcefile, ent.line, dvalue);
+            ent.key_as_written.empty() ? in_key : ent.key_as_written, ent.value, ent.sourcefile,
+            ent.line, dvalue);
 }
 
 int config_file::fetch_opt_int(const std::string& in_key, int dvalue) {
@@ -518,30 +690,39 @@ unsigned long config_file::fetch_opt_ulong(const std::string& in_key, unsigned l
 }
 
 int config_file::fetch_opt_dirty(const std::string& in_key) {
+    const auto key = option_name(in_key);
+
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file fetch_opt_dirty");
-    if (config_map_dirty.find(str_lower(in_key)) == config_map_dirty.end())
+    auto di = config_map_dirty.find(key);
+    if (di == config_map_dirty.end())
         return 0;
 
-    return config_map_dirty[str_lower(in_key)];
+    return di->second;
 }
 
 void config_file::set_opt_dirty(const std::string& in_key, int in_dirty) {
+    const auto key = option_name(in_key);
+
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file set_opt_dirty");
-    config_map_dirty[str_lower(in_key)] = in_dirty;
+    config_map_dirty[key] = in_dirty;
 }
 
 void config_file::set_opt(const std::string& in_key, const std::string& in_val, int in_dirty) {
+    const auto key = option_name(in_key);
+
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file set_opt");
 
     std::vector<config_entity> v;
     config_entity e(in_val, "::dynamic::");
     v.push_back(e);
-    config_map[str_lower(in_key)] = v;
+    config_map[key] = v;
     set_opt_dirty(in_key, in_dirty);
 }
 
 void config_file::set_opt_vec(const std::string& in_key, const std::vector<std::string>& in_val, 
         int in_dirty) {
+    const auto key = option_name(in_key);
+
     kis_lock_guard<kis_mutex> lk(config_locker, "config_file set_opt_vec");
 
     std::vector<config_entity> cev;
@@ -550,7 +731,7 @@ void config_file::set_opt_vec(const std::string& in_key, const std::vector<std::
         cev.push_back(ce);
     }
 
-    config_map[str_lower(in_key)] = cev;
+    config_map[key] = cev;
     set_opt_dirty(in_key, in_dirty);
 }
 
