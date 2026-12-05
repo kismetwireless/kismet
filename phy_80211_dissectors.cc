@@ -1200,6 +1200,17 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
             return 0;
         }
 
+        // Fixed fields and elements start after the HT Control field of +HTC frames
+        const std::size_t mgmt_hdr = dot11_mgmt_header::len(fc);
+
+        if (chunk->length() < mgmt_hdr) {
+            packinfo->corrupt = 1;
+            in_pack->insert(pack_comp_80211, packinfo);
+            return 0;
+        }
+
+        const auto mgmt_data = reinterpret_cast<const uint8_t *>(chunk->data());
+
         std::optional<dot11_fixed_parameters> fixparm;
 
         // Beacons and probe responses reach the IE dissector only when their advertised tags
@@ -1224,7 +1235,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
         switch (fc.subtype()) {
             case 0:
-                if (chunk->length() < 36) {
+                if (chunk->length() < mgmt_hdr + 12) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1234,8 +1245,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     return 0;
                 }
 
-                capability = &chunk->data()[24];
-                packinfo->header_offset = 24 + 4;
+                capability = &chunk->data()[mgmt_hdr];
+                packinfo->header_offset = mgmt_hdr + 4;
 
                 packinfo->subtype = packet_sub_association_req;
 
@@ -1253,7 +1264,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
             case 3:
                 // Capability, status code, association ID; a rejected association may
                 // carry no IE tags at all
-                if (chunk->length() < 30) {
+                if (chunk->length() < mgmt_hdr + 6) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1263,8 +1274,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     return 0;
                 }
 
-                capability = &chunk->data()[24];
-                packinfo->header_offset = 24 + 6;
+                capability = &chunk->data()[mgmt_hdr];
+                packinfo->header_offset = mgmt_hdr + 6;
 
                 if (fc.subtype() == 1)
                     packinfo->subtype = packet_sub_association_resp;
@@ -1282,7 +1293,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 2:
-                if (chunk->length() < 36) {
+                if (chunk->length() < mgmt_hdr + 12) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1293,8 +1304,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 }
 
 
-                capability = &chunk->data()[24];
-                packinfo->header_offset = 24 + 10;
+                capability = &chunk->data()[mgmt_hdr];
+                packinfo->header_offset = mgmt_hdr + 10;
 
                 packinfo->subtype = packet_sub_reassociation_req;
 
@@ -1316,7 +1327,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 packinfo->distrib = distrib_to;
 
-                packinfo->header_offset = 24;
+                packinfo->header_offset = mgmt_hdr;
                 fixparm.reset();
 
                 packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
@@ -1330,7 +1341,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 5:
-                if (chunk->length() < 36) {
+                if (chunk->length() < mgmt_hdr + dot11_fixed_parameters::wire_len) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1340,8 +1351,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     return 0;
                 }
 
-                fixparm.emplace(reinterpret_cast<const uint8_t *>(&chunk->data()[24]));
-                packinfo->header_offset = 24 + 12;
+                fixparm.emplace(mgmt_data + mgmt_hdr);
+                packinfo->header_offset = mgmt_hdr + dot11_fixed_parameters::wire_len;
 
                 packinfo->subtype = packet_sub_probe_resp;
 
@@ -1361,7 +1372,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 8:
-                if (chunk->length() < 36) {
+                if (chunk->length() < mgmt_hdr + dot11_fixed_parameters::wire_len) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1371,8 +1382,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     return 0;
                 }
 
-                fixparm.emplace(reinterpret_cast<const uint8_t *>(&chunk->data()[24]));
-                packinfo->header_offset = 24 + 12;
+                fixparm.emplace(mgmt_data + mgmt_hdr);
+                packinfo->header_offset = mgmt_hdr + dot11_fixed_parameters::wire_len;
 
                 packinfo->subtype = packet_sub_beacon;
 
@@ -1386,8 +1397,15 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                            "MSF-style poisoned beacon packet for Broadcom drivers detected");
                 }
 
-                if (chunk->length() >= 1184) {
-                    if (memcmp(&(chunk->data()[1180]), "\x6a\x39\x58\x01", 4) == 0)
+                {
+                    // The poisoned option sits 1144 bytes into the elements (byte 1180 of a
+                    // beacon without HT Control)
+                    constexpr std::size_t msf_netgear_ie_offset = 1144;
+                    constexpr std::string_view msf_netgear_option{"\x6a\x39\x58\x01", 4};
+                    const auto msf_pos = packinfo->header_offset + msf_netgear_ie_offset;
+
+                    if (chunk->length() >= msf_pos + msf_netgear_option.length() &&
+                            chunk->substr(msf_pos, msf_netgear_option.length()) == msf_netgear_option)
                         _ALERT(alert_msfnetgearbeacon_ref, in_pack, packinfo,
                                "MSF-style poisoned options in over-sized beacon for Netgear "
                                "driver attack");
@@ -1407,14 +1425,14 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 9:
-                if (chunk->length() < 36) {
+                if (chunk->length() < mgmt_hdr + dot11_fixed_parameters::wire_len) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
                 }
 
-                fixparm.emplace(reinterpret_cast<const uint8_t *>(&chunk->data()[24]));
-                packinfo->header_offset = 24 + 12;
+                fixparm.emplace(mgmt_data + mgmt_hdr);
+                packinfo->header_offset = mgmt_hdr + dot11_fixed_parameters::wire_len;
 
                 packinfo->subtype = packet_sub_atim;
 
@@ -1426,7 +1444,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 10:
-                if (chunk->length() < 26) {
+                if (chunk->length() < mgmt_hdr + 2) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1434,14 +1452,14 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 packinfo->subtype = packet_sub_disassociation;
 
-                packinfo->header_offset = 24;
+                packinfo->header_offset = mgmt_hdr;
                 fixparm.reset();
 
                 packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
                 packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
                 packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
 
-                packinfo->mgt_reason_code = (uint16_t) *((uint16_t *) &(chunk->data()[24]));
+                packinfo->mgt_reason_code = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
 
                 if ((packinfo->mgt_reason_code >= 25 && packinfo->mgt_reason_code <= 31) ||
                     packinfo->mgt_reason_code > 45) {
@@ -1455,7 +1473,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 11:
-                if (chunk->length() < 26) {
+                if (chunk->length() < mgmt_hdr + 2) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1463,18 +1481,18 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 packinfo->subtype = packet_sub_authentication;
 
-                packinfo->header_offset = 24;
+                packinfo->header_offset = mgmt_hdr;
                 fixparm.reset();
 
                 packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
                 packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
                 packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
 
-                packinfo->mgt_reason_code = (uint16_t) *((uint16_t *) &(chunk->data()[24]));
+                packinfo->mgt_reason_code = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
                 break;
 
             case 12:
-                if (chunk->length() < 26) {
+                if (chunk->length() < mgmt_hdr + 2) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1482,14 +1500,14 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 packinfo->subtype = packet_sub_deauthentication;
 
-                packinfo->header_offset = 24;
+                packinfo->header_offset = mgmt_hdr;
                 fixparm.reset();
 
                 packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
                 packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
                 packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
 
-                packinfo->mgt_reason_code = (uint16_t) *((uint16_t *) &(chunk->data()[24]));
+                packinfo->mgt_reason_code = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
 
                 if ((packinfo->mgt_reason_code >= 25 && packinfo->mgt_reason_code <= 31) ||
                     packinfo->mgt_reason_code > 45) {
@@ -1503,7 +1521,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 13:
-                if (chunk->length() < 30) {
+                if (chunk->length() < mgmt_hdr + 6) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
@@ -1517,8 +1535,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 // Action frames have their own structure and a non-traditional
                 // fixed parameters field, handle it all here; the body starts with
-                // the category code after the 24 byte header
-                packinfo->header_offset = 24;
+                // the category code after the header
+                packinfo->header_offset = mgmt_hdr;
                 fixparm.reset();
 
                 // Action frames can be encrypted; we can't do anything with them if they are.
@@ -1628,7 +1646,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 14:
-                if (chunk->length() < 30) {
+                if (chunk->length() < mgmt_hdr + 6) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
                     return 0;
