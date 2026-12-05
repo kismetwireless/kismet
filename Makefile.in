@@ -282,6 +282,11 @@ TEST_DOT11_KARMA = test/dot11_karma/karma_test
 TEST_DOT11_KARMA_O = \
 	test/dot11_karma/karma_test.cc.o
 
+# The 802.1X header length check behind the RTL8195 alert; built on request
+TEST_DOT11_EAPOL_HEADER = test/dot11_eapol/header_test
+TEST_DOT11_EAPOL_HEADER_O = \
+	test/dot11_eapol/header_test.cc.o dot11_parsers/dot11_wpa_eap.cc.o kaitaistream.cc.o
+
 # The 802.11 directed beacon detection and BSSID list tests; built on request
 TEST_DOT11_DIRECTED_BEACON = test/dot11_directed_beacon/directed_beacon_test
 TEST_DOT11_DIRECTED_BEACON_O = \
@@ -431,6 +436,9 @@ TEST_DOT11_IE_PMKID_O = test/dot11_ie/pmkid_test.cc.o dot11_parsers/dot11_ie_221
 TEST_DOT11_IE_DRONEID = test/dot11_ie/droneid_test
 TEST_DOT11_IE_DRONEID_O = test/dot11_ie/droneid_test.cc.o dot11_parsers/dot11_ie_221_dji_droneid.cc.o \
 	dot11_parsers/dot11_ie_113_mesh_config.cc.o dot11_parsers/dot11_ie_221_wfa_wpa.cc.o kaitaistream.cc.o
+TEST_DOT11_IE_PARSED = test/dot11_ie/parsed_test
+TEST_DOT11_IE_PARSED_O = test/dot11_ie/parsed_test.cc.o dot11_parsers/dot11_ie_36_supported_channels.cc.o \
+	dot11_parsers/dot11_ie_48_rsn.cc.o dot11_parsers/dot11_ie_54_mobility.cc.o kaitaistream.cc.o
 TEST_DOT11_P2P_NOA = test/dot11_p2p/noa_test
 TEST_DOT11_P2P_NOA_O = test/dot11_p2p/noa_test.cc.o
 
@@ -784,6 +792,9 @@ $(TEST_DOT11_SEQSTREAM):	$(TEST_DOT11_SEQSTREAM_O)
 $(TEST_DOT11_KARMA):	$(TEST_DOT11_KARMA_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_KARMA) $(TEST_DOT11_KARMA_O) $(CXXLIBS)
 
+$(TEST_DOT11_EAPOL_HEADER):	$(TEST_DOT11_EAPOL_HEADER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_EAPOL_HEADER) $(TEST_DOT11_EAPOL_HEADER_O) $(LIBS) $(CXXLIBS)
+
 $(TEST_DOT11_DIRECTED_BEACON):	$(TEST_DOT11_DIRECTED_BEACON_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_DIRECTED_BEACON) $(TEST_DOT11_DIRECTED_BEACON_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
@@ -887,6 +898,9 @@ $(TEST_DOT11_IE_PMKID): $(TEST_DOT11_IE_PMKID_O)
 	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
 
 $(TEST_DOT11_IE_DRONEID): $(TEST_DOT11_IE_DRONEID_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_IE_PARSED): $(TEST_DOT11_IE_PARSED_O)
 	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
 
 $(TEST_DOT11_P2P_NOA): $(TEST_DOT11_P2P_NOA_O)
@@ -1619,6 +1633,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_seqstream/*.o $(TEST_DOT11_SEQSTREAM)
 	@-rm -f test/btle_expire/*.o $(TEST_BTLE_EXPIRE)
 	@-rm -f test/dot11_karma/*.o $(TEST_DOT11_KARMA)
+	@-rm -f test/dot11_eapol/*.o $(TEST_DOT11_EAPOL_HEADER)
 	@-rm -f test/dot11_directed_beacon/*.o $(TEST_DOT11_DIRECTED_BEACON)
 	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
@@ -1640,7 +1655,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_CRC_REUSE)
 	@-rm -f test/dot11_ie/*.o $(TEST_DOT11_IE_FRAMING) $(TEST_DOT11_IE_VENDOR) $(TEST_DOT11_IE_RSN) \
-		$(TEST_DOT11_IE_PMKID) $(TEST_DOT11_IE_DRONEID)
+		$(TEST_DOT11_IE_PMKID) $(TEST_DOT11_IE_DRONEID) $(TEST_DOT11_IE_PARSED)
 	@-rm -f test/dot11_p2p/*.o $(TEST_DOT11_P2P_NOA)
 	@-rm -f test/dot11_rate/*.o $(TEST_DOT11_RATE) $(TEST_DOT11_RATE_FUZZ) $(TEST_DOT11_RATE_DUMP) \
 		$(TEST_DOT11_RATE_HDR_FUZZ) $(TEST_DOT11_RATE_HISTORY) $(TEST_DOT11_RATE_HISTORY_FUZZ) \

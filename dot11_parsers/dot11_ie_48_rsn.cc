@@ -34,7 +34,7 @@ void dot11_ie_48_rsn::parse(const std::string& data) {
 }
 
 void dot11_ie_48_rsn::parse(kaitai::kstream& p_io) {
-    m_parsed = true;
+    m_parsed = false;
 
     m_rsn_version = p_io.read_u2le();
     m_group_cipher.parse(p_io);
@@ -51,6 +51,8 @@ void dot11_ie_48_rsn::parse(kaitai::kstream& p_io) {
         a.parse(p_io);
     }
     m_rsn_capabilities = p_io.read_u2le();
+
+    m_parsed = true;
 }
 
 void dot11_ie_48_rsn::dot11_ie_48_rsn_rsn_cipher::parse(kaitai::kstream& p_io) {

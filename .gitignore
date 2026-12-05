@@ -22,6 +22,7 @@ test/dot11_seqstream/seqstream_test
 test/dot11_seqstream/seqstream_fuzz
 test/btle_expire/expire_test
 test/dot11_karma/karma_test
+test/dot11_eapol/header_test
 test/dot11_directed_beacon/directed_beacon_test
 test/device_rules/baseline_test
 test/device_rules/text_test
@@ -85,6 +86,7 @@ test/dot11_ie/vendor_test
 test/dot11_ie/rsn_test
 test/dot11_ie/pmkid_test
 test/dot11_ie/droneid_test
+test/dot11_ie/parsed_test
 test/dot11_p2p/noa_test
 test/packet_content/content_lock_test
 test/packet_content/pool_lifetime_test

@@ -21,6 +21,8 @@
 #include "dot11_ie_54_mobility.h"
 
 void dot11_ie_54_mobility::parse(std::shared_ptr<kaitai::kstream> p_io) {
+    m_parsed = false;
+
     m_mobility_domain = p_io->read_u2le();
     m_mobility_policy = p_io->read_u1();
 
@@ -32,9 +34,11 @@ void dot11_ie_54_mobility::parse(const std::string& data) {
     std::istream is(&d_membuf);
     kaitai::kstream p_io(&is);
 
-    m_parsed = true;
+    m_parsed = false;
 
     m_mobility_domain = p_io.read_u2le();
     m_mobility_policy = p_io.read_u1();
+
+    m_parsed = true;
 }
 

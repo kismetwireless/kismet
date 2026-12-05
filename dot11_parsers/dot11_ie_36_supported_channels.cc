@@ -20,7 +20,7 @@
 #include "fmt.h"
 
 void dot11_ie_36_supported_channels::parse(std::shared_ptr<kaitai::kstream> p_io) {
-    m_parsed = true;
+    m_parsed = false;
 
     while (!p_io->is_eof()) {
         unsigned int start, count;
@@ -36,5 +36,7 @@ void dot11_ie_36_supported_channels::parse(std::shared_ptr<kaitai::kstream> p_io
             m_supported_channels.push_back(start + count);
         }
     }
+
+    m_parsed = true;
 }
 

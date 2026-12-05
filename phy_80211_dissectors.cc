@@ -2718,13 +2718,14 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                                 packinfo->subtype == packet_sub_reassociation_resp) &&
                             vendor.vendor_oui_int() == 0x0050f2 &&
                             vendor.vendor_oui_type() == 2) {
-                        dot11_ie_221_ms_wmm wmm;
-                        wmm.parse(vendor.vendor_tag());
+                        try {
+                            dot11_ie_221_ms_wmm wmm;
+                            wmm.parse(vendor.vendor_tag());
 
-                        if (wmm.wme_subtype() == 0x02) {
-                            wmmtspec_responses++;
-                        }
-
+                            if (wmm.wme_subtype() == 0x02) {
+                                wmmtspec_responses++;
+                            }
+                        } catch (...) { }
                     }
 
                     switch (vendor.vendor_oui_int()) {
@@ -2877,11 +2878,14 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                             break;
 
                         case dot11_ie_221_cisco_client_mfp::cisco_oui():
-                            if (vendor.vendor_oui_type() == dot11_ie_221_cisco_client_mfp::client_mfp_subtype()) {
-                                dot11_ie_221_cisco_client_mfp mfp;
-                                mfp.parse(vendor.vendor_tag());
-                                packinfo->cisco_client_mfp = mfp.client_mfp();
-                            }
+                            try {
+                                if (vendor.vendor_oui_type() == dot11_ie_221_cisco_client_mfp::client_mfp_subtype()) {
+                                    dot11_ie_221_cisco_client_mfp mfp;
+                                    mfp.parse(vendor.vendor_tag());
+                                    packinfo->cisco_client_mfp = mfp.client_mfp();
+                                }
+                            } catch (...) { }
+
                             break;
 
                         case dot11_ie_221_wfa::wfa_oui():
@@ -2932,114 +2936,126 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
                             break;
 
                         case 0x00000b86:
-                            if (vendor.vendor_oui_type() == 1) {
-                                // Aruba/HP AP name field
-                                membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
-                                std::istream is(&d_membuf);
-                                kaitai::kstream p_io(&is);
+                            try {
+                                if (vendor.vendor_oui_type() == 1) {
+                                    // Aruba/HP AP name field
+                                    membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
+                                    std::istream is(&d_membuf);
+                                    kaitai::kstream p_io(&is);
 
-                                p_io.read_bytes(1);
-                                auto sub = p_io.read_u1();
-
-                                if (sub == 3) {
                                     p_io.read_bytes(1);
-                                    auto name = p_io.read_bytes_full();
-                                    packinfo->beacon_info = munge_to_printable(name);
+                                    auto sub = p_io.read_u1();
+
+                                    if (sub == 3) {
+                                        p_io.read_bytes(1);
+                                        auto name = p_io.read_bytes_full();
+                                        packinfo->beacon_info = munge_to_printable(name);
+                                    }
                                 }
-                            }
+                            } catch (...) { }
 
                             break;
 
                         case 0x005c5b35:
-                            if (vendor.vendor_oui_type() == 1) {
-                                // Mist Systems AP name
-                                membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
-                                std::istream is(&d_membuf);
-                                kaitai::kstream p_io(&is);
+                            try {
+                                if (vendor.vendor_oui_type() == 1) {
+                                    // Mist Systems AP name
+                                    membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
+                                    std::istream is(&d_membuf);
+                                    kaitai::kstream p_io(&is);
 
-                                p_io.seek(0);
-                                p_io.read_bytes(1);
-                                auto name = p_io.read_bytes_full();
-                                packinfo->beacon_info = munge_to_printable(name);
-                            }
-
-                            break;
-
-                        case 0x00001174:
-                            if (vendor.vendor_oui_type() == 0) {
-                                // Mojo / Arista AP name
-                                membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
-                                std::istream is(&d_membuf);
-                                kaitai::kstream p_io(&is);
-
-                                p_io.seek(0);
-                                p_io.read_bytes(1);
-                                auto sub = p_io.read_u1();
-
-                                if (sub == 6) {
+                                    p_io.seek(0);
                                     p_io.read_bytes(1);
                                     auto name = p_io.read_bytes_full();
                                     packinfo->beacon_info = munge_to_printable(name);
                                 }
-                            }
+                            } catch (...) { }
+
+                            break;
+
+                        case 0x00001174:
+                            try {
+                                if (vendor.vendor_oui_type() == 0) {
+                                    // Mojo / Arista AP name
+                                    membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
+                                    std::istream is(&d_membuf);
+                                    kaitai::kstream p_io(&is);
+
+                                    p_io.seek(0);
+                                    p_io.read_bytes(1);
+                                    auto sub = p_io.read_u1();
+
+                                    if (sub == 6) {
+                                        p_io.read_bytes(1);
+                                        auto name = p_io.read_bytes_full();
+                                        packinfo->beacon_info = munge_to_printable(name);
+                                    }
+                                }
+                            } catch (...) { }
 
                             break;
 
                         case 0x00001392:
-                            if (vendor.vendor_oui_type() == 3) {
-                                // Ruckus AP name
-                                membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
-                                std::istream is(&d_membuf);
-                                kaitai::kstream p_io(&is);
+                            try {
+                                if (vendor.vendor_oui_type() == 3) {
+                                    // Ruckus AP name
+                                    membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
+                                    std::istream is(&d_membuf);
+                                    kaitai::kstream p_io(&is);
 
-                                p_io.seek(0);
-                                p_io.read_bytes(1);
-                                auto name = p_io.read_bytes_full();
-                                packinfo->beacon_info = munge_to_printable(name);
-                            }
+                                    p_io.seek(0);
+                                    p_io.read_bytes(1);
+                                    auto name = p_io.read_bytes_full();
+                                    packinfo->beacon_info = munge_to_printable(name);
+                                }
+                            } catch (...) { }
 
                             break;
 
                         case 0x00001977:
-                            if (vendor.vendor_oui_type() == 33) {
-                                // Extreme / Aerohive
-                                membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
-                                std::istream is(&d_membuf);
-                                kaitai::kstream p_io(&is);
+                            try {
+                                if (vendor.vendor_oui_type() == 33) {
+                                    // Extreme / Aerohive
+                                    membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
+                                    std::istream is(&d_membuf);
+                                    kaitai::kstream p_io(&is);
 
-                                p_io.seek(0);
-                                p_io.read_bytes(1);
+                                    p_io.seek(0);
+                                    p_io.read_bytes(1);
 
-                                auto version = p_io.read_u1();
-                                auto subtype = p_io.read_u1();
+                                    auto version = p_io.read_u1();
+                                    auto subtype = p_io.read_u1();
 
-                                if (version == 1 && subtype == 0) {
-                                    auto len = p_io.read_u1();
-                                    auto name = p_io.read_bytes(len);
-                                    packinfo->beacon_info = munge_to_printable(name);
+                                    if (version == 1 && subtype == 0) {
+                                        auto len = p_io.read_u1();
+                                        auto name = p_io.read_bytes(len);
+                                        packinfo->beacon_info = munge_to_printable(name);
+                                    }
                                 }
-                            }
+                            } catch (...) { }
 
                             break;
                         case 0x0000090f:
-                            if (vendor.vendor_oui_type() == 10) {
-                                // Fortinet
-                                membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
-                                std::istream is(&d_membuf);
-                                kaitai::kstream p_io(&is);
+                            try {
+                                if (vendor.vendor_oui_type() == 10) {
+                                    // Fortinet
+                                    membuf d_membuf(vendor.vendor_tag().data(), vendor.vendor_tag().data() + vendor.vendor_tag().length());
+                                    std::istream is(&d_membuf);
+                                    kaitai::kstream p_io(&is);
 
-                                p_io.seek(0);
-                                p_io.read_bytes(1);
+                                    p_io.seek(0);
+                                    p_io.read_bytes(1);
 
-                                auto subtype = p_io.read_u1();
-                                auto type = p_io.read_u1();
+                                    auto subtype = p_io.read_u1();
+                                    auto type = p_io.read_u1();
 
-                                if (subtype == 10 && type == 1) {
-                                    auto len = p_io.read_u1();
-                                    auto name = p_io.read_bytes(len);
-                                    packinfo->beacon_info = munge_to_printable(name);
+                                    if (subtype == 10 && type == 1) {
+                                        auto len = p_io.read_u1();
+                                        auto name = p_io.read_bytes(len);
+                                        packinfo->beacon_info = munge_to_printable(name);
+                                    }
                                 }
-                            }
+                            } catch (...) { }
 
                             break;
 
@@ -3511,6 +3527,21 @@ kis_80211_phy::packet_dot11_eapol_handshake(kis_packet* in_pack, dot11_tracked_d
 
     pos += sizeof(eapol_llc);
 
+    // Look for rtl8195 overflows.  Judge the length the key frame declares before parsing it: an
+    // exploit frame is usually shorter than its declared length, and the parser stops there.
+    constexpr uint16_t rtl8195_key_len_max = 512;
+    const auto dot1x = dot11_wpa_eap::peek_header(chunk->substr(pos));
+
+    if (dot1x && dot1x->type == dot11_wpa_eap::dot1x_type_eap_key && dot1x->len > rtl8195_key_len_max) {
+        alertracker->raise_alert(alert_rtl8195_vdoo_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac,
+                packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                fmt::format("RSN key frame has a length of {}; lengths greater than "
+                    "512 may be used to exploit RTL8195 driver implementations",
+                    dot1x->len));
+    }
+
     // Make an in-memory zero-copy stream instance to the packet contents after
     // the SNAP/LLC header
     membuf eapol_membuf((char *) &(chunk->data()[pos]),
@@ -3526,17 +3557,6 @@ kis_80211_phy::packet_dot11_eapol_handshake(kis_packet* in_pack, dot11_tracked_d
         // We only care about RSN keys
         if (eap.dot1x_type() != dot11_wpa_eap::dot1x_type_eap_key) {
             return nullptr;
-        }
-
-        // Look for rtl8195 overflows
-        if (eap.dot1x_len() > 512) {
-            alertracker->raise_alert(alert_rtl8195_vdoo_ref, in_pack,
-                    packinfo->bssid_mac, packinfo->source_mac,
-                    packinfo->dest_mac, packinfo->other_mac,
-                    packinfo->channel,
-                    fmt::format("RSN key frame has a length of {}; lengths greater than "
-                        "512 may be used to exploit RTL8195 driver implementations",
-                        eap.dot1x_len()));
         }
 
         auto dot1xkey = eap.dot1x_content_key();
