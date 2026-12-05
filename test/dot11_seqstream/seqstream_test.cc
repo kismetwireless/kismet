@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <vector>
@@ -124,6 +125,7 @@ static outcome feed(tracker& t, std::vector<frame> frames, bool sort = true, boo
                 o.alerts++;
             o.max_bssids = std::max(o.max_bssids, r->bssids);
             o.marked.insert(r->macs.begin(), r->macs.end());
+            t.carried(r->stream_id, r->macs, f.us);
         }
 
         if (check && (i % 7) == 0 && !consistent(t)) {
@@ -559,6 +561,8 @@ static std::map<uint64_t, std::set<uint64_t>> ids_by_mac(tracker& t, std::vector
 
         for (const auto m : r->macs)
             ids[m].insert(r->stream_id);
+
+        t.carried(r->stream_id, r->macs, f.us);
     }
 
     return ids;
@@ -645,9 +649,10 @@ static void test_stream_id_order() {
 }
 
 // The id each BSSID's device ends up with, merging reports as seq_stream_report does: the
-// largest id wins, whatever the order
+// largest id wins, whatever the order, and the BSSIDs whose devices took the report's id are
+// passed back (tracker::carried).  With known set, only those BSSIDs have devices.
 static std::map<uint64_t, uint64_t> device_ids(tracker& t, std::vector<frame> frames, std::vector<uint64_t>& alert_ids,
-        bool check = false) {
+        bool check = false, const std::set<uint64_t>* known = nullptr) {
     std::map<uint64_t, uint64_t> dev;
     size_t i = 0;
 
@@ -668,8 +673,20 @@ static std::map<uint64_t, uint64_t> device_ids(tracker& t, std::vector<frame> fr
         if (r->alert)
             alert_ids.push_back(r->stream_id);
 
-        for (const auto m : r->macs)
-            dev[m] = std::max(dev[m], r->stream_id);
+        std::vector<uint64_t> took;
+
+        for (const auto m : r->macs) {
+            if (known != nullptr && known->count(m) == 0)
+                continue;
+
+            auto& id = dev[m];
+            id = std::max(id, r->stream_id);
+
+            if (id == r->stream_id)
+                took.push_back(m);
+        }
+
+        t.carried(r->stream_id, took, f.us);
     }
 
     return dev;
@@ -873,6 +890,79 @@ static void test_relearn_hijack() {
     }
 }
 
+// Only BSSIDs whose devices took the pool's id vote for it: pool P (12, id 5000) is reported
+// while devices exist for only `known` of its BSSIDs, runs out, and is found again.  It takes
+// its id back only when most of the BSSIDs in the new report carried it.
+static void test_relearn_unknown_devices() {
+    struct unknown_case {
+        unsigned int known;
+        bool kept;
+    };
+
+    for (const auto& c : {unknown_case{5, false}, unknown_case{8, true}, unknown_case{12, true}}) {
+        tracker t(default_min_bssids, 5000);
+        auto frames = pool(0x100, 12, 8, 100, T0, 8 * MS);
+        auto pairs = chance_pairs(T0 + 130'000 * MS);
+        auto later = pool(0x100, 12, 12, 900, T0 + 240'000 * MS, 8 * MS);
+        std::set<uint64_t> known;
+
+        for (unsigned int i = 0; i < c.known; i++)
+            known.insert(bss(0x100 + i));
+
+        frames.insert(frames.end(), pairs.begin(), pairs.end());
+        frames.insert(frames.end(), later.begin(), later.end());
+
+        std::vector<uint64_t> alert_ids;
+        device_ids(t, frames, alert_ids, true, &known);
+
+        CHECK(alert_ids.size() == 2);
+        CHECK(alert_ids.size() == 2 && alert_ids[0] == 5000 && (alert_ids[1] == 5000) == c.kept);
+        CHECK(consistent(t));
+    }
+}
+
+// carried marks only the named members of the running stream with that id
+static void test_carried_marks() {
+    tracker t(default_min_bssids, 5000);
+    std::optional<report> first;
+
+    for (const auto& f : pool(0x100, 12, 8, 100, T0, 8 * MS)) {
+        auto r = t.observe(f.mac, f.seq, f.us, f.freq);
+        if (r && r->alert && !first)
+            first = r;
+    }
+
+    CHECK(first.has_value());
+    if (!first)
+        return;
+
+    auto marked_of = [&t](uint64_t mac) {
+        for (const auto& s : t.streams())
+            for (unsigned int m = 0; s.used && m < s.count; m++)
+                if (s.members[m].mac == mac)
+                    return s.members[m].marked;
+        return false;
+    };
+
+    // Nothing is marked by the report itself, nor by another id or a BSSID not on the stream
+    for (const auto m : first->macs)
+        CHECK(!marked_of(m));
+
+    t.carried(first->stream_id + 1, first->macs, T0 + 800 * MS);
+    t.carried(first->stream_id, {bss(0x999)}, T0 + 800 * MS);
+    t.carried(first->stream_id, {}, T0 + 800 * MS);
+
+    for (const auto m : first->macs)
+        CHECK(!marked_of(m));
+
+    t.carried(first->stream_id, {first->macs[0], first->macs[2]}, T0 + 800 * MS);
+
+    for (size_t i = 0; i < first->macs.size(); i++)
+        CHECK(marked_of(first->macs[i]) == (i == 0 || i == 2));
+
+    CHECK(consistent(t));
+}
+
 // Random frames from a few counters and many BSSIDs, with the state checked throughout
 static void test_random_sweep() {
     for (unsigned int seed = 1; seed <= 6; seed++) {
@@ -903,7 +993,8 @@ static void test_random_sweep() {
         unsigned int fresh = 0;
 
         for (const auto& f : frames) {
-            u.observe(f.mac, f.seq, f.us, f.freq);
+            if (auto r = u.observe(f.mac, f.seq, f.us, f.freq))
+                u.carried(r->stream_id, r->macs, f.us);
 
             for (size_t i = 0; i < max_streams; i++) {
                 const auto& s = u.streams()[i];
@@ -952,6 +1043,8 @@ int main() {
     test_relearn_fresh();
     test_relearn_running();
     test_relearn_hijack();
+    test_relearn_unknown_devices();
+    test_carried_marks();
     test_random_sweep();
 
     if (failures) {

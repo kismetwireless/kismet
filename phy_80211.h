@@ -760,10 +760,11 @@ protected:
     void handle_seq_stream(const std::shared_ptr<kis_packet>& in_pack,
             const std::shared_ptr<dot11_packinfo>& dot11info);
 
-    // Marks the BSSIDs of a report as karma suspects, one device lock at a time, and raises
+    // Marks the BSSIDs of a report as karma suspects, one device lock at a time, tells the
+    // stream tracker which devices took the report's id (frame capture time us), and raises
     // its alert with no locks held
     void seq_stream_report(const std::shared_ptr<kis_packet>& in_pack,
-            const std::shared_ptr<dot11_packinfo>& dot11info, const dot11_seqstream::report& r);
+            const std::shared_ptr<dot11_packinfo>& dot11info, const dot11_seqstream::report& r, int64_t us);
 
     // Null when off.  seqstream_mutex is a leaf: never held with a device lock or while
     // taking another lock.

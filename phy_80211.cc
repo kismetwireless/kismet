@@ -5691,15 +5691,18 @@ void kis_80211_phy::handle_seq_stream(const std::shared_ptr<kis_packet>& in_pack
     }
 
     if (r)
-        seq_stream_report(in_pack, dot11info, *r);
+        seq_stream_report(in_pack, dot11info, *r, us);
 }
 
 void kis_80211_phy::seq_stream_report(const std::shared_ptr<kis_packet>& in_pack,
-        const std::shared_ptr<dot11_packinfo>& dot11info, const dot11_seqstream::report& r) {
+        const std::shared_ptr<dot11_packinfo>& dot11info, const dot11_seqstream::report& r, int64_t us) {
     const time_t ts = dot11_karma::sane_time(in_pack->ts.tv_sec);
     std::vector<mac_addr> marked;
+    // BSSIDs whose devices now carry the report's id
+    std::vector<uint64_t> took;
 
     marked.reserve(r.macs.size());
+    took.reserve(r.macs.size());
 
     for (const auto m : r.macs) {
         mac_addr mac;
@@ -5729,6 +5732,9 @@ void kis_80211_phy::seq_stream_report(const std::shared_ptr<kis_packet>& in_pack
                 karma->set_seq_stream_bssids(std::max(karma->get_seq_stream_bssids(), r.bssids));
             }
 
+            if (karma->get_seq_stream_id() == r.stream_id)
+                took.push_back(m);
+
             karma_mark_evidence(karma, ts);
 
             // The stream's alert covers the BSSID; karma_evaluate raises no second one
@@ -5737,6 +5743,11 @@ void kis_80211_phy::seq_stream_report(const std::shared_ptr<kis_packet>& in_pack
 
         devicetracker->update_view_device(dev);
         marked.push_back(mac);
+    }
+
+    if (!took.empty()) {
+        kis_lock_guard<kis_mutex> lk(seqstream_mutex, "dot11 seqstream carried");
+        seqstream->carried(r.stream_id, took, us);
     }
 
     // DOT11KARMA not configured: nothing to raise or retry
