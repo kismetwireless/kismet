@@ -661,6 +661,13 @@ int config_file::fetch_opt_bool(std::string in_key, int dvalue) {
     return r;
 }
 
+bool config_file::fetch_opt_bool_any(const std::string& in_key) {
+    const auto values = fetch_opt_vec(in_key);
+
+    return std::any_of(values.begin(), values.end(),
+            [](const std::string& v) { return string_to_bool(str_lower(v)) == 1; });
+}
+
 header_value_config config_file::fetch_opt_complex(const std::string& in_key) {
     return header_value_config(fetch_opt(in_key));
 }

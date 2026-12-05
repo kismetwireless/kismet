@@ -120,6 +120,10 @@ public:
 	// equal to true, or missing.)
 	int fetch_opt_bool(std::string in_key, int dvalue);
 
+    // True when any value of the option is true, for a switch several old names share where
+    // any one of them turned it on
+    bool fetch_opt_bool_any(const std::string& in_key);
+
     // Fetch an opt as a simple path
     std::string fetch_opt_path(const std::string& in_key, const std::string& in_dfl);
 

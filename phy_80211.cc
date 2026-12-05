@@ -643,9 +643,9 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     signal_too_loud_threshold =
         Globalreg::globalreg->kismet_config->fetch_opt_int("dot11_max_signal", -10);
 
-    // Do we process the whole data packet?
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("hidedata", 0) ||
-            Globalreg::globalreg->kismet_config->fetch_opt_bool("dontbeevil", 0)) {
+    // Do we process the whole data packet?  hidedata and dontbeevil are one option; either one
+    // set to true hides data, so a stray false can't turn it off
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool_any("hidedata")) {
         _MSG("hidedata= set in Kismet config.  Kismet will cut data frames to their 802.11 "
                 "headers (EAPOL-Key frames excepted) and will not decode or log their contents", MSGFLAG_INFO);
         dissect_data = 0;

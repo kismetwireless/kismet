@@ -12,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "config_names.h"
@@ -41,13 +42,12 @@ static_assert(!legacy_config_name("httpd_port"));
 // Names master reads that aren't old names in the table: retired, or still a key of their own
 static const std::set<std::string> not_aliased{
     "server_announce",
-    "device_location_signal_threshold",
+};
+
+// Read as one value by master, and as a list now: on when any of the two names is true
+static const std::set<std::string> read_as_list{
     "dontbeevil",
-    "kis_log_datasource_rate",
-    "packet_log_warning",
-    "servername",
-    "system_thermal_history",
-    "system_thermal_max_sensors",
+    "hidedata",
 };
 
 // Lowercase segments of [a-z0-9_] joined by dots, at least two, none starting with a digit
@@ -191,6 +191,43 @@ static void test_lookups() {
     CHECK(!legacy_config_name("kismet.channels"));
 }
 
+// Old names that share one name: the one written back is the newer, documented one
+static void test_merged() {
+    const std::vector<std::pair<std::string_view, std::string_view>> merged{
+        {"device_location_signal_threshold_dbm", "device_location_signal_threshold"},
+        {"environment_history", "system_thermal_history"},
+        {"environment_max_sensors", "system_thermal_max_sensors"},
+        {"hidedata", "dontbeevil"},
+        {"kis_log_datasources_rate", "kis_log_datasource_rate"},
+        {"packet_backlog_warning", "packet_log_warning"},
+        {"server_name", "servername"},
+    };
+
+    std::map<std::string_view, size_t> per_name;
+    for (const auto& a : config_name_aliases)
+        per_name[a.name]++;
+
+    size_t shared = 0;
+    for (const auto& [name, count] : per_name) {
+        CHECK_NAME(count <= 2, name);
+        if (count > 1)
+            shared++;
+    }
+    CHECK(shared == merged.size());
+
+    for (const auto& [preferred, other] : merged) {
+        const auto p = find_legacy_config_name(preferred);
+        const auto o = find_legacy_config_name(other);
+        CHECK_NAME(p && o && p->name == o->name, other);
+        CHECK_NAME(p && p->preferred, preferred);
+        CHECK_NAME(o && !o->preferred, other);
+        if (p)
+            CHECK_NAME(legacy_config_name(p->name) == preferred, preferred);
+    }
+
+    CHECK(find_legacy_config_name("hidedata")->kind == config_name_kind::multi);
+}
+
 // legacy.txt: every name master reads, with its kind and its new name
 static void test_master_names(const std::string& path) {
     std::ifstream f(path);
@@ -222,7 +259,7 @@ static void test_master_names(const std::string& path) {
         if (!row)
             continue;
 
-        const auto expect = kind == "multi" ? config_name_kind::multi :
+        const auto expect = (kind == "multi" || read_as_list.count(name)) ? config_name_kind::multi :
             kind == "directive" ? config_name_kind::directive : config_name_kind::single;
         CHECK_NAME(kind == "single" || kind == "multi" || kind == "directive", name);
         CHECK_NAME(row->kind == expect, name);
@@ -251,6 +288,7 @@ int main(int argc, char *argv[]) {
     test_good_name();
     test_shape();
     test_lookups();
+    test_merged();
     test_master_names(argc > 1 ? argv[1] : default_fixture());
 
     if (failures) {

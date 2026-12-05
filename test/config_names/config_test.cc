@@ -501,6 +501,95 @@ static void test_conflicts() {
     }
 }
 
+// Old names that now share one name: the first in load order wins, not the newer name
+static void test_merged_names() {
+    const std::vector<std::pair<std::string, std::string>> merged{
+        {"device_location_signal_threshold_dbm", "device_location_signal_threshold"},
+        {"environment_history", "system_thermal_history"},
+        {"environment_max_sensors", "system_thermal_max_sensors"},
+        {"kis_log_datasources_rate", "kis_log_datasource_rate"},
+        {"packet_backlog_warning", "packet_log_warning"},
+        {"server_name", "servername"},
+    };
+
+    for (const auto& [newer, older] : merged) {
+        {
+            config_file cf;
+            const auto main = conf(older + "=1\n" + newer + "=2\n");
+            cf.parse_config(main);
+            CHECK_NAME(cf.fetch_opt(newer) == "1", older);
+            CHECK_NAME(cf.fetch_opt(older) == "1", older);
+            CHECK_NAME(contains(all_reports(cf), fmt::format("(as {} at {}:1 and as {} at {}:2); using the first.",
+                            older, main, newer, main)), older);
+        }
+
+        {
+            config_file cf;
+            cf.parse_config(conf(newer + "=2\n" + older + "=1\n"));
+            CHECK_NAME(cf.fetch_opt(older) == "2", older);
+        }
+
+        {
+            config_file cf;
+            const auto o = conf(older + "=3\n");
+            cf.parse_config(conf(newer + "=2\nopt_override=" + o + "\n"));
+            CHECK_NAME(cf.fetch_opt(newer) == "3", older);
+        }
+    }
+
+    // The documented server_name now also names the server for syslog and GPS ids
+    {
+        config_file cf;
+        cf.parse_config(conf("server_name=Sensor-1\n"));
+        CHECK(cf.fetch_opt("servername") == "Sensor-1");
+        CHECK(cf.fetch_opt("kismet.server.name") == "Sensor-1");
+    }
+
+    // Saved under the documented name
+    {
+        const auto p = path_of("merged_save.conf");
+        config_file cf;
+        cf.set_opt("servername", std::string{"x"}, 1);
+        CHECK(cf.save_config(p) == 1);
+        CHECK(read_file(p) == "server_name=x\n");
+        unlink(p.c_str());
+    }
+}
+
+// hidedata and dontbeevil: either one set to true hides data, as before they were merged
+static void test_hide_data() {
+    const std::vector<std::pair<std::string, bool>> cases{
+        {"hidedata=false\ndontbeevil=true\n", true},
+        {"dontbeevil=true\nhidedata=false\n", true},
+        {"hidedata=true\ndontbeevil=false\n", true},
+        {"dontbeevil=true\n", true},
+        {"hidedata=TRUE\n", true},
+        {"dot11.hide_data=true\n", true},
+        {"hidedata=false\ndontbeevil=false\n", false},
+        {"hidedata=junk\n", false},
+        {"marker=1\n", false},
+    };
+
+    for (const auto& [text, hide] : cases) {
+        config_file cf;
+        cf.parse_config(conf(text));
+        CHECK_NAME(cf.fetch_opt_bool_any("hidedata") == hide, text);
+        CHECK_NAME(cf.fetch_opt_bool_any("dontbeevil") == hide, text);
+        CHECK_NAME(cf.fetch_opt_bool_any("dot11.hide_data") == hide, text);
+
+        // A list: no conflict to report
+        CHECK_NAME(!contains(all_reports(cf), "set more than once"), text);
+    }
+
+    // An override that says false under the other name turns it off, as an override replaces
+    {
+        config_file cf;
+        const auto o = conf("dontbeevil=false\n");
+        cf.parse_config(conf("hidedata=true\nopt_override=" + o + "\n"));
+        CHECK(!cf.fetch_opt_bool_any("hidedata"));
+    }
+}
+
 // Saved files keep the old names, so the master reader (and an older Kismet) reads them
 static void test_saved_files() {
     const auto p = path_of("login.conf");
@@ -577,6 +666,8 @@ int main(int argc, char *argv[]) {
     test_master_names(argc > 1 ? argv[1] : default_fixture());
     test_legacy_warning();
     test_conflicts();
+    test_merged_names();
+    test_hide_data();
     test_saved_files();
 
     if (failures) {
