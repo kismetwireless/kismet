@@ -117,10 +117,10 @@ public:
     }
 
 protected:
-    uint8_t m_vendor_type;
-    uint8_t m_unk1;
-    uint8_t m_unk2;
-    uint8_t m_subcommand;
+    uint8_t m_vendor_type = 0;
+    uint8_t m_unk1 = 0;
+    uint8_t m_unk2 = 0;
+    uint8_t m_subcommand = 0;
     std::string m_raw_record_data;
     std::shared_ptr<dji_subcommand_common> m_record;
 
@@ -440,30 +440,30 @@ public:
         }
 
     protected:
-        uint8_t m_version;
-        uint16_t m_seq;
-        uint16_t m_state_info;
+        uint8_t m_version = 0;
+        uint16_t m_seq = 0;
+        uint16_t m_state_info = 0;
         std::string m_serialnumber;
-        int32_t m_raw_lon;
-        int32_t m_raw_lat;
-        int16_t m_altitude;
-        int16_t m_height;
-        int16_t m_v_north;
-        int16_t m_v_east;
-        int16_t m_v_up;
-        int16_t m_raw_pitch;
-        int16_t m_raw_roll;
-        int16_t m_raw_yaw;
-        int32_t m_raw_home_lon;
-        int32_t m_raw_home_lat;
-        uint8_t m_product_type;
-        uint8_t m_uuid_len;
+        int32_t m_raw_lon = 0;
+        int32_t m_raw_lat = 0;
+        int16_t m_altitude = 0;
+        int16_t m_height = 0;
+        int16_t m_v_north = 0;
+        int16_t m_v_east = 0;
+        int16_t m_v_up = 0;
+        int16_t m_raw_pitch = 0;
+        int16_t m_raw_roll = 0;
+        int16_t m_raw_yaw = 0;
+        int32_t m_raw_home_lon = 0;
+        int32_t m_raw_home_lat = 0;
+        uint8_t m_product_type = 0;
+        uint8_t m_uuid_len = 0;
         std::string m_uuid;
 
         // V2 additional fields
-        uint64_t m_gps_time;
-        int32_t m_raw_app_lon;
-        int32_t m_raw_app_lat;
+        uint64_t m_gps_time = 0;
+        int32_t m_raw_app_lon = 0;
+        int32_t m_raw_app_lat = 0;
     };
 
     class dji_subcommand_flight_purpose : public dji_subcommand_common {
@@ -503,9 +503,9 @@ public:
 
     protected:
         std::string m_serialnumber;
-        uint8_t m_drone_id_len;
+        uint8_t m_drone_id_len = 0;
         std::string m_drone_id;
-        uint8_t m_purpose_len;
+        uint8_t m_purpose_len = 0;
         std::string m_purpose;
     };
 

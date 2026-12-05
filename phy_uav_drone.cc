@@ -484,23 +484,9 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
                     if (uavdev->get_uav_manufacturer() == "")
                         uavdev->set_uav_manufacturer("DJI");
 
-                    if (uavdev->get_uav_model() == "")
-                        uavdev->set_uav_model(flightinfo->product_type_str());
-
-                    // Set the home location
-                    if (flightinfo->home_lat() != 0 && flightinfo->home_lon() != 0) {
-                        auto homeloc = uavdev->get_home_location();
-                        homeloc->set_location(flightinfo->home_lat(), flightinfo->home_lon());
-                        homeloc->set_fix(2);
-                    }
-
-                    if (flightinfo->app_lat() != 0 && flightinfo->app_lon() != 0) {
-                        auto apploc = uavdev->get_app_location();
-                        apploc->set_location(flightinfo->app_lat(), flightinfo->app_lon());
-                        apploc->set_fix(2);
-                    }
-
-                } 
+                    // Product type and the home and app locations aren't decoded from the
+                    // flight reg record, so they don't set the model or locations
+                }
                
                 auto flightpurpose = dot11info->droneid->flight_purpose_record();
                 if (flightpurpose != NULL) {

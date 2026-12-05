@@ -428,6 +428,9 @@ TEST_DOT11_IE_RSN_O = test/dot11_ie/rsn_test.cc.o dot11_parsers/dot11_ie_48_rsn.
 TEST_DOT11_IE_PMKID = test/dot11_ie/pmkid_test
 TEST_DOT11_IE_PMKID_O = test/dot11_ie/pmkid_test.cc.o dot11_parsers/dot11_ie_221_rsn_pmkid.cc.o \
 	dot11_parsers/dot11_ie_221_vendor.cc.o kaitaistream.cc.o
+TEST_DOT11_IE_DRONEID = test/dot11_ie/droneid_test
+TEST_DOT11_IE_DRONEID_O = test/dot11_ie/droneid_test.cc.o dot11_parsers/dot11_ie_221_dji_droneid.cc.o \
+	dot11_parsers/dot11_ie_113_mesh_config.cc.o dot11_parsers/dot11_ie_221_wfa_wpa.cc.o kaitaistream.cc.o
 TEST_DOT11_P2P_NOA = test/dot11_p2p/noa_test
 TEST_DOT11_P2P_NOA_O = test/dot11_p2p/noa_test.cc.o
 
@@ -881,6 +884,9 @@ $(TEST_DOT11_IE_RSN): $(TEST_DOT11_IE_RSN_O)
 	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
 
 $(TEST_DOT11_IE_PMKID): $(TEST_DOT11_IE_PMKID_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_IE_DRONEID): $(TEST_DOT11_IE_DRONEID_O)
 	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
 
 $(TEST_DOT11_P2P_NOA): $(TEST_DOT11_P2P_NOA_O)
@@ -1634,7 +1640,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_CRC_REUSE)
 	@-rm -f test/dot11_ie/*.o $(TEST_DOT11_IE_FRAMING) $(TEST_DOT11_IE_VENDOR) $(TEST_DOT11_IE_RSN) \
-		$(TEST_DOT11_IE_PMKID)
+		$(TEST_DOT11_IE_PMKID) $(TEST_DOT11_IE_DRONEID)
 	@-rm -f test/dot11_p2p/*.o $(TEST_DOT11_P2P_NOA)
 	@-rm -f test/dot11_rate/*.o $(TEST_DOT11_RATE) $(TEST_DOT11_RATE_FUZZ) $(TEST_DOT11_RATE_DUMP) \
 		$(TEST_DOT11_RATE_HDR_FUZZ) $(TEST_DOT11_RATE_HISTORY) $(TEST_DOT11_RATE_HISTORY_FUZZ) \

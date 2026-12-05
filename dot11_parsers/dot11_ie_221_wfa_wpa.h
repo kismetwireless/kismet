@@ -142,7 +142,7 @@ public:
 
     protected:
         std::string m_oui;
-        uint8_t m_cipher_type;
+        uint8_t m_cipher_type = 0;
     };
 };
 
