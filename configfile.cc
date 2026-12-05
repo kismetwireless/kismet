@@ -334,23 +334,25 @@ std::vector<std::string> config_file::legacy_name_reports(bool in_legacy_names) 
     std::vector<std::string> ret;
 
     if (!uses.empty()) {
-        std::string list;
+        // Just the files, in the order they were read; the docs list the new names
+        std::vector<std::string> files;
 
-        for (size_t i = 0; i < uses.size() && i < max_reported_legacy_names; i++) {
-            list += fmt::format("{}{} -> {} ({}:{})", i == 0 ? "" : ", ",
-                    uses[i].legacy, uses[i].name, uses[i].file, uses[i].line);
+        for (const auto& u : uses) {
+            if (std::find(files.begin(), files.end(), u.file) == files.end())
+                files.push_back(u.file);
         }
 
-        if (uses.size() > max_reported_legacy_names)
-            list += fmt::format(", and {} more", uses.size() - max_reported_legacy_names);
+        std::string list;
 
-        const auto one = uses.size() == 1;
+        for (size_t i = 0; i < files.size() && i < max_reported_legacy_files; i++)
+            list += fmt::format("{}{}", i == 0 ? "" : ", ", files[i]);
 
-        ret.push_back(fmt::format("Kismet's config uses {} old option name{}.  {} still work{}, but "
-                    "the shipped config files now use namespaced names; rename {} in your files: {}.  "
-                    "See https://www.kismetwireless.net/docs/readme/configuring/config_names/",
-                    uses.size(), one ? "" : "s", one ? "It" : "They", one ? "s" : "",
-                    one ? "it" : "them", list));
+        if (files.size() > max_reported_legacy_files)
+            list += fmt::format(", and {} more", files.size() - max_reported_legacy_files);
+
+        ret.push_back(fmt::format("Old config option names are used in {}.  They still work; see "
+                    "https://www.kismetwireless.net/docs/readme/configuring/config_names/ for the "
+                    "new names.", list));
     }
 
     for (const auto& c : conflicts) {
@@ -358,6 +360,22 @@ std::vector<std::string> config_file::legacy_name_reports(bool in_legacy_names) 
                     "(as {} at {}:{} and as {} at {}:{}); using the first.", c.name,
                     c.first.key, c.first.file, c.first.line, c.other.key, c.other.file, c.other.line));
     }
+
+    return ret;
+}
+
+std::vector<std::string> config_file::legacy_name_uses() {
+    std::vector<legacy_name_use> uses;
+
+    {
+        kis_lock_guard<kis_mutex> lk(config_locker, "config_file legacy_name_uses");
+        uses = legacy_names;
+    }
+
+    std::vector<std::string> ret;
+
+    for (const auto& u : uses)
+        ret.push_back(fmt::format("{} -> {} ({}:{})", u.legacy, u.name, u.file, u.line));
 
     return ret;
 }

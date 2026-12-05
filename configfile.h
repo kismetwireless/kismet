@@ -98,8 +98,11 @@ public:
     // ever included, since options can hold passwords and keys.  Empty after the first call.
     std::vector<std::string> legacy_name_reports(bool in_legacy_names);
 
-    // Old option names listed in the warning before the rest are counted
-    static constexpr size_t max_reported_legacy_names = 10;
+    // Each old option name the config used, as "old -> new (file:line)" at its first use
+    std::vector<std::string> legacy_name_uses();
+
+    // Config files listed in the warning before the rest are counted
+    static constexpr size_t max_reported_legacy_files = 5;
 
     std::string fetch_opt(std::string in_key);
     std::string fetch_opt_dfl(std::string in_key, std::string in_dfl);

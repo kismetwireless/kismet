@@ -101,6 +101,13 @@ static std::string all_reports(config_file& cf) {
     return r;
 }
 
+static std::string all_uses(config_file& cf) {
+    std::string r;
+    for (const auto& u : cf.legacy_name_uses())
+        r += u + "\n";
+    return r;
+}
+
 using vec = std::vector<std::string>;
 
 // Every getter reads an option under either name
@@ -352,24 +359,32 @@ static void test_legacy_warning() {
                 "include=" + inc + "\n");
         cf.parse_config(main);
 
+        // The record keeps each name once, at its first use
+        const auto u = all_uses(cf);
+        CHECK(cf.legacy_name_uses().size() == 6);
+        CHECK(contains(u, fmt::format("channel_hop -> kismet.channels.hop ({}:3)", main)));
+        CHECK(contains(u, fmt::format("httpd_password -> httpd.password ({}:4)", main)));
+        CHECK(contains(u, fmt::format("httpd_jwt_key -> httpd.jwt.key ({}:5)", main)));
+        CHECK(contains(u, fmt::format("webhook_endpoint -> webhooks.endpoint ({}:6)", main)));
+        CHECK(contains(u, fmt::format("include -> config.include ({}:7)", main)));
+        CHECK(contains(u, fmt::format("server_name -> kismet.server.name ({}:2)", inc)));
+        CHECK(!contains(u, inc + ":1"));
+        CHECK(!contains(u, "httpd.port ("));
+        CHECK(!contains(u, "hop_speed"));
+
+        // The warning is one short message naming only the files, and pointing at the docs
         const auto r = cf.legacy_name_reports(true);
         CHECK(r.size() == 1);
 
         const auto m = r.empty() ? std::string{} : r[0];
-        CHECK(contains(m, "uses 6 old option names"));
-        CHECK(contains(m, fmt::format("channel_hop -> kismet.channels.hop ({}:3)", main)));
-        CHECK(contains(m, fmt::format("httpd_password -> httpd.password ({}:4)", main)));
-        CHECK(contains(m, fmt::format("httpd_jwt_key -> httpd.jwt.key ({}:5)", main)));
-        CHECK(contains(m, fmt::format("webhook_endpoint -> webhooks.endpoint ({}:6)", main)));
-        CHECK(contains(m, fmt::format("include -> config.include ({}:7)", main)));
-        CHECK(contains(m, fmt::format("server_name -> kismet.server.name ({}:2)", inc)));
-        CHECK(!contains(m, inc + ":1"));
-        CHECK(!contains(m, "httpd.port ("));
-        CHECK(!contains(m, "hop_speed"));
+        CHECK(contains(m, fmt::format("Old config option names are used in {}, {}.", main, inc)));
+        CHECK(contains(m, "/docs/readme/configuring/config_names/"));
+        CHECK(!contains(m, " -> "));
+        CHECK(!contains(m, "channel_hop"));
         CHECK(!contains(m, "more"));
 
         for (const auto& secret : {"pw-secret-1", "jwt-secret-2", "hook-secret-3", "Box", "192.0.2.1"})
-            CHECK_NAME(!contains(m, secret), secret);
+            CHECK_NAME(!contains(m, secret) && !contains(u, secret), secret);
 
         // One report per startup
         CHECK(cf.legacy_name_reports(true).empty());
@@ -387,23 +402,47 @@ static void test_legacy_warning() {
                 break;
         }
 
+        // Fourteen old names in one file: one file in the warning, all fourteen in the record
         config_file cf;
-        cf.parse_config(conf(text));
+        const auto f = conf(text);
+        cf.parse_config(f);
+        CHECK(cf.legacy_name_uses().size() == 14);
         const auto m = all_reports(cf);
-        CHECK(contains(m, "uses 14 old option names"));
-        CHECK(contains(m, ", and 4 more."));
+        CHECK(contains(m, "Old config option names are used in " + f + ".  They still work"));
+        CHECK(!contains(m, "more"));
+    }
 
-        size_t arrows = 0;
-        for (size_t p = m.find(" -> "); p != std::string::npos; p = m.find(" -> ", p + 1))
-            arrows++;
-        CHECK(arrows == config_file::max_reported_legacy_names);
+    // Five files shown, then a count
+    {
+        // A different old name in each file, since each name is recorded once
+        std::string main_text = "kismet.channels.hop=true\n";
+        std::vector<std::string> incs;
+        for (const auto& a : config_name_aliases) {
+            if (a.kind == config_name_kind::directive || !a.preferred)
+                continue;
+            incs.push_back(conf(std::string{a.legacy} + "=1\n"));
+            main_text += "config.include=" + incs.back() + "\n";
+            if (incs.size() == 12)
+                break;
+        }
+
+        config_file cf;
+        cf.parse_config(conf(main_text));
+        const auto m = all_reports(cf);
+        CHECK(contains(m, incs[0] + ", " + incs[1]));
+        static_assert(config_file::max_reported_legacy_files == 5);
+        CHECK(contains(m, incs[4] + ", and 7 more."));
+        CHECK(!contains(m, incs[5]));
+        CHECK(cf.legacy_name_uses().size() == 12);
     }
 
     // One old name
     {
         config_file cf;
-        cf.parse_config(conf("channel_hop=true\n"));
-        CHECK(contains(all_reports(cf), "uses 1 old option name.  It still works"));
+        const auto f = conf("channel_hop=true\n");
+        cf.parse_config(f);
+        CHECK(all_reports(cf) == "Old config option names are used in " + f + ".  They still work; see "
+                "https://www.kismetwireless.net/docs/readme/configuring/config_names/ for the new names.\n");
     }
 
     // Nothing for a config with only new names
@@ -430,10 +469,13 @@ static void test_legacy_warning() {
     {
         config_file cf;
         const auto o = conf("tracker_max_devices=10\n");
-        cf.parse_config(conf("tracker.devices.max=5\nopt_override=" + o + "\n"));
+        const auto f = conf("tracker.devices.max=5\nopt_override=" + o + "\n");
+        cf.parse_config(f);
+        const auto u = all_uses(cf);
+        CHECK(contains(u, "tracker_max_devices -> tracker.devices.max (" + o + ":1)"));
+        CHECK(contains(u, "opt_override -> config.opt_override"));
         const auto m = all_reports(cf);
-        CHECK(contains(m, "tracker_max_devices -> tracker.devices.max (" + o + ":1)"));
-        CHECK(contains(m, "opt_override -> config.opt_override"));
+        CHECK(contains(m, "used in " + f + ", " + o + "."));
         CHECK(!contains(m, "set more than once"));
     }
 
@@ -621,7 +663,7 @@ static void test_hide_data_overrides() {
             parse_with_override(cf, "hidedata=true\n", "dontbeevil=false\n", via);
             CHECK_NAME(cf.fetch_opt_vec("dot11.hide_data") == (std::vector<std::string>{"true", "false"}),
                     label_via);
-            const auto r = all_reports(cf);
+            const auto r = all_uses(cf);
             CHECK_NAME(contains(r, "hidedata -> dot11.hide_data"), label_via);
             CHECK_NAME(contains(r, "dontbeevil -> dot11.hide_data"), label_via);
         }
