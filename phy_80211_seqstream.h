@@ -143,8 +143,8 @@ struct member {
     int64_t last_us = 0;
     uint16_t last_seq = 0;
     uint8_t hits = 0;
-    // Named in a report of the stream, so its device carries the stream's id, and remembered
-    // with it when it leaves (tracker::mark)
+    // Its device took the stream's id from a report (tracker::carried), so it's remembered
+    // with it when it leaves
     bool marked = false;
 };
 
@@ -172,7 +172,8 @@ struct stream {
     bool adopted = false;
 };
 
-// What a frame did: an alert to raise, or BSSIDs to mark on a stream which already alerted
+// What a frame did: an alert to raise, or BSSIDs to flag on a stream which already alerted.
+// The caller passes back the BSSIDs whose devices took stream_id (tracker::carried).
 struct report {
     uint64_t stream_id = 0;
     // Qualified members of the stream
@@ -259,6 +260,27 @@ public:
                 s.alerted = false;
                 return;
             }
+        }
+    }
+
+    // The devices of BSSIDs macs, named in a report of stream id at capture time us, took the
+    // id.  Only these are remembered with it when they leave the stream, so a BSSID without a
+    // device, or whose device kept another stream's larger id, never votes for it (adopt_id).
+    // A BSSID which left the stream since the report isn't remembered.
+    void carried(uint64_t id, const std::vector<uint64_t>& macs, int64_t us) {
+        if (macs.empty())
+            return;
+
+        for (auto& s : streams_) {
+            if (!s.used || s.id != id)
+                continue;
+
+            for (const auto mac : macs)
+                for (uint8_t m = 0; m < s.count; m++)
+                    if (s.members[m].mac == mac)
+                        mark(s, s.members[m], us);
+
+            return;
         }
     }
 
@@ -562,7 +584,7 @@ private:
     }
 
     // After a recorded frame of member mi: the alert once enough members count, or the member
-    // to mark when it starts to count on a stream which alerted.  A frame the stream started
+    // to flag when it starts to count on a stream which alerted.  A frame the stream started
     // over at doesn't prune: its time may be a skewed sensor's, which would drop every other
     // member; the next frame prunes.
     std::optional<report> after_frame(stream& s, uint8_t mi, bool hit, int64_t us, bool resynced) {
@@ -579,7 +601,6 @@ private:
             if (!just_qualified)
                 return std::nullopt;
 
-            mark(s, s.members[mi], us);
             return report{s.id, s.qualified, false, {mac}};
         }
 
@@ -600,11 +621,6 @@ private:
             adopt_id(s, r.macs, us);
 
         s.reported = true;
-
-        for (uint8_t m = 0; m < s.count; m++)
-            if (s.members[m].hits >= min_member_hits)
-                mark(s, s.members[m], us);
-
         r.stream_id = s.id;
         return r;
     }
@@ -624,9 +640,10 @@ private:
         return f == formers_.end() ? nullptr : &*f;
     }
 
-    // A member named in a report.  On a stream which took back an ended stream's id only a
-    // BSSID which carried that id is remembered with it, so spoofed frames mixing a pool's
-    // BSSIDs with others can't pass the pool's id on to the others.
+    // A member whose device took the stream's id (carried).  On a stream which took back an
+    // ended stream's id only a BSSID which carried that id before is remembered with it, so
+    // spoofed frames mixing a pool's BSSIDs with others can't pass the pool's id on to the
+    // others.
     void mark(const stream& s, member& m, int64_t us) const {
         if (m.marked)
             return;

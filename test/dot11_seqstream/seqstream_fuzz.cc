@@ -1,6 +1,7 @@
 /* Shared sequence counter detection (phy_80211_seqstream.h) under arbitrary beacons: each
  * 6-byte record is one beacon (BSSID index, sequence number, time step, frequency, whether a
- * raised alert failed).  After every frame the streams are consistent: 2 to max_members
+ * raised alert failed and which reported BSSIDs' devices took the id).  After every frame the
+ * streams are consistent: 2 to max_members
  * members, unique non-zero ids up to max_stream_id (also across their wrap), members unique
  * per frequency, qualified counts and ring entries in range, a reported stream's id fixed
  * while it runs (one taken back from an ended stream included); a report names a running
@@ -86,6 +87,13 @@ static void run(const uint8_t *data, size_t size) {
             if (std::none_of(t.streams().begin(), t.streams().end(),
                         [&](const stream& s) { return s.used && s.id == r->stream_id; }))
                 abort();
+            /* The devices which took the id: all of them, or every other one as when some
+             * BSSIDs have no device; sometimes under a stale id */
+            std::vector<uint64_t> took;
+            for (size_t m = 0; m < r->macs.size(); m++)
+                if ((p[5] & 2) || (m & 1) == 0)
+                    took.push_back(r->macs[m]);
+            t.carried((p[5] & 0x0c) == 0x0c ? r->stream_id + 1 : r->stream_id, took, us);
             if ((p[5] & 1) && r->alert)
                 t.alert_failed(r->stream_id);
         }
