@@ -96,6 +96,10 @@ TEST_XMCI_BIN = test_cellat_xmci
 # Pins the field order (RSSI in the 4th column, the band in the LAST, ABND)
 # against a measured reply and the manual's worked example.
 TEST_RFSTS_BIN = test_cellat_rfsts
+# Sierra AT!GSTATUS? decode core. Includes cellat_gstatus.inc and
+# cellat_qeng.inc. Pins both label sets (EM919x and MDM9x15/9x30) and that a
+# GSM/WCDMA reply yields no LTE cell.
+TEST_GSTATUS_BIN = test_cellat_gstatus
 # AT+QSCAN=3,1 full-band-scan decode core. Includes cellat_qscan.inc and
 # cellat_qeng.inc (parse_qscan reuses the qeng decode helpers), the same text
 # capture_cell_at.c compiles.
@@ -211,6 +215,7 @@ SELFTEST_BINS = $(TEST_SERIAL_BIN) \
 	$(TEST_GTCCINFO_BIN) \
 	$(TEST_XMCI_BIN) \
 	$(TEST_RFSTS_BIN) \
+	$(TEST_GSTATUS_BIN) \
 	$(TEST_QSCAN_BIN) \
 	$(TEST_STD3GPP_BIN) \
 	$(TEST_SERIAL_PORT_BIN) \
@@ -271,6 +276,9 @@ $(TEST_XMCI_BIN):	test_cellat_xmci.c cellat_xmci.inc cellat_gtccinfo.inc cellat_
 $(TEST_RFSTS_BIN):	test_cellat_rfsts.c cellat_rfsts.inc cellat_qeng.inc cellat_selftest_json.h
 		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_RFSTS_BIN) test_cellat_rfsts.c
 
+$(TEST_GSTATUS_BIN):	test_cellat_gstatus.c cellat_gstatus.inc cellat_qeng.inc cellat_selftest_json.h
+		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_GSTATUS_BIN) test_cellat_gstatus.c
+
 $(TEST_QSCAN_BIN):	test_cellat_qscan.c cellat_qscan.inc cellat_qeng.inc cellat_selftest_json.h
 		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_QSCAN_BIN) test_cellat_qscan.c
 
@@ -327,6 +335,7 @@ clean:
 	@-rm -f $(TEST_GTCCINFO_BIN)
 	@-rm -f $(TEST_XMCI_BIN)
 	@-rm -f $(TEST_RFSTS_BIN)
+	@-rm -f $(TEST_GSTATUS_BIN)
 	@-rm -f $(TEST_SERIAL_PORT_BIN)
 	@-rm -f $(TEST_STD3GPP_BIN)
 	@-rm -f $(TEST_SERIAL_BIN)
