@@ -1721,31 +1721,24 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
             case 8:
                 packinfo->subtype = packet_sub_data_qos_data;
-                packinfo->header_offset += 2;
                 break;
             case 9:
                 packinfo->subtype = packet_sub_data_qos_data_cf_ack;
-                packinfo->header_offset += 2;
                 break;
             case 10:
                 packinfo->subtype = packet_sub_data_qos_data_cf_poll;
-                packinfo->header_offset += 2;
                 break;
             case 11:
                 packinfo->subtype = packet_sub_data_qos_data_cf_ack_poll;
-                packinfo->header_offset += 2;
                 break;
             case 12:
                 packinfo->subtype = packet_sub_data_qos_null;
-                packinfo->header_offset += 2;
                 break;
             case 14:
                 packinfo->subtype = packet_sub_data_qos_cf_poll_nod;
-                packinfo->header_offset += 2;
                 break;
             case 15:
                 packinfo->subtype = packet_sub_data_qos_cf_ack_poll;
-                packinfo->header_offset += 2;
                 break;
             default:
                 packinfo->corrupt = 1;
@@ -1765,21 +1758,16 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
             if (packinfo->bssid_mac.longmac == 0)
                 packinfo->bssid_mac = packinfo->source_mac;
 
-            packinfo->header_offset += 24;
             break;
         case distrib_from:
             packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
             packinfo->bssid_mac = mac_addr(addr1, PHY80211_MAC_LEN);
             packinfo->source_mac = mac_addr(addr2, PHY80211_MAC_LEN);
-
-            packinfo->header_offset += 24;
             break;
         case distrib_to:
             packinfo->bssid_mac = mac_addr(addr0, PHY80211_MAC_LEN);
             packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
             packinfo->dest_mac = mac_addr(addr2, PHY80211_MAC_LEN);
-
-            packinfo->header_offset += 24;
             break;
         case distrib_inter:
             // If we aren't long enough to hold a intra-ds packet, bail
@@ -1797,8 +1785,6 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
             packinfo->distrib = distrib_inter;
 
-            // First byte of offsets
-            packinfo->header_offset += 30;
             break;
 
         case distrib_unknown:
@@ -1815,8 +1801,6 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
             packinfo->distrib = distrib_inter;
 
-            // First byte of offsets
-            packinfo->header_offset += 30;
             break;
         default:
             packinfo->corrupt = 1;
@@ -1824,6 +1808,10 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
             return 0;
             break;
         }
+
+        // The body starts after QoS Control and, in QoS frames with Order set, HT Control; a
+        // frame captured shorter than that has no body, and every reader checks the length
+        packinfo->header_offset = dot11_data_header::len(fc);
 
         // WEP/Protected on data frames means encrypted, not WEP, sometimes
         if (fc.wep()) {
