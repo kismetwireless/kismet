@@ -405,6 +405,36 @@ struct dot11_mgmt_header {
     }
 };
 
+// Data frame header: a fourth address when both DS bits are set, QoS Control in the QoS subtypes,
+// and in QoS frames the +HTC (Order) bit adds a 4 byte HT Control field before the body.  Order
+// on a non-QoS data frame never means HT Control (802.11-2020 9.2.4.1.10, 9.3.2.1).
+struct dot11_data_header {
+    static constexpr std::size_t base_len = 24;
+    static constexpr std::size_t addr4_len = 6;
+    static constexpr std::size_t qos_control_len = 2;
+    static constexpr std::size_t ht_control_len = 4;
+
+    static constexpr bool qos(const dot11_frame_control& fc) {
+        return fc.subtype() & 0x08;
+    }
+
+    static constexpr std::size_t len(const dot11_frame_control& fc) {
+        std::size_t l = base_len;
+
+        if (fc.to_ds() && fc.from_ds())
+            l += addr4_len;
+
+        if (qos(fc)) {
+            l += qos_control_len;
+
+            if (fc.order())
+                l += ht_control_len;
+        }
+
+        return l;
+    }
+};
+
 namespace dot11_wire_test {
     constexpr uint8_t fc_beacon[2] = {0x80, 0x00};
     constexpr uint8_t fc_data_tods_prot[2] = {0x08, 0x41};
@@ -418,6 +448,18 @@ namespace dot11_wire_test {
     constexpr uint8_t fc_probe_resp_htc[2] = {0x50, 0x80};
     static_assert(dot11_mgmt_header::len(dot11_frame_control(fc_beacon)) == 24);
     static_assert(dot11_mgmt_header::len(dot11_frame_control(fc_probe_resp_htc)) == 28);
+
+    constexpr uint8_t fc_data_order[2] = {0x08, 0x81};
+    constexpr uint8_t fc_qos_data[2] = {0x88, 0x01};
+    constexpr uint8_t fc_qos_data_htc[2] = {0x88, 0x81};
+    constexpr uint8_t fc_qos_data_wds_htc[2] = {0x88, 0x83};
+    constexpr uint8_t fc_qos_null_htc[2] = {0xc8, 0x81};
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_data_tods_prot)) == 24);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_data_order)) == 24);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_data)) == 26);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_data_htc)) == 30);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_data_wds_htc)) == 36);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_null_htc)) == 30);
 
     // sequence 0x123, fragment 4
     constexpr uint8_t fs[2] = {0x34, 0x12};
