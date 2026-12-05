@@ -270,8 +270,13 @@ protected:
             const finished_file& f, const std::shared_ptr<kismetdb_journal::log_file_watch>& watch);
 
     // The current file's path against the file Kismet made, made with the file; set with db
-    // to itself, read with a writer guard.  Each user keeps the one of the file it has.
+    // to itself and under file_watch_mutex, read with a writer guard or file_watch_mutex.
+    // Each user keeps the one of the file it has.
     std::shared_ptr<kismetdb_journal::log_file_watch> file_watch;
+    // A leaf lock, so serializing the log record doesn't wait on the writers or a rotation
+    mutable std::mutex file_watch_mutex;
+    void set_file_watch(std::shared_ptr<kismetdb_journal::log_file_watch> w);
+    virtual uint64_t path_moved_since() const override;
     // kis_log_ephemeral_dangerous: each file is unlinked as it opens
     bool log_ephemeral = false;
     // The one report of a file moved from its path, if it was; no locks held

@@ -220,9 +220,24 @@ public:
     virtual void pre_serialize() override {
         tracker_component::pre_serialize();
         log_rotate_overdue->set(rotate_overdue_since.load());
+
+        const auto moved = path_moved_since();
+        log_moved_since->set(moved);
+        log_error->set(moved != 0 ? moved_error : "");
     }
 
 protected:
+    static constexpr const char *moved_error =
+        "the file at this path was moved, replaced or removed while Kismet was writing it, "
+        "and isn't this log; Kismet keeps logging to its own file under its new name";
+
+    // When the file at log_path was found to no longer be this log's (unix time), 0 while it
+    // is; serialized as kismet.logfile.moved_since, with the reason in kismet.logfile.error.
+    // Called while serializing, so it takes no lock that serializing a log record could hold.
+    virtual uint64_t path_moved_since() const {
+        return 0;
+    }
+
     // When the next file was due but held up (unix time), 0 when it isn't; serialized as
     // kismet.logfile.rotate_overdue_since
     std::atomic<uint64_t> rotate_overdue_since{0};
@@ -244,6 +259,11 @@ protected:
         register_field("kismet.logfile.rotate_overdue_since",
                 "when the next file was due but held up (unix time), 0 when it isn't",
                 &log_rotate_overdue);
+        register_field("kismet.logfile.moved_since",
+                "when the file at the log path was found moved or replaced and no longer this "
+                "log (unix time), 0 when it isn't", &log_moved_since);
+        register_field("kismet.logfile.error", "why the log isn't working as it should, empty "
+                "when it is", &log_error);
 
     }
 
@@ -258,6 +278,8 @@ protected:
     std::shared_ptr<tracker_element_uint8> log_open;
     std::shared_ptr<tracker_element_string> log_template;
     std::shared_ptr<tracker_element_uint64> log_rotate_overdue;
+    std::shared_ptr<tracker_element_uint64> log_moved_since;
+    std::shared_ptr<tracker_element_string> log_error;
 };
 
 class log_tracker : public tracker_component, public lifetime_global, public deferred_startup, 

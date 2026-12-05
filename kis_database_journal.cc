@@ -22,6 +22,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <ctime>
 #include <system_error>
 #include <thread>
 
@@ -428,8 +429,12 @@ bool log_file_watch::check(bool unknown_is_moved) {
         return moved_;
 
     const auto s = log_path_state(path_, made_);
-    if (s == path_state::moved || (s == path_state::unknown && unknown_is_moved))
+    if (s == path_state::moved || (s == path_state::unknown && unknown_is_moved)) {
+        // Two threads may find it at once; the first time stays
+        uint64_t none = 0;
+        moved_since_.compare_exchange_strong(none, static_cast<uint64_t>(time(nullptr)));
         moved_ = true;
+    }
 
     return moved_;
 }

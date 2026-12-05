@@ -890,7 +890,8 @@ void kis_database_logfile::close_log() {
     std::string path;
     const auto log_uuid = get_log_uuid();
     const auto journal = journal_active.load();
-    const auto watch = std::exchange(file_watch, nullptr);
+    const auto watch = file_watch;
+    set_file_watch(nullptr);
     bool close_now;
     sqlite3 *h;
 
@@ -1103,9 +1104,24 @@ bool kis_database_logfile::open_new_file(const std::string& path,
         journal_err += (journal_err.empty() ? "" : "; ") + begin_err;
 
     // An ephemeral log has no path to check from now on
-    file_watch = std::make_shared<kismetdb_journal::log_file_watch>(path, made_id, !log_ephemeral);
+    set_file_watch(std::make_shared<kismetdb_journal::log_file_watch>(path, made_id, !log_ephemeral));
 
     return true;
+}
+
+void kis_database_logfile::set_file_watch(std::shared_ptr<kismetdb_journal::log_file_watch> w) {
+    std::lock_guard<std::mutex> lk(file_watch_mutex);
+    file_watch = std::move(w);
+}
+
+uint64_t kis_database_logfile::path_moved_since() const {
+    std::shared_ptr<kismetdb_journal::log_file_watch> w;
+    {
+        std::lock_guard<std::mutex> lk(file_watch_mutex);
+        w = file_watch;
+    }
+
+    return w != nullptr ? w->moved_since() : 0;
 }
 
 void kis_database_logfile::check_log_dir(const std::string& path) {

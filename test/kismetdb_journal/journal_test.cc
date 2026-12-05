@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <thread>
 
@@ -2367,22 +2368,29 @@ static void test_log_file_watch() {
 
     log_file_watch w{p, made, true};
     CHECK(!w.check(false) && !w.check(true) && !w.moved());
+    CHECK(w.moved_since() == 0);
     CHECK(log_path_state(p, made) == path_state::ours);
 
     const auto moved = fresh("watch_moved.kismet");
     plant_over(p, moved);
     CHECK(log_path_state(p, made) == path_state::moved);
+    const auto before = static_cast<uint64_t>(time(nullptr));
     CHECK(w.check(false) && w.moved());
+    const auto since = w.moved_since();
+    CHECK(since >= before && since <= static_cast<uint64_t>(time(nullptr)));
     CHECK(w.claim_report());
     CHECK(!w.claim_report());
 
-    // Put back: still moved, as it could be swapped again at any time
+    // Put back: still moved, as it could be swapped again at any time, and since the first time
     CHECK(rename(moved.c_str(), p.c_str()) == 0);
     CHECK(log_path_state(p, made) == path_state::ours);
+    std::this_thread::sleep_for(milliseconds(1100));
     CHECK(w.check(false) && w.moved());
+    CHECK(w.moved_since() == since);
 
     log_file_watch gone{dir + "/watch_none.kismet", made, true};
     CHECK(gone.check(false));
+    CHECK(gone.moved_since() != 0);
 
     const auto l = fresh("watch_link.kismet");
     CHECK(symlink(p.c_str(), l.c_str()) == 0);
@@ -2393,6 +2401,7 @@ static void test_log_file_watch() {
     // Unlinked on purpose
     log_file_watch ephemeral{dir + "/watch_none.kismet", made, false};
     CHECK(!ephemeral.check(true) && !ephemeral.moved());
+    CHECK(ephemeral.moved_since() == 0);
 
     // An archiver moving a finished log hasn't moved a running one
     log_file_watch fin{p, made, true};
@@ -2400,6 +2409,7 @@ static void test_log_file_watch() {
     fin.finished();
     CHECK(rename(p.c_str(), moved.c_str()) == 0);
     CHECK(!fin.check(true) && !fin.moved());
+    CHECK(fin.moved_since() == 0);
     CHECK(rename(moved.c_str(), p.c_str()) == 0);
     sqlite3_close_v2(h);
 
@@ -2429,7 +2439,9 @@ static void test_log_file_watch() {
     CHECK(log_path_state(inner, inner_made) == path_state::unknown);
     log_file_watch closed{inner, inner_made, true};
     CHECK(!closed.check(false) && !closed.moved());
+    CHECK(closed.moved_since() == 0);
     CHECK(closed.check(true) && closed.moved());
+    CHECK(closed.moved_since() != 0);
     CHECK(chmod(sub.c_str(), 0700) == 0);
     unlink(inner.c_str());
     rmdir(sub.c_str());
