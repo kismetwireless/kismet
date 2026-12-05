@@ -222,15 +222,21 @@ AS_IF([test x"$GCC_MAJOR" = x"13" -o x"$GCC_MAJOR" = x"14"],
 
 # Only pass the -Wno-foo options the compiler knows.  gcc ignores unknown ones
 # until something else warns, then lists each of them; it does reject an unknown
-# -Wfoo, so test that form.
+# -Wfoo, so test that form.  An option is known when it adds no diagnostics to
+# an empty program; the user's own flags may already warn there (gcc 12 with
+# CPPFLAGS=-D_FORTIFY_SOURCE=3 redefines its built-in value), so compare against
+# that baseline instead of using -Werror.
 dnl KIS_CHECK_WNO(OUTPUT-VARIABLE, FLAGS-VARIABLE, WARNINGS)
 AC_DEFUN([KIS_CHECK_WNO], [
     AC_MSG_CHECKING([which warnings can be disabled for $1])
     kis_wno_save="$$2"
     $1=""
+    kis_wno_base=""
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [])], [kis_wno_base=`cat conftest.err`])
     for kis_wno in $3; do
-        $2="$kis_wno_save -Werror -W$kis_wno"
-        AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [])], [$1="$$1 -Wno-$kis_wno"])
+        $2="$kis_wno_save -W$kis_wno"
+        AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [])],
+            [AS_IF([test "x`cat conftest.err`" = "x$kis_wno_base"], [$1="$$1 -Wno-$kis_wno"])])
     done
     $2="$kis_wno_save"
     AC_MSG_RESULT([$$1])
