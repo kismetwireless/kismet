@@ -25,7 +25,10 @@
  *
  */
 
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 #include <kaitai/kaitaistream.h>
@@ -41,6 +44,16 @@ public:
         dot1x_type_eap_packet = 0x00,
         dot1x_type_eap_key = 0x03
     };
+
+    // The 802.1X header as the frame declares it; the body length is not checked against the
+    // captured bytes, so it may only be used to judge the frame, never to bound a read
+    struct dot1x_header {
+        uint8_t version = 0;
+        uint8_t type = 0;
+        uint16_t len = 0;
+    };
+
+    static std::optional<dot1x_header> peek_header(std::string_view data);
 
     dot11_wpa_eap() { }
     ~dot11_wpa_eap() { }

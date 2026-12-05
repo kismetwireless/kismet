@@ -22,6 +22,21 @@
 
 #include "dot11_wpa_eap.h"
 
+std::optional<dot11_wpa_eap::dot1x_header> dot11_wpa_eap::peek_header(std::string_view data) {
+    // version, type, big endian body length
+    constexpr size_t dot1x_header_len = 4;
+
+    if (data.length() < dot1x_header_len)
+        return std::nullopt;
+
+    dot1x_header h;
+    h.version = static_cast<uint8_t>(data[0]);
+    h.type = static_cast<uint8_t>(data[1]);
+    h.len = static_cast<uint16_t>((static_cast<uint8_t>(data[2]) << 8) | static_cast<uint8_t>(data[3]));
+
+    return h;
+}
+
 void dot11_wpa_eap::parse(std::shared_ptr<kaitai::kstream> p_io) {
     m_dot1x_version = p_io->read_u1();
     m_dot1x_type = p_io->read_u1();

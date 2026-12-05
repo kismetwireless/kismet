@@ -3511,6 +3511,21 @@ kis_80211_phy::packet_dot11_eapol_handshake(kis_packet* in_pack, dot11_tracked_d
 
     pos += sizeof(eapol_llc);
 
+    // Look for rtl8195 overflows.  Judge the length the key frame declares before parsing it: an
+    // exploit frame is usually shorter than its declared length, and the parser stops there.
+    constexpr uint16_t rtl8195_key_len_max = 512;
+    const auto dot1x = dot11_wpa_eap::peek_header(chunk->substr(pos));
+
+    if (dot1x && dot1x->type == dot11_wpa_eap::dot1x_type_eap_key && dot1x->len > rtl8195_key_len_max) {
+        alertracker->raise_alert(alert_rtl8195_vdoo_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac,
+                packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                fmt::format("RSN key frame has a length of {}; lengths greater than "
+                    "512 may be used to exploit RTL8195 driver implementations",
+                    dot1x->len));
+    }
+
     // Make an in-memory zero-copy stream instance to the packet contents after
     // the SNAP/LLC header
     membuf eapol_membuf((char *) &(chunk->data()[pos]),
@@ -3526,17 +3541,6 @@ kis_80211_phy::packet_dot11_eapol_handshake(kis_packet* in_pack, dot11_tracked_d
         // We only care about RSN keys
         if (eap.dot1x_type() != dot11_wpa_eap::dot1x_type_eap_key) {
             return nullptr;
-        }
-
-        // Look for rtl8195 overflows
-        if (eap.dot1x_len() > 512) {
-            alertracker->raise_alert(alert_rtl8195_vdoo_ref, in_pack,
-                    packinfo->bssid_mac, packinfo->source_mac,
-                    packinfo->dest_mac, packinfo->other_mac,
-                    packinfo->channel,
-                    fmt::format("RSN key frame has a length of {}; lengths greater than "
-                        "512 may be used to exploit RTL8195 driver implementations",
-                        eap.dot1x_len()));
         }
 
         auto dot1xkey = eap.dot1x_content_key();

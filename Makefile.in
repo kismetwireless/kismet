@@ -282,6 +282,11 @@ TEST_DOT11_KARMA = test/dot11_karma/karma_test
 TEST_DOT11_KARMA_O = \
 	test/dot11_karma/karma_test.cc.o
 
+# The 802.1X header length check behind the RTL8195 alert; built on request
+TEST_DOT11_EAPOL_HEADER = test/dot11_eapol/header_test
+TEST_DOT11_EAPOL_HEADER_O = \
+	test/dot11_eapol/header_test.cc.o dot11_parsers/dot11_wpa_eap.cc.o kaitaistream.cc.o
+
 # The 802.11 directed beacon detection and BSSID list tests; built on request
 TEST_DOT11_DIRECTED_BEACON = test/dot11_directed_beacon/directed_beacon_test
 TEST_DOT11_DIRECTED_BEACON_O = \
@@ -783,6 +788,9 @@ $(TEST_DOT11_SEQSTREAM):	$(TEST_DOT11_SEQSTREAM_O)
 
 $(TEST_DOT11_KARMA):	$(TEST_DOT11_KARMA_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_KARMA) $(TEST_DOT11_KARMA_O) $(CXXLIBS)
+
+$(TEST_DOT11_EAPOL_HEADER):	$(TEST_DOT11_EAPOL_HEADER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_EAPOL_HEADER) $(TEST_DOT11_EAPOL_HEADER_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_DOT11_DIRECTED_BEACON):	$(TEST_DOT11_DIRECTED_BEACON_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_DIRECTED_BEACON) $(TEST_DOT11_DIRECTED_BEACON_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -1619,6 +1627,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_seqstream/*.o $(TEST_DOT11_SEQSTREAM)
 	@-rm -f test/btle_expire/*.o $(TEST_BTLE_EXPIRE)
 	@-rm -f test/dot11_karma/*.o $(TEST_DOT11_KARMA)
+	@-rm -f test/dot11_eapol/*.o $(TEST_DOT11_EAPOL_HEADER)
 	@-rm -f test/dot11_directed_beacon/*.o $(TEST_DOT11_DIRECTED_BEACON)
 	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
