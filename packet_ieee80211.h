@@ -394,6 +394,17 @@ struct dot11_fixed_parameters {
     constexpr bool agility() const { return capability & 0x0080; }
 };
 
+// Management frame header; the +HTC (Order) bit adds a 4 byte HT Control field after it,
+// before the fixed fields and elements (802.11-2020 9.2.4.1.10, 9.3.3.2)
+struct dot11_mgmt_header {
+    static constexpr std::size_t base_len = 24;
+    static constexpr std::size_t ht_control_len = 4;
+
+    static constexpr std::size_t len(const dot11_frame_control& fc) {
+        return fc.order() ? base_len + ht_control_len : base_len;
+    }
+};
+
 namespace dot11_wire_test {
     constexpr uint8_t fc_beacon[2] = {0x80, 0x00};
     constexpr uint8_t fc_data_tods_prot[2] = {0x08, 0x41};
@@ -403,6 +414,10 @@ namespace dot11_wire_test {
     static_assert(dot11_frame_control(fc_data_tods_prot).to_ds());
     static_assert(!dot11_frame_control(fc_data_tods_prot).from_ds());
     static_assert(dot11_frame_control(fc_data_tods_prot).wep());
+
+    constexpr uint8_t fc_probe_resp_htc[2] = {0x50, 0x80};
+    static_assert(dot11_mgmt_header::len(dot11_frame_control(fc_beacon)) == 24);
+    static_assert(dot11_mgmt_header::len(dot11_frame_control(fc_probe_resp_htc)) == 28);
 
     // sequence 0x123, fragment 4
     constexpr uint8_t fs[2] = {0x34, 0x12};
