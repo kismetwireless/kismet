@@ -1,0 +1,334 @@
+/*
+    This file is part of Kismet
+
+    Kismet is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 2 of the License, or
+    (at your option) any later version.
+
+    Kismet is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Kismet; if not, write to the Free Software
+    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+*/
+
+/*
+    Selftest for the Sierra AT!GSTATUS? decode core.
+
+    Two label sets are under test: the EM919x one the parser was written
+    against ("LTE dl bw:", "PCC Rx0 RSRP:") and the one the MDM9x15/9x30
+    modules (EM7305, EM7455) write ("LTE bw:", "RSRP (dBm):"). Both must give
+    the same keys. The mode under test is
+    "System mode:": a GSM or WCDMA reply still carries a "Cell ID:", and must
+    not come out as an LTE cell.
+
+    The EM7455 and EM7305 replies keep the modules' layout and signal values;
+    the EM919x replies use the labels the parser was written against, the NR5G
+    one as in the EM9 command reference. Every identifier and channel is
+    synthetic: PLMN 001/01 or 001/001, placeholder TAC, cell ID, PCI and
+    channel numbers.
+*/
+
+#ifdef CELL_SELFTEST
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cellat_selftest_json.h"
+#include <sys/time.h>
+
+#define JSON_BUF_MAX 4096
+#define MAX_OBS 8
+
+#include "cellat_qeng.inc"
+#include "cellat_gstatus.inc"
+
+static int g_fails = 0;
+
+static void check(int cond, const char *what) {
+    if (cond) {
+        printf("  OK    %s\n", what);
+    } else {
+        printf("  FAIL  %s\n", what);
+        g_fails++;
+    }
+}
+
+static void check_has(const char *json, const char *frag, const char *what) {
+    if (json_has(json, frag)) {
+        printf("  OK    %s\n", what);
+    } else {
+        printf("  FAIL  %s (expected %s)\n     in: %s\n", what, frag, json);
+        g_fails++;
+    }
+}
+
+static void check_lacks(const char *json, const char *frag, const char *what) {
+    if (!strstr(json, frag)) {
+        printf("  OK    %s\n", what);
+    } else {
+        printf("  FAIL  %s (unexpected %s)\n     in: %s\n", what, frag, json);
+        g_fails++;
+    }
+}
+
+/* --- EM919x labels, LTE, idle. --- */
+static const char *GSTATUS_EM919X_LTE =
+    "!GSTATUS: \r\n"
+    "Current Time:  4231\t\tTemperature: 36\r\n"
+    "System mode:   LTE        \tPS state:    Attached\r\n"
+    "LTE band:      B66    \t\tLTE dl bw:   20 MHz\r\n"
+    "LTE Rx chan:   66436\t\tLTE Tx chan: 132436\r\n"
+    "PCC Rx0 RSRP:  -98\t\tPCC Rx1 RSRP: -101\r\n"
+    "TAC:           1a2b (6699)\r\n"
+    "RSRQ (dB):     -12\t\tCell ID:     01a2b302 (27439874)\r\n"
+    "SINR (dB):     8.4\r\n"
+    "\r\nOK\r\n";
+
+/* --- MDM9x30: an EM7455 (SWI9X30C_02.24.05.06) on LTE, limited service, no
+ *     SIM. The module's reply with its layout and signal values; the TAC,
+ *     cell ID and channel are synthetic. One "RSRP (dBm):" per receive
+ *     branch, each beside its RSSI; the diversity branch (RxD) is the
+ *     stronger one here. RSRQ has a decimal. --- */
+static const char *GSTATUS_9X30_LTE =
+    "\r\n!GSTATUS: \r\n"
+    "Current Time:  329078\t\tTemperature: 49\r\n"
+    "Reset Counter: 1\t\tMode:        ONLINE         \r\n"
+    "System mode:   LTE        \tPS state:    Not attached \r\n"
+    "LTE band:      B8     \t\tLTE bw:      10 MHz  \r\n"
+    "LTE Rx chan:   3450\t\tLTE Tx chan: 4294967295\r\n"
+    "LTE CA state:  NOT ASSIGNED\r\n"
+    "EMM state:     Deregistered   \tLimited Service\r\n"
+    "RRC state:     RRC Idle       \r\n"
+    "IMS reg state: No Srv  \t\t\r\n"
+    "\r\n"
+    "PCC RxM RSSI:  -94\t\tRSRP (dBm):  -124\r\n"
+    "PCC RxD RSSI:  -60\t\tRSRP (dBm):  -86\r\n"
+    "Tx Power:      0\t\tTAC:         1a2b (6699)\r\n"
+    "RSRQ (dB):     -8.0\t\tCell ID:     01a2b302 (27439874)\r\n"
+    "SINR (dB):     18.2\r\n"
+    "\r\n\r\nOK\r\n";
+
+/* --- MDM9x15: an EM7305 (SWI9X15C_05.05.58.00) on LTE, no SIM. The
+ *     module's reply with its layout and signal values; the TAC, cell ID
+ *     and channel are synthetic (upper-case hex as the module writes it).
+ *     One RSSI and one RSRP, each at the start of its line; "Bootup Time:"
+ *     instead of "Reset Counter:"; RSRQ an integer. --- */
+static const char *GSTATUS_9X15_LTE =
+    "\r\n!GSTATUS: \r\n"
+    "Current Time:  71\t\tTemperature: 27\r\n"
+    "Bootup Time:   5\t\tMode:        ONLINE         \r\n"
+    "System mode:   LTE        \tPS state:    Not attached \r\n"
+    "LTE band:      B20    \t\tLTE bw:      10 MHz  \r\n"
+    "LTE Rx chan:   6150\t\tLTE Tx chan: 65535\r\n"
+    "EMM state:     Deregistered   \tLimited Service\r\n"
+    "RRC state:     RRC Idle       \r\n"
+    "IMS reg state: No Srv  \t\t\r\n"
+    "\r\n"
+    "RSSI (dBm):    -41\t\tTx Power:    0\r\n"
+    "RSRP (dBm):    -68\t\tTAC:         2B3C (11068)\r\n"
+    "RSRQ (dB):     -11\t\tCell ID:     01A2B302 (27439874)\r\n"
+    "SINR (dB):     20.6\r\n"
+    "\r\n\r\nOK\r\n";
+
+/* --- MDM9x15 camped on GSM: an EM7305 (SWI9X15C_05.05.58.00), no SIM. The
+ *     module's reply with a synthetic cell ID and channel; it reports LAC
+ *     0000 here. A Cell ID, no LTE fields. --- */
+static const char *GSTATUS_9X15_GSM =
+    "\r\n!GSTATUS: \r\n"
+    "Current Time:  127\t\tTemperature: 27\r\n"
+    "Bootup Time:   5\t\tMode:        ONLINE         \r\n"
+    "System mode:   GSM        \tPS state:    Not attached \r\n"
+    "GSM band:      GSM900     \r\n"
+    "GSM channel:   10\r\n"
+    "GMM (PS) state:DEREGISTERED   \tPLMN SEARCH    \r\n"
+    "MM (CS) state: IDLE           \tNO IMSI        \r\n"
+    "\r\n"
+    "Serving cell:  10 (GSM 900    )\r\n"
+    "RX level (dBm):-58.6875 \tLAC:         0000 (0)\r\n"
+    "GPRS state:    GPRS IDLE      \tCell ID:     00002B3C (11068)\r\n"
+    "\r\n\r\nOK\r\n";
+
+/* --- WCDMA, and no service at all. --- */
+static const char *GSTATUS_WCDMA =
+    "!GSTATUS: \r\n"
+    "System mode:   WCDMA      \tPS state:    Attached     \r\n"
+    "WCDMA band:    B1     \t\tWCDMA channel: 10688\r\n"
+    "LAC:           1a2b (6699)\t\tCell ID:     01a2b302 (27439874)\r\n"
+    "\r\nOK\r\n";
+
+static const char *GSTATUS_NO_SERVICE =
+    "!GSTATUS: \r\n"
+    "System mode:   No service \tPS state:    Not attached \r\n"
+    "\r\nOK\r\n";
+
+/* --- An LTE anchor reply with NR5G lines ahead of the LTE ones: the LTE
+ *     labels must not be read out of their NR5G twins. --- */
+static const char *GSTATUS_LTE_WITH_NR_FIRST =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached\r\n"
+    "NR5G TAC:        2b3c00     \r\n"
+    "NR5G RSRP (dBm): -110       \tNR5G RSRQ (dB):  -14\r\n"
+    "NR5G SINR (dB):  1.5\r\n"
+    "LTE band:      B3     \t\tLTE bw:      20 MHz  \r\n"
+    "LTE Rx chan:   1300\r\n"
+    "PCC RxM RSSI:  -65\t\tRSRP (dBm):  -95\r\n"
+    "Tx Power:      0\t\tTAC:         1a2b (6699)\r\n"
+    "RSRQ (dB):     -10\t\tCell ID:     01a2b302 (27439874)\r\n"
+    "SINR (dB):     12.4\r\n"
+    "\r\nOK\r\n";
+
+/* --- NR5G SA, as in the EM9 command reference, and its AT!NRPCI? reply. --- */
+static const char *GSTATUS_NR5G_SA =
+    "!GSTATUS: \r\n"
+    "Current Time:  423212         Temperature: 36\r\n"
+    "System mode:   NR5G           PS state:    Not attached\r\n"
+    "NR5G TAC:        1a2b00       NR5G Cell ID:    1A2B9D138 (7025054008)\r\n"
+    "NR5G MCC-MNC:    001-001\r\n"
+    "NR5G band:       n41          NR5G Carrier ID: 0\r\n"
+    "NR5G dl bw:      20 MHz\r\n"
+    "NR5G Rx chan:    499200\r\n"
+    "NR5G RSRP (dBm): -104        NR5G RSRQ (dB):  -15\r\n"
+    "NR5G SINR (dB):   0.5\r\n"
+    "\r\nOK\r\n";
+
+static const char *NRPCI_REPLY = "!NRPCI: 123\r\n\r\nOK\r\n";
+
+/* --- The EM7455's AT!LTEINFO? reply to the GSTATUS_9X30_LTE poll, in its
+ *     layout, with synthetic PLMN, TAC, cell ID, EARFCN and PCI. --- */
+static const char *LTEINFO_9X30 =
+    "\r\n!LTEINFO: \r\n"
+    "Serving:   EARFCN MCC MNC   TAC      CID Bd D U SNR PCI  RSRQ   RSRP   RSSI RXLV\r\n"
+    "             3450 001  01  6699 01a2b302  8 3 3  18   1  -8.0  -86.0  -60.8  42\r\n"
+    "\r\n"
+    "IntraFreq:                                          PCI  RSRQ   RSRP   RSSI RXLV\r\n"
+    "                                                      1  -8.0  -86.0  -60.8  42\r\n"
+    "\r\n"
+    "InterFreq: EARFCN ThresholdLow ThresholdHi Priority PCI  RSRQ   RSRP   RSSI RXLV\r\n"
+    "\r\n"
+    "GSM:       ThreshL ThreshH Prio NCC ARFCN 1900 valid BSIC RSSI RXLV\r\n"
+    "\r\n"
+    "WCDMA:     UARFCN ThreshL ThreshH Prio PSC   RSCP  ECN0 RXLV\r\n"
+    "\r\n"
+    "CDMA 1x:   Chan BC Offset Phase Str\r\n"
+    "\r\n"
+    "CDMA HRPD: Chan BC Offset Phase Str\r\n"
+    "\r\n\r\nOK\r\n";
+
+/* --- No "System mode:" line: keep reading it as LTE. --- */
+static const char *GSTATUS_NO_MODE =
+    "!GSTATUS: \r\n"
+    "LTE band:      B3     \t\tLTE bw:      10 MHz  \r\n"
+    "PCC RxM RSSI:  -65\t\tRSRP (dBm):  -95\r\n"
+    "\r\nOK\r\n";
+
+int main(void) {
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    int n;
+
+    printf("[1] EM919x labels: unchanged\n");
+    n = parse_gstatus_reply(GSTATUS_EM919X_LTE, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "rat LTE");
+        check_has(obs[0], "\"band\":66", "band");
+        check_has(obs[0], "\"bandwidth\":20", "bandwidth from LTE dl bw");
+        check_has(obs[0], "\"earfcn\":66436", "earfcn");
+        check_has(obs[0], "\"rsrp\":-98", "rsrp from PCC Rx0 RSRP");
+        check_has(obs[0], "\"rsrq\":-12", "rsrq");
+        check_has(obs[0], "\"sinr\":8", "sinr, fractional");
+        check_has(obs[0], "\"tac\":6699", "tac");
+        check_has(obs[0], "\"cell_id\":27439874", "cell id");
+    }
+
+    printf("\n[2] MDM9x30 labels: rsrp, bandwidth and a decimal rsrq are read\n");
+    n = parse_gstatus_reply(GSTATUS_9X30_LTE, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "rat LTE");
+        check_has(obs[0], "\"band\":8", "band");
+        check_has(obs[0], "\"bandwidth\":10", "bandwidth from LTE bw");
+        check_has(obs[0], "\"earfcn\":3450", "earfcn");
+        check_has(obs[0], "\"rsrp\":-86", "rsrp of the stronger branch (RxD)");
+        check_lacks(obs[0], "\"rsrp\":-124", "not the weaker branch");
+        check_has(obs[0], "\"rsrq\":-8", "rsrq -8.0");
+        check_has(obs[0], "\"sinr\":18", "sinr");
+        check_has(obs[0], "\"tac\":6699", "tac");
+        check_has(obs[0], "\"cell_id\":27439874", "cell id");
+    }
+
+    printf("\n[2b] MDM9x15 labels: rsrp and bandwidth are read\n");
+    n = parse_gstatus_reply(GSTATUS_9X15_LTE, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"band\":20", "band");
+        check_has(obs[0], "\"bandwidth\":10", "bandwidth from LTE bw");
+        check_has(obs[0], "\"earfcn\":6150", "earfcn");
+        check_has(obs[0], "\"rsrp\":-68", "rsrp at the start of its line");
+        check_has(obs[0], "\"rsrq\":-11", "rsrq");
+        check_has(obs[0], "\"sinr\":20", "sinr");
+        check_has(obs[0], "\"tac\":11068", "tac, upper-case hex");
+        check_has(obs[0], "\"cell_id\":27439874", "cell id");
+    }
+
+    printf("\n[3] GSM, WCDMA and no service yield no LTE cell\n");
+    check(parse_gstatus_reply(GSTATUS_9X15_GSM, NULL, obs, MAX_OBS) == 0, "GSM -> none");
+    check(parse_gstatus_reply(GSTATUS_WCDMA, NULL, obs, MAX_OBS) == 0, "WCDMA -> none");
+    check(parse_gstatus_reply(GSTATUS_NO_SERVICE, NULL, obs, MAX_OBS) == 0,
+          "no service -> none");
+    check(gstatus_rat(GSTATUS_9X15_GSM) == NULL, "gstatus_rat: GSM is not LTE");
+
+    printf("\n[4] LTE labels are not read out of NR5G ones\n");
+    n = parse_gstatus_reply(GSTATUS_LTE_WITH_NR_FIRST, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rsrp\":-95", "LTE rsrp");
+        check_has(obs[0], "\"rsrq\":-10", "LTE rsrq");
+        check_has(obs[0], "\"sinr\":12", "LTE sinr");
+        check_has(obs[0], "\"tac\":6699", "LTE tac");
+        check_lacks(obs[0], "-110", "not the NR5G rsrp");
+    }
+
+    printf("\n[5] NR5G SA with its AT!NRPCI? reply\n");
+    n = parse_gstatus_reply(GSTATUS_NR5G_SA, NRPCI_REPLY, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"NR\"", "rat NR");
+        check_has(obs[0], "\"mcc\":\"001\"", "mcc");
+        check_has(obs[0], "\"band\":41", "band");
+        check_has(obs[0], "\"bandwidth\":20", "bandwidth");
+        check_has(obs[0], "\"earfcn\":499200", "nr-arfcn");
+        check_has(obs[0], "\"rsrp\":-104", "rsrp");
+        check_has(obs[0], "\"rsrq\":-15", "rsrq");
+        check_has(obs[0], "\"pci\":123", "pci from AT!NRPCI?");
+        check_has(obs[0], "\"tac\":1714944", "tac");
+    }
+
+    printf("\n[6] LTE with its AT!LTEINFO? reply: pci and plmn\n");
+    n = parse_gstatus_reply(GSTATUS_9X30_LTE, LTEINFO_9X30, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"pci\":1", "pci from the serving line");
+        check_has(obs[0], "\"mcc\":\"001\"", "mcc from the serving line");
+        check_has(obs[0], "\"mnc\":\"01\"", "mnc from the serving line");
+    }
+
+    printf("\n[7] no System mode line: still LTE\n");
+    n = parse_gstatus_reply(GSTATUS_NO_MODE, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "rat LTE");
+        check_has(obs[0], "\"bandwidth\":10", "bandwidth");
+        check_has(obs[0], "\"rsrp\":-95", "rsrp");
+    }
+
+    printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
+    return g_fails ? 1 : 0;
+}
+
+#endif /* CELL_SELFTEST */
