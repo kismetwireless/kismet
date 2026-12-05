@@ -155,6 +155,8 @@ public:
     // once the file is finished, as whatever archives finished logs may move it at once.
     bool check(bool unknown_is_moved);
     bool moved() const { return moved_; }
+    // When check() first found it moved (unix time), 0 while it hasn't
+    uint64_t moved_since() const { return moved_since_; }
     void finished() { finished_ = true; }
     // True once, for the one report of the move
     bool claim_report() { return !reported_.exchange(true); }
@@ -166,6 +168,7 @@ private:
     const file_id made_;
     const bool watched_;
     std::atomic<bool> moved_{false}, finished_{false}, reported_{false};
+    std::atomic<uint64_t> moved_since_{0};
 };
 
 // Which side files of a new log are allowed: none before its journal is set up, and after
