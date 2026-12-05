@@ -226,6 +226,13 @@ static void test_merged() {
     }
 
     CHECK(find_legacy_config_name("hidedata")->kind == config_name_kind::multi);
+
+    // Only the privacy switch is added to by overrides, and only under its stored name
+    static_assert(config_override_appends("dot11.hide_data"));
+    CHECK(!config_override_appends("hidedata"));
+    CHECK(!config_override_appends("dontbeevil"));
+    CHECK(!config_override_appends("dot11.wepkey"));
+    CHECK(!config_override_appends(""));
 }
 
 // legacy.txt: every name master reads, with its kind and its new name

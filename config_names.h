@@ -405,4 +405,33 @@ static_assert(config_names_detail::legacy_names_sorted_unique(config_name_aliase
     return std::nullopt;
 }
 
+namespace config_names_detail {
+    // Options an override adds its values to instead of replacing them.  dot11.hide_data is on
+    // when any value is true, so a site file or --override can turn it on but never off.
+    inline constexpr auto override_appends = std::to_array<std::string_view>({
+        "dot11.hide_data",
+    });
+
+    template<size_t N>
+    constexpr bool override_appends_are_lists(const std::array<std::string_view, N>& t) {
+        for (const auto& n : t) {
+            const auto a = find_config_name(n);
+
+            if (!a || a->kind != config_name_kind::multi)
+                return false;
+        }
+
+        return true;
+    }
+}
+
+static_assert(config_names_detail::override_appends_are_lists(config_names_detail::override_appends),
+        "an option overrides append to must be a list in config_name_aliases");
+
+// True when an override adds to the namespaced option instead of replacing it
+[[nodiscard]] constexpr bool config_override_appends(std::string_view name) noexcept {
+    const auto& t = config_names_detail::override_appends;
+    return std::find(t.begin(), t.end(), name) != t.end();
+}
+
 #endif

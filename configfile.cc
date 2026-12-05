@@ -494,8 +494,8 @@ int config_file::parse_opt_override(const std::string path, bool glob_path) {
         }
 
         // If we only use append +=, concat to an existing value, otherwise
-        // override per usual since we have a '=' and a '+='
-        if (appendonly) {
+        // override per usual since we have a '=' and a '+='; a few options always append
+        if (appendonly || (use_names && config_override_appends(v.first))) {
             for (const auto& uv : v.second) {
                 config_map[v.first].push_back(uv);
             }

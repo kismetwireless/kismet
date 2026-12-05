@@ -556,6 +556,86 @@ static void test_merged_names() {
     }
 }
 
+enum class override_via : uint8_t { opt_override, opt_override_dir, final_override };
+
+// Parses base, then override text loaded the given way; dir files are removed after
+static void parse_with_override(config_file& cf, const std::string& base, const std::string& over,
+        override_via via) {
+    if (via == override_via::opt_override) {
+        cf.parse_config(conf(base + "opt_override=" + conf(over) + "\n"));
+    } else if (via == override_via::opt_override_dir) {
+        const auto dir = path_of(fmt::format("d{}", file_seq++));
+        CHECK(mkdir(dir.c_str(), 0700) == 0);
+        write_file(dir + "/10-a.conf", over);
+        cf.parse_config(conf(base + "opt_override_dir=" + dir + "\n"));
+        unlink((dir + "/10-a.conf").c_str());
+        rmdir(dir.c_str());
+    } else {
+        cf.set_final_override(conf(over));
+        cf.parse_config(conf(base));
+    }
+}
+
+// An override adds to dot11.hide_data instead of replacing it, so no override turns it off
+static void test_hide_data_overrides() {
+    const std::vector<std::string> names{"hidedata", "dontbeevil", "dot11.hide_data"};
+    const std::vector<override_via> vias{override_via::opt_override, override_via::opt_override_dir,
+        override_via::final_override};
+
+    struct override_case {
+        std::string base;
+        std::string over;
+        bool hide;
+    };
+
+    for (const auto via : vias) {
+        const auto label_via = std::to_string(static_cast<int>(via));
+
+        for (const auto& b : names) {
+            for (const auto& o : names) {
+                const std::vector<override_case> cases{
+                    {b + "=true\n", o + "=false\n", true},
+                    {b + "=false\n", o + "=true\n", true},
+                    {b + "=true\n" + b + "=false\n", o + "=false\n" + o + "=false\n", true},
+                    {"", o + "=true\n", true},
+                    {"", o + "=false\n", false},
+                    {b + "=false\n", o + "=false\n", false},
+                    {b + "=false\n", o + "+=true\n", true},
+                };
+
+                for (const auto& c : cases) {
+                    const auto label = label_via + ": " + c.base + " / " + c.over;
+                    config_file cf;
+                    parse_with_override(cf, c.base, c.over, via);
+                    CHECK_NAME(cf.fetch_opt_bool_any("hidedata") == c.hide, label);
+                    CHECK_NAME(cf.fetch_opt_bool_any("dontbeevil") == c.hide, label);
+                    CHECK_NAME(cf.fetch_opt_bool_any("dot11.hide_data") == c.hide, label);
+                    CHECK_NAME(!contains(all_reports(cf), "set more than once"), label);
+                }
+            }
+        }
+
+        // Base values first, then the override's, in load order; the old names are still reported
+        {
+            config_file cf;
+            parse_with_override(cf, "hidedata=true\n", "dontbeevil=false\n", via);
+            CHECK_NAME(cf.fetch_opt_vec("dot11.hide_data") == (std::vector<std::string>{"true", "false"}),
+                    label_via);
+            const auto r = all_reports(cf);
+            CHECK_NAME(contains(r, "hidedata -> dot11.hide_data"), label_via);
+            CHECK_NAME(contains(r, "dontbeevil -> dot11.hide_data"), label_via);
+        }
+
+        // Other lists and single options are still replaced by an override
+        {
+            config_file cf;
+            parse_with_override(cf, "wepkey=a\nwepkey=b\nhttpd_port=1\n", "dot11.wepkey=c\nhttpd.port=2\n", via);
+            CHECK_NAME(cf.fetch_opt_vec("wepkey") == std::vector<std::string>{"c"}, label_via);
+            CHECK_NAME(cf.fetch_opt("httpd_port") == "2", label_via);
+        }
+    }
+}
+
 // hidedata and dontbeevil: either one set to true hides data, as before they were merged
 static void test_hide_data() {
     const std::vector<std::pair<std::string, bool>> cases{
@@ -581,13 +661,7 @@ static void test_hide_data() {
         CHECK_NAME(!contains(all_reports(cf), "set more than once"), text);
     }
 
-    // An override that says false under the other name turns it off, as an override replaces
-    {
-        config_file cf;
-        const auto o = conf("dontbeevil=false\n");
-        cf.parse_config(conf("hidedata=true\nopt_override=" + o + "\n"));
-        CHECK(!cf.fetch_opt_bool_any("hidedata"));
-    }
+    test_hide_data_overrides();
 }
 
 // Saved files keep the old names, so the master reader (and an older Kismet) reads them
