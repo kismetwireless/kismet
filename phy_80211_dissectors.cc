@@ -1200,8 +1200,9 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
             return 0;
         }
 
-        // Fixed fields and elements start after the HT Control field of +HTC frames
-        const std::size_t mgmt_hdr = dot11_mgmt_header::len(fc);
+        // Fixed fields and elements start after the HT Control field of +HTC frames; at most 28
+        // bytes, in the type of header_offset
+        const auto mgmt_hdr = static_cast<unsigned int>(dot11_mgmt_header::len(fc));
 
         if (chunk->length() < mgmt_hdr) {
             packinfo->corrupt = 1;
@@ -1654,6 +1655,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 packinfo->subtype = packet_sub_action_noack;
 
+                packinfo->header_offset = mgmt_hdr;
                 fixparm.reset();
 
                 packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);

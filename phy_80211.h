@@ -280,7 +280,8 @@ class dot11_packinfo : public packet_component {
         ieee_80211_type type;
         ieee_80211_subtype subtype;
 
-        uint8_t mgt_reason_code;
+        // Reason code (disassociation, deauthentication); the algorithm number for authentication
+        uint16_t mgt_reason_code;
 
         // Raw SSID
         std::string ssid;
