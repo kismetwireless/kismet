@@ -118,33 +118,14 @@ public:
     __Proxy(motor_on, uint8_t, bool, bool, motor_on);
     __Proxy(airborne, uint8_t, bool, bool, airborne);
 
+    // Only the fields the flight reg parser decodes (through lat/lon); altitude, attitude
+    // and velocity aren't decoded, so their state bits don't make them valid
     void from_droneid_flight_reg(std::shared_ptr<dot11_ie_221_dji_droneid::dji_subcommand_flight_reg> flight_reg) {
 
         if (flight_reg->state_gps_valid()) {
             location->set(flight_reg->lat(), flight_reg->lon());
-            
-            if (flight_reg->state_alt_valid()) {
-                location->set_alt(flight_reg->altitude());
-                location->set_fix(3);
-            } else {
-                location->set_fix(2);
-            }
+            location->set_fix(2);
         }
-
-        set_yaw(flight_reg->yaw());
-        set_pitch(flight_reg->pitch());
-        set_roll(flight_reg->roll());
-
-        if (flight_reg->state_horiz_valid()) {
-            set_v_east(flight_reg->v_east());
-            set_v_north(flight_reg->v_north());
-        }
-
-        if (flight_reg->state_vup_valid()) 
-            set_v_up(flight_reg->v_up());
-
-        if (flight_reg->state_height_valid())
-            set_height(flight_reg->height());
 
         set_motor_on(flight_reg->state_motor_on());
         set_airborne(flight_reg->state_in_air());

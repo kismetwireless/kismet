@@ -91,14 +91,14 @@ public:
     }
 
 protected:
-    uint8_t m_path_select_proto;
-    uint8_t m_path_select_metric;
-    uint8_t m_congestion_control;
-    uint8_t m_sync_method;
-    uint8_t m_auth_protocol;
+    uint8_t m_path_select_proto = 0;
+    uint8_t m_path_select_metric = 0;
+    uint8_t m_congestion_control = 0;
+    uint8_t m_sync_method = 0;
+    uint8_t m_auth_protocol = 0;
 
-    uint8_t m_formation_info;
-    uint8_t m_capability_info;
+    uint8_t m_formation_info = 0;
+    uint8_t m_capability_info = 0;
 
 };
 
