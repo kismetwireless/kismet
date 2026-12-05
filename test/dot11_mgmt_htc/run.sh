@@ -2,8 +2,10 @@
 # Replay management frames with and without the +HTC (Order) bit through a Kismet build: the
 # HT Control field must not shift the fixed fields or elements, so both captures give the same
 # SSIDs, beacon rate, encryption, BSS timestamp and alerts.  Then the +HTC frames cut at every
-# length, which must not stop Kismet.  Each capture runs in its own Kismet instance, since
-# alerts are throttled by wall clock.
+# length, which must not stop Kismet.  Last, 16 bit reason codes in disassociation and
+# deauthentication frames must raise the invalid code alerts with the whole code, and reason 256
+# must not confirm a WPS wps_monitor probe as reason 0 does.  Each capture runs in its own Kismet
+# instance, since alerts are throttled by wall clock.
 #
 # Usage: test/dot11_mgmt_htc/run.sh [kismet build dir]
 # Needs python3; uses port $HTC_TEST_PORT (2676 by default) on 127.0.0.1, and no remote capture
@@ -18,7 +20,7 @@ if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT;
 # GET a path; "packets" prints the frames read, "summary" what the test compares as JSON
 api() {
     python3 -I - "$PORT" "$1" "$2" <<'EOF'
-import base64, json, sys, urllib.request
+import base64, json, re, sys, urllib.request
 port, path, what = sys.argv[1:4]
 def get(p):
     req = urllib.request.Request("http://127.0.0.1:%s%s" % (port, p))
@@ -32,6 +34,22 @@ try:
     data = get(path)
     if what == "packets":
         print(sum(s.get("kismet.datasource.num_packets", 0) for s in data))
+        sys.exit(0)
+    if what == "reasons":
+        alerts = get("/alerts/all_alerts.json")
+        # the alert gives the code in hex; -1 for text that doesn't parse.  Only the reason code
+        # AP: the WPS deauthentication with reason 256 is invalid too
+        def code(text):
+            m = re.search(r" code ([0-9a-f]+) from ", text)
+            return int(m.group(1), 16) if m else -1
+        def codes(header):
+            return sorted(code(a["kismet.alert.text"]) for a in alerts if a["kismet.alert.header"] == header
+                          and a["kismet.alert.transmitter_mac"] == "02:00:00:4D:48:21")
+        out = {"deauth": codes("DEAUTHCODEINVALID"), "disassoc": codes("DISCONCODEINVALID"),
+               "bcmwps": sorted(a["kismet.alert.transmitter_mac"] for a in alerts
+                                if a["kismet.alert.header"] == "BCMWPSMONITOR"),
+               "wpsprobe": sum(a["kismet.alert.header"] == "WPSFRAGPROBE" for a in alerts)}
+        print(json.dumps(out, sort_keys=True))
         sys.exit(0)
     devs = {d["kismet.device.base.macaddr"]: d for d in data}
     out = {"devices": len(devs)}
@@ -57,8 +75,10 @@ if python3 -I -c 'import socket, sys; socket.create_connection(("127.0.0.1", int
     echo "port $PORT is already in use; set HTC_TEST_PORT"; exit 1
 fi
 
-# The reason code alerts are off by default; the HT Control field read as a reason is invalid
-printf "alert=DEAUTHCODEINVALID,10/min,1/sec\nalert=DISCONCODEINVALID,10/min,1/sec\n" > "$WORK/override.conf"
+# The reason code alerts are off by default; the HT Control field read as a reason is invalid.
+# The reason capture raises several of each in one burst, so none may be throttled
+printf "alert=DEAUTHCODEINVALID,100/min,100/sec\nalert=DISCONCODEINVALID,100/min,100/sec\n" > "$WORK/override.conf"
+printf "alert=BCMWPSMONITOR,100/min,100/sec\nalert=WPSFRAGPROBE,100/min,100/sec\n" >> "$WORK/override.conf"
 printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=htctest\nhttpd_password=htctest\nhelper_binary_path=%s\n" \
     "$PORT" "$K" >> "$WORK/override.conf"
 
@@ -85,7 +105,11 @@ replay() {
     fi
     sleep 2
 
-    api /devices/views/all/devices.json summary > "$WORK/$cap/summary.json"
+    if [ "$cap" = reason ]; then
+        api /devices/views/all/devices.json reasons > "$WORK/$cap/summary.json"
+    else
+        api /devices/views/all/devices.json summary > "$WORK/$cap/summary.json"
+    fi
     local rc=$?
     kill -0 $pid 2> /dev/null || { echo "FAIL $cap: Kismet exited"; rc=1; }
     kill $pid 2> /dev/null; wait $pid 2> /dev/null
@@ -102,6 +126,7 @@ fail=0
 replay plain || fail=1
 replay htc || fail=1
 replay sweep || fail=1
+replay reason || fail=1
 
 python3 -I - "$WORK" <<'EOF' || fail=1
 import json, sys
@@ -110,6 +135,7 @@ try:
     plain = json.load(open(w + "/plain/summary.json"))
     htc = json.load(open(w + "/htc/summary.json"))
     sweep = json.load(open(w + "/sweep/summary.json"))
+    reason = json.load(open(w + "/reason/summary.json"))
 except Exception as e:
     print("FAIL summaries: %s" % e); sys.exit(1)
 bad = 0
@@ -126,6 +152,12 @@ for cap, s in (("plain", plain), ("htc", htc)):
     check(cap + " alerts", s["alerts"] == ["BCOM11KCHAN"])
 check("htc matches plain", htc == plain)
 check("sweep produced devices", sweep["devices"] > 0)
+# 7 and 45 are defined; each code is sent with and without the HT Control field
+invalid = [46, 46, 256, 256, 263, 263, 300, 300]
+check("invalid deauthentication codes %s" % reason["deauth"], reason["deauth"] == invalid)
+check("invalid disassociation codes %s" % reason["disassoc"], reason["disassoc"] == invalid)
+check("WPS probes seen", reason["wpsprobe"] == 2)
+check("only reason 0 confirms wps_monitor %s" % reason["bcmwps"], reason["bcmwps"] == ["02:00:00:4D:48:23"])
 sys.exit(bad)
 EOF
 

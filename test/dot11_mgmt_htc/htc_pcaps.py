@@ -2,9 +2,11 @@
 # 4 byte HT Control field after the 24 byte header: every management subtype between an AP and
 # a client.  The "plain" and "htc" captures differ only in that field, so Kismet should report
 # the same devices, SSIDs, beacon rates and alerts for both.  "sweep" is the htc frames cut at
-# every captured length, original length kept.
-# Usage: htc_pcaps.py plain|htc|sweep <outdir>; prints the frame count.  Synthetic addresses
-# and names only.
+# every captured length, original length kept.  "reason" is disassociation and deauthentication
+# frames with 16 bit reason codes, with and without the field, and two WPS zero length fragment
+# probes, one answered by a deauthentication with reason 256 and one with reason 0.
+# Usage: htc_pcaps.py plain|htc|sweep|reason <outdir>; prints the frame count.  Synthetic
+# addresses and names only.
 import struct, sys
 
 def mac(s): return bytes.fromhex(s.replace(":", ""))
@@ -30,9 +32,9 @@ def hdr(fc0, a1, a2, a3, seq, htc):
         struct.pack("<H", (seq & 0xfff) << 4)
     return h + (HTC if htc else b"")
 
-def advert(fc0, dst, seq, htc):
+def advert(fc0, dst, seq, htc, ap=AP, ssid=BSS_SSID):
     fixed = struct.pack("<QHH", 0x1000000 + seq * 204800, INTERVAL, CAP)
-    return hdr(fc0, dst, AP, AP, seq, htc) + fixed + ie(0, BSS_SSID) + RATES + ie(3, b"\x06") + RSN
+    return hdr(fc0, dst, ap, ap, seq, htc) + fixed + ie(0, ssid) + RATES + ie(3, b"\x06") + RSN
 
 def frames(htc):
     f = []
@@ -65,6 +67,38 @@ def frames(htc):
     f.append(hdr(0xc0, STA, AP, AP, 14, htc) + struct.pack("<H", 7))
     return f
 
+# Reason codes above 255 must not be read as their low byte (300 as 44, 256 as 0, 263 as 7)
+REASONS = (7, 45, 46, 256, 263, 300)
+REASON_AP = mac("02:00:00:4d:48:21")
+REASON_STA = mac("02:00:00:4d:48:30")
+WPS_AP_256 = mac("02:00:00:4d:48:22")
+WPS_AP_0 = mac("02:00:00:4d:48:23")
+WPS_STA = mac("02:00:00:4d:48:31")
+
+# To-DS data frame with an EAP-WSC response, WSC_MSG opcode, more fragments and length flags, and
+# a declared message length of 0
+def wsc_zero_fragment(ap, sta, seq):
+    body = b"\xfe\x00\x37\x2a\x00\x00\x00\x01" + b"\x04\x03" + struct.pack(">H", 0)
+    eap = struct.pack(">BBH", 2, 1, 4 + len(body)) + body
+    eapol = struct.pack(">BBH", 1, 0, len(eap)) + eap
+    h = struct.pack("<BBH", 0x08, 0x01, 0x013a) + ap + sta + ap + struct.pack("<H", (seq & 0xfff) << 4)
+    return h + b"\xaa\xaa\x03\x00\x00\x00\x88\x8e" + eapol
+
+def reason_frames():
+    f = []
+    seq = 1
+    for htc in (False, True):
+        for code in REASONS:
+            f.append(hdr(0xa0, REASON_STA, REASON_AP, REASON_AP, seq, htc) + struct.pack("<H", code))
+            f.append(hdr(0xc0, REASON_STA, REASON_AP, REASON_AP, seq + 1, htc) + struct.pack("<H", code))
+            seq += 2
+    for ap, ssid, code in ((WPS_AP_256, b"kt-wps-256", 256), (WPS_AP_0, b"kt-wps-0", 0)):
+        f.append(advert(0x80, b"\xff" * 6, seq, False, ap, ssid))
+        f.append(wsc_zero_fragment(ap, WPS_STA, seq + 1))
+        f.append(hdr(0xc0, WPS_STA, ap, ap, seq + 2, False) + struct.pack("<H", code))
+        seq += 3
+    return f
+
 name, outdir = sys.argv[1], sys.argv[2]
 if name == "plain":
     out = [(p, len(p)) for p in frames(False)]
@@ -72,6 +106,8 @@ elif name == "htc":
     out = [(p, len(p)) for p in frames(True)]
 elif name == "sweep":
     out = [(p[:n], len(p)) for p in frames(True) for n in range(len(p) + 1)]
+elif name == "reason":
+    out = [(p, len(p)) for p in reason_frames()]
 else:
     raise SystemExit("unknown capture " + name)
 
