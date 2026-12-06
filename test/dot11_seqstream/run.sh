@@ -36,21 +36,21 @@ expect() {
         radiotap)   echo "1 10 1" ;;    # with the receiver's frequency known
         twopool)    echo "2 20 2" ;;    # two pools of 12 on two channels at once
         relearn)    echo "2 12 1" ;;    # the pool's counter restarts elsewhere; one id still
-        pool9)      echo "0 0 0" ;;     # 9 BSSIDs: under dot11_karma_seq_min_bssids
+        pool9)      echo "0 0 0" ;;     # 9 BSSIDs: under dot11.karma.seq_min_bssids
         vap8)       echo "0 0 0" ;;     # an AP with 8 networks on one radio and one counter
         staircase)  echo "0 0 0" ;;     # 40 idle APs with counters one apart, beaconing in turn
         dense)      echo "0 0 0" ;;     # 120 independent APs, every beacon after unseen frames
         split)      echo "0 0 0" ;;     # the pool's BSSIDs alternating between two channels
-        ignored)    echo "0 0 0" ;;     # the pool listed in dot11_karma_ignore_bssids by mask
-        off)        echo "0 0 0" ;;     # dot11_karma_seq_detect=false
+        ignored)    echo "0 0 0" ;;     # the pool listed in dot11.karma.ignore_bssids by mask
+        off)        echo "0 0 0" ;;     # dot11.karma.seq_detect=false
     esac
 }
 ORDER="pool12 hostile twosource radiotap twopool relearn pool9 vap8 staircase dense split ignored off"
 
 extra() {
     case "$1" in
-        ignored)    echo "dot11_karma_ignore_bssids=02:00:00:00:01:00/FF:FF:FF:FF:FF:00" ;;
-        off)        echo "dot11_karma_seq_detect=false" ;;
+        ignored)    echo "dot11.karma.ignore_bssids=02:00:00:00:01:00/FF:FF:FF:FF:FF:00" ;;
+        off)        echo "dot11.karma.seq_detect=false" ;;
     esac
 }
 
@@ -61,8 +61,8 @@ for sc in ${@:-$ORDER}; do
 
     # Scenario lines first: the first copy of a key in an override file wins
     { extra "$sc"
-      printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\n" "$PORT"
-      printf "enable_logging=false\nhttpd_username=seqtest\nhttpd_password=seqtest\nhelper_binary_path=%s\n" "$K"
+      printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\n" "$PORT"
+      printf "logging.enabled=false\nhttpd.username=seqtest\nhttpd.password=seqtest\nkismet.helpers.path=%s\n" "$K"
     } > "$WORK/$sc/override.conf"
 
     src=()

@@ -444,10 +444,10 @@ namespace {
         std::string bind = "0.0.0.0", prefix;
 
         if (config != nullptr) {
-            port = config->fetch_opt_as<unsigned short>("httpd_port", 2501);
-            ssl = config->fetch_opt_bool("httpd_ssl", false);
-            bind = config->fetch_opt_dfl("httpd_bind_address", "0.0.0.0");
-            prefix = config->fetch_opt("httpd_uri_prefix");
+            port = config->fetch_opt_as<unsigned short>("httpd.port", 2501);
+            ssl = config->fetch_opt_bool("httpd.ssl.enabled", false);
+            bind = config->fetch_opt_dfl("httpd.bind_address", "0.0.0.0");
+            prefix = config->fetch_opt("httpd.uri_prefix");
         }
 
         if (httpd != nullptr) {
@@ -682,7 +682,7 @@ namespace {
             size_t src_rows = top_avail > 5 ? top_avail - 4 : 1;
 
             if (st.source_order.empty()) {
-                top.push_back(fit("  No data sources; add them in the web UI, or with source= in "
+                top.push_back(fit("  No data sources; add them in the web UI, or with kismet.source= in "
                             "the Kismet config", width, false));
             }
 

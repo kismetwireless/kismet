@@ -6,7 +6,7 @@
 # Usage: test/dot11_directed_beacon/run.sh [kismet build dir] [scenario...]
 # Needs python3, curl and ss; uses port $DIRECTED_TEST_PORT (2616 by default) on 127.0.0.1, and
 # no remote capture port or log files, so it can run next to a Kismet server.  GLOBAL_LOCK=1
-# runs with dot11_global_device_lock=true.  Work files go under $TMPDIR; set KEEP=1 to keep them.
+# runs with dot11.global_device_lock=true.  Work files go under $TMPDIR; set KEEP=1 to keep them.
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 K=$(cd "${1:-$HERE/../..}" && pwd) || exit 1
@@ -35,14 +35,14 @@ expect() {
         beaconresp_fcs)     echo 1 ;;   # unicast beacons for the probed names, FCS checked
         beaconresp_nofcs)   echo 1 ;;   # the same without an FCS
         same_ssid)          echo 1 ;;   # only the SSID it broadcasts too
-        single)             echo 0 ;;   # one directed beacon, under dot11_directed_beacon_min
-        single_min1)        echo 1 ;;   # the same with dot11_directed_beacon_min=1
+        single)             echo 0 ;;   # one directed beacon, under dot11.directed_beacon.min
+        single_min1)        echo 1 ;;   # the same with dot11.directed_beacon.min=1
         single_retry)       echo 0 ;;   # one directed beacon and its retransmission
         badfcs)             echo 0 ;;   # wrong FCS
         badflag)            echo 0 ;;   # radiotap bad FCS flag
         corrupt)            echo 0 ;;   # broadcast beacons with addr1 bits lost, no FCS
         multicast)          echo 0 ;;   # group addressed and all-zero addr1
-        ignored)            echo 0 ;;   # dot11_directed_beacon_ignore_bssids, exact and masked
+        ignored)            echo 0 ;;   # dot11.directed_beacon.ignore_bssids, exact and masked
         mbssid)             echo 1 ;;   # MBSSID transmitter; the hosted BSSs don't alert
         dupes)              echo 0 ;;   # one directed beacon heard by two sources
         ratelimit)          echo 3 ;;   # three suspects at once, burst limited alerts raised later
@@ -71,11 +71,11 @@ karma() {
 
 extra() {
     case "$1" in
-        single_min1)    echo "dot11_directed_beacon_min=1" ;;
-        ignored)        printf "dot11_directed_beacon_ignore_bssids=%s\ndot11_directed_beacon_ignore_bssids=%s\n" \
+        single_min1)    echo "dot11.directed_beacon.min=1" ;;
+        ignored)        printf "dot11.directed_beacon.ignore_bssids=%s\ndot11.directed_beacon.ignore_bssids=%s\n" \
                             "$AP" "02:00:00:00:44:02/FF:FF:FF:FF:FF:FE" ;;
     esac
-    [ -n "$GLOBAL_LOCK" ] && echo "dot11_global_device_lock=true"
+    [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
 }
 
 # ratelimit is read slowly enough for the burst limit to let later alerts through (pps only
@@ -94,7 +94,7 @@ for sc in ${@:-$ORDER}; do
 
     # Scenario lines first: the first copy of a key in an override file wins
     { extra "$sc"
-      printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=dbtest\nhttpd_password=dbtest\nhelper_binary_path=%s\n" \
+      printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=dbtest\nhttpd.password=dbtest\nkismet.helpers.path=%s\n" \
         "$PORT" "$K"; } > "$WORK/$sc/override.conf"
 
     src=()

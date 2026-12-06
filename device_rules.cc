@@ -1145,18 +1145,18 @@ device_rules::device_rules() :
     devicetracker->add_view(default_view);
 
     auto conf = Globalreg::globalreg->kismet_config;
-    use_jit = conf->fetch_opt_bool("device_rules_jit", true);
-    baseline_enabled = conf->fetch_opt_bool("device_rules_baseline", false);
-    baseline_max_changes = conf->fetch_opt_uint("device_rules_baseline_max_changes", 1000);
+    use_jit = conf->fetch_opt_bool("device_rules.jit", true);
+    baseline_enabled = conf->fetch_opt_bool("device_rules.baseline.enabled", false);
+    baseline_max_changes = conf->fetch_opt_uint("device_rules.baseline.max_changes", 1000);
     if (baseline_max_changes == 0 || baseline_max_changes > 100000)
         baseline_max_changes = 1000;
-    pass_interval = config_seconds("device_rules_interval", 1, 1, 3600, false);
-    full_interval = config_seconds("device_rules_full_interval", 10, 1,
+    pass_interval = config_seconds("device_rules.interval", 1, 1, 3600, false);
+    full_interval = config_seconds("device_rules.full_interval", 10, 1,
             static_cast<unsigned int>(devicerules::recheck_max), true);
-    alert_backlog_max = conf->fetch_opt_uint("device_rules_alert_backlog", 64);
-    api_save = conf->fetch_opt_bool("device_rules_api_save", false);
-    api_file = conf->fetch_opt_path("device_rules_api_file", "%h/.kismet/kismet_device_rules_api.txt");
-    disabled_file = conf->fetch_opt_path("device_rules_disabled_file", "%h/.kismet/kismet_device_rules_disabled.txt");
+    alert_backlog_max = conf->fetch_opt_uint("device_rules.alert_backlog", 64);
+    api_save = conf->fetch_opt_bool("device_rules.api.save", false);
+    api_file = conf->fetch_opt_path("device_rules.api.file", "%h/.kismet/kismet_device_rules_api.txt");
+    disabled_file = conf->fetch_opt_path("device_rules.disabled_file", "%h/.kismet/kismet_device_rules_disabled.txt");
 
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
 
@@ -1326,7 +1326,7 @@ std::shared_ptr<device_rules::active_set> device_rules::finish_set(std::unique_p
     if (use_jit) {
         as->jit = as->rs->jit(as->jit_error);
     } else {
-        as->jit_error = "disabled by device_rules_jit";
+        as->jit_error = "disabled by device_rules.jit";
     }
 
     size_t n = as->rs->size();
@@ -1612,7 +1612,7 @@ void device_rules::load_configured() {
     rules_loader loader(rs, chunks);
 
     // Files in config order, then directories, then rules written on config lines
-    auto files = conf->fetch_opt_vec_sourced("device_rules_file");
+    auto files = conf->fetch_opt_vec_sourced("device_rules.file");
     if (files.empty()) {
         loader.load_file(conf->expand_log_path("%E/kismet_device_rules_highlights.txt"), false);
         loader.load_file(conf->expand_log_path("%E/kismet_device_rules.txt"), false);
@@ -1621,20 +1621,20 @@ void device_rules::load_configured() {
     for (const auto& f : files)
         loader.load_file(conf->expand_log_path(f.value), true);
 
-    for (const auto& d : conf->fetch_opt_vec_sourced("device_rules_dir"))
+    for (const auto& d : conf->fetch_opt_vec_sourced("device_rules.dir"))
         loader.load_dir(conf->expand_log_path(d.value));
 
-    for (const auto& v : conf->fetch_opt_vec_sourced("device_rule"))
+    for (const auto& v : conf->fetch_opt_vec_sourced("device_rules.rule"))
         loader.load_line(v, devicerules::parse_source::block::rule);
-    for (const auto& v : conf->fetch_opt_vec_sourced("device_baseline"))
+    for (const auto& v : conf->fetch_opt_vec_sourced("device_rules.baseline.rule"))
         loader.load_line(v, devicerules::parse_source::block::baseline);
-    for (const auto& v : conf->fetch_opt_vec_sourced("device_sort"))
+    for (const auto& v : conf->fetch_opt_vec_sourced("device_rules.sort"))
         loader.load_line(v, devicerules::parse_source::block::sort);
 
     // Disables that match nothing are reported by plugins_loaded, as they may name a
     // plugin's rule
-    rule_disables = conf->fetch_opt_vec("device_rule_disable");
-    sort_disables = conf->fetch_opt_vec("device_sort_disable");
+    rule_disables = conf->fetch_opt_vec("device_rules.rule_disable");
+    sort_disables = conf->fetch_opt_vec("device_rules.sort_disable");
 
     sources.clear();
     for (const auto& c : chunks)
@@ -1728,10 +1728,10 @@ void device_rules::plugins_loaded() {
         replay_configured(rs);
         for (const auto& n : rule_disables)
             if (!rs.remove_rule(n))
-                _MSG_ERROR("device_rule_disable={} doesn't match any device rule", n);
+                _MSG_ERROR("device_rules.rule_disable={} doesn't match any device rule", n);
         for (const auto& n : sort_disables)
             if (!rs.remove_sort(n))
-                _MSG_ERROR("device_sort_disable={} doesn't match any device sort", n);
+                _MSG_ERROR("device_rules.sort_disable={} doesn't match any device sort", n);
     } catch (const std::exception&) {
         // The configured rules didn't parse at startup either, and that was logged
     }
@@ -2411,7 +2411,7 @@ void device_rules::apply_baseline(active_set& as, std::vector<baseline_hit>& hit
                     expired == 1 ? "" : "s");
         if (skipped != 0)
             _MSG_INFO("Baseline filter '{}' matched {} more device{} than its limit of {} per run "
-                    "(device_rules_baseline_max_changes); the rest wait for its next run", rd.name,
+                    "(device_rules.baseline.max_changes); the rest wait for its next run", rd.name,
                     skipped, skipped == 1 ? "" : "s", baseline_max_changes);
 
         constexpr size_t max_hand_msgs = 10;
@@ -2775,7 +2775,7 @@ std::shared_ptr<tracker_element_map> device_rules::rule_record(const devicerules
                 "seconds until a baseline filter's tag comes off again; 0 never");
         auto f_active = entrytracker->register_and_get_field_as<tracker_element_uint8>("kismet.devicerules.rule.baseline_active",
                 tracker_element_factory<tracker_element_uint8>(),
-                "baseline filters run: device_rules_baseline is on");
+                "baseline filters run: device_rules.baseline.enabled is on");
 
         f_bl->set(rd.remove ? "remove" : "add");
         f_every->set(rd.every);
@@ -2812,7 +2812,7 @@ std::shared_ptr<tracker_element_map> device_rules::rule_record(const devicerules
             "devices a baseline filter removed from the baseline",
             "devices a baseline filter's tag expired from",
             "devices outside the baseline a remove filter held out",
-            "matches a baseline filter left for a later run, over device_rules_baseline_max_changes",
+            "matches a baseline filter left for a later run, over device_rules.baseline.max_changes",
         };
         for (size_t i = 0; i < std::size(counts); i++) {
             auto f = entrytracker->register_and_get_field_as<tracker_element_uint64>(counts[i].first,

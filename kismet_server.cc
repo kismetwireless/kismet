@@ -281,7 +281,7 @@ int usage(char *argv) {
            "     --no-ncurses-wrapper     Disable server console wrapper\n"
            "     --no-ncurses             Disable server console wrapper\n"
            "     --enable-ncurses         Enable the server console wrapper even if\n"
-           "                              enable_ncurses=false in the config\n"
+           "                              kismet.console.ncurses=false in the config\n"
            "     --debug                  Disable the console wrapper and the crash\n"
            "                              handling functions, for debugging\n"
            " -c <datasource>              Use the specified datasource\n"
@@ -355,7 +355,7 @@ void TerminationHandler() {
 // Load a UUID
 void Load_Kismet_UUID(global_registry *globalreg) {
     // Look for a global override
-    uuid confuuid(globalreg->kismet_config->fetch_opt("server_uuid"));
+    uuid confuuid(globalreg->kismet_config->fetch_opt("kismet.server.uuid"));
 
     if (!confuuid.error) {
         _MSG("Setting server UUID " + confuuid.uuid_to_string() + " from kismet.conf "
@@ -367,7 +367,7 @@ void Load_Kismet_UUID(global_registry *globalreg) {
 
     // Make a custom config
     auto config_dir_path = 
-        globalreg->kismet_config->fetch_opt_path("configdir", "%h/.kismet/");
+        globalreg->kismet_config->fetch_opt_path("kismet.config_dir", "%h/.kismet/");
 
     auto uuidconfpath = fmt::format("{}/kismet_server_id.conf", config_dir_path);
 
@@ -375,12 +375,12 @@ void Load_Kismet_UUID(global_registry *globalreg) {
     uuidconf.parse_config_silent(uuidconfpath.c_str());
 
     // Look for a saved uuid
-    confuuid = uuid(uuidconf.fetch_opt("server_uuid"));
+    confuuid = uuid(uuidconf.fetch_opt("kismet.server.uuid"));
     if (confuuid.error) {
         confuuid.generate_time_uuid((uint8_t *) "KISMET");
         _MSG("Generated server UUID " + confuuid.uuid_to_string() + " and storing in " +
                 uuidconfpath, MSGFLAG_INFO);
-        uuidconf.set_opt("server_uuid", confuuid.uuid_to_string(), true);
+        uuidconf.set_opt("kismet.server.uuid", confuuid.uuid_to_string(), true);
         uuidconf.save_config(uuidconfpath.c_str());
     }
 
@@ -468,7 +468,7 @@ int main(int argc, char *argv[], char *envp[]) {
 
     bool debug_mode = false;
 
-    // Console wrapper from the command line; -1 follows enable_ncurses in the config.
+    // Console wrapper from the command line; -1 follows kismet.console.ncurses in the config.
     // Debug and daemon mode always disable it.
     int cli_wrapper = -1;
     bool wrapper_forced_off = false;
@@ -780,7 +780,7 @@ int main(int argc, char *argv[], char *envp[]) {
 
     // The config can disable the console wrapper unless the command line picked; this
     // has to be read before the wrapper changes the screen
-    if (wrapper && cli_wrapper < 0 && !conf->fetch_opt_bool("enable_ncurses", true)) {
+    if (wrapper && cli_wrapper < 0 && !conf->fetch_opt_bool("kismet.console.ncurses", true)) {
         wrapper = false;
         glob_linewrap = false;
     }
@@ -788,10 +788,10 @@ int main(int argc, char *argv[], char *envp[]) {
     struct stat fstat;
     std::string configdir;
 
-    if (conf->fetch_opt("configdir") != "") {
-        configdir = conf->expand_log_path(conf->fetch_opt("configdir"), "", "", 0, 1);
+    if (conf->fetch_opt("kismet.config_dir") != "") {
+        configdir = conf->expand_log_path(conf->fetch_opt("kismet.config_dir"), "", "", 0, 1);
     } else {
-        _MSG("No 'configdir' option in the config file; make sure that the "
+        _MSG("No 'kismet.config_dir' option in the config file; make sure that the "
                 "Kismet config files are installed and up to date.", MSGFLAG_FATAL);
         SpindownKismet();
     }
@@ -820,11 +820,11 @@ int main(int argc, char *argv[], char *envp[]) {
     Load_Kismet_UUID(globalregistry);
 
     // Set up ulimits if we define any
-    std::string limits = globalregistry->kismet_config->fetch_opt("ulimit_mbytes");
+    std::string limits = globalregistry->kismet_config->fetch_opt("kismet.ulimit_mb");
     if (limits != "") {
         long limitb;
         if (sscanf(limits.c_str(), "%ld", &limitb) != 1) {
-            fprintf(stderr, "WARNING:  Could not parse byte value from ulimit_mbytes\n");
+            fprintf(stderr, "WARNING:  Could not parse byte value from kismet.ulimit_mb\n");
         } else {
             limitb = limitb * 1024 * 1024;
 
@@ -872,14 +872,14 @@ int main(int argc, char *argv[], char *envp[]) {
         eventbus->remove_listener(msg_listener_id);
     }
 
-    if (conf->fetch_opt("servername") == "") {
+    if (conf->fetch_opt("kismet.server.name") == "") {
         char hostname[64];
         if (gethostname(hostname, 64) < 0)
             globalregistry->servername = "Kismet";
         else
             globalregistry->servername = std::string(hostname);
     } else {
-        globalregistry->servername = munge_to_printable(conf->fetch_opt("servername"));
+        globalregistry->servername = munge_to_printable(conf->fetch_opt("kismet.server.name"));
     }
 
 #ifdef HAVE_LIBMOSQUITTO
@@ -1054,7 +1054,7 @@ int main(int argc, char *argv[], char *envp[]) {
     glob_silent = local_silent;
 
     // Load alerts from the config
-    auto config_alerts = Globalreg::globalreg->kismet_config->fetch_opt_vec("load_alert");
+    auto config_alerts = Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.startup");
 
     for (const auto& a : config_alerts) {
         header_value_config hc(a);

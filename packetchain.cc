@@ -105,12 +105,10 @@ packet_chain::packet_chain() {
     last_packet_queue_user_warning = 0;
     last_packet_drop_user_warning = 0;
 
-    // packet_log_warning is the old name of the option
     packet_queue_warning =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("packet_backlog_warning",
-                Globalreg::globalreg->kismet_config->fetch_opt_uint("packet_log_warning", 0));
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.packets.backlog_warning", 0);
     packet_queue_drop =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("packet_backlog_limit", 8192);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.packets.backlog_limit", 8192);
 
     auto entrytracker =
         Globalreg::fetch_mandatory_global_as<entry_tracker>();
@@ -385,13 +383,13 @@ size_t packet_chain::drain_and_stop(std::chrono::milliseconds budget) {
 
 size_t packet_chain::drain_and_stop() {
     auto budget_ms =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("kismet_packet_drain_ms", 2000);
+        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("kismet.packets.drain_ms", 2000);
 
     return drain_and_stop(std::chrono::milliseconds(budget_ms));
 }
 
 void packet_chain::start_processing() {
-    n_packet_threads = Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("kismet_packet_threads", 0);
+    n_packet_threads = Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("kismet.packets.threads", 0);
 
     if (n_packet_threads == 0) {
         n_packet_threads = std::max(4, static_cast<int>(std::thread::hardware_concurrency() / 4));
@@ -966,7 +964,7 @@ int packet_chain::process_packet(std::shared_ptr<kis_packet> in_pack) {
                         "will start dropping packets.  Your system may not have enough CPU to keep "
                         "up with the packet rate in your environment or other processes may be "
                         "taking up the CPU.  You can increase the packet backlog with the "
-                        "packet_backlog_limit configuration parameter.", packet_queue_drop), -1);
+                        "kismet.packets.backlog_limit configuration parameter.", packet_queue_drop), -1);
         }
 
         packet_drop_rrd->add_sample(1, now);

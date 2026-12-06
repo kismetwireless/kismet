@@ -235,10 +235,10 @@ kis_ethernet_phy::kis_ethernet_phy(int in_phyid) :
 
     auto conf = Globalreg::globalreg->kismet_config;
 
-    max_devices = conf->fetch_opt_uint("wired_max_devices", 16384);
-    new_device_rate = conf->fetch_opt_uint("wired_new_device_rate", 200);
-    learn_remote_ips = conf->fetch_opt_bool("wired_learn_remote_ips", false);
-    dhcp_names = conf->fetch_opt_bool("wired_dhcp_names", true);
+    max_devices = conf->fetch_opt_uint("wired.devices.max", 16384);
+    new_device_rate = conf->fetch_opt_uint("wired.devices.new_rate", 200);
+    learn_remote_ips = conf->fetch_opt_bool("wired.learn_remote_ips", false);
+    dhcp_names = conf->fetch_opt_bool("wired.dhcp_names", true);
 
     std::random_device rd;
     const auto random_seed = [&rd]() { return (static_cast<uint64_t>(rd()) << 32) ^ rd(); };
@@ -247,41 +247,41 @@ kis_ethernet_phy::kis_ethernet_phy(int in_phyid) :
     vlan_inventory = decltype(vlan_inventory)(0, kis_l3::seeded_u64_hash{random_seed()});
 
     wired_flow_tracker::params fp;
-    fp.max_flows = conf->fetch_opt_uint("wired_max_flows", 16384);
-    fp.tcp_idle = std::clamp(conf->fetch_opt_uint("wired_flow_tcp_timeout", 300), 1U, 86400U);
-    fp.tcp_closed_idle = std::clamp(conf->fetch_opt_uint("wired_flow_tcp_closed_timeout", 10), 1U, 86400U);
-    fp.udp_idle = std::clamp(conf->fetch_opt_uint("wired_flow_udp_timeout", 60), 1U, 86400U);
+    fp.max_flows = conf->fetch_opt_uint("wired.flows.max", 16384);
+    fp.tcp_idle = std::clamp(conf->fetch_opt_uint("wired.flows.tcp_timeout", 300), 1U, 86400U);
+    fp.tcp_closed_idle = std::clamp(conf->fetch_opt_uint("wired.flows.tcp_closed_timeout", 10), 1U, 86400U);
+    fp.udp_idle = std::clamp(conf->fetch_opt_uint("wired.flows.udp_timeout", 60), 1U, 86400U);
     fp.other_idle = fp.udp_idle;
 
-    const auto on_full = str_lower(conf->fetch_opt_dfl("wired_flow_full", "evict"));
+    const auto on_full = str_lower(conf->fetch_opt_dfl("wired.flows.full", "evict"));
     if (on_full == "drop")
         fp.on_full = wired_flow_tracker::full_policy::drop;
     else if (on_full != "evict")
-        _MSG_ERROR("wired_flow_full must be evict or drop; using evict");
+        _MSG_ERROR("wired.flows.full must be evict or drop; using evict");
 
     if (fp.max_flows > 1048576) {
-        _MSG_ERROR("wired_max_flows={} is too large; using 1048576", fp.max_flows);
+        _MSG_ERROR("wired.flows.max={} is too large; using 1048576", fp.max_flows);
         fp.max_flows = 1048576;
     }
 
-    // Each history is about 3.2 KB; more than wired_max_flows is never used
+    // Each history is about 3.2 KB; more than wired.flows.max is never used
     constexpr unsigned int max_flow_histories = 65536;
-    fp.max_histories = conf->fetch_opt_uint("wired_flow_history_max", 4096);
+    fp.max_histories = conf->fetch_opt_uint("wired.flows.history.max", 4096);
     if (fp.max_histories > max_flow_histories) {
-        _MSG_ERROR("wired_flow_history_max={} is too large; using {}", fp.max_histories, max_flow_histories);
+        _MSG_ERROR("wired.flows.history.max={} is too large; using {}", fp.max_histories, max_flow_histories);
         fp.max_histories = max_flow_histories;
     }
     fp.max_histories = std::min(fp.max_histories, fp.max_flows);
 
-    const auto hist_min = conf->fetch_opt_uint("wired_flow_history_min_packets", 8);
+    const auto hist_min = conf->fetch_opt_uint("wired.flows.history.min_packets", 8);
     fp.history_min_packets = std::clamp(hist_min, 1U, 1000000U);
     if (fp.history_min_packets != hist_min)
-        _MSG_ERROR("wired_flow_history_min_packets must be 1 to 1000000; using {}", fp.history_min_packets);
+        _MSG_ERROR("wired.flows.history.min_packets must be 1 to 1000000; using {}", fp.history_min_packets);
 
-    const auto hist_idle = conf->fetch_opt_uint("wired_flow_history_idle", 60);
+    const auto hist_idle = conf->fetch_opt_uint("wired.flows.history.idle", 60);
     fp.history_idle = std::clamp(hist_idle, 10U, 86400U);
     if (fp.history_idle != static_cast<time_t>(hist_idle))
-        _MSG_ERROR("wired_flow_history_idle must be 10 to 86400; using {}", fp.history_idle);
+        _MSG_ERROR("wired.flows.history.idle must be 10 to 86400; using {}", fp.history_idle);
 
     if (fp.max_flows != 0)
         flows = std::make_unique<wired_flow_tracker>(fp);
@@ -378,14 +378,14 @@ kis_ethernet_phy::kis_ethernet_phy(int in_phyid) :
     status_fields[0] = reg_u64("ethernet.status.frames", "Ethernet frames processed");
     status_fields[1] = reg_u64("ethernet.status.malformed", "malformed frames");
     status_fields[2] = reg_u64("ethernet.status.devices", "Ethernet devices tracked");
-    status_fields[3] = reg_u64("ethernet.status.max_devices", "wired_max_devices, 0 for no limit");
+    status_fields[3] = reg_u64("ethernet.status.max_devices", "wired.devices.max, 0 for no limit");
     status_fields[4] = reg_u64("ethernet.status.devices_capped",
-            "new source MACs not tracked because wired_max_devices was reached");
-    status_fields[5] = reg_u64("ethernet.status.new_device_rate", "wired_new_device_rate, 0 for no limit");
+            "new source MACs not tracked because wired.devices.max was reached");
+    status_fields[5] = reg_u64("ethernet.status.new_device_rate", "wired.devices.new_rate, 0 for no limit");
     status_fields[6] = reg_u64("ethernet.status.devices_rate_limited",
-            "new source MACs not tracked because of wired_new_device_rate");
+            "new source MACs not tracked because of wired.devices.new_rate");
     status_fields[7] = reg_u64("ethernet.status.flows", "flows tracked");
-    status_fields[8] = reg_u64("ethernet.status.max_flows", "wired_max_flows, 0 when flows are off");
+    status_fields[8] = reg_u64("ethernet.status.max_flows", "wired.flows.max, 0 when flows are off");
     status_fields[9] = reg_u64("ethernet.status.flows_created", "flows created");
     status_fields[10] = reg_u64("ethernet.status.flows_expired", "flows expired");
     status_fields[11] = reg_u64("ethernet.status.flows_dropped",
@@ -397,7 +397,7 @@ kis_ethernet_phy::kis_ethernet_phy(int in_phyid) :
     status_fields[15] = reg_u64("ethernet.status.vlans_dropped",
             "VLANs not added to the inventory because it was full");
     status_fields[16] = reg_u64("ethernet.status.devices_evicted",
-            "devices which sent only a frame or two, forgotten at wired_max_devices to make room "
+            "devices which sent only a frame or two, forgotten at wired.devices.max to make room "
             "for a new source MAC which kept sending");
     status_fields[17] = reg_u64("ethernet.status.future_timestamps",
             "frames dated more than a minute past the server clock");
@@ -405,7 +405,7 @@ kis_ethernet_phy::kis_ethernet_phy(int in_phyid) :
             "idle flows forgotten with the table full to make room for a new flow");
     status_fields[19] = reg_u64("ethernet.status.flow_histories", "flows keeping a traffic history");
     status_fields[20] = reg_u64("ethernet.status.max_flow_histories",
-            "wired_flow_history_max, 0 when flow history is off");
+            "wired.flows.history.max, 0 when flow history is off");
     status_fields[21] = reg_u64("ethernet.status.flow_history_min_packets",
             "packets a flow needs before it gets a traffic history");
     status_fields[22] = reg_u64("ethernet.status.flow_histories_denied",
@@ -1223,8 +1223,8 @@ int kis_ethernet_phy::common_classifier(CHAINCALL_PARMS) {
         }
 
         if (report_cap)
-            _MSG_ERROR("Reached wired_max_devices ({}) Ethernet devices; new source MACs are counted "
-                    "but not tracked.  A MAC flood looks like this; raise wired_max_devices in "
+            _MSG_ERROR("Reached wired.devices.max ({}) Ethernet devices; new source MACs are counted "
+                    "but not tracked.  A MAC flood looks like this; raise wired.devices.max in "
                     "kismet_wired.conf for a larger network.", ephy->max_devices);
 
         if (dev == nullptr)

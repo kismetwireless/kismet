@@ -184,12 +184,12 @@ static void test_reasons() {
     CHECK(source_unavailable(false, false, false)->reason == "kismetdb_off");
 
     const auto pk = source_unavailable(true, false, true);
-    CHECK(pk && pk->reason == "packets_off" && pk->text.find("kis_log_packets") != std::string_view::npos);
+    CHECK(pk && pk->reason == "packets_off" && pk->text.find("logging.kismetdb.packets") != std::string_view::npos);
     CHECK(source_unavailable(true, false, false)->reason == "packets_off");
 
     const auto ix = source_unavailable(true, true, false);
     CHECK(ix && ix->reason == "index_off" &&
-            ix->text.find("kis_log_packet_time_index") != std::string_view::npos);
+            ix->text.find("logging.kismetdb.packet_time_index") != std::string_view::npos);
 }
 
 // A deadline timer that fires after the scan finished doesn't make it a deadline stop
@@ -320,7 +320,7 @@ static void test_plans() {
 
     sqlite3_close(db);
 
-    // kis_log_packet_time_index=false: every query a download would run scans the table, which
+    // logging.kismetdb.packet_time_index=false: every query a download would run scans the table, which
     // is why index_off refuses downloads instead of running them
     CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK);
     CHECK(sqlite3_exec(db, packets_table_sql, nullptr, nullptr, nullptr) == SQLITE_OK);

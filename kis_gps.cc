@@ -67,7 +67,7 @@ bool kis_gps::open_gps(std::string in_definition) {
     // We already had to extract the type= option in the gps tracker to get to
     // here but it's easier to just do it again and happens very very rarely
 
-    // gps=type:name=whatever,etc=something
+    // kismet.gps=type:name=whatever,etc=something
    
     size_t cpos = in_definition.find(":");
 

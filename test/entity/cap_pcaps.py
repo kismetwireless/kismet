@@ -5,10 +5,10 @@
 #
 #   edges  40 associated Wi-Fi clients, all also on the wire: group A (02:00:00:00:a5:xx) first,
 #          dated --t-old on the wire, then group B (02:00:00:00:b5:xx) dated --t0.  Run with
-#          entity_max_edges=20 and tracker_device_timeout: A takes every link, B is refused,
+#          entity.graph.max_edges=20 and tracker.devices.timeout: A takes every link, B is refused,
 #          then A's wired records expire and B must be linked.
 #   index  60 associated Wi-Fi clients, each sending one ARP on the wire and then a second.
-#          Run with wired_max_devices=10 and wired_new_device_rate=0: the second pass evicts
+#          Run with wired.devices.max=10 and wired.devices.new_rate=0: the second pass evicts
 #          the oldest records to admit the refused ones, so many more MACs arrive in one
 #          second than the link index holds, and the last 10 left must be linked.
 import os, sys

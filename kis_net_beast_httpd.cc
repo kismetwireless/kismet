@@ -42,9 +42,9 @@ const std::string kis_net_beast_httpd::AUTH_COOKIE{"KISMET"};
 
 std::shared_ptr<kis_net_beast_httpd> kis_net_beast_httpd::create_httpd() {
     auto httpd_interface =
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_bind_address", "0.0.0.0");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.bind_address", "0.0.0.0");
     auto httpd_port =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned short>("httpd_port", 2501);
+        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned short>("httpd.port", 2501);
 
     boost::asio::ip::address bind_address;
 
@@ -145,44 +145,44 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
     register_mime_type("woff2", "font/woff2");
 
 
-    for (const auto& m : Globalreg::globalreg->kismet_config->fetch_opt_vec("httpd_mime")) {
+    for (const auto& m : Globalreg::globalreg->kismet_config->fetch_opt_vec("httpd.mime")) {
         auto comps = str_tokenize(m, ":");
 
         if (comps.size() != 2) {
-            _MSG_ERROR("Expected config option httpd_mime=extension:type, got {}", m);
+            _MSG_ERROR("Expected config option httpd.mime=extension:type, got {}", m);
             continue;
         }
 
         register_mime_type(comps[0], comps[1]);
     }
 
-    allow_auth_creation = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd_allow_auth_creation", true);
-    allow_auth_view = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd_allow_auth_view", true);
+    allow_auth_creation = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd.auth.allow_creation", true);
+    allow_auth_view = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd.auth.allow_view", true);
 
-    admin_username = Globalreg::globalreg->kismet_config->fetch_opt("httpd_username");
-    admin_password = Globalreg::globalreg->kismet_config->fetch_opt("httpd_password");
+    admin_username = Globalreg::globalreg->kismet_config->fetch_opt("httpd.username");
+    admin_password = Globalreg::globalreg->kismet_config->fetch_opt("httpd.password");
 
     auto user_config_path =
-        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd_auth_file",
+        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd.auth.file",
                 "%h/.kismet/kismet_httpd.conf");
 
     if (admin_username != "" || admin_password != "") {
         if (admin_username == "") {
-            _MSG_FATAL("Found a httpd_password in a global configuration file, such as kismet.conf, "
-                    "kismet_httpd.conf, or kismet_site.conf, but did not find a httpd_username "
+            _MSG_FATAL("Found a httpd.password in a global configuration file, such as kismet.conf, "
+                    "kismet_httpd.conf, or kismet_site.conf, but did not find a httpd.username "
                     "configuration option.");
             Globalreg::globalreg->fatal_condition = 1;
             return;
         } else if (admin_password == "") {
-            _MSG_FATAL("Found a httpd_username in a global configuration file, such as kismet.conf, "
-                    "kismet_httpd.conf, or kismet_site.conf, but did not find a httpd_password "
+            _MSG_FATAL("Found a httpd.username in a global configuration file, such as kismet.conf, "
+                    "kismet_httpd.conf, or kismet_site.conf, but did not find a httpd.password "
                     "configuration option.");
             Globalreg::globalreg->fatal_condition = 1;
             return;
         } else {
             alertracker->raise_one_shot("GLOBALHTTPDUSER",
                     "SYSTEM", kis_alert_severity::info,
-                    fmt::format("Found a httpd_username and httpd_password configuration in a global Kismet "
+                    fmt::format("Found a httpd.username and httpd.password configuration in a global Kismet "
                         "config file, such as kismet.conf, kismet_httpd.conf, or kismet_site.conf.  "
                         "Any login in the user configuration file {} will be ignored.", user_config_path), -1);
         }
@@ -195,8 +195,8 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
         user_httpd_config.set_plain(true);
         user_httpd_config.parse_config(user_config_path);
 
-        admin_username = user_httpd_config.fetch_opt("httpd_username");
-        admin_password = user_httpd_config.fetch_opt("httpd_password");
+        admin_username = user_httpd_config.fetch_opt("httpd.username");
+        admin_password = user_httpd_config.fetch_opt("httpd.password");
 
         if ((admin_username == "" || admin_password == "") && (admin_username != "" || admin_password != "")) {
             _MSG_ERROR("Found a partial configuration in {}, resetting login information.", user_config_path);
@@ -218,7 +218,7 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
     // HMAC-SHA256 keys shorter than its 32 byte output can be guessed offline from one token
     constexpr size_t jwt_key_min = 32;
 
-    jwt_auth_key = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_jwt_key", "");
+    jwt_auth_key = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.jwt.key", "");
     if (jwt_auth_key.length() == 0) {
         std::random_device rnd;
         // uint8_t isn't a valid uniform_int_distribution type
@@ -230,36 +230,36 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
 
         jwt_auth_key = std::string(rdata, jwt_key_min);
     } else if (jwt_auth_key.length() < jwt_key_min) {
-        _MSG_FATAL("Invalid httpd_jwt_key value, expected at least {} characters; remove it to "
+        _MSG_FATAL("Invalid httpd.jwt.key value, expected at least {} characters; remove it to "
                 "use a random key for each run", jwt_key_min);
         Globalreg::globalreg->fatal_condition = 1;
         return;
     }
 
-    jwt_auth_issuer = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_jwt_issuer", "kismet");
+    jwt_auth_issuer = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.jwt.issuer", "kismet");
 
     allow_cors_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd_allow_cors", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd.cors.enabled", false);
     allowed_cors_referrer_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_allowed_origin", "");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.cors.allowed_origin", "");
 
     max_connections_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_max_connections",
+        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd.limits.connections",
                 max_connections_);
     max_connections_per_addr_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_max_connections_per_ip",
+        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd.limits.connections_per_ip",
                 max_connections_per_addr_);
     max_websockets_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_max_websockets",
+        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd.limits.websockets",
                 max_websockets_);
     max_websockets_per_addr_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_max_websockets_per_ip",
+        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd.limits.websockets_per_ip",
                 max_websockets_per_addr_);
     large_lists_.set_max(
-        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_max_large_lists",
+        Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd.limits.large_lists",
                 large_lists_.max()));
     ws_max_queue_ =
-        static_cast<size_t>(Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_websocket_max_queue_mb",
+        static_cast<size_t>(Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd.limits.websocket_queue_mb",
                     ws_max_queue_ / (1024 * 1024))) * 1024 * 1024;
 
     {
@@ -270,16 +270,16 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
         };
 
         ls.max_failures =
-            Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd_login_max_failures",
+            Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("httpd.login.max_failures",
                     ls.max_failures);
-        ls.window = conf_seconds("httpd_login_failure_window", ls.window);
-        ls.lockout = conf_seconds("httpd_login_lockout", ls.lockout);
-        ls.max_lockout = conf_seconds("httpd_login_max_lockout", ls.max_lockout);
+        ls.window = conf_seconds("httpd.login.failure_window", ls.window);
+        ls.lockout = conf_seconds("httpd.login.lockout", ls.lockout);
+        ls.max_lockout = conf_seconds("httpd.login.max_lockout", ls.max_lockout);
 
         auto alert_ref =
             alertracker->activate_configured_alert("LOGINLOCKOUT", "SYSTEM", kis_alert_severity::high,
                     "Too many wrong web login passwords came from one address, so passwords from it "
-                    "are refused for a while (httpd_login_max_failures).  Someone may be guessing "
+                    "are refused for a while (httpd.login.max_failures).  Someone may be guessing "
                     "the Kismet password.");
 
         kis_lock_guard<kis_mutex> lk(login_limit_mutex, "httpd login limit config");
@@ -287,25 +287,25 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
         login_lockout_alert_ref_ = alert_ref;
     }
 
-    https_proxy_ = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd_https_proxy", false);
-    public_url_ = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_public_url", "");
+    https_proxy_ = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd.https_proxy", false);
+    public_url_ = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.public_url", "");
     if (public_url_.length()) {
         bool valid = public_url_.length() < 1024 &&
             (public_url_.rfind("https://", 0) == 0 || public_url_.rfind("http://", 0) == 0) &&
             std::all_of(public_url_.begin(), public_url_.end(),
                     [](unsigned char c) { return c > 0x20 && c < 0x7F && c != '"' && c != '<' && c != '>' && c != '\\'; });
         if (!valid) {
-            _MSG_ERROR("Ignoring httpd_public_url '{}', expected an http:// or https:// address", public_url_);
+            _MSG_ERROR("Ignoring httpd.public_url '{}', expected an http:// or https:// address", public_url_);
             public_url_ = "";
         } else if (public_url_.back() != '/') {
             public_url_ += "/";
         }
     }
     if (https_proxy_ && public_url_.rfind("https://", 0) != 0)
-        _MSG_ERROR("httpd_https_proxy is set, but httpd_public_url is not an https:// address; set it to the "
+        _MSG_ERROR("httpd.https_proxy is set, but httpd.public_url is not an https:// address; set it to the "
                 "address the proxy serves Kismet at");
 
-    map_tile_url_ = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_map_tile_url", "");
+    map_tile_url_ = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.map.tile_url", "");
     if (map_tile_url_.length()) {
         bool valid = map_tile_url_.length() < 1024 &&
             (map_tile_url_.rfind("https://", 0) == 0 || map_tile_url_.rfind("http://", 0) == 0) &&
@@ -315,31 +315,31 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
             std::all_of(map_tile_url_.begin(), map_tile_url_.end(),
                     [](unsigned char c) { return c > 0x20 && c < 0x7F && c != '"' && c != '\'' && c != '<' && c != '>'; });
         if (!valid) {
-            _MSG_ERROR("Ignoring httpd_map_tile_url '{}', expected an http:// or https:// address with "
+            _MSG_ERROR("Ignoring httpd.map.tile_url '{}', expected an http:// or https:// address with "
                     "{{z}}, {{x}} and {{y}}", map_tile_url_);
             map_tile_url_ = "";
         }
     }
     map_tile_attribution_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_map_tile_attribution", "");
-    map_tiles_ = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_map_tiles", "ask");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.map.tile_attribution", "");
+    map_tiles_ = Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.map.tiles", "ask");
     if (map_tiles_ == "allow") {
-        _MSG_ERROR("Ignoring httpd_map_tiles=allow: browsers always ask before loading map tiles; "
+        _MSG_ERROR("Ignoring httpd.map.tiles=allow: browsers always ask before loading map tiles; "
                 "expected ask or deny");
         map_tiles_ = "ask";
     } else if (map_tiles_ != "deny" && map_tiles_ != "ask") {
-        _MSG_ERROR("Ignoring httpd_map_tiles '{}', expected ask or deny", map_tiles_);
+        _MSG_ERROR("Ignoring httpd.map.tiles '{}', expected ask or deny", map_tiles_);
         map_tiles_ = "ask";
     }
 
     redirect_unknown_target_ =
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd_redirect_unknown", "");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("httpd.redirect_unknown", "");
     redirect_unknown_ = redirect_unknown_target_.length();
 
     auto http_data_dir =
-        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd_home", "");
+        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd.home", "");
     if (http_data_dir == "") {
-        _MSG_ERROR("No httpd_home found in the Kismet configs, disabling static file serving. "
+        _MSG_ERROR("No httpd.home found in the Kismet configs, disabling static file serving. "
                 "This will disable the webui entirely, however the REST endpoints will still "
                 "function.");
     } else {
@@ -351,7 +351,7 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
     }
 
     allowed_prefix =
-        Globalreg::globalreg->kismet_config->fetch_opt("httpd_uri_prefix");
+        Globalreg::globalreg->kismet_config->fetch_opt("httpd.uri_prefix");
 
     // Basic session management endpoints
     register_unauth_route("/session/check_setup_ok", {"GET"},
@@ -599,28 +599,28 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
 void kis_net_beast_httpd::configure_ssl() {
     auto config = Globalreg::globalreg->kismet_config;
 
-    if (!config->fetch_opt_bool("httpd_ssl", false))
+    if (!config->fetch_opt_bool("httpd.ssl.enabled", false))
         return;
 
-    auto ssl_port = config->fetch_opt_as<unsigned short>("httpd_ssl_port", 2502);
-    auto cert = config->fetch_opt_path("httpd_ssl_cert", "");
-    auto key = config->fetch_opt_path("httpd_ssl_key", "");
+    auto ssl_port = config->fetch_opt_as<unsigned short>("httpd.ssl.port", 2502);
+    auto cert = config->fetch_opt_path("httpd.ssl.cert", "");
+    auto key = config->fetch_opt_path("httpd.ssl.key", "");
 
     try {
         if (ssl_port == 0 || ssl_port == port)
-            throw std::runtime_error("httpd_ssl_port needs to be a port other than httpd_port");
+            throw std::runtime_error("httpd.ssl.port needs to be a port other than httpd.port");
 
         if (cert.empty() != key.empty())
-            throw std::runtime_error("httpd_ssl_cert and httpd_ssl_key need to be set together");
+            throw std::runtime_error("httpd.ssl.cert and httpd.ssl.key need to be set together");
 
         if (cert.empty()) {
             std::vector<std::string> names;
-            for (const auto& n : config->fetch_opt_vec("httpd_ssl_names"))
+            for (const auto& n : config->fetch_opt_vec("httpd.ssl.names"))
                 for (const auto& t : str_tokenize(n, ","))
                     if (t.length())
                         names.push_back(t);
 
-            auto g = kis_httpd_ssl::ensure(config->fetch_opt_path("httpd_ssl_dir", "%h/.kismet/ssl/"), names);
+            auto g = kis_httpd_ssl::ensure(config->fetch_opt_path("httpd.ssl.dir", "%h/.kismet/ssl/"), names);
             cert = g.chain_file;
             key = g.key_file;
             ssl_ca_pem = g.ca_pem;
@@ -641,12 +641,12 @@ void kis_net_beast_httpd::configure_ssl() {
 
         // TLS 1.2 limited to forward-secret AEAD suites whatever the system default is;
         // TLS 1.3 suites are all AEAD already
-        auto ciphers = config->fetch_opt_dfl("httpd_ssl_ciphers",
+        auto ciphers = config->fetch_opt_dfl("httpd.ssl.ciphers",
                 "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
                 "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
                 "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256");
         if (SSL_CTX_set_cipher_list(ctx->native_handle(), ciphers.c_str()) != 1)
-            throw std::runtime_error(fmt::format("no usable cipher in httpd_ssl_ciphers '{}'", ciphers));
+            throw std::runtime_error(fmt::format("no usable cipher in httpd.ssl.ciphers '{}'", ciphers));
 
         ctx->use_certificate_chain_file(cert);
         ctx->use_private_key_file(key, boost::asio::ssl::context::pem);

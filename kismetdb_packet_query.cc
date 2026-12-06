@@ -244,11 +244,11 @@ std::optional<source_reason> source_unavailable(bool kismetdb, bool packets, boo
         return source_reason{"kismetdb_off", "kismetdb log not enabled"};
 
     if (!packets)
-        return source_reason{"packets_off", "kismetdb packet logging is disabled (kis_log_packets=false)"};
+        return source_reason{"packets_off", "kismetdb packet logging is disabled (logging.kismetdb.packets=false)"};
 
     if (!time_index)
         return source_reason{"index_off",
-            "kismetdb packet time index is disabled (kis_log_packet_time_index=false)"};
+            "kismetdb packet time index is disabled (logging.kismetdb.packet_time_index=false)"};
 
     return std::nullopt;
 }

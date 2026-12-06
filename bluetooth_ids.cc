@@ -101,24 +101,24 @@ kis_bt_oid::kis_bt_oid() {
                     return uuid_names_endpoint(con);
                 }));
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("btoid_lookup", true) == false) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.btoid.lookup", true) == false) {
         _MSG_INFO("Disabling Bluetooth OID name lookup");
         return;
     }
 
-    for (auto o : Globalreg::globalreg->kismet_config->fetch_opt_vec("btoid")) {
+    for (auto o : Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.btoid.entry")) {
         auto o_pair = str_tokenize(o, ",");
         unsigned int oid;
 
         if (o_pair.size() != 2) {
-            _MSG_ERROR("Expected 'btoid=AABB,Name' for a config file OID record.");
+            _MSG_ERROR("Expected 'kismet.btoid.entry=AABB,Name' for a config file OID record.");
             continue;
         }
 
         try {
             oid = string_to_n<unsigned int>(o_pair[0], 16);
         } catch (const std::runtime_error& e) {
-            _MSG_ERROR("Expected 'btoid=AABB,Name' for a config file OID record.");
+            _MSG_ERROR("Expected 'kismet.btoid.entry=AABB,Name' for a config file OID record.");
             continue;
         }
 
@@ -129,7 +129,7 @@ kis_bt_oid::kis_bt_oid() {
     }
 
     auto fname = 
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("btoidfile", "%S/kismet/kismet_bluetooth_ids.txt.gz");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("kismet.btoid.file", "%S/kismet/kismet_bluetooth_ids.txt.gz");
 
     auto expanded = Globalreg::globalreg->kismet_config->expand_log_path(fname, "", "", 0, 1);
 
@@ -273,24 +273,24 @@ kis_bt_manuf::kis_bt_manuf() {
     unknown_manuf = std::make_shared<tracker_element_string>(manuf_id);
     unknown_manuf->set("Unknown");
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("btmanuf_lookup", true) == false) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.btmanuf.lookup", true) == false) {
         _MSG_INFO("Disabling Bluetooth manufacturer name lookup");
         return;
     }
 
-    for (auto m : Globalreg::globalreg->kismet_config->fetch_opt_vec("btmanuf")) {
+    for (auto m : Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.btmanuf.entry")) {
         auto m_pair = str_tokenize(m, ",");
         unsigned int id;
 
         if (m_pair.size() != 2) {
-            _MSG_ERROR("Expected 'btmanuf=AABB,Name' for a config file manufacturer record.");
+            _MSG_ERROR("Expected 'kismet.btmanuf.entry=AABB,Name' for a config file manufacturer record.");
             continue;
         }
 
         try {
             id = string_to_n<unsigned int>(m_pair[0], 16);
         } catch (const std::runtime_error& e) {
-            _MSG_ERROR("Expected 'btmanuf=AABB,Name' for a config file manufacturer record.");
+            _MSG_ERROR("Expected 'kismet.btmanuf.entry=AABB,Name' for a config file manufacturer record.");
             continue;
         }
 
@@ -301,7 +301,7 @@ kis_bt_manuf::kis_bt_manuf() {
     }
 
     auto fname = 
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("btmanuffile", "%S/kismet/kismet_bluetooth_manuf.txt.gz");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("kismet.btmanuf.file", "%S/kismet/kismet_bluetooth_manuf.txt.gz");
 
     auto expanded = Globalreg::globalreg->kismet_config->expand_log_path(fname, "", "", 0, 1);
 

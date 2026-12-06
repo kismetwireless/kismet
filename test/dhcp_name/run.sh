@@ -51,25 +51,25 @@ run() {
     # Each source reads its own copy, so the two runs' sources don't share a UUID
     cp "$WORK/wire.pcap" "$WORK/wifi.pcap" "$WORK/wifi-late.pcap" "$d/"
     {
-        echo "wired_dhcp_names=$onoff"
-        echo "dot11_dhcp_names=$onoff"
-        echo 'device_rule=dhcp-named { when kismet.device.base.name_source == "dhcp" tag "dhcp-named" }'
-        echo "httpd_bind_address=127.0.0.1"
-        echo "httpd_port=$PORT"
-        echo "httpd_username=nametest"
-        echo "httpd_password=nametest"
-        echo "remote_capture_enabled=false"
-        echo "enable_logging=true"
-        echo "log_types=kismet"
-        echo "log_prefix=$d/logs/"
-        echo "log_title=names"
-        echo "helper_binary_path=$K"
+        echo "wired.dhcp_names=$onoff"
+        echo "dot11.dhcp_names=$onoff"
+        echo 'device_rules.rule=dhcp-named { when kismet.device.base.name_source == "dhcp" tag "dhcp-named" }'
+        echo "httpd.bind_address=127.0.0.1"
+        echo "httpd.port=$PORT"
+        echo "httpd.username=nametest"
+        echo "httpd.password=nametest"
+        echo "kismet.remote_capture.enabled=false"
+        echo "logging.enabled=true"
+        echo "logging.types=kismet"
+        echo "logging.prefix=$d/logs/"
+        echo "logging.title=names"
+        echo "kismet.helpers.path=$K"
         # Open ocean, so the KML and GPX exports have devices to name
-        echo "gps=virtual:lat=-30.0,lon=-25.0,alt=0"
-        echo "source=$d/wire.pcap:name=wire,type=pcapfile"
-        echo "source=$d/wifi.pcap:name=wifi,type=pcapfile"
+        echo "kismet.gps=virtual:lat=-30.0,lon=-25.0,alt=0"
+        echo "kismet.source=$d/wire.pcap:name=wire,type=pcapfile"
+        echo "kismet.source=$d/wifi.pcap:name=wifi,type=pcapfile"
         # Throttled, so its frames are handled after every frame of wifi.pcap (about 3 s)
-        echo "source=$d/wifi-late.pcap:name=wifilate,type=pcapfile,pps=10"
+        echo "kismet.source=$d/wifi-late.pcap:name=wifilate,type=pcapfile,pps=10"
     } > "$d/override.conf"
 
     if listening; then

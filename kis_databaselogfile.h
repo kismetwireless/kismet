@@ -158,8 +158,8 @@ public:
         return device_mac_filter;
     }
 
-    // Published when a kismetdb log is opened, and again when kis_log_max_seconds or
-    // kis_log_max_mb starts a new file; listeners write their current state into it
+    // Published when a kismetdb log is opened, and again when logging.kismetdb.max_seconds or
+    // logging.kismetdb.max_mb starts a new file; listeners write their current state into it
     static std::string event_log_open() {
         return "KISMETDB_LOG_OPEN";
     }
@@ -277,7 +277,7 @@ protected:
     mutable std::mutex file_watch_mutex;
     void set_file_watch(std::shared_ptr<kismetdb_journal::log_file_watch> w);
     virtual uint64_t path_moved_since() const override;
-    // kis_log_ephemeral_dangerous: each file is unlinked as it opens
+    // logging.kismetdb.ephemeral_dangerous: each file is unlinked as it opens
     bool log_ephemeral = false;
     // The one report of a file moved from its path, if it was; no locks held
     static void report_moved(kismetdb_journal::log_file_watch& watch);
@@ -423,7 +423,7 @@ protected:
     kis_mutex transaction_mutex;
     int transaction_timer;
 
-    // kis_log_journal_mode, and the mode the current file got; WAL falls back to persist
+    // logging.kismetdb.journal_mode, and the mode the current file got; WAL falls back to persist
     // when sqlite can't use it
     kismetdb_journal::journal_mode journal_cfg;
     std::atomic<kismetdb_journal::journal_mode> journal_active{kismetdb_journal::journal_mode::wal};
@@ -436,7 +436,7 @@ protected:
     // writer holds the connection while it waits
     static constexpr std::chrono::milliseconds write_busy_budget{25};
 
-    // kis_log_journal_mode
+    // logging.kismetdb.journal_mode
     kismetdb_journal::journal_mode journal_opt();
     // Start logging to a new file whose journal is set up as mode: its state, and its first
     // transaction.  The caller has db to itself.  Returns what went wrong.
@@ -524,7 +524,7 @@ protected:
     unsigned int alert_timeout;
     int alert_timeout_timer;
 
-    // Start a new file after this long (kis_log_max_seconds) or this size (kis_log_max_mb),
+    // Start a new file after this long (logging.kismetdb.max_seconds) or this size (logging.kismetdb.max_mb),
     // 0 for no limit; checked once a second
     std::chrono::seconds max_duration;
     uint64_t max_size;
@@ -612,7 +612,7 @@ protected:
     static alert_pcap_config read_alert_pcap_config();
     const alert_pcap_config alert_pcap_cfg;
     concurrency_limit alert_pcap_streams;
-    // kis_log_packet_time_index: every file this run creates has the packets_ts index, or none does
+    // logging.kismetdb.packet_time_index: every file this run creates has the packets_ts index, or none does
     const bool packet_time_index;
 
     // The packet times the current file holds: when it was opened (wall clock), whether a
@@ -620,7 +620,7 @@ protected:
     std::atomic<int64_t> file_opened_wall{0};
     std::atomic<bool> file_rotated{false};
     std::atomic<int64_t> packets_expired_before{0};
-    // kis_log_packets for the open log
+    // logging.kismetdb.packets for the open log
     std::atomic<bool> packets_logged{false};
 
     // A reference to the current file for an alert download, or why there's none.  With wait

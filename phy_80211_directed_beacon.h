@@ -33,7 +33,7 @@
 // on the BSSID's device; nothing here depends on the tracker.
 namespace dot11_directed_beacon {
 
-// Counted directed beacons before the alert (dot11_directed_beacon_min)
+// Counted directed beacons before the alert (dot11.directed_beacon.min)
 constexpr unsigned int default_min_count = 2;
 constexpr unsigned int max_min_count = 1000;
 

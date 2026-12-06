@@ -585,7 +585,7 @@ void apply_ranging(btle_tracked_ranging& ranging, const btle_ranging::info& info
 // The packet's signal in dBm, or false when the capture didn't report one
 bool btle_packet_rssi(const kis_packet *in_pack, int& rssi);
 
-// btle_distance_exponent from the config, the path loss exponent: 2 in free space,
+// btle.distance_exponent from the config, the path loss exponent: 2 in free space,
 // about 3 indoors
 double btle_distance_exponent();
 
@@ -641,11 +641,11 @@ public:
    // Service Data by service UUID, the most recent payload of each as hex
    __ProxyDynamicTrackable(service_data, tracker_element_string_map, service_data, service_data_id);
 
-   // Set when btle_link_randomized links this address to others of the same device
+   // Set when btle.link.randomized links this address to others of the same device
    __ProxyDynamic(alias_group, std::string, std::string, std::string, alias_group, alias_group_id);
    __ProxyDynamic(alias_method, std::string, std::string, std::string, alias_method, alias_method_id);
 
-   // Set with btle_related for rotating random addresses; see btle_related_tracker
+   // Set with btle.related.enabled for rotating random addresses; see btle_related_tracker
    __ProxyDynamic(related_group, uint64_t, uint64_t, uint64_t, related_group, related_group_id);
    __ProxyDynamic(related_count, uint32_t, uint32_t, uint32_t, related_count, related_count_id);
    __ProxyDynamic(old_address, uint8_t, bool, bool, old_address, old_address_id);
@@ -656,7 +656,7 @@ public:
    __ProxyDynamic(similar_group, uint64_t, uint64_t, uint64_t, similar_group, similar_group_id);
    __ProxyDynamic(similar_count, uint32_t, uint32_t, uint32_t, similar_count, similar_count_id);
    __ProxyDynamic(similar_active, uint32_t, uint32_t, uint32_t, similar_active, similar_active_id);
-   // Only with btle_random=hide_unmatched
+   // Only with btle.random.mode=hide_unmatched
    __ProxyDynamic(unmatched_random, uint8_t, bool, bool, unmatched_random, unmatched_random_id);
 
    // Only created for devices advertising as a location tracker
@@ -739,7 +739,7 @@ protected:
                     &related_truncated);
         related_active_id =
             register_dynamic_field("btle.device.related_active",
-                    "addresses in this address's related group heard within btle_related_quiet",
+                    "addresses in this address's related group heard within btle.related.quiet",
                     &related_active);
         similar_group_id =
             register_dynamic_field("btle.device.similar_group",
@@ -751,7 +751,7 @@ protected:
                     "addresses in this address's similar group, itself included", &similar_count);
         similar_active_id =
             register_dynamic_field("btle.device.similar_active",
-                    "addresses in this address's similar group heard within btle_related_quiet",
+                    "addresses in this address's similar group heard within btle.related.quiet",
                     &similar_active);
         unmatched_random_id =
             register_dynamic_field("btle.device.unmatched_random",
@@ -931,12 +931,12 @@ protected:
 
     std::unordered_map<uint16_t, std::shared_ptr<tracker_element_string>> btle_uuid_cache;
 
-    // btle_random: what to do with rotating random addresses
+    // btle.random.mode: what to do with rotating random addresses
     enum class random_mode : uint8_t { track, hide_unmatched, ignore };
     random_mode random_addrs;
     double distance_exponent;
 
-    // Related groups of rotating random addresses, with btle_related; settled on a timer
+    // Related groups of rotating random addresses, with btle.related.enabled; settled on a timer
     std::unique_ptr<btle_related_tracker> related;
     int related_timer_id;
     // Sets the related group fields of each address; needs the device list lock
@@ -958,7 +958,7 @@ protected:
     std::unique_ptr<btle_corotation> corotation;
     void apply_alias_links(const std::vector<randomized_alias_linker::link>& links);
 
-    // btle_random_expire: forget small rotating random addresses nothing correlated
+    // btle.random.expire: forget small rotating random addresses nothing correlated
     // once they're past every linking window; 0 is off
     time_t random_expire_idle = 0;
     uint64_t random_expire_packets = 2;

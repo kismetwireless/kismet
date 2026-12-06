@@ -858,7 +858,7 @@ std::string config_file::process_log_template(const std::string& path, const std
             std::string pfx = Globalreg::globalreg->log_prefix;
 
             if (pfx == "") 
-                pfx = fetch_opt_dfl("log_prefix", "./");
+                pfx = fetch_opt_dfl("logging.prefix", "./");
 
             if (pfx != "") 
                 if (pfx[pfx.length() - 1] != '/')

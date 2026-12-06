@@ -30,7 +30,7 @@
 #include <unistd.h>
 
 namespace {
-// Longest pcapng_log_max_seconds: a year
+// Longest logging.pcapng.max_seconds: a year
 constexpr long max_log_seconds = 366L * 86400;
 }
 
@@ -40,26 +40,26 @@ kis_pcapng_logfile::kis_pcapng_logfile(shared_log_builder in_builder) :
     pcapng = nullptr;
 
     log_duplicate_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("pcapng_log_duplicate_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.pcapng.duplicate_packets", true);
     truncate_duplicate_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("pcapng_truncate_duplicate_packets", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.pcapng.truncate_duplicate_packets", false);
     log_data_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("pcapng_log_data_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.pcapng.data_packets", true);
 
     // Max size in mb
-    max_size = 
-        Globalreg::globalreg->kismet_config->fetch_opt_ulong("pcapng_log_max_mb", 0L);
+    max_size =
+        Globalreg::globalreg->kismet_config->fetch_opt_ulong("logging.pcapng.max_mb", 0L);
     max_size = max_size * 1024 * 1024;
 
     // Max time per file in seconds; read as text, since an unsigned read turns -1 into
     // a negative time_t and a file that's always due
     max_duration = std::chrono::seconds(0);
-    auto max_seconds = Globalreg::globalreg->kismet_config->fetch_opt("pcapng_log_max_seconds");
+    auto max_seconds = Globalreg::globalreg->kismet_config->fetch_opt("logging.pcapng.max_seconds");
     if (!max_seconds.empty()) {
         if (max_seconds.size() > 8 ||
                 max_seconds.find_first_not_of("0123456789") != std::string::npos ||
                 std::stol(max_seconds) > max_log_seconds) {
-            _MSG_ERROR("Ignoring pcapng_log_max_seconds={}; expected seconds from 0 (no limit) "
+            _MSG_ERROR("Ignoring logging.pcapng.max_seconds={}; expected seconds from 0 (no limit) "
                     "to {}", max_seconds, max_log_seconds);
         } else {
             max_duration = std::chrono::seconds(std::stol(max_seconds));
@@ -75,7 +75,7 @@ kis_pcapng_logfile::kis_pcapng_logfile(shared_log_builder in_builder) :
     buffer_backlog = configured_buffer_bytes();
 
     block_on_buffer =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("pcapng_log_blocking", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.pcapng.blocking", false);
 
     auto packetchain = Globalreg::fetch_mandatory_global_as<packet_chain>("PACKETCHAIN");
     pack_comp_l1data = packetchain->register_packet_component("L1RAW");
@@ -84,7 +84,7 @@ kis_pcapng_logfile::kis_pcapng_logfile(shared_log_builder in_builder) :
 
 size_t kis_pcapng_logfile::configured_buffer_bytes() {
     // At least 1MB
-    auto mb = Globalreg::globalreg->kismet_config->fetch_opt_ulong("pcapng_log_buffer_mb",
+    auto mb = Globalreg::globalreg->kismet_config->fetch_opt_ulong("logging.pcapng.buffer_mb",
             PCAPNG_LOG_DEFAULT_BUFFER_MB);
     return std::max<size_t>(mb, 1) * 1024 * 1024;
 }
@@ -259,7 +259,7 @@ void kis_pcapng_logfile::rotate_log(const char *in_reason) {
             }
         }
 
-        // A packet thread blocked on a full buffer (pcapng_log_blocking) holds the stream
+        // A packet thread blocked on a full buffer (logging.pcapng.blocking) holds the stream
         // until there's room, so keep writing the old file until it lets go
         char *data;
         auto sz = old_buffer->get(&data);
@@ -333,8 +333,8 @@ void kis_pcapng_logfile::report_drops(bool final) {
         return;
 
     const auto msg = fmt::format("pcapng log '{}' dropped {} packets ({} total) because writing "
-            "the log could not keep up; increase pcapng_log_buffer_mb, or set "
-            "pcapng_log_blocking=true to log every packet", get_log_path(),
+            "the log could not keep up; increase logging.pcapng.buffer_mb, or set "
+            "logging.pcapng.blocking=true to log every packet", get_log_path(),
             dropped - reported_drops, dropped);
 
     // Logs are closed after the message bus stops printing during shutdown
@@ -410,7 +410,7 @@ bool kis_pcapng_logfile::request_rotate(std::string& err) {
     }
 
     if (!template_numbers_files(get_log_template())) {
-        err = "the log_template has no %i to number another pcapng file";
+        err = "the logging.template has no %i to number another pcapng file";
         return false;
     }
 

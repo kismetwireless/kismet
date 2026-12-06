@@ -93,7 +93,7 @@ struct pcapng_logfile_select_ftor {
 };
 
 
-// Default pcapng_log_buffer_mb
+// Default logging.pcapng.buffer_mb
 constexpr unsigned long PCAPNG_LOG_DEFAULT_BUFFER_MB = 16;
 
 class kis_pcapng_logfile : public kis_logfile {
@@ -101,7 +101,7 @@ public:
     kis_pcapng_logfile(shared_log_builder in_builder);
     virtual ~kis_pcapng_logfile();
 
-    // pcapng_log_buffer_mb, in bytes: how far the writer may fall behind
+    // logging.pcapng.buffer_mb, in bytes: how far the writer may fall behind
     static size_t configured_buffer_bytes();
 
     virtual bool open_log(const std::string& in_temlate, const std::string& in_path) override;
@@ -136,7 +136,7 @@ protected:
     uint64_t reported_drops = 0;
     time_t last_drop_report = 0;
 
-    // Start a new file after this long (pcapng_log_max_seconds), 0 for no limit
+    // Start a new file after this long (logging.pcapng.max_seconds), 0 for no limit
     std::chrono::seconds max_duration;
 
     // When the current file was opened; a steady clock, so setting the time doesn't

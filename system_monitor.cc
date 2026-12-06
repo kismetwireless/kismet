@@ -160,7 +160,7 @@ Systemmonitor::Systemmonitor() :
                 std::make_shared<tracker_element_uint64>(0, packetchain->get_backlog_limit()));
     }
 
-    // The data limit in force, whether ulimit_mbytes or the shell that started Kismet set it
+    // The data limit in force, whether kismet.ulimit_mb or the shell that started Kismet set it
     struct rlimit datalimit;
     uint64_t datalimit_mb = 0;
     if (getrlimit(RLIMIT_DATA, &datalimit) == 0 && datalimit.rlim_cur != RLIM_INFINITY)
@@ -204,27 +204,24 @@ Systemmonitor::Systemmonitor() :
         }
     }
 
-    status->set_server_name(Globalreg::globalreg->kismet_config->fetch_opt("server_name"));
-    status->set_server_description(Globalreg::globalreg->kismet_config->fetch_opt("server_description"));
-    status->set_server_location(Globalreg::globalreg->kismet_config->fetch_opt("server_location"));
+    status->set_server_name(Globalreg::globalreg->kismet_config->fetch_opt("kismet.server.name"));
+    status->set_server_description(Globalreg::globalreg->kismet_config->fetch_opt("kismet.server.description"));
+    status->set_server_location(Globalreg::globalreg->kismet_config->fetch_opt("kismet.server.location"));
 
 #if defined(SYS_LINUX) and defined(HAVE_SENSORS_SENSORS_H)
     sensors_init(NULL);
 #endif
 
-    // The system_thermal_ options are the old names of the first two
     auto conf = Globalreg::globalreg->kismet_config;
     env_store_config envconf;
-    envconf.history = conf->fetch_opt_bool("environment_history",
-            conf->fetch_opt_bool("system_thermal_history", true));
+    envconf.history = conf->fetch_opt_bool("environment.history", true);
     envconf.host_max_sensors =
-        std::clamp(conf->fetch_opt_as<unsigned int>("environment_max_sensors",
-                    conf->fetch_opt_as<unsigned int>("system_thermal_max_sensors", 32)), 1U, 1024U);
+        std::clamp(conf->fetch_opt_as<unsigned int>("environment.sensors.max", 32), 1U, 1024U);
     envconf.source_max_sensors =
-        std::clamp(conf->fetch_opt_as<unsigned int>("environment_source_max_sensors", 8), 0U, 32U);
+        std::clamp(conf->fetch_opt_as<unsigned int>("environment.sources.max_sensors", 8), 0U, 32U);
     envconf.source_total_max = 256;
     envconf.report_ms =
-        std::clamp(conf->fetch_opt_as<unsigned int>("environment_source_report_sec", 5), 1U, 3600U) * 1000;
+        std::clamp(conf->fetch_opt_as<unsigned int>("environment.sources.report_sec", 5), 1U, 3600U) * 1000;
 
     env_report_ms = envconf.source_max_sensors > 0 ? envconf.report_ms : 0;
 
@@ -309,9 +306,9 @@ Systemmonitor::Systemmonitor() :
             }, monitor_mutex);
     httpd->register_route("/system/timestamp", {"GET", "POST"}, httpd->RO_ROLE, {}, timestamp_endp);
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_system_status", true)) {
-        auto snap_time_s = 
-            Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("kis_log_system_status_rate", 30);
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.system_status", true)) {
+        auto snap_time_s =
+            Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("logging.kismetdb.system_status_rate", 30);
 
         kismetdb_log_timer =
             timetracker->register_timer(SERVER_TIMESLICES_SEC * snap_time_s, nullptr, 1, 

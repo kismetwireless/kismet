@@ -41,18 +41,18 @@ kis_manuf::kis_manuf() {
     random_manuf = std::make_shared<tracker_element_string>(manuf_id);
     random_manuf->set("Randomized");
 
-    lookup_enabled = Globalreg::globalreg->kismet_config->fetch_opt_bool("manuf_lookup", true);
+    lookup_enabled = Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.oui.lookup", true);
     if (!lookup_enabled) {
         _MSG("Disabling OUI lookup.", MSGFLAG_INFO);
         return;
     }
 
-    for (auto m : Globalreg::globalreg->kismet_config->fetch_opt_vec("manuf")) {
+    for (auto m : Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.oui.manuf")) {
         auto m_pair = str_tokenize(m, ",");
         short int si[3];
 
         if (m_pair.size() != 2) {
-            _MSG_ERROR("Expected 'manuf=AA:BB:CC,Name' for a config file manuf record.");
+            _MSG_ERROR("Expected 'kismet.oui.manuf=AA:BB:CC,Name' for a config file manuf record.");
             continue;
         }
 
@@ -70,14 +70,14 @@ kis_manuf::kis_manuf() {
             md.manuf->set(m_pair[1]);
             oui_map[oui] = md;
         } else {
-            _MSG_ERROR("Expected 'manuf=AA:BB:CC,Name' for a config file manuf record.");
+            _MSG_ERROR("Expected 'kismet.oui.manuf=AA:BB:CC,Name' for a config file manuf record.");
             continue;
         }
     }
 
-    auto fname = Globalreg::globalreg->kismet_config->fetch_opt_vec("ouifile");
+    auto fname = Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.oui.file");
     if (fname.size() == 0) {
-        _MSG("Missing 'ouifile' option in config, will not resolve manufacturer "
+        _MSG("Missing 'kismet.oui.file' option in config, will not resolve manufacturer "
              "names for MAC addresses", MSGFLAG_ERROR);
         return;
     }

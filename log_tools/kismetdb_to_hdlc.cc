@@ -90,7 +90,7 @@
  * the out-ring wakeup it is ~0.4-1 s short, stranded in the out-ring. With the
  * graceful close a Kismet-driven stop DOES end in END; none comes from a drive
  * recorded before it, a close that ran out of its grace, or
- * datasource_graceful_close=false. That is NOT a --strict failure -- it would
+ * kismet.sources.graceful_close=false. That is NOT a --strict failure -- it would
  * fail every older drive, and a gate that fails every drive gets switched off;
  * --require-end makes it one. A source that DIED mid-stream is different: the
  * server writes a RawDiagAbort row for it, and that IS refused.
@@ -656,7 +656,7 @@ static bool warn_stream(const source_t& src, const stream_t& st, bool require_en
         fprintf(stderr, "%s: %s session %" PRIu64 ": no END slice, so the stream's end "
                 "is unconfirmed. A Kismet-driven stop sends END only since the "
                 "graceful close -- none from an older drive, a close out of "
-                "its grace, or datasource_graceful_close=false -- and without it the "
+                "its grace, or kismet.sources.graceful_close=false -- and without it the "
                 "read(s) in flight at the close are lost (up to ~1 s from an older "
                 "helper without the out-ring wakeup), so the tail may be short%s.\n",
                 require_end ? "WARNING" : "NOTE", src.name.c_str(), st.session_id,
@@ -1030,7 +1030,7 @@ int main(int argc, char *argv[]) {
     if (streams.empty()) {
         fprintf(stderr, "ERROR:  No DIAG packets (DLT %" PRId64 ") for any '%s' source in "
                 "'%s'%s (a drive from before the celldiag packets emitter, rawpackets=off, "
-                "or kis_log_packets=false?).\n", dlt, type_filter.c_str(),
+                "or logging.kismetdb.packets=false?).\n", dlt, type_filter.c_str(),
                 in_fname.c_str(), session_set ? " in that session" : "");
         sqlite3_close(db);
         exit(EXIT_NODATA);

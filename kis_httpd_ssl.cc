@@ -326,7 +326,7 @@ std::string host_name() {
 }
 
 // This host's own IPv4 addresses, without link-local ones.  IPv6 ones are left to
-// httpd_ssl_names, since temporary addresses would change the certificate every day.
+// httpd.ssl.names, since temporary addresses would change the certificate every day.
 std::vector<ip_addr> local_addresses() {
     std::vector<ip_addr> out;
     struct ifaddrs *ifa = nullptr;
@@ -420,7 +420,7 @@ generated ensure(const std::string& in_dir, const std::vector<std::string>& extr
             configured_dns.push_back(n);
             add_dns(n);
         } else {
-            _MSG_ERROR("HTTPS: ignoring '{}' in httpd_ssl_names, which is not a host name or address", n);
+            _MSG_ERROR("HTTPS: ignoring '{}' in httpd.ssl.names, which is not a host name or address", n);
         }
     }
     for (const auto& a : local_addresses())

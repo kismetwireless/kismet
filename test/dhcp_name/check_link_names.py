@@ -95,7 +95,7 @@ def check_names(man, mode, by, history=None):
                     any(s == "linked_dhcp" for _, s in seen):
                 fail("wifi %s: inherited a name it shouldn't: %r" % (m, seen))
             if mode == "off" and any(s == "linked_dhcp" for _, s in seen):
-                fail("wifi %s: inherited a name with entity_link_names off: %r" % (m, seen))
+                fail("wifi %s: inherited a name with entity.names.enabled off: %r" % (m, seen))
     return checked
 
 def check_edges(man, edges, macs):
@@ -163,7 +163,7 @@ def main():
         else:
             for f in ("names_set", "names_cleared", "link_name_min_confidence"):
                 if status_field(st, f) != 0:
-                    fail("status: %s %r with entity_link_names off" % (f, status_field(st, f)))
+                    fail("status: %s %r with entity.names.enabled off" % (f, status_field(st, f)))
         what = "REST"
 
     for e in errs:

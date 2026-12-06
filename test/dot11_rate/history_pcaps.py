@@ -16,7 +16,7 @@ frames all have invalid or future capture times give no history (E takes no cap 
 client cap and memory tests.
 
 <out>/rotate.pcap (with --rotate N): N clients that each send HT data for 30 s, one starting
-every 25 s, for a realtime replay with a small dot11_rate_history_max_clients: the cap frees
+every 25 s, for a realtime replay with a small dot11.rate_history.max_clients: the cap frees
 the histories of the clients that went quiet so newer ones get one.
 
     python3 -I test/dot11_rate/history_pcaps.py <out dir> [--clients N] [--rotate N]

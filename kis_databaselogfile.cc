@@ -44,7 +44,7 @@ constexpr const char *tagged_data_prefix = "API:";
 constexpr size_t tagged_data_max_tag = 64;
 constexpr const char *tagged_data_role = "datalog";
 
-// Longest kis_log_max_seconds (a year) and largest kis_log_max_mb (1 TB)
+// Longest logging.kismetdb.max_seconds (a year) and largest logging.kismetdb.max_mb (1 TB)
 constexpr uint64_t max_log_seconds = 366ULL * 86400;
 constexpr uint64_t max_log_mb = 1024ULL * 1024;
 
@@ -201,7 +201,7 @@ kis_database_logfile::kis_database_logfile():
     lifetime_global(),
     alert_pcap_cfg{read_alert_pcap_config()},
     alert_pcap_streams{alert_pcap_max_streams},
-    packet_time_index{Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_packet_time_index", true) != 0} {
+    packet_time_index{Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.packet_time_index", true) != 0} {
 
     eventbus = Globalreg::fetch_mandatory_global_as<event_bus>();
 
@@ -280,20 +280,20 @@ kis_database_logfile::kis_database_logfile():
 kis_database_logfile::alert_pcap_config kis_database_logfile::read_alert_pcap_config() {
     alert_pcap_config c;
 
-    c.max_window_s = static_cast<uint32_t>(alert_pcap_opt("kis_log_alert_pcap_max_seconds",
+    c.max_window_s = static_cast<uint32_t>(alert_pcap_opt("logging.kismetdb.alert_pcap.max_seconds",
                 alert_pcap_max_window_dfl, alert_pcap_max_window_ceiling));
-    c.window_s = static_cast<uint32_t>(alert_pcap_opt("kis_log_alert_pcap_seconds",
+    c.window_s = static_cast<uint32_t>(alert_pcap_opt("logging.kismetdb.alert_pcap.seconds",
                 alert_pcap_window_dfl, alert_pcap_max_window_ceiling));
 
     if (c.window_s > c.max_window_s) {
-        _MSG_ERROR("kis_log_alert_pcap_seconds={} is over kis_log_alert_pcap_max_seconds; using {}",
+        _MSG_ERROR("logging.kismetdb.alert_pcap.seconds={} is over logging.kismetdb.alert_pcap.max_seconds; using {}",
                 c.window_s, c.max_window_s);
         c.window_s = c.max_window_s;
     }
 
-    c.max_packets = alert_pcap_opt("kis_log_alert_pcap_max_packets", alert_pcap_max_packets_dfl,
+    c.max_packets = alert_pcap_opt("logging.kismetdb.alert_pcap.max_packets", alert_pcap_max_packets_dfl,
             alert_pcap_max_packets_ceiling);
-    c.max_bytes = alert_pcap_opt("kis_log_alert_pcap_max_mb", alert_pcap_max_mb_dfl,
+    c.max_bytes = alert_pcap_opt("logging.kismetdb.alert_pcap.max_mb", alert_pcap_max_mb_dfl,
             alert_pcap_max_mb_ceiling) * 1024 * 1024;
 
     return c;
@@ -329,7 +329,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     // ones too, tries WAL when it's configured, and falls back to persist on its own.
     journal_cfg = journal_opt();
     log_ephemeral =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_ephemeral_dangerous", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.ephemeral_dangerous", false);
 
     kismetdb_journal::mode_result first_journal;
     std::string journal_err, open_err, second_err;
@@ -377,12 +377,12 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
 	_MSG("Opened kismetdb log file '" + in_path + "'", MSGFLAG_INFO);
 
     file_opened = std::chrono::steady_clock::now();
-    max_duration = std::chrono::seconds(log_limit_opt("kis_log_max_seconds", max_log_seconds));
-    max_size = log_limit_opt("kis_log_max_mb", max_log_mb) * 1024 * 1024;
+    max_duration = std::chrono::seconds(log_limit_opt("logging.kismetdb.max_seconds", max_log_seconds));
+    max_size = log_limit_opt("logging.kismetdb.max_mb", max_log_mb) * 1024 * 1024;
 
     // Each file needs a new name, and only a numbered template has one
     if ((max_duration.count() != 0 || max_size != 0) && !template_numbers_files(in_template)) {
-        _MSG_ERROR("kis_log_max_seconds and kis_log_max_mb need a log_template with %i to "
+        _MSG_ERROR("logging.kismetdb.max_seconds and logging.kismetdb.max_mb need a logging.template with %i to "
                 "number the files; '{}' has none, so the kismetdb log will not rotate",
                 in_template);
         max_duration = std::chrono::seconds(0);
@@ -418,7 +418,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
                 "KISMET EXITS.");
 
     packet_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_packet_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.packet_timeout", 0);
 
     if (packet_timeout != 0) {
         packet_timeout_timer =
@@ -448,7 +448,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     }
 
     device_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_device_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.device_timeout", 0);
 
     if (device_timeout != 0) {
         device_timeout_timer =
@@ -472,7 +472,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     }
 
     message_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_message_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.message_timeout", 0);
 
     if (message_timeout != 0) {
         message_timeout_timer =
@@ -496,7 +496,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     }
 
     alert_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_alert_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.alert_timeout", 0);
 
     if (alert_timeout != 0) {
         alert_timeout_timer =
@@ -520,7 +520,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     }
 
     snapshot_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_snapshot_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.snapshot_timeout", 0);
 
     if (snapshot_timeout != 0) {
         snapshot_timeout_timer =
@@ -544,10 +544,10 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     }
 
     log_duplicate_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_duplicate_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.duplicate_packets", true);
 
     log_data_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_data_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.data_packets", true);
 
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
 
@@ -597,7 +597,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
             std::list<std::string>{tagged_data_role}, {"cmd"}, tagged_data_endp);
 
     auto tagged_data_size =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_tagged_data_max_size",
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.tagged_data_max_size",
                 tagged_data_default_size);
     tagged_data_size = std::clamp<size_t>(tagged_data_size, tagged_data_min_size, tagged_data_max_size);
     httpd->set_route_body_limit(tagged_data_endp, tagged_data_size);
@@ -640,31 +640,31 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
                 "Kismetdb packet MAC filtering");
 
     auto device_filter_dfl =
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("kis_log_device_filter_default", "pass");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.kismetdb.device_filter_default", "pass");
 
     if (device_filter_dfl == "pass" || device_filter_dfl == "false") {
         device_mac_filter->set_filter_default(false);
     } else if (device_filter_dfl == "block" || device_filter_dfl == "true") {
         device_mac_filter->set_filter_default(true);
     } else {
-        _MSG_ERROR("Couldn't parse 'kis_log_device_filter_default', expected 'pass' or 'block', filter "
+        _MSG_ERROR("Couldn't parse 'logging.kismetdb.device_filter_default', expected 'pass' or 'block', filter "
                 "defaulting to 'pass'.");
     }
 
     auto device_filter_vec =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("kis_log_device_filter");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("logging.kismetdb.device_filter");
     for (auto dfi : device_filter_vec) {
         // phy,mac,value
         auto filter_toks = str_tokenize(dfi, ",");
 
         if (filter_toks.size() != 3) {
-            _MSG_ERROR("Skipping invalid kis_log_device_filter option '{}', expected phyname,mac,filtertype.", dfi);
+            _MSG_ERROR("Skipping invalid logging.kismetdb.device_filter option '{}', expected phyname,mac,filtertype.", dfi);
             continue;
         }
 
         mac_addr m(filter_toks[1]);
         if (m.state.error) {
-            _MSG_ERROR("Skipping invalid kis_log_device_filter option '{}', expected phyname,mac,filtertype "
+            _MSG_ERROR("Skipping invalid logging.kismetdb.device_filter option '{}', expected phyname,mac,filtertype "
                     "but got error parsing '{}' as a MAC address.", dfi, filter_toks[1]);
             continue;
         }
@@ -675,7 +675,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
         } else if (filter_toks[2] == "block" || filter_toks[2] == "true") {
             filter_opt = true;
         } else {
-            _MSG_ERROR("Skipping invalid kis_log_device_filter option '{}', expected phyname,mac,filtertype "
+            _MSG_ERROR("Skipping invalid logging.kismetdb.device_filter option '{}', expected phyname,mac,filtertype "
                     "but got an error parsing '{}' as a filter block or pass.", dfi, filter_toks[2]);
             continue;
         }
@@ -684,31 +684,32 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     }
 
     auto packet_filter_dfl =
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("kis_log_packet_filter_default", "pass");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.kismetdb.packet_filter_default", "pass");
 
     if (packet_filter_dfl == "pass" || packet_filter_dfl == "false") {
         packet_mac_filter->set_filter_default(false);
     } else if (packet_filter_dfl == "block" || packet_filter_dfl == "true") {
         packet_mac_filter->set_filter_default(true);
     } else {
-        _MSG_ERROR("Couldn't parse 'kis_log_packet_filter_default', expected 'pass' or 'block', filter "
+        _MSG_ERROR("Couldn't parse 'logging.kismetdb.packet_filter_default', expected 'pass' or 'block', filter "
                 "defaulting to 'pass'.");
     }
 
     auto packet_filter_vec =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("kis_log_packet_filter");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("logging.kismetdb.packet_filter");
     for (auto dfi : packet_filter_vec) {
         // phy,block,mac,value
         auto filter_toks = str_tokenize(dfi, ",");
 
         if (filter_toks.size() != 4) {
-            _MSG_ERROR("Skipping invalid kis_log_packet_filter option '{}', expected phyname,filterblock,mac,filtertype.", dfi);
+            _MSG_ERROR("Skipping invalid logging.kismetdb.packet_filter option '{}', expected phyname,filterblock,mac,filtertype.",
+                    dfi);
             continue;
         }
 
         mac_addr m(filter_toks[2]);
         if (m.state.error) {
-            _MSG_ERROR("Skipping invalid kis_log_packet_filter option '{}', expected phyname,filterblock,mac,filtertype "
+            _MSG_ERROR("Skipping invalid logging.kismetdb.packet_filter option '{}', expected phyname,filterblock,mac,filtertype "
                     "but got error parsing '{}' as a MAC address.", dfi, filter_toks[2]);
             continue;
         }
@@ -719,7 +720,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
         } else if (filter_toks[3] == "block" || filter_toks[3] == "true") {
             filter_opt = true;
         } else {
-            _MSG_ERROR("Skipping invalid kis_log_packet_filter option '{}', expected phyname,filterblock,mac,filtertype "
+            _MSG_ERROR("Skipping invalid logging.kismetdb.packet_filter option '{}', expected phyname,filterblock,mac,filtertype "
                     "but got an error parsing '{}' as a filter block or pass.", dfi, filter_toks[3]);
             continue;
         }
@@ -727,7 +728,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
         packet_mac_filter->set_filter(m, filter_toks[0], filter_toks[1], filter_opt);
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_messages", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.messages", true)) {
         message_evt_id =
             eventbus->register_listener(message_bus::event_message(),
                     [this](std::shared_ptr<eventbus_event> evt) {
@@ -742,7 +743,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
                     });
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_alerts", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.alerts", true)) {
         alert_evt_id =
             eventbus->register_listener(alert_tracker::alert_event(),
                     [this](std::shared_ptr<eventbus_event> evt) {
@@ -760,7 +761,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     file_opened_wall = time(nullptr);
     file_rotated = false;
     packets_expired_before = 0;
-    packets_logged = Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_packets", true);
+    packets_logged = Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.packets", true);
 
     set_int_log_open(true);
     db_enabled = true;
@@ -950,16 +951,16 @@ kismetdb_journal::journal_mode kis_database_logfile::journal_opt() {
     using namespace kismetdb_journal;
 
     // An ephemeral log is unlinked as it opens; a WAL would leave its -wal and -shm behind
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_ephemeral_dangerous", false))
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.ephemeral_dangerous", false))
         return journal_mode::persist;
 
-    const auto v = Globalreg::globalreg->kismet_config->fetch_opt("kis_log_journal_mode");
+    const auto v = Globalreg::globalreg->kismet_config->fetch_opt("logging.kismetdb.journal_mode");
     if (v.empty())
         return journal_mode::wal;
 
     const auto configured = parse_mode(v);
     if (!configured.has_value()) {
-        _MSG_ERROR("Ignoring kis_log_journal_mode={}; expected wal or persist", v);
+        _MSG_ERROR("Ignoring logging.kismetdb.journal_mode={}; expected wal or persist", v);
         return journal_mode::wal;
     }
 
@@ -1443,13 +1444,13 @@ void kis_database_logfile::transaction_tick() {
 bool kis_database_logfile::request_rotate(std::string& err) {
     // Without a numbered template there's no timer to take the request
     if (!db_enabled || rotate_timer < 0) {
-        err = db_enabled ? "the log_template has no %i to number another kismetdb file" :
+        err = db_enabled ? "the logging.template has no %i to number another kismetdb file" :
             "the kismetdb log is not open";
         return false;
     }
 
     if (rotate_disabled) {
-        err = "the log_template can't make another kismetdb file name";
+        err = "the logging.template can't make another kismetdb file name";
         return false;
     }
 
@@ -1819,7 +1820,7 @@ void kis_database_logfile::rotate_log() {
     // Out of numbered names, or the name is taken; the template won't make another later
     if (new_path.empty() || new_path == old_path) {
         rotate_disabled = true;
-        _MSG_ERROR("The log_template can't make another kismetdb file name; continuing to "
+        _MSG_ERROR("The logging.template can't make another kismetdb file name; continuing to "
                 "log to '{}' without starting new files", old_path);
         return;
     }
@@ -2096,7 +2097,7 @@ void kis_database_logfile::rotate_log() {
 
     if (fresh_size >= max_size / 2 && !fresh_size_warned) {
         fresh_size_warned = true;
-        _MSG_ERROR("kis_log_max_mb is too small for the devices Kismet is tracking: a new "
+        _MSG_ERROR("logging.kismetdb.max_mb is too small for the devices Kismet is tracking: a new "
                 "kismetdb log already takes {} KB.  Each file will hold at least {} KB of "
                 "new data before the next one starts.", fresh_size / 1024, max_size / 4 / 1024);
     }

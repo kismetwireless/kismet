@@ -194,30 +194,30 @@ device_tracker::device_tracker() :
 				return 1;
         }, this, CHAINPOS_TRACKER, 0x7FFFFFFF);
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("track_device_rrds", true)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.devices.rrds", true)) {
         _MSG("Not tracking historical packet data to save RAM", MSGFLAG_INFO);
         ram_no_rrd = true;
     } else {
         ram_no_rrd = false;
     }
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("track_device_seenby_views", true)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.views.seenby", true)) {
         _MSG("Not building device seenby views to save RAM", MSGFLAG_INFO);
         map_seenby_views = false;
     } else {
         map_seenby_views = true;
     }
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("track_device_phy_views", true)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.views.phy", true)) {
         _MSG("Not building device phy views to save RAM", MSGFLAG_INFO);
         map_phy_views = false;
     } else {
         map_phy_views = true;
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_devices", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.devices", true)) {
         unsigned int lograte =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_device_rate", 30);
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.devices_rate", 30);
 
         _MSG_INFO("Saving devices to the Kismet database log every {} seconds", lograte);
 
@@ -233,7 +233,7 @@ device_tracker::device_tracker() :
                         _MSG_ERROR("Attempting to log devices, but devices are still being "
                                 "saved from the last logging attempt.  It's possible your "
                                 "system is slow or you have a very large number of devices "
-                                "to log.  Try increasing the delay in 'kis_log_device_rate' "
+                                "to log.  Try increasing the delay in 'logging.kismetdb.devices_rate' "
                                 "in kismet_logging.conf");
                         return 1;
                     }
@@ -263,17 +263,17 @@ device_tracker::device_tracker() :
 
     // Preload the vector for speed
     device_presize =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker_device_presize", 1000);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker.devices.presize", 1000);
 
     tracked_map.reserve(device_presize);
 
     // Set up the device timeout
     device_idle_expiration =
-        Globalreg::globalreg->kismet_config->fetch_opt_int("tracker_device_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_int("tracker.devices.timeout", 0);
 
     if (device_idle_expiration != 0) {
         device_idle_min_packets =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker_device_packets", 0);
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker.devices.timeout_packets", 0);
 
         std::stringstream ss;
         ss << "Removing tracked devices which have been inactive for more than " <<
@@ -296,7 +296,7 @@ device_tracker::device_tracker() :
     }
 
 	max_num_devices =
-		Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker_max_devices", 0);
+		Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker.devices.max", 0);
 
 	if (max_num_devices > 0) {
         _MSG_INFO("Limiting maximum number of devices to {}, older devices will be "
@@ -316,14 +316,14 @@ device_tracker::device_tracker() :
     full_refresh_time = (time_t) Globalreg::globalreg->last_tv_sec;
 
     track_persource_history =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("keep_per_datasource_stats", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.devices.per_source_stats", false);
 
     track_history_cloud =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("keep_location_cloud_history", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.devices.location_cloud", false);
 
     if (track_history_cloud)
         _MSG_INFO("Location history cloud tracking enabled; this may use more RAM.  To "
-                  "save RAM, set keep_location_cloud_history=false");
+                  "save RAM, set tracker.devices.location_cloud=false");
 
     // Initialize the view system
     view_vec = std::make_shared<tracker_element_vector>();
@@ -937,9 +937,9 @@ device_tracker::device_tracker() :
                 });
 
     devicefound_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("devicefound_timeout", 60);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("alerts.devicefound.timeout", 60);
     devicelost_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("devicelost_timeout", 60);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("alerts.devicelost.timeout", 60);
 
     alert_macdevice_found_ref =
         alertracker->activate_configured_alert("DEVICEFOUND",
@@ -951,12 +951,12 @@ device_tracker::device_tracker() :
                 "A target device has timed out", -1);
 
     auto found_vec =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("devicefound");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.devicefound.macs");
     for (const auto& m : found_vec) {
         auto mac = mac_addr(m);
 
         if (mac.state.error) {
-            _MSG_ERROR("Invalid 'devicefound=' option, expected MAC address "
+            _MSG_ERROR("Invalid 'alerts.devicefound.macs=' option, expected MAC address "
                     "or MAC address mask");
             continue;
         }
@@ -965,12 +965,12 @@ device_tracker::device_tracker() :
     }
 
     auto lost_vec =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("devicelost");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.devicelost.macs");
     for (const auto& m : lost_vec) {
         auto mac = mac_addr(m);
 
         if (mac.state.error) {
-            _MSG_ERROR("Invalid 'devicelost=' option, expected MAC address "
+            _MSG_ERROR("Invalid 'alerts.devicelost.macs=' option, expected MAC address "
                     "or MAC address mask.");
             continue;
         }
@@ -989,10 +989,8 @@ device_tracker::device_tracker() :
                     return 1;
                 });
 
-    // kismet_filter.conf documents the _dbm spelling; the original one is still read
     device_location_signal_threshold =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<int>("device_location_signal_threshold_dbm",
-                Globalreg::globalreg->kismet_config->fetch_opt_as<int>("device_location_signal_threshold", 0));
+        Globalreg::globalreg->kismet_config->fetch_opt_as<int>("tracker.location.signal_threshold_dbm", 0);
 
     if (device_location_signal_threshold != 0)
         _MSG_INFO("Device locations will only use packets at or above {} dBm; packets "

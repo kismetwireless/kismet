@@ -40,7 +40,7 @@ expect() {
         burst)          echo 3 ;;   # three suspects at once, rate limited alerts raised later
         fill_bcn)       echo 1 ;;   # full SSID lists: karma and new SSID alerts still run
         fill_resp)      echo 1 ;;
-        cisco_ignored)  echo 0 ;;   # the same, listed in dot11_karma_ignore_bssids
+        cisco_ignored)  echo 0 ;;   # the same, listed in dot11.karma.ignore_bssids
         hidden)         echo 0 ;;   # zero length hidden SSID
         hidden_nul)     echo 0 ;;   # NUL padded hidden SSID
         mbssid)         echo 0 ;;   # transmitter and hosted BSSs answering for their own
@@ -54,7 +54,7 @@ expect() {
         bpool_hostile)  echo 1 ;;   # the same with hostile SSIDs
         bpool_karma)    echo 1 ;;   # pool and karma from the start: answered SSIDs are beaconed
         karma_bpool)    echo 1 ;;   # karma, then a pool beaconing the answered SSIDs
-        pool9)          echo 0 ;;   # 9 SSIDs from one BSSID, under dot11_karma_min_pool
+        pool9)          echo 0 ;;   # 9 SSIDs from one BSSID, under dot11.karma.min_pool
         threebss)       echo 0 ;;   # three BSSIDs, one SSID each
         rename2)        echo 0 ;;   # an AP renamed twice
         hiddenmix)      echo 0 ;;   # hidden and NUL padded SSIDs of every length
@@ -63,7 +63,7 @@ expect() {
         earlyresp)      echo 0 ;;   # an answer before the first beacon, then thousands more
         mbssidresp)     echo 0 ;;   # repeated transmitter answers for a hosted BSS with karma state
         bafter|bfirst)  echo 1 ;;   # 40 answered names each broadcast-beaconed once
-        bafter8|bfirst8) echo 0 ;;  # the same with 8 names: under dot11_karma_min_pool
+        bafter8|bfirst8) echo 0 ;;  # the same with 8 names: under dot11.karma.min_pool
         corrupt)        echo 0 ;;   # 20 one-off bit-flipped copies of an AP's SSID
         repeatresp)     echo 1 ;;   # repeated identical answers, probed for near the second
         corrupt10)      echo 0 ;;   # a renamed AP and 10 one-off bit-flipped copies: no record
@@ -96,7 +96,7 @@ mincounts() {
 
 extra() {
     case "$1" in
-        cisco_ignored)  echo "dot11_karma_ignore_bssids=02:00:00:00:4b:01" ;;
+        cisco_ignored)  echo "dot11.karma.ignore_bssids=02:00:00:00:4b:01" ;;
     esac
 }
 
@@ -131,7 +131,7 @@ for sc in ${@:-$ORDER}; do
 
     # Scenario lines first: the first copy of a key in an override file wins
     { extra "$sc"
-      printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=karmatest\nhttpd_password=karmatest\nhelper_binary_path=%s\n" \
+      printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=karmatest\nhttpd.password=karmatest\nkismet.helpers.path=%s\n" \
         "$PORT" "$K"; } > "$WORK/$sc/override.conf"
 
     src=()

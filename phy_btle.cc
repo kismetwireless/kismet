@@ -244,9 +244,9 @@ kis_btle_phy::kis_btle_phy(int in_phyid) :
 
     auto conf = Globalreg::globalreg->kismet_config;
 
-    // btle_ignore_random=true is the old way to say btle_random=ignore
-    auto mode = conf->fetch_opt("btle_random");
-    if (mode.empty() && conf->fetch_opt_bool("btle_ignore_random", false))
+    // btle.random.ignore=true is the old way to say btle.random.mode=ignore
+    auto mode = conf->fetch_opt("btle.random.mode");
+    if (mode.empty() && conf->fetch_opt_bool("btle.random.ignore", false))
         mode = "ignore";
 
     if (mode == "hide_unmatched") {
@@ -254,7 +254,7 @@ kis_btle_phy::kis_btle_phy(int in_phyid) :
     } else if (mode == "ignore") {
         random_addrs = random_mode::ignore;
     } else if (!mode.empty() && mode != "track") {
-        _MSG_ERROR("Unknown btle_random={}; expected track, hide_unmatched or ignore.  Tracking "
+        _MSG_ERROR("Unknown btle.random.mode={}; expected track, hide_unmatched or ignore.  Tracking "
                 "every random address.", mode.substr(0, 32));
     }
 
@@ -263,14 +263,14 @@ kis_btle_phy::kis_btle_phy(int in_phyid) :
                 "addresses, Remote ID and location trackers are kept)");
 
     // Hiding the unmatched ones needs to know which match
-    const bool want_related = conf->fetch_opt_bool("btle_related", false) ||
+    const bool want_related = conf->fetch_opt_bool("btle.related.enabled", false) ||
         random_addrs == random_mode::hide_unmatched;
 
     if (want_related && random_addrs != random_mode::ignore) {
-        auto quiet = std::clamp(conf->fetch_opt_uint("btle_related_quiet", 60), 1U, 3600U);
-        auto max_groups = std::clamp(conf->fetch_opt_uint("btle_related_max_groups", 128), 1U, 65536U);
-        auto max_addrs = std::clamp(conf->fetch_opt_uint("btle_related_max_addresses", 64), 2U, 1024U);
-        auto steady = std::min(conf->fetch_opt_uint("btle_related_steady", 60), 3600U);
+        auto quiet = std::clamp(conf->fetch_opt_uint("btle.related.quiet", 60), 1U, 3600U);
+        auto max_groups = std::clamp(conf->fetch_opt_uint("btle.related.max_groups", 128), 1U, 65536U);
+        auto max_addrs = std::clamp(conf->fetch_opt_uint("btle.related.max_addresses", 64), 2U, 1024U);
+        auto steady = std::min(conf->fetch_opt_uint("btle.related.steady", 60), 3600U);
         related = std::make_unique<btle_related_tracker>(
                 btle_related_tracker::params{(time_t) quiet, max_groups, max_addrs, (time_t) steady});
         similar = std::make_unique<btle_related_tracker>(
@@ -297,18 +297,18 @@ kis_btle_phy::kis_btle_phy(int in_phyid) :
 
     // Related groups follow a device from address to address, so link them too unless
     // asked not to
-    if (conf->fetch_opt_bool("btle_link_randomized", related != nullptr)) {
+    if (conf->fetch_opt_bool("btle.link.randomized", related != nullptr)) {
         // A signal match is within 8 dB, and 4 dB closer than any other candidate
         alias_linker = std::make_unique<randomized_alias_linker>(
                 randomized_alias_linker::params{15, 30, 0, "payload", 120, 8, 4});
         _MSG_INFO("Linking random BTLE addresses which appear to be the same device.");
 
-        link_handoff = conf->fetch_opt_bool("btle_link_handoff", true);
+        link_handoff = conf->fetch_opt_bool("btle.link.handoff", true);
         if (link_handoff)
             _MSG_INFO("Linking random BTLE addresses which continue an Apple Handoff counter.");
 
         // Sets which rotate within 1 s of each other, within 8 dB, twice running
-        if (conf->fetch_opt_bool("btle_link_corotation", true)) {
+        if (conf->fetch_opt_bool("btle.link.corotation", true)) {
             corotation = std::make_unique<btle_corotation>(
                     btle_corotation::params{1000, 8, 5000, 120 * 1000, 45 * 60 * 1000});
             _MSG_INFO("Linking random BTLE addresses which rotate together.");
@@ -317,13 +317,13 @@ kis_btle_phy::kis_btle_phy(int in_phyid) :
 
     // Small rotating random addresses nothing correlated, forgotten once no link to them
     // can form any more; ignore mode never makes them
-    const auto expire_conf = std::min(conf->fetch_opt_uint("btle_random_expire", 0), 7U * 86400U);
+    const auto expire_conf = std::min(conf->fetch_opt_uint("btle.random.expire", 0), 7U * 86400U);
     random_expire_idle = btle_random_expire::effective_idle((time_t) expire_conf, alias_linker != nullptr);
-    random_expire_packets = std::clamp(conf->fetch_opt_uint("btle_random_expire_packets", 2), 1U, 1000U);
+    random_expire_packets = std::clamp(conf->fetch_opt_uint("btle.random.expire_packets", 2), 1U, 1000U);
 
     if (random_expire_idle > 0 && random_addrs != random_mode::ignore) {
         if (random_expire_idle != (time_t) expire_conf)
-            _MSG_INFO("btle_random_expire={} is shorter than random address linking can still "
+            _MSG_INFO("btle.random.expire={} is shorter than random address linking can still "
                     "join an address; using {} seconds.", expire_conf, random_expire_idle);
 
         random_expire_timer_id =
@@ -1027,13 +1027,13 @@ double btle_distance_exponent() {
     double e = 2.0;
 
     try {
-        e = Globalreg::globalreg->kismet_config->fetch_opt_as<double>("btle_distance_exponent", 2.0);
+        e = Globalreg::globalreg->kismet_config->fetch_opt_as<double>("btle.distance_exponent", 2.0);
     } catch (const std::runtime_error&) {
-        _MSG_ERROR("Invalid btle_distance_exponent, using 2.0");
+        _MSG_ERROR("Invalid btle.distance_exponent, using 2.0");
     }
 
     if (!(e >= 1.0 && e <= 6.0)) {
-        _MSG_ERROR("btle_distance_exponent must be between 1.0 and 6.0, using 2.0");
+        _MSG_ERROR("btle.distance_exponent must be between 1.0 and 6.0, using 2.0");
         e = 2.0;
     }
 

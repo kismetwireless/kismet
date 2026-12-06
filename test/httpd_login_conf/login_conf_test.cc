@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <dirent.h>
 #include <unistd.h>
@@ -50,8 +51,8 @@ static bool round_trip(const std::string& user, const std::string& pass, const s
     auto path = path_of(name);
 
     config_file out;
-    out.set_opt("httpd_username", user, true);
-    out.set_opt("httpd_password", pass, true);
+    out.set_opt("httpd.username", user, true);
+    out.set_opt("httpd.password", pass, true);
     if (out.save_config(path) < 0)
         return false;
 
@@ -59,7 +60,29 @@ static bool round_trip(const std::string& user, const std::string& pass, const s
     in.set_plain(true);
     in.parse_config(path);
 
-    return in.fetch_opt("httpd_username") == user && in.fetch_opt("httpd_password") == pass;
+    return in.fetch_opt("httpd.username") == user && in.fetch_opt("httpd.password") == pass;
+}
+
+static std::string read_file(const std::string& path) {
+    std::ifstream f(path);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// The login is saved under the old option names, so an older Kismet still finds it after a
+// downgrade, and a login file saved by an older Kismet still reads under either name
+static void test_saved_legacy_names() {
+    CHECK(round_trip("kismet", "legacy", "legacy1.conf"));
+    const auto saved = read_file(path_of("legacy1.conf"));
+    CHECK(saved.find("httpd_username=kismet\n") != std::string::npos);
+    CHECK(saved.find("httpd_password=legacy\n") != std::string::npos);
+    CHECK(saved.find("httpd.") == std::string::npos);
+
+    write_file(path_of("legacy2.conf"), "httpd_username=olduser\nhttpd_password=oldpass\n");
+    config_file in;
+    in.set_plain(true);
+    in.parse_config(path_of("legacy2.conf"));
+    CHECK(in.fetch_opt("httpd.username") == "olduser" && in.fetch_opt("httpd.password") == "oldpass");
+    CHECK(in.fetch_opt("httpd_username") == "olduser" && in.fetch_opt("httpd_password") == "oldpass");
 }
 
 // Passwords with the characters the parser treats specially still read back unchanged
@@ -99,7 +122,8 @@ static void test_unsafe_not_saved() {
     CHECK(!exists(path_of("badlong.conf")));
 }
 
-// The longest line that still reads back is allowed, one more byte is not
+// The longest line that still reads back is allowed, one more byte is not; the key is the
+// old name the login file is saved under
 static void test_line_limit() {
     const std::string key = "httpd_password";
     const auto fit = config_file::max_line_len - key.length() - 3;
@@ -119,27 +143,27 @@ static void test_key_rules() {
 
 // A plain file ignores include and override lines; a normal one still follows them
 static void test_plain_ignores_includes() {
-    write_file(path_of("inc.conf"), "httpd_password=from_include\n");
+    write_file(path_of("inc.conf"), "httpd.password=from_include\n");
     write_file(path_of("main.conf"),
-            "httpd_username=kismet\ninclude=" + path_of("inc.conf") + "\n");
+            "httpd.username=kismet\nconfig.include=" + path_of("inc.conf") + "\n");
 
     config_file plain;
     plain.set_plain(true);
     plain.parse_config(path_of("main.conf"));
-    CHECK(plain.fetch_opt("httpd_username") == "kismet");
-    CHECK(plain.fetch_opt("httpd_password").empty());
+    CHECK(plain.fetch_opt("httpd.username") == "kismet");
+    CHECK(plain.fetch_opt("httpd.password").empty());
 
     config_file normal;
     normal.parse_config(path_of("main.conf"));
-    CHECK(normal.fetch_opt("httpd_password") == "from_include");
+    CHECK(normal.fetch_opt("httpd.password") == "from_include");
 
     write_file(path_of("main2.conf"),
-            "httpd_username=kismet\nopt_include=" + path_of("inc.conf") + "\n"
-            "opt_override=" + path_of("inc.conf") + "\nopt_override_dir=" + tmpdir + "\n");
+            "httpd.username=kismet\nconfig.opt_include=" + path_of("inc.conf") + "\n"
+            "config.opt_override=" + path_of("inc.conf") + "\nconfig.opt_override_dir=" + tmpdir + "\n");
     config_file plain2;
     plain2.set_plain(true);
     plain2.parse_config(path_of("main2.conf"));
-    CHECK(plain2.fetch_opt("httpd_password").empty());
+    CHECK(plain2.fetch_opt("httpd.password").empty());
 }
 
 static void test_login_problem() {
@@ -180,6 +204,7 @@ int main() {
     tmpdir = tmpl;
 
     test_round_trip();
+    test_saved_legacy_names();
     test_unsafe_not_saved();
     test_line_limit();
     test_key_rules();

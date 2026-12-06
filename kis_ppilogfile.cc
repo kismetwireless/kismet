@@ -52,9 +52,9 @@ kis_ppi_logfile::kis_ppi_logfile(shared_log_builder in_builder) :
     pack_comp_linkframe = packetchain->register_packet_component("LINKFRAME");
 
     log_duplicate_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("ppi_log_duplicate_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.ppi.duplicate_packets", true);
     log_data_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("ppi_log_data_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.ppi.data_packets", true);
 
 }
 

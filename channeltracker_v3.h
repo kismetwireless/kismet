@@ -193,7 +193,7 @@ protected:
     int timer_id;
     int gather_devices_event(int event_id);
 
-    // Retry-based noise detection; see dot11_channel_noise in kismet_80211.conf
+    // Retry-based noise detection; see dot11.channel_noise.enabled in kismet_80211.conf
     bool noise_enabled;
     unsigned int noise_window_sec;
     unsigned int noise_min_frames;

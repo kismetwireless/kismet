@@ -74,18 +74,18 @@ entity_tracker::entity_tracker() :
 
     devicetracker = Globalreg::fetch_mandatory_global_as<device_tracker>();
 
-    enabled = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity_linking", true);
+    enabled = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity.enabled", true);
     // A threshold above the best score would turn linking off unseen
-    gparams.min_confidence = static_cast<uint8_t>(opt_in_range("entity_link_min_confidence",
+    gparams.min_confidence = static_cast<uint8_t>(opt_in_range("entity.link.min_confidence",
                 entity::default_min_confidence, 1, entity::max_reachable_confidence));
-    gparams.max_edges = opt_in_range("entity_max_edges", 65536, 0, 1048576);
-    gparams.max_edges_per_node = opt_in_range("entity_max_edges_per_device", 16, 1, 64);
-    gparams.max_component = opt_in_range("entity_max_component", 32, 2, 256);
-    evidence_per_tick = opt_in_range("entity_max_evidence_per_tick", 2048, 64, 65536);
-    sweep_per_tick = opt_in_range("entity_sweep_per_tick", 1024, 0, 65536);
-    link_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity_link_names", true);
+    gparams.max_edges = opt_in_range("entity.graph.max_edges", 65536, 0, 1048576);
+    gparams.max_edges_per_node = opt_in_range("entity.graph.max_edges_per_device", 16, 1, 64);
+    gparams.max_component = opt_in_range("entity.graph.max_component", 32, 2, 256);
+    evidence_per_tick = opt_in_range("entity.graph.evidence_per_tick", 2048, 64, 65536);
+    sweep_per_tick = opt_in_range("entity.graph.sweep_per_tick", 1024, 0, 65536);
+    link_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity.names.enabled", true);
     // Below linking's own threshold it would name records that aren't linked
-    link_name_min_confidence = static_cast<uint8_t>(opt_in_range("entity_link_name_min_confidence",
+    link_name_min_confidence = static_cast<uint8_t>(opt_in_range("entity.names.min_confidence",
                 default_link_name_min_confidence, gparams.min_confidence, entity::max_reachable_confidence));
 
     auto wifi = devicetracker->fetch_phy_handler_by_name("IEEE802.11");
@@ -99,7 +99,7 @@ entity_tracker::entity_tracker() :
         wired_phyid = wired->fetch_phy_id();
         wired_hash = wired->fetch_phyname_hash();
 
-        // One entry per Ethernet record, which wired_max_devices and tracker_max_devices cap;
+        // One entry per Ethernet record, which wired.devices.max and tracker.devices.max cap;
         // room for records forgotten and not yet reconciled, or trimmed late
         const size_t wmax = wired->get_max_devices();
         const size_t tmax = devicetracker->get_max_num_devices();
@@ -107,8 +107,8 @@ entity_tracker::entity_tracker() :
         index_cap = records == 0 ? index_unlimited_cap : std::min(records * 2, index_max_cap);
     }
 
-    debug_timer = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity_debug_timer", true);
-    debug_removed_hook = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity_debug_removed_hook", true);
+    debug_timer = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity.debug.timer", true);
+    debug_removed_hook = Globalreg::globalreg->kismet_config->fetch_opt_bool("entity.debug.removed_hook", true);
 
     if (gparams.max_edges == 0)
         enabled = false;
@@ -125,12 +125,12 @@ entity_tracker::entity_tracker() :
     };
 
     static constexpr std::array<std::pair<const char *, const char *>, n_status_fields> status_names{{
-        {"enabled", "linking is on (entity_linking, and both phys present)"},
-        {"min_confidence", "entity_link_min_confidence"},
-        {"max_edges", "entity_max_edges"},
-        {"max_edges_per_device", "entity_max_edges_per_device"},
-        {"max_component", "entity_max_component"},
-        {"index_capacity", "Ethernet MACs the index can hold (twice wired_max_devices or tracker_max_devices)"},
+        {"enabled", "linking is on (entity.enabled, and both phys present)"},
+        {"min_confidence", "entity.link.min_confidence"},
+        {"max_edges", "entity.graph.max_edges"},
+        {"max_edges_per_device", "entity.graph.max_edges_per_device"},
+        {"max_component", "entity.graph.max_component"},
+        {"index_capacity", "Ethernet MACs the index can hold (twice wired.devices.max or tracker.devices.max)"},
         {"edges", "links kept, linked or possible"},
         {"linked", "links at or above the threshold"},
         {"entities", "groups of linked records"},
@@ -138,20 +138,20 @@ entity_tracker::entity_tracker() :
         {"index_size", "Ethernet MACs in the index"},
         {"index_queued", "MACs waiting to be read"},
         {"index_refused", "Ethernet MACs not indexed because the index was full; found again once it has room"},
-        {"index_deferred", "MACs whose link waits for room under entity_max_edges or entity_max_edges_per_device"},
-        {"refused_cap", "links not kept because entity_max_edges was reached"},
-        {"refused_per_device", "links not kept because a record had entity_max_edges_per_device"},
-        {"component_capped", "links kept unlinked because the group would pass entity_max_component"},
+        {"index_deferred", "MACs whose link waits for room under entity.graph.max_edges or entity.graph.max_edges_per_device"},
+        {"refused_cap", "links not kept because entity.graph.max_edges was reached"},
+        {"refused_per_device", "links not kept because a record had entity.graph.max_edges_per_device"},
+        {"component_capped", "links kept unlinked because the group would pass entity.graph.max_component"},
         {"ticks", "timer passes"},
         {"reconciled", "MACs read and reconciled"},
         {"writes", "records whose entity id or related devices were written"},
         {"last_tick_us", "length of the last timer pass, microseconds"},
         {"max_tick_us", "longest timer pass, microseconds"},
-        {"evidence_per_tick", "entity_max_evidence_per_tick"},
-        {"sweep_per_tick", "entity_sweep_per_tick"},
+        {"evidence_per_tick", "entity.graph.evidence_per_tick"},
+        {"sweep_per_tick", "entity.graph.sweep_per_tick"},
         {"rescans", "walks of the Ethernet records for MACs the full index refused, finished"},
         {"max_rescan_us", "longest rescan batch of a timer pass, microseconds"},
-        {"link_name_min_confidence", "entity_link_name_min_confidence; 0 when entity_link_names is off"},
+        {"link_name_min_confidence", "entity.names.min_confidence; 0 when entity.names.enabled is off"},
         {"names_set", "Wi-Fi records given or updated with a linked Ethernet record's DHCP name"},
         {"names_cleared", "inherited names dropped: the link no longer qualifies, or the Ethernet record "
             "has no DHCP name now"},
@@ -193,7 +193,7 @@ entity_tracker::entity_tracker() :
     f_e_conf = reg_u64("kismet.entity.edge.confidence", "confidence 0-100, from the evidence");
     f_e_linked = et->register_field("kismet.entity.edge.linked",
             tracker_element_factory<tracker_element_uint8>(),
-            "at or above entity_link_min_confidence and grouped; 0 is a possible link");
+            "at or above entity.link.min_confidence and grouped; 0 is a possible link");
     f_e_conflicted = et->register_field("kismet.entity.edge.conflicted",
             tracker_element_factory<tracker_element_uint8>(), "the wire contradicts the link");
     f_e_evidence = reg_u64("kismet.entity.edge.evidence", "evidence bitfield");
@@ -252,7 +252,7 @@ void entity_tracker::trigger_deferred_startup() {
                 device_removed(d);
             });
 
-    // Without phy views (track_device_phy_views=false) the walk reads every record and keeps
+    // Without phy views (tracker.views.phy=false) the walk reads every record and keeps
     // the Ethernet ones
     rescan_view = devicetracker->get_phy_view(wired_phyid);
     rescan_all_phys = rescan_view == nullptr;
@@ -260,7 +260,7 @@ void entity_tracker::trigger_deferred_startup() {
         rescan_view = devicetracker->get_all_view();
 
     if (!debug_timer) {
-        _MSG_ERROR("entity_debug_timer=false: wired/Wi-Fi devices are indexed but never linked.  "
+        _MSG_ERROR("entity.debug.timer=false: wired/Wi-Fi devices are indexed but never linked.  "
                 "This is for debugging only.");
         return;
     }
@@ -338,8 +338,8 @@ void entity_tracker::handle_new_device(const std::shared_ptr<eventbus_event>& ev
 
     if (newly_full)
         _MSG_INFO("The wired/Wi-Fi link index is full ({} Ethernet MACs); Ethernet devices it "
-                "refuses are linked once it has room again.  It holds twice wired_max_devices or "
-                "tracker_max_devices, and 65536 MACs when both are 0.", index_cap);
+                "refuses are linked once it has room again.  It holds twice wired.devices.max or "
+                "tracker.devices.max, and 65536 MACs when both are 0.", index_cap);
 }
 
 void entity_tracker::device_removed(const kis_tracked_device_base& d) {
@@ -868,7 +868,7 @@ void entity_tracker::tick(pass_state& ps) {
 
     if (n_refused != 0 && !reported_edge_cap) {
         reported_edge_cap = true;
-        _MSG_INFO("Reached entity_max_edges ({}) or entity_max_edges_per_device ({}); further wired/Wi-Fi "
+        _MSG_INFO("Reached entity.graph.max_edges ({}) or entity.graph.max_edges_per_device ({}); further wired/Wi-Fi "
                 "links wait until older links go.", gparams.max_edges, gparams.max_edges_per_node);
     }
 }

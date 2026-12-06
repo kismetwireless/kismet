@@ -17,7 +17,7 @@ PORT=${EAPOL_TEST_PORT:-2674}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/eapol-test.XXXXXX") || exit 1
 if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT; fi
 
-printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=eapoltest\nhttpd_password=eapoltest\nhelper_binary_path=%s\n" \
+printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=eapoltest\nhttpd.password=eapoltest\nkismet.helpers.path=%s\n" \
     "$PORT" "$K" > "$WORK/override.conf"
 
 python3 -I "$HERE/eapol_pcaps.py" list > "$WORK/scenarios.txt" || { echo "FAIL: no scenario list"; exit 1; }

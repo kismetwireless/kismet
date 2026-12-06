@@ -40,7 +40,7 @@ namespace kismetdb_journal {
 
 enum class journal_mode : uint8_t { wal, persist };
 
-// kis_log_journal_mode values, any case
+// logging.kismetdb.journal_mode values, any case
 std::optional<journal_mode> parse_mode(std::string_view s);
 const char *mode_name(journal_mode m);
 

@@ -159,7 +159,7 @@ kis_meshtastic_phy::kis_meshtastic_phy(int in_phyid) :
     model_heltec_wireless_tracker_v1_0 = Globalreg::globalreg->manufdb->make_manuf("Heltec Wireless Tracker v1.0");
     model_private_hw = Globalreg::globalreg->manufdb->make_manuf("Lora (Private Hardware)");
 
-    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshtastic_num_messages", 128);
+    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshtastic.messages.max", 128);
 
     const meshtastic_crypto::psk default_psk{meshtastic_crypto::psk_type::aes128,
         std::string(reinterpret_cast<const char *>(meshtastic_crypto::default_psk.data()),
@@ -169,36 +169,36 @@ kis_meshtastic_phy::kis_meshtastic_phy(int in_phyid) :
         channels.emplace(std::string{name}, meshtastic_channel{name, default_psk, max_live_messages});
     }
 
-    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshtastic_key")) {
+    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshtastic.key")) {
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid meshtastic_key '{}', expected channelname,base64key", k);
+            _MSG_ERROR("Invalid meshtastic.key '{}', expected channelname,base64key", k);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0 || name.length() > meshtastic_crypto::max_channel_name_len) {
-            _MSG_ERROR("Invalid meshtastic_key channel name '{}', expected 1 to {} characters",
+            _MSG_ERROR("Invalid meshtastic.key channel name '{}', expected 1 to {} characters",
                     name, meshtastic_crypto::max_channel_name_len);
             continue;
         }
 
         auto b64 = normalize_b64(sv_trim(toks[1]));
         if (!b64) {
-            _MSG_ERROR("Invalid meshtastic_key for channel '{}', key is not valid base64", name);
+            _MSG_ERROR("Invalid meshtastic.key for channel '{}', key is not valid base64", name);
             continue;
         }
 
         auto psk = meshtastic_crypto::expand_psk(base64::decode(*b64));
         if (!psk) {
-            _MSG_ERROR("Invalid meshtastic_key for channel '{}', keys may be at most 32 bytes", name);
+            _MSG_ERROR("Invalid meshtastic.key for channel '{}', keys may be at most 32 bytes", name);
             continue;
         }
 
         std::string name_s{name};
 
         if (channels.erase(name_s) > 0) {
-            _MSG_INFO("Meshtastic channel '{}' redefined by meshtastic_key", name);
+            _MSG_INFO("Meshtastic channel '{}' redefined by meshtastic.key", name);
         }
 
         auto ci = channels.emplace(name_s, meshtastic_channel{name, *psk, max_live_messages}).first;

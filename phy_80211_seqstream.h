@@ -83,7 +83,7 @@ inline constexpr size_t max_streams = 64;
 inline constexpr size_t max_members = 64;
 static_assert(max_members < 0xff);
 
-// Members a stream needs to alert (dot11_karma_seq_min_bssids).  In simulated busy air (up to
+// Members a stream needs to alert (dot11.karma.seq_min_bssids).  In simulated busy air (up to
 // 1000 independent APs on one channel, each beacon after a few unseen frames) chance members
 // counted reached 4, so the threshold stays above that.
 inline constexpr unsigned int default_min_bssids = 10;

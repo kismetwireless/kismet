@@ -67,9 +67,9 @@ class server:
             # Scenario lines first: the first copy of a key wins
             for l in extra:
                 f.write(l + "\n")
-            f.write("httpd_bind_address=127.0.0.1\nhttpd_port=%d\nremote_capture_enabled=false\n" % port)
-            f.write("enable_logging=false\nhttpd_username=%s\nhttpd_password=%s\n" % (USER, PASS))
-            f.write("helper_binary_path=%s\n" % tree)
+            f.write("httpd.bind_address=127.0.0.1\nhttpd.port=%d\nkismet.remote_capture.enabled=false\n" % port)
+            f.write("logging.enabled=false\nhttpd.username=%s\nhttpd.password=%s\n" % (USER, PASS))
+            f.write("kismet.helpers.path=%s\n" % tree)
         args = [os.path.join(tree, "kismet"), "-f", os.path.join(tree, "conf", "kismet.conf"),
                 "--homedir", home, "--confdir", os.path.join(tree, "conf"), "--datadir", tree,
                 "--no-ncurses", "--override", ov]
@@ -445,7 +445,7 @@ def main():
         subprocess.run([sys.executable, "-I", os.path.join(HERE, "search_pcaps.py"), os.path.join(work, "wifi.pcap"),
             os.path.join(work, "wire.pcap"), man], check=True)
         m = json.load(open(man))
-        rule = "device_rule=ipint { when %saddress == %d tag \"ipint\" }" % (CLIENT_IPDATA, ip_int(m["w1_ap1_ip"]))
+        rule = "device_rules.rule=ipint { when %saddress == %d tag \"ipint\" }" % (CLIENT_IPDATA, ip_int(m["w1_ap1_ip"]))
         srv = server(tree, port, os.path.join(work, "srv"),
                 [os.path.join(work, "wifi.pcap") + ":name=wifi,type=pcapfile,realtime=false",
                  os.path.join(work, "wire.pcap") + ":name=wire,type=pcapfile,realtime=false"],

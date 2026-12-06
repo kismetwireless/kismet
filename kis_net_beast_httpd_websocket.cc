@@ -144,7 +144,7 @@ void kis_net_web_websocket_endpoint::on_write(const std::string& msg) {
     if (ws_max_queue_ > 0 && !ws_write_queue_.empty() &&
             ws_write_queue_bytes_ + msg.size() > ws_max_queue_) {
         _MSG_ERROR("Closing websocket to {}: it has {} bytes waiting to send, over "
-                "httpd_websocket_max_queue_mb", remote_address(), ws_write_queue_bytes_);
+                "httpd.limits.websocket_queue_mb", remote_address(), ws_write_queue_bytes_);
         return close_impl();
     }
 

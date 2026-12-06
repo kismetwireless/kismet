@@ -315,7 +315,7 @@ struct rule_def {
     // Device-list requests can plan the evaluation order of their predicates.
     bool request_filter{false};
     // Seconds between checks of devices that haven't changed, for rules using 'now'; 0
-    // uses device_rules_full_interval
+    // uses device_rules.full_interval
     uint32_t recheck{0};
     std::vector<webhook_def> webhooks;
 

@@ -13,7 +13,7 @@ in unwanted tracking protection mode, an Eddystone frame, a tracker that only se
 advertisement, an FMDN tag that sends its FMDN and DULT advertisements in turns, an FD5A
 advertisement with another frame id, and a plain advertiser, all with rotating (resolvable)
 addresses, plus a plain advertiser with a static random address.  `run.sh` replays it through a
-Kismet build, once with the default settings and once with `btle_ignore_random=true`, and checks
+Kismet build, once with the default settings and once with `btle.random.ignore=true`, and checks
 the `btle.device.tracker` fields of each device:
 
     ./configure && make

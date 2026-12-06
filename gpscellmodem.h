@@ -31,7 +31,7 @@
 // A cell modem's own GNSS receiver.  It reads nothing itself: the cellat
 // source that holds the modem opens the modem's NMEA port in its helper and
 // forwards the sentences, so the GPS is idle until that source opens and goes
-// idle again when it closes.  Declared in kismet.conf (gps=cellmodem:name=...)
+// idle again when it closes.  Declared in kismet.conf (kismet.gps=cellmodem:name=...)
 // it exists before the source does; a source naming one that does not exist
 // creates it.
 class kis_gps_cellmodem : public kis_gps {

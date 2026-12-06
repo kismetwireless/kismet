@@ -41,7 +41,7 @@ namespace list_sources {
     std::string display_text(std::string_view in);
 
     // Drops interfaces whose name or capture interface is excluded, as the server's
-    // mask_datasource_interface does (exact match)
+    // kismet.sources.mask_interface does (exact match)
     void drop_excluded_interfaces(helper_result& result, const std::vector<std::string>& excluded);
 
     // The /datasource/list_interfaces array: one object per interface, in result order

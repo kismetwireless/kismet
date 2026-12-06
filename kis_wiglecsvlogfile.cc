@@ -63,7 +63,7 @@ kis_wiglecsv_logfile::kis_wiglecsv_logfile(shared_log_builder in_builder) :
 	pack_comp_device = packetchain->register_packet_component("DEVICE");
 
     throttle_seconds =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("wigle_log_throttle", 1);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.wiglecsv.throttle", 1);
 
     auto devicetracker =
         Globalreg::fetch_mandatory_global_as<device_tracker>();

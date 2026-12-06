@@ -164,15 +164,15 @@ range_tracker::range_tracker() :
         Globalreg::fetch_mandatory_global_as<packet_chain>()->register_packet_component("KISDATASRC");
 
     auto conf = Globalreg::globalreg->kismet_config;
-    enabled = conf->fetch_opt_bool("range_tracking", true);
-    save_enabled = conf->fetch_opt_bool("range_save", true);
-    save_file = conf->fetch_opt_path("range_file", "%h/.kismet/kismet_range.json");
+    enabled = conf->fetch_opt_bool("range.enabled", true);
+    save_enabled = conf->fetch_opt_bool("range.save", true);
+    save_file = conf->fetch_opt_path("range.file", "%h/.kismet/kismet_range.json");
 
-    // range_max_km=KIND,km
-    for (const auto& l : conf->fetch_opt_vec("range_max_km")) {
+    // range.max_km=KIND,km
+    for (const auto& l : conf->fetch_opt_vec("range.max_km")) {
         auto c = l.find(',');
         if (c == std::string::npos) {
-            _MSG_ERROR("Expected range_max_km=kind,km, got '{}'", l);
+            _MSG_ERROR("Expected range.max_km=kind,km, got '{}'", l);
             continue;
         }
         auto kind = l.substr(0, c);
@@ -183,7 +183,7 @@ range_tracker::range_tracker() :
             km = 0;
         }
         if (!valid_kind(kind) || !std::isfinite(km) || km <= 0 || km * 1000 > max_dist) {
-            _MSG_ERROR("Ignoring range_max_km={}; expected a kind and a distance up to {} km", l,
+            _MSG_ERROR("Ignoring range.max_km={}; expected a kind and a distance up to {} km", l,
                     max_dist / 1000);
             continue;
         }

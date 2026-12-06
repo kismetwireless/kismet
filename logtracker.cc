@@ -139,7 +139,7 @@ void log_tracker::trigger_deferred_startup() {
         }
     }
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("log_config_present", false)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.config_present", false)) {
         std::shared_ptr<alert_tracker> alertracker =
             Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
         alertracker->raise_one_shot("CONFIGERROR", 
@@ -151,30 +151,30 @@ void log_tracker::trigger_deferred_startup() {
     }
 
     if (arg_enable < 0)
-        set_int_logging_enabled(Globalreg::globalreg->kismet_config->fetch_opt_bool("enable_logging", true));
+        set_int_logging_enabled(Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.enabled", true));
     else
         set_int_logging_enabled(false);
 
     if (argtitle.length() == 0)
-        set_int_log_title(Globalreg::globalreg->kismet_config->fetch_opt_dfl("log_title", "Kismet"));
+        set_int_log_title(Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.title", "Kismet"));
     else
         set_int_log_title(argtitle);
 
     if (argprefix.length() == 0) 
-        set_int_log_prefix(Globalreg::globalreg->kismet_config->fetch_opt_dfl("log_prefix", "./"));
+        set_int_log_prefix(Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.prefix", "./"));
     else
         set_int_log_prefix(argprefix);
 
     Globalreg::globalreg->log_prefix = get_log_prefix();
 
-    set_int_log_template(Globalreg::globalreg->kismet_config->fetch_opt_dfl("log_template", 
+    set_int_log_template(Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.template",
                 "%p/%n-%D-%t-%i.%l"));
 
 
     std::vector<std::string> types;
    
     if (argtypes.length() == 0) {
-        auto tv = Globalreg::globalreg->kismet_config->fetch_opt_vec("log_types");
+        auto tv = Globalreg::globalreg->kismet_config->fetch_opt_vec("logging.types");
 
         for (const auto& t : tv) {
             auto subtypes = str_tokenize(t, ",");
@@ -420,9 +420,9 @@ shared_logfile log_tracker::open_log(shared_log_builder in_builder, std::string 
         const auto tmpl = get_log_template();
         if (tmpl.find("%i") == std::string::npos && tmpl.find("%I") == std::string::npos)
             _MSG_ERROR("Failed to resolve a log path for {}: a file is already at the name "
-                    "log_template '{}' makes (or its .gz or .bz2 copy, or a -journal, -wal or "
+                    "logging.template '{}' makes (or its .gz or .bz2 copy, or a -journal, -wal or "
                     "-shm a log of that name left); Kismet won't overwrite it.  Move it aside, "
-                    "or add %i to log_template to number the files.",
+                    "or add %i to logging.template to number the files.",
                     lf->get_builder()->get_log_class(), tmpl);
         else
             _MSG_ERROR("Failed to resolve a log path for {}",

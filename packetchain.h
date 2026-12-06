@@ -217,7 +217,7 @@ public:
     // left is reported.  Idempotent; returns how many packets were abandoned.
     size_t drain_and_stop(std::chrono::milliseconds budget);
 
-    // The same, with the budget from `kismet_packet_drain_ms` (default 2000)
+    // The same, with the budget from `kismet.packets.drain_ms` (default 2000)
     size_t drain_and_stop();
 
     // A source with a graceful close is open: keep processing past spindown and

@@ -44,7 +44,7 @@ bool kis_database::database_open(std::string in_file_path, int in_flags) {
 
     if (in_file_path.length() == 0) {
         std::string config_dir_path_raw = 
-            Globalreg::globalreg->kismet_config->fetch_opt("configdir");
+            Globalreg::globalreg->kismet_config->fetch_opt("kismet.config_dir");
         std::string config_dir_path =
             Globalreg::globalreg->kismet_config->expand_log_path(config_dir_path_raw, "", "", 0, 1);
 

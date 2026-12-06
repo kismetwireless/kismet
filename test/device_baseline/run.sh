@@ -1,7 +1,7 @@
 #!/bin/bash
 # Replay the baseline test capture through a Kismet build with the baseline filters on,
 # and check what the shipped filters do, how hand changes hold, and that baseline filters
-# do nothing while device_rules_baseline is off.  Takes about two minutes: the shortest
+# do nothing while device_rules.baseline.enabled is off.  Takes about two minutes: the shortest
 # expiry a filter may set is a minute.
 #
 # Usage: test/device_baseline/run.sh [kismet build dir]
@@ -29,10 +29,10 @@ start() {
     local name=$1; shift
     mkdir -p "$WORK/$name/home"
     {
-        printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\n" "$PORT"
-        printf "enable_logging=false\nhttpd_username=baselinetest\nhttpd_password=baselinetest\n"
-        printf "helper_binary_path=%s\n" "$K"
-        printf "alert=DEAUTHCODEINVALID,10/min,1/sec\nalert=BCASTDISCON,10/min,1/sec\nalert=LONGSSID,10/min,1/sec\n"
+        printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\n" "$PORT"
+        printf "logging.enabled=false\nhttpd.username=baselinetest\nhttpd.password=baselinetest\n"
+        printf "kismet.helpers.path=%s\n" "$K"
+        printf "alerts.rate=DEAUTHCODEINVALID,10/min,1/sec\nalerts.rate=BCASTDISCON,10/min,1/sec\nalerts.rate=LONGSSID,10/min,1/sec\n"
         for l in "$@"; do printf "%s\n" "$l"; done
     } > "$WORK/$name/override.conf"
 
@@ -75,8 +75,8 @@ check() {
 }
 
 # Baseline filters on, with one-off-random's times cut down to test them
-if start on device_rules_baseline=true \
-    'device_baseline=one-off-random { when random_address and not linked and age(last_time) > 5s and last_time - first_time < 2m and packets < 50  every 10s  add  ephemeral  expire 1m }'; then
+if start on device_rules.baseline.enabled=true \
+    'device_rules.baseline.rule=one-off-random { when random_address and not linked and age(last_time) > 5s and last_time - first_time < 2m and packets < 50  every 10s  add  ephemeral  expire 1m }'; then
     t0=$(date +%s)
     # Before the filters' first runs, 10s after the rules load
     sleep 2
