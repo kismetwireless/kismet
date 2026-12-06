@@ -116,9 +116,8 @@ void gps_tracker::trigger_deferred_startup() {
     register_gps_builder(shared_gps_builder(new gps_cellmodem_builder()));
 
     // Process any gps options in the config file
-    std::vector<std::string> gpsvec = Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.gps");
-    for (auto g : gpsvec) {
-        create_gps(g);
+    for (const auto& def : Globalreg::globalreg->kismet_config->fetch_opt_definitions("kismet.gps")) {
+        create_gps(def.line());
     }
 
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();

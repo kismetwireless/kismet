@@ -844,7 +844,12 @@ std::string fetch_opt(const std::string& in_key, std::vector<opt_pair> *in_vec,
     if (in_vec == nullptr)
         return dvalue;
 
-    for (auto x : *in_vec) {
+    return fetch_opt(in_key, *in_vec, dvalue);
+}
+
+std::string fetch_opt(const std::string& in_key, const std::vector<opt_pair>& in_vec,
+        const std::string& dvalue) {
+    for (const auto& x : in_vec) {
         if (x.opt == in_key)
             return x.val;
     }
@@ -880,13 +885,17 @@ int fetch_opt_bool(const std::string& in_key, const std::map<std::string, std::s
 }
 
 std::vector<std::string> fetch_opt_vec(const std::string& in_key, std::vector<opt_pair> *in_vec) {
+    if (in_vec == nullptr)
+        return {};
+
+    return fetch_opt_vec(in_key, *in_vec);
+}
+
+std::vector<std::string> fetch_opt_vec(const std::string& in_key, const std::vector<opt_pair>& in_vec) {
     std::string lkey = str_lower(in_key);
     std::vector<std::string> ret;
 
-    if (in_vec == NULL)
-        return ret;
-
-    for (auto x : *in_vec) {
+    for (const auto& x : in_vec) {
         if (x.opt == lkey)
             ret.push_back(x.val);
     }

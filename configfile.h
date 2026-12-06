@@ -32,6 +32,7 @@
 #include <map>
 #include <vector>
 
+#include "config_definition.h"
 #include "config_names.h"
 #include "globalregistry.h"
 #include "macaddr.h"
@@ -117,6 +118,10 @@ public:
     };
 
     std::vector<sourced_value> fetch_opt_vec_sourced(const std::string& in_key);
+
+    // Every definition of a header:key=value,... option (kismet.source, kismet.gps), in load
+    // order; each line() is the value fetch_opt_vec returns
+    std::vector<config_definition> fetch_opt_definitions(const std::string& in_key);
 
 	// Fetch a true/false t/f value with a default (ie value returned if not
 	// equal to true, or missing.)

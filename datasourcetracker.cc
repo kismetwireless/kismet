@@ -1389,7 +1389,8 @@ void datasource_tracker::launch_configured_sources() {
         _MSG("Data sources passed on the command line (via -c source), ignoring "
                 "kismet.source= definitions in the Kismet config file.", MSGFLAG_INFO);
     } else {
-        src_vec = Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.source");
+        for (const auto& def : Globalreg::globalreg->kismet_config->fetch_opt_definitions("kismet.source"))
+            src_vec.push_back(def.line());
     }
 
     if (src_vec.size() == 0) {

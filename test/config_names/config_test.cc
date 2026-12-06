@@ -706,6 +706,113 @@ static void test_hide_data() {
     test_hide_data_overrides();
 }
 
+static vec lines_of(const std::vector<config_definition>& defs) {
+    vec r;
+    for (const auto& d : defs)
+        r.push_back(d.line());
+    return r;
+}
+
+// The source and GPS callers get from fetch_opt_definitions exactly the strings, in the
+// order, that fetch_opt_vec gave them, under either name
+static void check_definition_lines(config_file& cf, const std::string& what) {
+    for (const auto& k : {"kismet.source", "source", "kismet.gps", "gps"})
+        CHECK_NAME(lines_of(cf.fetch_opt_definitions(k)) == cf.fetch_opt_vec(k), what + " " + k);
+}
+
+static const std::string sample_sources =
+    "kismet.source=wlan0:name=outside,channel_hop=false,channels=\"1,6,11\"\n"
+    "source=rtl433-0:type=rtl433,channel=433.920MHz\n"
+    "kismet.source = eth0.100:type=wired \n"
+    "kismet.source=wlan1:TYPE=linuxwifi,a=,b=1,c=\"x\"y,d=1,d=2\n"
+    "kismet.source=1-1.2\n"
+    "kismet.gps=virtual:lat=-40.0,lon=-140.0,alt=0\n"
+    "gps=gpsd:host=localhost,port=2947\n"
+    "kismet.gps=web\n";
+
+// The tree's conf/ dir, found from the test binary's own path (test/config_names/config_test)
+// so the shipped files come from this tree whatever the working directory
+static std::string tree_conf_dir(const char *argv0) {
+    std::string f{argv0};
+    auto slash = f.rfind('/');
+    return (slash == std::string::npos ? std::string{"."} : f.substr(0, slash)) + "/../../conf";
+}
+
+static void test_definitions(const std::string& confdir) {
+    // Load order across include and opt_include, old and new names, and where each came from
+    {
+        config_file cf;
+        const auto inc = conf("kismet.source=inc0:name=i\ngps=meta:name=m\n");
+        const auto opt = conf("source=opt0\n");
+        const auto base = conf(sample_sources + "include=" + inc + "\nopt_include=" + opt +
+                "\nopt_include=" + path_of("no-such.conf") + "\nkismet.source=last0\n");
+        cf.parse_config(base);
+        check_definition_lines(cf, "includes");
+
+        const auto defs = cf.fetch_opt_definitions("kismet.source");
+        CHECK(defs.size() == 8);
+        CHECK(defs.size() == 8 && defs[0].line() == "wlan0:name=outside,channel_hop=false,channels=\"1,6,11\"");
+        CHECK(defs.size() == 8 && defs[0].file() == base && defs[0].file_line() == 1);
+        CHECK(defs.size() == 8 && defs[5].line() == "inc0:name=i" && defs[5].file() == inc && defs[5].file_line() == 1);
+        CHECK(defs.size() == 8 && defs[6].line() == "opt0" && defs[6].file() == opt);
+        CHECK(defs.size() == 8 && defs[7].line() == "last0");
+        CHECK(defs.size() == 8 && defs[0].header() == "wlan0" && defs[0].first("channels") == "1,6,11");
+
+        CHECK(cf.fetch_opt_definitions("gps").size() == 4);
+        const auto gps = cf.fetch_opt_definitions("kismet.gps");
+        CHECK(!gps.empty() && gps[0].file_line() == 6);
+    }
+
+    // Overrides replace, += appends, under either name, and the final override
+    for (auto via : {override_via::opt_override, override_via::opt_override_dir, override_via::final_override}) {
+        config_file rep;
+        parse_with_override(rep, sample_sources, "source=over0:name=o\nkismet.gps=serial:device=/dev/ttyACM0\n", via);
+        check_definition_lines(rep, "replace");
+        CHECK(lines_of(rep.fetch_opt_definitions("kismet.source")) == vec{"over0:name=o"});
+        CHECK(lines_of(rep.fetch_opt_definitions("gps")) == vec{"serial:device=/dev/ttyACM0"});
+
+        config_file app;
+        parse_with_override(app, sample_sources, "kismet.source+=over1\nsource += over2:x=\"1,2\"\n", via);
+        check_definition_lines(app, "append");
+        const auto lines = lines_of(app.fetch_opt_definitions("source"));
+        CHECK(lines.size() == 7 && lines[5] == "over1" && lines[6] == "over2:x=\"1,2\"");
+    }
+
+    // Set at run time, and nothing set at all
+    {
+        config_file cf;
+        cf.set_opt_vec("source", vec{"a:b=c", "d"}, 1);
+        check_definition_lines(cf, "set_opt_vec");
+        CHECK(lines_of(cf.fetch_opt_definitions("kismet.source")) == (vec{"a:b=c", "d"}));
+
+        config_file none;
+        none.parse_config(conf("unrelated=1\n"));
+        check_definition_lines(none, "none");
+        CHECK(none.fetch_opt_definitions("kismet.source").empty());
+    }
+
+    // The shipped config, alone and with sample sources on top
+    {
+        CHECK(access((confdir + "/kismet.conf").c_str(), R_OK) == 0);
+
+        const auto saved_etc = Globalreg::globalreg->etc_dir;
+        Globalreg::globalreg->etc_dir = confdir;
+
+        config_file shipped;
+        CHECK(shipped.parse_config(confdir + "/kismet.conf") >= 0);
+        CHECK(shipped.fetch_opt("httpd.port") == "2501");
+        check_definition_lines(shipped, "shipped");
+
+        config_file sampled;
+        sampled.set_final_override(conf(sample_sources));
+        CHECK(sampled.parse_config(confdir + "/kismet.conf") >= 0);
+        check_definition_lines(sampled, "shipped + samples");
+        CHECK(sampled.fetch_opt_definitions("kismet.source").size() == 5);
+
+        Globalreg::globalreg->etc_dir = saved_etc;
+    }
+}
+
 // Saved files keep the old names, so the master reader (and an older Kismet) reads them
 static void test_saved_files() {
     const auto p = path_of("login.conf");
@@ -784,6 +891,7 @@ int main(int argc, char *argv[]) {
     test_conflicts();
     test_merged_names();
     test_hide_data();
+    test_definitions(tree_conf_dir(argv[0]));
     test_saved_files();
 
     if (failures) {

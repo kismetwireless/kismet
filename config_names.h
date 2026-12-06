@@ -413,7 +413,7 @@ namespace config_names_detail {
     });
 
     template<size_t N>
-    constexpr bool override_appends_are_lists(const std::array<std::string_view, N>& t) {
+    constexpr bool names_are_lists(const std::array<std::string_view, N>& t) {
         for (const auto& n : t) {
             const auto a = find_config_name(n);
 
@@ -425,7 +425,7 @@ namespace config_names_detail {
     }
 }
 
-static_assert(config_names_detail::override_appends_are_lists(config_names_detail::override_appends),
+static_assert(config_names_detail::names_are_lists(config_names_detail::override_appends),
         "an option overrides append to must be a list in config_name_aliases");
 
 // True when an override adds to the namespaced option instead of replacing it
@@ -433,5 +433,14 @@ static_assert(config_names_detail::override_appends_are_lists(config_names_detai
     const auto& t = config_names_detail::override_appends;
     return std::find(t.begin(), t.end(), name) != t.end();
 }
+
+// Options read as header:key=value,... definitions, through config_file::fetch_opt_definitions
+inline constexpr auto config_group_roots = std::to_array<std::string_view>({
+    "kismet.gps",
+    "kismet.source",
+});
+
+static_assert(config_names_detail::names_are_lists(config_group_roots),
+        "a group root must be a list in config_name_aliases");
 
 #endif

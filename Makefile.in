@@ -353,18 +353,27 @@ TEST_CONFIG_NAMES_O = \
 	test/config_names/names_test.cc.o
 TEST_CONFIG_NAMES_FILE = test/config_names/config_test
 TEST_CONFIG_NAMES_FILE_O = \
-	test/config_names/config_test.cc.o configfile.cc.o util.cc.o censor.cc.o globalregistry.cc.o \
+	test/config_names/config_test.cc.o configfile.cc.o config_definition.cc.o util.cc.o censor.cc.o globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
 	timetracker.cc.o
 TEST_CONFIG_NAMES_GOLDEN = test/config_names/golden_test
 TEST_CONFIG_NAMES_GOLDEN_O = \
-	test/config_names/golden_test.cc.o configfile.cc.o util.cc.o censor.cc.o globalregistry.cc.o \
+	test/config_names/golden_test.cc.o configfile.cc.o config_definition.cc.o util.cc.o censor.cc.o globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
 	timetracker.cc.o
 # Every option name the source passes to config_file is a namespaced name; run from the tree
 TEST_CONFIG_NAMES_LINT = test/config_names/lint_test
 TEST_CONFIG_NAMES_LINT_O = \
 	test/config_names/lint_test.cc.o
+
+# Source and GPS definitions split as every reader splits them, and the seeded run of their fuzz
+# harness; built on request
+TEST_CONFIG_DEFINITION = test/config_definition/definition_test
+TEST_CONFIG_DEFINITION_O = \
+	test/config_definition/definition_test.cc.o config_definition.cc.o util.cc.o
+TEST_CONFIG_DEFINITION_FUZZ = test/config_definition/definition_fuzz
+TEST_CONFIG_DEFINITION_FUZZ_O = \
+	test/config_definition/definition_fuzz.cc.o config_definition.cc.o util.cc.o
 
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
@@ -539,7 +548,7 @@ TEST_DATASOURCE_PROBED_O = \
 	kis_net_httpd_decode.cc.o \
 	kis_net_beast_httpd_auth.cc.o kis_net_beast_httpd_connection.cc.o \
 	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
-	util.cc.o alertracker.cc.o configfile.cc.o json_adapter_v2.cc.o kis_httpd_ssl.cc.o \
+	util.cc.o alertracker.cc.o configfile.cc.o config_definition.cc.o json_adapter_v2.cc.o kis_httpd_ssl.cc.o \
 	devicetracker.cc.o gpstracker.cc.o packet.cc.o packetchain.cc.o trackedelement_workers.cc.o \
 	trackedlocation.cc.o crc32.cc.o device_rules.cc.o devicetracker_component.cc.o dhcp_name.cc.o \
 	devicetracker_httpd.cc.o devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
@@ -689,7 +698,7 @@ USBSERIAL_BINS = @USBSERIAL_BINS@
 PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o xxhash.cc.o boost_like_hash.cc.o \
 	sqlite3_cpp11.cc.o mpack/mpack.c.o \
 	globalregistry.cc.o eventbus.cc.o \
-	packet.cc.o configfile.cc.o \
+	packet.cc.o configfile.cc.o config_definition.cc.o \
 	battery.cc.o \
 	ipctracker_v2.cc.o \
 	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o kis_external_policy.cc.o \
@@ -873,6 +882,12 @@ $(TEST_CONFIG_NAMES_GOLDEN):	$(TEST_CONFIG_NAMES_GOLDEN_O)
 
 $(TEST_CONFIG_NAMES_LINT):	$(TEST_CONFIG_NAMES_LINT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_LINT_O) $(CXXLIBS)
+
+$(TEST_CONFIG_DEFINITION):	$(TEST_CONFIG_DEFINITION_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_DEFINITION_FUZZ):	$(TEST_CONFIG_DEFINITION_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_FUZZ) $(TEST_CONFIG_DEFINITION_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
@@ -1698,6 +1713,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
 		$(TEST_CONFIG_NAMES_LINT)
+	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW)
