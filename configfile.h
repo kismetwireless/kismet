@@ -39,9 +39,8 @@
 
 class header_value_config;
 
-// Warn at startup about old option names in the config; off until the shipped config files
-// use the namespaced names
-inline constexpr bool report_legacy_config_names = false;
+// Warn at startup about old option names in the config
+inline constexpr bool report_legacy_config_names = true;
 
 // Write the old option names into saved files (the web login, the server uuid), so an older
 // Kismet still reads them after a downgrade

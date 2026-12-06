@@ -5,14 +5,15 @@
     This config file is generated from the YAML definitions in 
     conf/kismet_uav.conf.yaml, changes should be made there.
 
-    uav_match= options can be placed in included config files as well.
+    (formerly uav_match)
+    uav.match= options can be placed in included config files as well.
 
     The UAV/Drone phy can match against UAVs based on the presence of specific
     telemetry data packets, or based on characteristics such as the manufacturer
     and SSID.
     
     Manufacturer definitions define several possible matches, and are defined with:
-    uav_match=matchname,option1="...",option2="..."
+    uav.match=matchname,option1="...",option2="..."
     
     The matchname is a unique identifier for this rule set.  Options must include:
      name="...", the manufacturer of the UAV
