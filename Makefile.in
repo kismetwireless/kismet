@@ -593,6 +593,10 @@ TEST_RRD_ROLLUP = test/rrd/rollup_test
 TEST_RRD_ROLLUP_O = test/rrd/rollup_test.cc.o \
 	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
 
+TEST_RRD_V2 = test/rrd/rrd_v2_test
+TEST_RRD_V2_O = test/rrd/rrd_v2_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
 # Packet dedupe window and radiotap FCS/frame hash reuse; built on request, with the same objects
 TEST_DEDUPE_WINDOW = test/packet_content/dedupe_window_test
 TEST_DEDUPE_WINDOW_O = test/packet_content/dedupe_window_test.cc.o \
@@ -1006,6 +1010,9 @@ $(TEST_FLOW_RRD):	$(TEST_FLOW_RRD_O)
 
 $(TEST_RRD_ROLLUP):	$(TEST_RRD_ROLLUP_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_ROLLUP_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_RRD_V2):	$(TEST_RRD_V2_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_V2_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 $(TEST_DEDUPE_WINDOW):	$(TEST_DEDUPE_WINDOW_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_DEDUPE_WINDOW_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1684,7 +1691,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
-	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP)
+	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW)
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_CRC_REUSE)
