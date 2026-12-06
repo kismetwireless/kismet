@@ -24,6 +24,7 @@
 #include "messagebus.h"
 #include "gpstracker.h"
 #include "kis_gps.h"
+#include "config_definition.h"
 #include "configfile.h"
 
 #include "gpsserial_v3.h"
@@ -367,15 +368,8 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
     shared_gps gps;
     shared_gps_builder builder;
 
-    size_t cpos = in_definition.find(":");
-    std::string types;
-
-    // Extract the type string
-    if (cpos == std::string::npos) {
-        types = in_definition;
-    } else {
-        types = in_definition.substr(0, cpos);
-    }
+    // The type is the header, matched exactly
+    const auto types = config_definition::from_line(in_definition).header();
 
     // Find a driver
     for (auto p : *gps_prototypes_vec) {

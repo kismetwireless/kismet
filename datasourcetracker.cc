@@ -34,6 +34,7 @@
 
 #include "alertracker.h"
 #include "base64.h"
+#include "config_definition.h"
 #include "configfile.h"
 #include "datasource_probe_reason.h"
 #include "datasourcetracker.h"
@@ -187,15 +188,15 @@ void datasource_tracker_source_probe::probe_sources(std::function<void (unsigned
     unsigned int ncreated = 0;
 
     // Do some basic validation on the definition
-    // If there's a comma in the interface name and no colon, someone probably typoed;
-    // if there's a comma before the colon, also probably a typo
-    auto comma_pos = definition.find(",");
-    auto colon_pos = definition.find(":");
+    // A comma in the interface (before the first colon, or with no colon) is probably a
+    // typo for the colon
+    const auto header = config_definition::from_line(definition).header();
+    const auto comma_pos = header.find(',');
 
-    if ((comma_pos != std::string::npos && colon_pos == std::string::npos) || comma_pos < colon_pos) {
+    if (comma_pos != std::string::npos) {
         _MSG_ERROR("Found a ',' in the source definition '{}'.  Sources should be defined as "
                 "interface:option1,option2,... this is likely a typo in your 'kismet.source=' config "
-                "or in your '-c' option on the command line.", definition.substr(0, comma_pos) + ",...");
+                "or in your '-c' option on the command line.", header.substr(0, comma_pos) + ",...");
         cancel();
         return;
     }
@@ -1671,31 +1672,20 @@ void datasource_tracker::open_datasource(const std::string& in_source,
 
     // Open a datasource only from the string definition
 
-    std::string interface;
-    std::string options;
-    std::vector<opt_pair> opt_vec;
-    std::string type;
+    const auto def = config_definition::from_line(in_source);
+    const auto& interface = def.header();
+    std::string type = "auto";
 
-    size_t cpos = in_source.find(":");
-
-    // Parse basic options and interface, extract type
-    if (cpos == std::string::npos) {
-        interface = in_source;
-        type = "auto";
-    } else {
-        interface = in_source.substr(0, cpos);
-        options = in_source.substr(cpos + 1, in_source.size() - cpos);
-
-        string_to_opts(options, ",", &opt_vec);
-
-        type = str_lower(fetch_opt("type", &opt_vec));
+    // Extract the type; type and uuid are the first match, with the name exactly as written
+    if (def.has_options()) {
+        type = str_lower(def.first("type"));
 
         if (type == "")
             type = "auto";
 
         // A source that names its UUID can't be opened next to one that already has it;
         // say so before a helper touches the hardware of the running source
-        auto uuidstr = fetch_opt("uuid", &opt_vec);
+        auto uuidstr = def.first("uuid");
 
         if (uuidstr != "") {
             uuid u(uuidstr);

@@ -377,6 +377,9 @@ TEST_CONFIG_DEFINITION_FUZZ_O = \
 TEST_CONFIG_DEFINITION_GROUP = test/config_definition/group_test
 TEST_CONFIG_DEFINITION_GROUP_O = \
 	test/config_definition/group_test.cc.o config_definition.cc.o util.cc.o
+TEST_CONFIG_DEFINITION_READER = test/config_definition/reader_test
+TEST_CONFIG_DEFINITION_READER_O = \
+	test/config_definition/reader_test.cc.o config_definition.cc.o util.cc.o
 
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
@@ -583,6 +586,13 @@ TEST_DATASOURCE_CATALOG_O = \
 TEST_DATASOURCE_BUILTIN = test/datasource_catalog/builtin_test
 TEST_DATASOURCE_BUILTIN_O = \
 	test/datasource_catalog/builtin_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
+# The source and GPS definition readers themselves, against a test source and GPS type; built
+# on request, with the server's objects but not its main
+TEST_DATASOURCE_DEFINITION_READERS = test/datasource_definition/readers_test
+TEST_DATASOURCE_DEFINITION_READERS_O = \
+	test/datasource_definition/readers_test.cc.o \
 	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
 
 # Saving and reading back the web login config; built on request, with the same objects
@@ -895,6 +905,9 @@ $(TEST_CONFIG_DEFINITION_FUZZ):	$(TEST_CONFIG_DEFINITION_FUZZ_O)
 $(TEST_CONFIG_DEFINITION_GROUP):	$(TEST_CONFIG_DEFINITION_GROUP_O)
 	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_GROUP) $(TEST_CONFIG_DEFINITION_GROUP_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
+$(TEST_CONFIG_DEFINITION_READER):	$(TEST_CONFIG_DEFINITION_READER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_READER) $(TEST_CONFIG_DEFINITION_READER_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
 
@@ -1026,6 +1039,9 @@ $(TEST_DATASOURCE_CATALOG):	$(TEST_DATASOURCE_CATALOG_O)
 
 $(TEST_DATASOURCE_BUILTIN):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_BUILTIN_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_BUILTIN_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_DEFINITION_READERS):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_DEFINITION_READERS_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_DEFINITION_READERS_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 $(TEST_HTTPD_LOGIN_CONF):	$(TEST_HTTPD_LOGIN_CONF_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_CONF) $(TEST_HTTPD_LOGIN_CONF_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1707,6 +1723,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
 	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
+	@-rm -f test/datasource_definition/*.o $(TEST_DATASOURCE_DEFINITION_READERS)
 	@-rm -f test/httpd_login_conf/*.o $(TEST_HTTPD_LOGIN_CONF)
 	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
@@ -1720,7 +1737,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
 		$(TEST_CONFIG_NAMES_LINT)
 	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ) \
-		$(TEST_CONFIG_DEFINITION_GROUP)
+		$(TEST_CONFIG_DEFINITION_GROUP) $(TEST_CONFIG_DEFINITION_READER)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW)

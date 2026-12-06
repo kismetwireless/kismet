@@ -39,8 +39,6 @@
 #include "macaddr.h"
 #include "kis_mutex.h"
 
-class header_value_config;
-
 // Warn at startup about old option names in the config
 inline constexpr bool report_legacy_config_names = true;
 
@@ -140,9 +138,6 @@ public:
 
     // Fetch an opt as a simple path
     std::string fetch_opt_path(const std::string& in_key, const std::string& in_dfl);
-
-    // Fetch an option as a pre-parsed multivalue group
-    header_value_config fetch_opt_complex(const std::string& in_key);
 
     // Older API
     int fetch_opt_int(const std::string& in_key, int dvalue);
@@ -371,88 +366,6 @@ protected:
 
     kis_mutex config_locker;
 };
-
-// Representation of 'complex' kismet config file values of the type:
-// confvalue=header:key1=value1,key2=value2,key3=value3
-//
-// Values may also be quoted:
-// confvalue=header:key1="value1,1a,1b",key2=value2,...
-class header_value_config {
-public:
-    header_value_config(const header_value_config& hc) {
-        header = hc.header;
-        content_map = std::map<std::string, std::string> {hc.content_map};
-    }
-
-    header_value_config(const std::string& in_confline);
-    header_value_config();
-
-    void parse_line(const std::string& in_confline);
-
-    std::string get_header();
-    void set_header(const std::string& in_str);
-
-    std::string get_raw() {
-        return raw;
-    };
-
-    // Does a key exist?
-    bool has_key(const std::string& in_key);
-
-    // Get a value by key, value MUST exist or std::runtime_exception is thrown
-    std::string get_value(const std::string& in_key);
-
-    // Get a value by key, if value is not present, return default value
-    std::string get_value(const std::string& in_key, const std::string& in_default);
-
-    // Get a value by key, coercing string content to another type; will throw 
-    // std::runtime_error if the content cannot be coerced.  
-    // If the key is not present, return the default value
-    template<typename T>
-    T get_value_as(const std::string& in_key, const T& dvalue) {
-        kis_lock_guard<kis_mutex> lk(mutex);
-
-        auto ki = content_map.find(str_lower(in_key));
-
-        if (ki == content_map.end())
-            return dvalue;
-
-        std::stringstream ss(ki->second);
-        T conv_value;
-        ss >> conv_value;
-
-        if (ss.fail())
-            throw std::runtime_error(fmt::format("could not coerce content of key {}", in_key));
-
-        return conv_value;
-    }
-
-    // Set a value, converting the arbitrary input into a string
-    template<typename T>
-    void set_value(const std::string& in_key, T in_value) {
-        kis_lock_guard<kis_mutex> lk(mutex);
-        content_map[in_key] = fmt::format("{}", in_value);
-    }
-
-    // Erase a key; will not throw exception if key does not exist
-    void erase_key(const std::string& in_key);
-
-    // Encode to string.  All values will be quoted for safety.
-    std::string to_string();
-    friend std::ostream& operator<<(std::ostream& os, const header_value_config& c);
-    friend std::istream& operator>>(std::istream& is, header_value_config& c);
-
-protected:
-    kis_mutex mutex;
-
-    std::string header;
-    std::string raw;
-    std::map<std::string, std::string> content_map;
-
-};
-
-std::ostream& operator<<(std::ostream& os, const header_value_config& h);
-std::istream& operator>>(std::istream& is, header_value_config& h);
 
 #endif
 

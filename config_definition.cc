@@ -44,7 +44,7 @@ config_definition config_definition::from_line(std::string in_line, std::string 
     d.options_raw = d.line_text.substr(cpos + 1);
     d.options_present = true;
 
-    string_to_opts(d.options_raw, ",", &d.option_elements);
+    d.options_ok = string_to_opts(d.options_raw, ",", &d.option_elements) >= 0;
 
     return d;
 }

@@ -30,7 +30,7 @@ namespace {
 const std::set<std::string_view> config_methods{
     "fetch_opt", "fetch_opt_dfl", "fetch_opt_vec", "fetch_opt_vec_sourced", "fetch_opt_bool",
     "fetch_opt_bool_any", "fetch_opt_int", "fetch_opt_uint", "fetch_opt_ulong", "fetch_opt_path",
-    "fetch_opt_complex", "fetch_opt_as", "fetch_opt_dirty", "set_opt", "set_opt_vec", "set_opt_dirty",
+    "fetch_opt_as", "fetch_opt_dirty", "set_opt", "set_opt_vec", "set_opt_dirty",
     "fetch_opt_definitions",
 };
 
