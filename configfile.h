@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <pwd.h>
 
+#include <array>
 #include <string>
 #include <map>
 #include <vector>
@@ -119,9 +120,15 @@ public:
 
     std::vector<sourced_value> fetch_opt_vec_sourced(const std::string& in_key);
 
-    // Every definition of a header:key=value,... option (kismet.source, kismet.gps), in load
-    // order; each line() is the value fetch_opt_vec returns
+    // Every definition of a header:key=value,... option (kismet.source, kismet.gps) in load
+    // order: its one-line values, whose line() is the value fetch_opt_vec returns, and for a
+    // group root its tree groups (config_definition.h).  Problems are sent as errors, naming
+    // files and lines but never values.
     std::vector<config_definition> fetch_opt_definitions(const std::string& in_key);
+
+    // The same, returning the problems instead of sending them
+    std::vector<config_definition> fetch_opt_definitions(const std::string& in_key,
+            std::vector<std::string>& out_errors);
 
 	// Fetch a true/false t/f value with a default (ie value returned if not
 	// equal to true, or missing.)
@@ -184,6 +191,7 @@ public:
         kis_lock_guard<kis_mutex> lg(config_locker);
         std::vector<config_entity> v;
         config_entity e(fmt::format("{}", in_value), "::dynamic::");
+        e.seq = next_seq++;
         v.push_back(e);
         config_map[key] = v;
         set_opt_dirty(in_key, in_dirty);
@@ -232,6 +240,24 @@ protected:
         int col = 0;
         // The option name as the config file spelled it, for messages
         std::string key_as_written;
+        // Load order across every config file, overrides and values set at run time
+        uint64_t seq = 0;
+        // A tree group's root line with no value (kismet.source.wlan0); the value is the label
+        // as written
+        bool bare = false;
+        // A tree group line too long to read; no value, it only keeps the group from opening
+        bool overlong = false;
+    };
+
+    // Lines that look like part of a tree group but can't be one, reported when the group
+    // root is fetched; locations only, since the text may be anything
+    enum class stray_group_line : uint8_t { bare_option, old_root };
+    static constexpr size_t stray_group_line_kinds = 2;
+
+    struct stray_group_lines {
+        // The first max_reported_config_locations
+        std::vector<config_location> where;
+        size_t count = 0;
     };
 
     // An old option name seen while parsing, with where it was first seen; the names are views
@@ -254,6 +280,36 @@ protected:
     // Remember an old option name the first time a config uses it; called while parsing,
     // with config_locker held
     void note_legacy_name(const config_name_alias& in_alias, const char *in_fname, int in_line);
+
+    // A line with no '=': stored when it's a tree group's root line (<group root>.<label>),
+    // noted when it's a stray group line, otherwise ignored as before; config_locker held
+    void store_bare_line(const std::string& in_line, const char *in_fname, int in_lineno,
+            std::map<std::string, std::vector<config_entity> > &target_map,
+            std::map<std::string, int> &target_map_dirty);
+
+    // A line too long to read whose key is under a group root: stored as an overlong marker so
+    // the group is rejected instead of opening without it; config_locker held
+    void store_overlong_group_line(const char *in_start, const char *in_fname, int in_lineno,
+            std::map<std::string, std::vector<config_entity> > &target_map,
+            std::map<std::string, int> &target_map_dirty);
+
+    // A group line with no usable value (too long, or empty): stored with an empty value, so the
+    // group it belongs to is rejected instead of opening without it; nothing for other keys.
+    // config_locker held.
+    void store_group_marker(const std::string& in_written, bool in_append, bool in_overlong,
+            const char *in_fname, int in_lineno,
+            std::map<std::string, std::vector<config_entity> > &target_map,
+            std::map<std::string, int> &target_map_dirty);
+
+    // Note a key under an old group root name (source.wlan0.name); config_locker held
+    void note_old_root_line(const std::string& in_key, const char *in_fname, int in_lineno);
+
+    void note_stray_group_line(size_t in_root, stray_group_line in_kind, const char *in_fname,
+            int in_lineno);
+
+    // Remove the earlier groups an override file replaces (group_override_drops), before its
+    // keys are merged; config_locker held
+    void drop_overridden_groups(const std::map<std::string, std::vector<config_entity> >& in_override);
 
 	void calculate_file_checksum();
 
@@ -306,6 +362,12 @@ protected:
     // At most one entry per row of the option name table
     std::vector<legacy_name_use> legacy_names;
     bool legacy_reported = false;
+
+    // Next config_entity::seq
+    uint64_t next_seq = 1;
+
+    // By group root (config_group_roots) and kind
+    std::array<std::array<stray_group_lines, stray_group_line_kinds>, config_group_roots.size()> stray_lines;
 
     kis_mutex config_locker;
 };

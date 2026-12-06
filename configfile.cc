@@ -128,6 +128,7 @@ int config_file::parse_config(const char *in_fname,
                 ;
             _MSG_ERROR("Config file '{}' line {} is longer than {} characters; ignoring it",
                     in_fname, lineno, sizeof(confline) - 2);
+            store_overlong_group_line(confline, in_fname, lineno, target_map, target_map_dirty);
             continue;
         }
 
@@ -145,8 +146,9 @@ int config_file::parse_config(const char *in_fname,
         int value_col = 0;
 
         if ((eq = parsestr.find("=")) > parsestr.length() || eq == 0) {
-            directive = parsestr;
-            value = "";
+            // A line with no value is ignored, unless it's a tree group's root line
+            if (eq != 0)
+                store_bare_line(parsestr, in_fname, lineno, target_map, target_map_dirty);
         } else {
             if (parsestr[eq - 1] == '+') {
                 append = true;
@@ -168,6 +170,7 @@ int config_file::parse_config(const char *in_fname,
                     lineno << ": " << parsestr;
                 _MSG(sstream.str(), MSGFLAG_ERROR);
                 sstream.str("");
+                store_group_marker(directive, append, false, in_fname, lineno, target_map, target_map_dirty);
                 continue;
             }
 
@@ -212,7 +215,11 @@ int config_file::parse_config(const char *in_fname,
 
                 const auto key = a ? std::string{a->name} : str_lower(directive);
 
+                if (!a)
+                    note_old_root_line(key, in_fname, lineno);
+
                 config_entity e(value, in_fname, append, lineno, value_col, directive);
+                e.seq = next_seq++;
                 target_map[key].push_back(e);
                 target_map_dirty[key] = 1;
             }
@@ -278,6 +285,145 @@ void config_file::note_legacy_name(const config_name_alias& in_alias, const char
     }
 
     legacy_names.push_back({in_alias.legacy, in_alias.name, in_fname, in_line});
+}
+
+namespace {
+    // in_key is in_root.<something>
+    bool key_under(std::string_view in_key, std::string_view in_root) {
+        return in_key.size() > in_root.size() && in_key.compare(0, in_root.size(), in_root) == 0 &&
+            in_key[in_root.size()] == '.';
+    }
+}
+
+void config_file::store_bare_line(const std::string& in_line, const char *in_fname, int in_lineno,
+        std::map<std::string, std::vector<config_entity> > &target_map,
+        std::map<std::string, int> &target_map_dirty) {
+    // Saved files and plugin manifests have no tree groups
+    if (!use_names || plain)
+        return;
+
+    const auto key = str_lower(in_line);
+
+    for (size_t i = 0; i < config_group_roots.size(); i++) {
+        const auto root = config_group_roots[i];
+
+        if (!key_under(key, root))
+            continue;
+
+        // Only <root>.<label> is a root line; an option needs a value.  The label is checked
+        // when the definitions are fetched.
+        if (key.size() == root.size() + 1 || key.find('.', root.size() + 1) != std::string::npos) {
+            note_stray_group_line(i, stray_group_line::bare_option, in_fname, in_lineno);
+            return;
+        }
+
+        config_entity e(in_line.substr(root.size() + 1), in_fname, false, in_lineno, 0, in_line);
+        e.bare = true;
+        e.seq = next_seq++;
+        target_map[key].push_back(e);
+        target_map_dirty[key] = 1;
+        return;
+    }
+
+    note_old_root_line(key, in_fname, in_lineno);
+}
+
+void config_file::store_overlong_group_line(const char *in_start, const char *in_fname, int in_lineno,
+        std::map<std::string, std::vector<config_entity> > &target_map,
+        std::map<std::string, int> &target_map_dirty) {
+    if (!use_names || plain)
+        return;
+
+    // The key is in the part that was read; the value is lost
+    const std::string start{in_start};
+    const auto eq = start.find('=');
+
+    if (eq == std::string::npos || eq == 0)
+        return;
+
+    auto written = str_strip(start.substr(0, eq));
+    const bool append = !written.empty() && written.back() == '+';
+
+    if (append)
+        written = str_strip(written.substr(0, written.size() - 1));
+
+    store_group_marker(written, append, true, in_fname, in_lineno, target_map, target_map_dirty);
+}
+
+void config_file::store_group_marker(const std::string& in_written, bool in_append, bool in_overlong,
+        const char *in_fname, int in_lineno,
+        std::map<std::string, std::vector<config_entity> > &target_map,
+        std::map<std::string, int> &target_map_dirty) {
+    if (!use_names || plain)
+        return;
+
+    const auto key = str_lower(in_written);
+
+    if (std::none_of(config_group_roots.begin(), config_group_roots.end(),
+                [&key](std::string_view r) { return key_under(key, r); }))
+        return;
+
+    // Kept as a marker with no value, so the group it belongs to isn't opened without it
+    config_entity e("", in_fname, in_append, in_lineno, 0, in_written);
+    e.overlong = in_overlong;
+    e.seq = next_seq++;
+    target_map[key].push_back(e);
+    target_map_dirty[key] = 1;
+}
+
+void config_file::note_old_root_line(const std::string& in_key, const char *in_fname, int in_lineno) {
+    if (!use_names || plain)
+        return;
+
+    for (size_t i = 0; i < config_group_roots.size(); i++) {
+        const auto legacy = legacy_config_name(config_group_roots[i]);
+
+        if (legacy && key_under(in_key, *legacy)) {
+            note_stray_group_line(i, stray_group_line::old_root, in_fname, in_lineno);
+            return;
+        }
+    }
+}
+
+void config_file::note_stray_group_line(size_t in_root, stray_group_line in_kind, const char *in_fname,
+        int in_lineno) {
+    auto& s = stray_lines[in_root][static_cast<size_t>(in_kind)];
+
+    if (s.where.size() < max_reported_config_locations)
+        s.where.push_back({in_fname, in_lineno});
+
+    s.count++;
+}
+
+void config_file::drop_overridden_groups(const std::map<std::string, std::vector<config_entity> >& in_override) {
+    for (const auto r : config_group_roots) {
+        const std::string root{r};
+        const std::string first = root + ".";
+        const std::string last = root + "/";
+
+        std::vector<config_override_key> over;
+
+        if (auto oi = in_override.find(root); oi != in_override.end()) {
+            const bool appendonly = std::all_of(oi->second.begin(), oi->second.end(),
+                    [](const config_entity& e) { return e.append; });
+            over.push_back({root, !(appendonly || config_override_appends(root))});
+        }
+
+        // '.' sorts just before '/', so this range is every key under root.
+        for (auto oi = in_override.lower_bound(first); oi != in_override.end() && oi->first < last; ++oi)
+            over.push_back({oi->first, true});
+
+        if (over.empty())
+            continue;
+
+        std::vector<std::string> base;
+
+        for (auto bi = config_map.lower_bound(first); bi != config_map.end() && bi->first < last; ++bi)
+            base.push_back(bi->first);
+
+        for (const auto& k : group_override_drops(root, over, base))
+            config_map.erase(k);
+    }
 }
 
 std::vector<std::string> config_file::legacy_name_reports(bool in_legacy_names) {
@@ -502,6 +648,12 @@ int config_file::parse_opt_override(const std::string path, bool glob_path) {
     if (r <= 0)
         return r;
 
+    kis_lock_guard<kis_mutex> lk(config_locker, "config_file parse_opt_override");
+
+    // A tree group is one unit: an override replaces it, or every group, before the per-key merge
+    if (use_names)
+        drop_overridden_groups(override_config_map);
+
     // Clobber or append existing values
     for (auto v : override_config_map) {
         bool appendonly = true;
@@ -573,9 +725,36 @@ int config_file::save_config(const char *in_fname) {
         for (unsigned int y = 0; y < x->second.size(); y++) {
             const auto& value = x->second[y].value;
 
+            // A group line kept only to reject its group would be lost, and the group open
+            // without it, so it isn't saved at all
+            if (x->second[y].overlong || (value.empty() &&
+                        std::any_of(config_group_roots.begin(), config_group_roots.end(),
+                            [&key](std::string_view r) { return key_under(key, r); }))) {
+                _MSG_ERROR("Could not write config file {} - a config group line can't be saved "
+                        "in a config file", in_fname);
+                return -1;
+            }
+
             // An empty value reads back as no value at all, so it isn't written
             if (value.empty())
                 continue;
+
+            // A bare group root line is written bare, with its label as written, so it reads back
+            // as the same group; written as key=label it would gain name=label
+            if (x->second[y].bare) {
+                const auto label_at = key.size() - std::min(key.size(), value.size());
+                const auto bare = key.substr(0, label_at) + value;
+
+                if (str_lower(bare) != key || !line_safe(bare, "-")) {
+                    // The line may be anything typed, so it isn't logged
+                    _MSG_ERROR("Could not write config file {} - a group root line can't be saved "
+                            "in a config file", in_fname);
+                    return -1;
+                }
+
+                text += bare + "\n";
+                continue;
+            }
 
             // Never write a line that would read back as something else; the value
             // may be a password, so it isn't logged
@@ -665,26 +844,71 @@ std::vector<config_file::sourced_value> config_file::fetch_opt_vec_sourced(const
 }
 
 std::vector<config_definition> config_file::fetch_opt_definitions(const std::string& in_key) {
+    std::vector<std::string> errors;
+
+    auto ret = fetch_opt_definitions(in_key, errors);
+
+    for (const auto& e : errors)
+        _MSG_ERROR("{}", e);
+
+    return ret;
+}
+
+std::vector<config_definition> config_file::fetch_opt_definitions(const std::string& in_key,
+        std::vector<std::string>& out_errors) {
     const auto key = option_name(in_key);
 
-    std::vector<config_entity> ents;
+    const auto ri = std::find(config_group_roots.begin(), config_group_roots.end(), key);
+    const bool group_root = use_names && ri != config_group_roots.end();
+
+    std::vector<config_definition_entry> entries;
+    std::array<stray_group_lines, stray_group_line_kinds> strays;
 
     {
         kis_lock_guard<kis_mutex> lk(config_locker, "config_file fetch_opt_definitions");
 
-        auto cmitr = config_map.find(key);
-        if (cmitr != config_map.end())
-            ents = cmitr->second;
+        const auto add = [&entries](const std::string& k, const std::vector<config_entity>& ents) {
+            for (const auto& e : ents)
+                entries.push_back({k, e.key_as_written, e.value, e.bare, e.overlong, {e.sourcefile, e.line}, e.seq});
+        };
+
+        if (auto cmitr = config_map.find(key); cmitr != config_map.end())
+            add(key, cmitr->second);
+
+        if (group_root) {
+            // '.' sorts just before '/', so this range is every key under the root
+            const auto last = key + "/";
+
+            for (auto i = config_map.lower_bound(key + "."); i != config_map.end() && i->first < last; ++i)
+                add(i->first, i->second);
+
+            strays = stray_lines[static_cast<size_t>(ri - config_group_roots.begin())];
+        }
     }
 
-    // Split outside the lock
-    std::vector<config_definition> ret;
-    ret.reserve(ents.size());
+    // Assembled and reported outside the lock
+    out_errors.clear();
 
-    for (auto& e : ents)
-        ret.push_back(config_definition::from_line(std::move(e.value), std::move(e.sourcefile), e.line));
+    const auto& bare = strays[static_cast<size_t>(stray_group_line::bare_option)];
 
-    return ret;
+    if (bare.count > 0) {
+        out_errors.push_back(fmt::format("Ignoring config lines under {}. with no value; a group's options "
+                    "are written {}.<label>.<option>=<value> ({})", key, key,
+                    config_locations_text(bare.where, bare.count)));
+    }
+
+    const auto& old = strays[static_cast<size_t>(stray_group_line::old_root)];
+
+    if (old.count > 0) {
+        out_errors.push_back(fmt::format("Ignoring config lines under {}.; groups are only read under {}. ({})",
+                    legacy_config_name(key).value_or(""), key, config_locations_text(old.where, old.count)));
+    }
+
+    auto set = assemble_config_definitions(key, std::move(entries), max_line_len);
+
+    out_errors.insert(out_errors.end(), set.errors.begin(), set.errors.end());
+
+    return std::move(set.definitions);
 }
 
 int config_file::fetch_opt_bool(std::string in_key, int dvalue) {
@@ -762,6 +986,7 @@ void config_file::set_opt(const std::string& in_key, const std::string& in_val, 
 
     std::vector<config_entity> v;
     config_entity e(in_val, "::dynamic::");
+    e.seq = next_seq++;
     v.push_back(e);
     config_map[key] = v;
     set_opt_dirty(in_key, in_dirty);
@@ -776,6 +1001,7 @@ void config_file::set_opt_vec(const std::string& in_key, const std::vector<std::
     std::vector<config_entity> cev;
     for (unsigned int x = 0; x < in_val.size(); x++) {
         config_entity ce(in_val[x], "::dynamic::");
+        ce.seq = next_seq++;
         cev.push_back(ce);
     }
 

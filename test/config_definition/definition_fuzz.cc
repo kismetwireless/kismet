@@ -1,5 +1,6 @@
-/* libFuzzer harness for config_definition::from_line.  The input is the definition line.
- * Checked on every input:
+/* libFuzzer harness for config_definition::from_line and assemble_config_definitions.
+ *
+ * The input as one definition line, checked on every input:
  *
  *  - line() is the input byte for byte;
  *  - the header is everything before the first ':', and the options text everything after;
@@ -7,15 +8,27 @@
  *  - first(), all() and last_wins_map() give what the util.h lookups and the datasource's
  *    lowercased map give, for every element name and other cases of it.
  *
+ * The same input as a set of config lines under kismet.source (one per '\n'; the first byte of
+ * each picks a one-line value, a bare line or key=value, and its load position), assembled with
+ * a line limit taken from the first byte, checked on every input:
+ *
+ *  - no error holds any part of a value (every value carries a byte no key or file can);
+ *  - at most one error per line plus three, each of bounded length;
+ *  - one-line values come back byte for byte, everything in load order;
+ *  - each group has a valid label, a header with no ':', options sorted by name, fits the
+ *    line limit, and reads back from its own line() to the same header and options.
+ *
  * Built without KIS_UNIT_FUZZ it runs seeded random inputs instead, for the normal, asan
  * and ubsan flavors.
  */
 
 #include "config.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <random>
 #include <set>
@@ -84,10 +97,131 @@ void run(const uint8_t *data, size_t size) {
         fail("last_wins_map", in);
 }
 
+constexpr char value_mark = '\x01';
+const std::string root{"kismet.source"};
+
+void run_groups(const uint8_t *data, size_t size) {
+    const std::string in(reinterpret_cast<const char *>(data), size);
+    const size_t line_len = 16 + (size > 0 ? data[0] : 0) * 4;
+    const size_t cap = line_len - root.size() - 3;
+
+    std::vector<config_definition_entry> entries;
+    // One-line values with their load position
+    std::vector<std::pair<uint64_t, std::string>> one_line;
+    size_t pos = 0;
+
+    while (pos < in.size() && entries.size() < 4096) {
+        auto nl = in.find('\n', pos);
+        if (nl == std::string::npos)
+            nl = in.size();
+
+        const auto l = in.substr(pos, nl - pos);
+        pos = nl + 1;
+
+        if (l.empty())
+            continue;
+
+        const auto k = static_cast<uint8_t>(l[0]);
+        const auto text = l.substr(1);
+
+        config_definition_entry e;
+        e.where = {"f", static_cast<int>(entries.size() + 1)};
+        e.seq = (static_cast<uint64_t>(k >> 2) << 20) | entries.size();
+
+        if (k % 3 == 0) {
+            e.key = root;
+            e.value = value_mark + text;
+            one_line.emplace_back(e.seq, e.value);
+        } else if (k % 3 == 1) {
+            // Bare: the parser stores the label as written
+            e.key = root + "." + str_lower(text);
+            e.key_as_written = root + "." + text;
+            e.value = text;
+            e.bare = true;
+        } else {
+            const auto eq = text.find('=');
+            const auto kt = text.substr(0, eq);
+            e.key = root + "." + str_lower(kt);
+            e.key_as_written = root + "." + kt;
+            e.value = value_mark + (eq == std::string::npos ? std::string{} : text.substr(eq + 1));
+
+            // A line the parser couldn't read: a marker with no value
+            if (k >= 0xf0) {
+                e.overlong = true;
+                e.value.clear();
+            }
+        }
+
+        entries.push_back(std::move(e));
+    }
+
+    std::stable_sort(one_line.begin(), one_line.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    // Bare labels hold no value mark, so a valid one may be echoed; nothing else may be
+    const auto lines = entries.size();
+    const auto s = assemble_config_definitions(root, std::move(entries), line_len);
+
+    if (s.errors.size() > lines + 3)
+        fail("more errors than lines", in);
+
+    for (const auto& e : s.errors) {
+        if (e.find(value_mark) != std::string::npos)
+            fail("a value in an error", e);
+        if (e.size() > 1024)
+            fail("error length", e);
+    }
+
+    uint64_t last = 0;
+    size_t lines_seen = 0;
+    size_t groups = 0;
+
+    for (const auto& d : s.definitions) {
+        if (d.seq() < last)
+            fail("load order", d.line());
+        last = d.seq();
+
+        if (d.get_origin() == config_definition::origin::line) {
+            if (lines_seen >= one_line.size() || d.line() != one_line[lines_seen].second)
+                fail("one-line value changed", d.line());
+            lines_seen++;
+            continue;
+        }
+
+        groups++;
+
+        if (!config_group_label_valid(str_lower(d.label())))
+            fail("group label", d.label());
+        if (d.header().find(':') != std::string::npos || d.line().size() > cap)
+            fail("group header or length", d.line());
+
+        const auto r = config_definition::from_line(d.line());
+
+        if (r.header() != d.header() || r.elements().size() != d.elements().size())
+            fail("group read back", d.line());
+
+        for (size_t i = 0; i < r.elements().size(); i++) {
+            const auto& a = r.elements()[i];
+            const auto& b = d.elements()[i];
+
+            if (a.opt != b.opt || a.val != b.val || a.quoted != b.quoted)
+                fail("group option read back", d.line());
+            if (i > 0 && d.elements()[i - 1].opt > b.opt)
+                fail("group options not sorted", d.line());
+            if (!config_group_option_valid(b.opt) || b.val.empty())
+                fail("group option", d.line());
+        }
+    }
+
+    if (lines_seen != one_line.size() || groups > max_config_definition_groups)
+        fail("definition count", in);
+}
+
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     run(data, size);
+    run_groups(data, size);
     return 0;
 }
 
@@ -106,9 +240,33 @@ int main(int argc, char **argv) {
         for (auto& b : buf)
             b = rng() % 8 == 0 ? static_cast<uint8_t>(rng()) : pool[rng() % sizeof(pool)];
         run(buf.data(), buf.size());
+        run_groups(buf.data(), buf.size());
     }
 
-    printf("definition_fuzz: %u inputs\n", runs);
+    // Line sets built from labels and options that mostly form groups, so the group checks see
+    // good groups as well as broken ones
+    static const char *labels[] = {"wlan0", "Wlan0", "a", "_x", "rtl433-0", "0a", "a b", "a.b", "", "\xc3\xa9"};
+    static const char *options[] = {"", ".name", ".channels", ".type", ".x.y", ".B-c", ".uuid", "."};
+    static const char *values[] = {"1", "x,y", "\"q\"", "\"\"", "h:p", "a\"b\"c", " s ", "=", ""};
+    std::string text;
+
+    for (unsigned i = 0; i < runs / 4; i++) {
+        text.clear();
+        text += static_cast<char>(rng());
+
+        for (unsigned n = rng() % 12; n > 0; n--) {
+            text += static_cast<char>(rng());
+            text += labels[rng() % std::size(labels)];
+            text += options[rng() % std::size(options)];
+            text += '=';
+            text += values[rng() % std::size(values)];
+            text += '\n';
+        }
+
+        run_groups(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+    }
+
+    printf("definition_fuzz: %u inputs, %u group sets\n", runs, runs / 4);
     return 0;
 }
 #endif

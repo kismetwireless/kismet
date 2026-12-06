@@ -2,7 +2,8 @@
 # The commented-out option examples ("# key=value") of an older conf/ and the current conf/
 # must match once the old option names are renamed, line for line and in order, so examples
 # that are only documentation can't drift in a rename.  Options not in the name table (per-source
-# options, sub-options) must stay as they were.
+# options, sub-options) must stay as they were.  Examples under a group root (kismet.source.<label>)
+# are new and skipped.
 #
 # Usage: conf_examples.py <old conf dir> <new conf dir> <config_names.h>
 
@@ -39,7 +40,30 @@ def load_table(path):
     return names
 
 
-def examples(path, names):
+def load_group_roots(path):
+    roots = []
+    in_roots = False
+
+    with open(path, encoding='utf-8') as fh:
+        for line in fh:
+            if 'config_group_roots = std::to_array<std::string_view>' in line:
+                in_roots = True
+                continue
+            if in_roots and line.strip().startswith('});'):
+                break
+            if in_roots:
+                m = re.match(r'^\s*"([a-z0-9_.]+)",\s*$', line)
+                if m is None:
+                    sys.exit(f'conf_examples: can\'t read group root: {line.strip()}')
+                roots.append(m.group(1))
+
+    if not roots:
+        sys.exit('conf_examples: no group roots in the header')
+
+    return roots
+
+
+def examples(path, names, roots):
     r = []
 
     with open(path, encoding='utf-8') as fh:
@@ -48,6 +72,9 @@ def examples(path, names):
             if m is None:
                 continue
             key = m.group(2)
+            # Tree group examples (kismet.source.<label>...) are new; the old files have none
+            if any(key.lower().startswith(root + '.') for root in roots):
+                continue
             if names is not None and key.lower() in names:
                 key = names[key.lower()]
             r.append((n, m.group(1) + key + m.group(3) + m.group(4)))
@@ -61,6 +88,7 @@ def main():
 
     old_dir, new_dir, header = sys.argv[1:]
     names = load_table(header)
+    roots = load_group_roots(header)
 
     old_files = sorted(f for f in os.listdir(old_dir) if f.endswith('.conf'))
     new_files = sorted(f for f in os.listdir(new_dir) if f.endswith('.conf'))
@@ -76,8 +104,8 @@ def main():
         if f not in new_files:
             continue
 
-        old = examples(os.path.join(old_dir, f), names)
-        new = examples(os.path.join(new_dir, f), None)
+        old = examples(os.path.join(old_dir, f), names, roots)
+        new = examples(os.path.join(new_dir, f), None, roots)
         count += len(old)
 
         if len(old) != len(new):

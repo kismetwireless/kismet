@@ -374,6 +374,9 @@ TEST_CONFIG_DEFINITION_O = \
 TEST_CONFIG_DEFINITION_FUZZ = test/config_definition/definition_fuzz
 TEST_CONFIG_DEFINITION_FUZZ_O = \
 	test/config_definition/definition_fuzz.cc.o config_definition.cc.o util.cc.o
+TEST_CONFIG_DEFINITION_GROUP = test/config_definition/group_test
+TEST_CONFIG_DEFINITION_GROUP_O = \
+	test/config_definition/group_test.cc.o config_definition.cc.o util.cc.o
 
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
@@ -888,6 +891,9 @@ $(TEST_CONFIG_DEFINITION):	$(TEST_CONFIG_DEFINITION_O)
 
 $(TEST_CONFIG_DEFINITION_FUZZ):	$(TEST_CONFIG_DEFINITION_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_FUZZ) $(TEST_CONFIG_DEFINITION_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_DEFINITION_GROUP):	$(TEST_CONFIG_DEFINITION_GROUP_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_GROUP) $(TEST_CONFIG_DEFINITION_GROUP_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
@@ -1713,7 +1719,8 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
 		$(TEST_CONFIG_NAMES_LINT)
-	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ)
+	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ) \
+		$(TEST_CONFIG_DEFINITION_GROUP)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW)
