@@ -18,6 +18,10 @@
 
 #include "config.h"
 
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <set>
 #include <utility>
 
 #include "config_definition.h"
@@ -60,4 +64,441 @@ std::map<std::string, std::string> config_definition::last_wins_map() const {
         r[str_lower(e.opt)] = e.val;
 
     return r;
+}
+
+std::string config_locations_text(const std::vector<config_location>& in_where, size_t in_total) {
+    const auto shown = std::min({in_where.size(), in_total, max_reported_config_locations});
+
+    if (shown == 0)
+        return fmt::format("{} line{}", in_total, in_total == 1 ? "" : "s");
+
+    std::string r;
+
+    for (size_t i = 0; i < shown; i++)
+        r += fmt::format("{}{}:{}", i == 0 ? "" : ", ", in_where[i].file, in_where[i].line);
+
+    if (in_total > shown)
+        r += fmt::format(", and {} more", in_total - shown);
+
+    return r;
+}
+
+namespace {
+
+// Explicit ASCII ranges; bytes over 0x7f are never letters
+constexpr bool ascii_lower(char c) { return c >= 'a' && c <= 'z'; }
+constexpr bool ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
+}
+
+bool config_group_label_valid(std::string_view in_label) {
+    if (in_label.empty() || in_label.size() > max_config_group_label_len)
+        return false;
+
+    if (!ascii_lower(in_label[0]) && in_label[0] != '_')
+        return false;
+
+    return std::all_of(in_label.begin(), in_label.end(),
+            [](char c) { return ascii_lower(c) || ascii_digit(c) || c == '_' || c == '-'; });
+}
+
+bool config_group_option_valid(std::string_view in_name) {
+    if (in_name.empty() || in_name.size() > max_config_group_option_len)
+        return false;
+
+    if (!ascii_lower(in_name[0]))
+        return false;
+
+    return std::all_of(in_name.begin(), in_name.end(),
+            [](char c) { return ascii_lower(c) || ascii_digit(c) || c == '_'; });
+}
+
+namespace {
+
+// Why a group is left out; reported in this order
+enum class group_problem : uint8_t {
+    bad_header,
+    bad_option,
+    empty_value,
+    too_long,
+    unrepresentable,
+};
+
+constexpr size_t group_problem_count = 5;
+
+struct pending_group {
+    std::vector<const config_definition_entry *> roots;
+    std::vector<const config_definition_entry *> options;
+};
+
+struct group_problems {
+    std::array<std::vector<config_location>, group_problem_count> where;
+
+    void add(group_problem p, const config_location& l) {
+        where[static_cast<size_t>(p)].push_back(l);
+    }
+
+    bool empty() const {
+        return std::all_of(where.begin(), where.end(), [](const auto& w) { return w.empty(); });
+    }
+};
+
+std::string problem_text(group_problem p, std::string_view root, std::string_view label, size_t cap) {
+    switch (p) {
+        case group_problem::bad_header:
+            return fmt::format("the value of {}.{} is empty or holds a ':'", root, label);
+        case group_problem::bad_option:
+            return fmt::format("an option name isn't one level of a-z, 0-9 and _ (at most {})",
+                    max_config_group_option_len);
+        case group_problem::empty_value:
+            return "an option value is empty";
+        case group_problem::too_long:
+            return fmt::format("it is longer than {} characters as one {}= line", cap, root);
+        case group_problem::unrepresentable:
+            return fmt::format("it can't be written as one {}= line", root);
+    }
+
+    return "";
+}
+
+// One message for every problem in a group, with at most max_reported_config_locations lines in it
+std::string group_problems_text(const group_problems& in_problems, std::string_view root,
+        std::string_view label, size_t cap) {
+    auto r = fmt::format("Ignoring config group {}.{}:", root, label);
+    auto budget = max_reported_config_locations;
+    bool first = true;
+
+    for (size_t i = 0; i < group_problem_count; i++) {
+        const auto& w = in_problems.where[i];
+
+        if (w.empty())
+            continue;
+
+        const auto n = std::min(budget, w.size());
+        budget -= n;
+
+        r += fmt::format("{} {} ({})", first ? "" : ";", problem_text(static_cast<group_problem>(i), root, label, cap),
+                config_locations_text(std::vector<config_location>(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(n)), w.size()));
+        first = false;
+    }
+
+    return r;
+}
+
+// Groups that share one message: the first few labels and lines, and how many in all
+struct reported_groups {
+    size_t groups = 0;
+    size_t lines = 0;
+    std::vector<std::string> labels;
+    std::vector<config_location> where;
+
+    // Lines from in_skip on are reported; labels are already checked and safe to echo
+    void add(const std::string& in_label, const std::vector<const config_definition_entry *>& in_entries,
+            size_t in_skip) {
+        if (labels.size() < max_reported_config_groups)
+            labels.push_back(in_label);
+        groups++;
+
+        for (size_t i = in_skip; i < in_entries.size(); i++) {
+            if (where.size() < max_reported_config_locations)
+                where.push_back(in_entries[i]->where);
+            lines++;
+        }
+    }
+
+    std::string labels_text() const {
+        std::string r;
+
+        for (const auto& l : labels) {
+            if (!r.empty())
+                r += ", ";
+            r += l;
+        }
+
+        if (groups > labels.size())
+            r += fmt::format(", and {} more", groups - labels.size());
+
+        return r;
+    }
+};
+
+// The label with the case of the root line, when the file gave one
+std::string label_as_written(const config_definition_entry& in_root, size_t in_prefix_len,
+        const std::string& in_label) {
+    const auto& w = in_root.key_as_written;
+
+    if (w.size() != in_root.key.size())
+        return in_label;
+
+    auto r = w.substr(in_prefix_len, in_label.size());
+
+    if (str_lower(r) != in_label)
+        return in_label;
+
+    return r;
+}
+
+bool needs_quotes(const opt_pair& in_opt) {
+    return in_opt.quoted || in_opt.val.find(',') != std::string::npos;
+}
+
+}
+
+config_definition_set assemble_config_definitions(std::string_view in_root,
+        std::vector<config_definition_entry> in_entries, size_t in_max_line_len) {
+    config_definition_set ret;
+    std::vector<config_definition> defs;
+
+    const std::string root{in_root};
+    const std::string prefix = root + ".";
+
+    // A group fits in one root=line, with its newline and fgets' terminator
+    const size_t cap = in_max_line_len > root.size() + 3 ? in_max_line_len - root.size() - 3 : 0;
+
+    std::map<std::string, pending_group> groups;
+    std::vector<config_location> bad_labels;
+    size_t bad_label_count = 0;
+
+    for (auto& e : in_entries) {
+        if (e.key == root) {
+            auto d = config_definition::from_line(std::move(e.value), std::move(e.where.file), e.where.line);
+            d.load_seq = e.seq;
+            defs.push_back(std::move(d));
+            continue;
+        }
+
+        if (e.key.compare(0, prefix.size(), prefix) != 0)
+            continue;
+
+        const auto rest = std::string_view{e.key}.substr(prefix.size());
+        const auto dot = rest.find('.');
+        const auto label = rest.substr(0, dot);
+
+        // An invalid label may be anything typed on the line, so it's never echoed
+        if (!config_group_label_valid(label)) {
+            if (bad_labels.size() < max_reported_config_locations)
+                bad_labels.push_back(e.where);
+            bad_label_count++;
+            continue;
+        }
+
+        auto& g = groups[std::string{label}];
+
+        if (dot == std::string_view::npos)
+            g.roots.push_back(&e);
+        else
+            g.options.push_back(&e);
+    }
+
+    if (bad_label_count > 0) {
+        ret.errors.push_back(fmt::format("Ignoring config lines under {}. whose label isn't 1-{} of a-z, 0-9, _ "
+                    "and -, starting with a letter or _ ({})", root, max_config_group_label_len,
+                    config_locations_text(bad_labels, bad_label_count)));
+    }
+
+    const auto by_seq = [](const config_definition_entry *a, const config_definition_entry *b) {
+        return a->seq < b->seq;
+    };
+
+    // Groups with a root line, in the order of their first one
+    std::vector<std::pair<const std::string *, pending_group *>> rooted;
+
+    // Groups with no root line, and groups set more than once, each get one message per root
+    reported_groups no_root;
+    reported_groups twice;
+
+    for (auto& [label, g] : groups) {
+        std::stable_sort(g.roots.begin(), g.roots.end(), by_seq);
+        std::stable_sort(g.options.begin(), g.options.end(), by_seq);
+
+        if (g.roots.empty()) {
+            no_root.add(label, g.options, 0);
+            continue;
+        }
+
+        // The first in load order wins, as for any option set twice
+        if (g.roots.size() > 1)
+            twice.add(label, g.roots, 1);
+
+        rooted.emplace_back(&label, &g);
+    }
+
+    if (no_root.groups > 0) {
+        ret.errors.push_back(fmt::format("Ignoring config groups under {} with options but no {}.<label> line: {} ({})",
+                    root, root, no_root.labels_text(), config_locations_text(no_root.where, no_root.lines)));
+    }
+
+    if (twice.groups > 0) {
+        ret.errors.push_back(fmt::format("Config groups under {} are set more than once, using the first: {} ({})",
+                    root, twice.labels_text(), config_locations_text(twice.where, twice.lines)));
+    }
+
+    std::stable_sort(rooted.begin(), rooted.end(), [](const auto& a, const auto& b) {
+            return a.second->roots[0]->seq < b.second->roots[0]->seq;
+        });
+
+    if (rooted.size() > max_config_definition_groups) {
+        std::vector<config_location> over;
+
+        for (size_t i = max_config_definition_groups; i < rooted.size() && over.size() < max_reported_config_locations; i++)
+            over.push_back(rooted[i].second->roots[0]->where);
+
+        ret.errors.push_back(fmt::format("More than {} config groups under {}; ignoring the rest ({})",
+                    max_config_definition_groups, root,
+                    config_locations_text(over, rooted.size() - max_config_definition_groups)));
+
+        rooted.resize(max_config_definition_groups);
+    }
+
+    for (const auto& [label_p, g] : rooted) {
+        const auto& label = *label_p;
+        const auto& r = *g->roots[0];
+        const auto& header = r.value;
+        group_problems problems;
+
+        if (r.overlong)
+            problems.add(group_problem::too_long, r.where);
+        else if (header.find(':') != std::string::npos || header.find_first_not_of('"') == std::string::npos)
+            problems.add(group_problem::bad_header, r.where);
+
+        std::vector<opt_pair> opts;
+        bool named = false;
+
+        for (const auto o : g->options) {
+            const auto name = o->key.substr(prefix.size() + label.size() + 1);
+
+            if (o->overlong) {
+                problems.add(group_problem::too_long, o->where);
+                continue;
+            }
+
+            if (!config_group_option_valid(name)) {
+                problems.add(group_problem::bad_option, o->where);
+                continue;
+            }
+
+            // The same quote handling as an option in one line: every '"' is dropped
+            opt_pair p;
+            p.opt = name;
+            p.quoted = o->value.find('"') != std::string::npos;
+            p.val.reserve(o->value.size());
+
+            for (const auto c : o->value) {
+                if (c != '"')
+                    p.val += c;
+            }
+
+            if (p.val.empty()) {
+                problems.add(group_problem::empty_value, o->where);
+                continue;
+            }
+
+            named = named || p.opt == "name";
+            opts.push_back(std::move(p));
+        }
+
+        const auto written_label = label_as_written(r, prefix.size(), label);
+
+        // A label given with an explicit header names the source
+        if (problems.empty() && !r.bare && !named)
+            opts.push_back({"name", written_label, 0});
+
+        // Duplicates of one name keep their load order
+        std::stable_sort(opts.begin(), opts.end(),
+                [](const opt_pair& a, const opt_pair& b) { return a.opt < b.opt; });
+
+        if (problems.empty()) {
+            // Each length is under the parser's line limit, so the sum stops well before it can wrap
+            size_t total = header.size();
+
+            for (size_t i = 0; i < opts.size() && total <= cap; i++)
+                total += 1 + opts[i].opt.size() + 1 + opts[i].val.size() + (needs_quotes(opts[i]) ? 2 : 0);
+
+            if (total > cap)
+                problems.add(group_problem::too_long, r.where);
+        }
+
+        if (!problems.empty()) {
+            ret.errors.push_back(group_problems_text(problems, root, label, cap));
+            continue;
+        }
+
+        std::string line = header;
+
+        for (size_t i = 0; i < opts.size(); i++) {
+            line += i == 0 ? ':' : ',';
+            line += opts[i].opt;
+            line += '=';
+
+            if (needs_quotes(opts[i]))
+                line.append("\"").append(opts[i].val).append("\"");
+            else
+                line += opts[i].val;
+        }
+
+        // Read back the way every consumer reads it; it must give the same header and options
+        auto d = config_definition::from_line(std::move(line), r.where.file, r.where.line);
+
+        bool same = d.header() == header && d.elements().size() == opts.size();
+
+        for (size_t i = 0; same && i < opts.size(); i++) {
+            const auto& e = d.elements()[i];
+            same = e.opt == opts[i].opt && e.val == opts[i].val && (e.quoted != 0) == needs_quotes(opts[i]);
+        }
+
+        if (!same) {
+            problems.add(group_problem::unrepresentable, r.where);
+            ret.errors.push_back(group_problems_text(problems, root, label, cap));
+            continue;
+        }
+
+        d.def_origin = config_definition::origin::group;
+        d.group_label = written_label;
+        d.load_seq = r.seq;
+        defs.push_back(std::move(d));
+    }
+
+    // One-line definitions and groups launch in the order they were written
+    std::stable_sort(defs.begin(), defs.end(),
+            [](const config_definition& a, const config_definition& b) { return a.load_seq < b.load_seq; });
+
+    ret.definitions = std::move(defs);
+
+    return ret;
+}
+
+std::vector<std::string> group_override_drops(std::string_view in_root,
+        const std::vector<config_override_key>& in_override, const std::vector<std::string>& in_base_keys) {
+    const std::string prefix = std::string{in_root} + ".";
+
+    // The root line key of the group a key under the root belongs to: prefix + label
+    const auto group_of = [&prefix](const std::string& k) -> std::optional<std::string> {
+        if (k.compare(0, prefix.size(), prefix) != 0)
+            return std::nullopt;
+
+        return k.substr(0, k.find('.', prefix.size()));
+    };
+
+    // A root= line (not +=) replaces the whole list, groups included
+    const bool replaces_all = std::any_of(in_override.begin(), in_override.end(),
+            [in_root](const config_override_key& k) { return k.key == in_root && k.replaces; });
+
+    // Groups whose root line the override sets, with = or +=
+    std::set<std::string> replaced;
+
+    for (const auto& k : in_override) {
+        if (k.key.compare(0, prefix.size(), prefix) == 0 && k.key.find('.', prefix.size()) == std::string::npos)
+            replaced.insert(k.key);
+    }
+
+    std::vector<std::string> drops;
+
+    for (const auto& b : in_base_keys) {
+        const auto g = group_of(b);
+
+        if (g && (replaces_all || replaced.count(*g) > 0))
+            drops.push_back(b);
+    }
+
+    return drops;
 }

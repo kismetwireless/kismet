@@ -154,6 +154,34 @@ static void test_shape() {
     CHECK(directives == 4);
 }
 
+// Group roots are lists and the documented exceptions to "a leaf or a namespace": the keys under
+// them, and under their old names, are definition data, so no name in the table may sit there
+static void test_group_roots() {
+    CHECK(config_group_roots.size() == 2);
+
+    for (const auto root : config_group_roots) {
+        const auto row = find_config_name(root);
+        CHECK_NAME(row && row->kind == config_name_kind::multi, root);
+
+        const auto legacy = legacy_config_name(root);
+        CHECK_NAME(legacy.has_value(), root);
+
+        const auto under = std::string{root} + ".";
+        const auto under_legacy = std::string{legacy.value_or(root)} + ".";
+
+        for (const auto& a : config_name_aliases) {
+            for (const auto n : {a.name, a.legacy}) {
+                CHECK_NAME(n.substr(0, under.size()) != under, n);
+                CHECK_NAME(n.substr(0, under_legacy.size()) != under_legacy, n);
+            }
+        }
+    }
+
+    // A neighbouring namespace is fine, and is not under the root
+    CHECK(find_config_name("kismet.sources.retry").has_value());
+    CHECK(std::string_view{"kismet.sources.retry"}.substr(0, 14) != "kismet.source.");
+}
+
 static void test_lookups() {
     for (const auto& a : config_name_aliases) {
         // Look up through a temporary; the result must point into the table, not the argument
@@ -294,6 +322,7 @@ static std::string default_fixture() {
 int main(int argc, char *argv[]) {
     test_good_name();
     test_shape();
+    test_group_roots();
     test_lookups();
     test_merged();
     test_master_names(argc > 1 ? argv[1] : default_fixture());

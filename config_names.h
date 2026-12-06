@@ -434,7 +434,10 @@ static_assert(config_names_detail::names_are_lists(config_names_detail::override
     return std::find(t.begin(), t.end(), name) != t.end();
 }
 
-// Options read as header:key=value,... definitions, through config_file::fetch_opt_definitions
+// Options read as header:key=value,... definitions, through config_file::fetch_opt_definitions.
+// They may also be written as tree groups (kismet.source.<label>.<option>=...), so they are the
+// documented exceptions to "a name is a leaf or a namespace": the keys under them are definition
+// data, never option names, and no name in the table may sit under one.
 inline constexpr auto config_group_roots = std::to_array<std::string_view>({
     "kismet.gps",
     "kismet.source",

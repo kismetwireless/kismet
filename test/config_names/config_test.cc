@@ -1,6 +1,6 @@
 /* Tests for config option names in config_file: every old name and its namespaced name read,
  * set, override, include and save alike; the old-name warning and the conflict message never
- * hold a value.
+ * hold a value.  Source and GPS definitions, one-line and tree groups, read from real files.
  *
  *   make test/config_names/config_test && test/config_names/config_test [legacy.txt]
  */
@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -813,6 +814,314 @@ static void test_definitions(const std::string& confdir) {
     }
 }
 
+// Definitions and the problems reported with them
+struct fetched {
+    vec lines;
+    std::string errors;
+};
+
+static fetched fetch_defs(config_file& cf, const std::string& in_key) {
+    std::vector<std::string> errors;
+    fetched r;
+
+    for (const auto& d : cf.fetch_opt_definitions(in_key, errors))
+        r.lines.push_back(d.line());
+
+    for (const auto& e : errors)
+        r.errors += e + "\n";
+
+    return r;
+}
+
+// Tree groups read from real files: bare and valued root lines, include and override files,
+// the override table, old names, stray lines and saving
+static void test_tree_groups() {
+    // Bare and valued roots, through include, in load order with one-line definitions
+    {
+        config_file cf;
+        const auto inc = conf("kismet.source.Up=eth0.100\nKismet.Source.up.Type=wired\n");
+        const auto base = conf("kismet.source=one\nkismet.source.wlan0\n kismet.source.wlan0.channel_hop = false \n"
+                "include=" + inc + "\nsource=two:a=1\nkismet.gps.boat=virtual\nkismet.gps.boat.lat=-40.0\n");
+        cf.parse_config(base);
+
+        const auto f = fetch_defs(cf, "kismet.source");
+        CHECK(f.errors.empty());
+        CHECK(f.lines == (vec{"one", "wlan0:channel_hop=false", "eth0.100:name=Up,type=wired", "two:a=1"}));
+        CHECK(lines_of(cf.fetch_opt_definitions("source")) == f.lines);
+        CHECK(fetch_defs(cf, "gps").lines == vec{"virtual:lat=-40.0,name=boat"});
+
+        // The one-line reader still sees only one-line values
+        CHECK(cf.fetch_opt_vec("kismet.source") == (vec{"one", "two:a=1"}));
+
+        const auto defs = cf.fetch_opt_definitions("kismet.source");
+        CHECK(defs.size() == 4 && defs[1].file() == base && defs[1].file_line() == 2 && defs[1].label() == "wlan0");
+        CHECK(defs.size() == 4 && defs[2].file() == inc && defs[2].label() == "Up");
+        CHECK(defs.size() == 4 && defs[2].get_origin() == config_definition::origin::group);
+
+        // Tree keys are no old names: no warning, no conflict
+        CHECK(!contains(all_reports(cf), "set more than once"));
+        CHECK(!contains(all_uses(cf), "kismet.source."));
+    }
+
+    const std::string base_text = "kismet.source=one\nkismet.source.wlan0\nkismet.source.wlan0.name=a\n"
+        "kismet.source.wlan0.channel_hop=false\nkismet.source=two\n";
+
+    for (auto via : {override_via::opt_override, override_via::opt_override_dir, override_via::final_override}) {
+        const auto v = std::to_string(static_cast<int>(via));
+
+        const auto over = [&](const std::string& base, const std::string& text) {
+            auto cf = std::make_unique<config_file>();
+            parse_with_override(*cf, base, text, via);
+            return cf;
+        };
+
+        // A kismet.source= line replaces the whole list, groups included, under either name
+        for (const auto& o : {"kismet.source=over\n", "source=over\n"}) {
+            auto cf = over(base_text, o);
+            const auto f = fetch_defs(*cf, "kismet.source");
+            CHECK_NAME(f.lines == vec{"over"} && f.errors.empty(), v + " " + o);
+        }
+
+        // ... and groups in the same file add to it
+        {
+            auto cf = over(base_text, "kismet.source.new\nkismet.source=over\n");
+            CHECK_NAME(fetch_defs(*cf, "kismet.source").lines == (vec{"new", "over"}), v);
+        }
+
+        // += keeps the groups
+        {
+            auto cf = over(base_text, "kismet.source+=over\n");
+            CHECK_NAME(fetch_defs(*cf, "kismet.source").lines ==
+                    (vec{"one", "wlan0:channel_hop=false,name=a", "two", "over"}), v);
+        }
+
+        // A root line replaces that group, root and options, and it launches at the override's place;
+        // += on a root line does the same and is no second root
+        for (const auto& o : {"kismet.source.wlan0=wlan1\n", "kismet.source.wlan0+=wlan1\n"}) {
+            auto cf = over(base_text, o);
+            const auto f = fetch_defs(*cf, "kismet.source");
+            CHECK_NAME(f.lines == (vec{"one", "two", "wlan1:name=wlan0"}), v + " " + o);
+            CHECK_NAME(f.errors.empty(), v + " " + o);
+        }
+
+        // Labels match in any case; the override's case names it
+        {
+            auto cf = over(base_text, "kismet.source.WLAN0=wlan1\n");
+            CHECK_NAME(fetch_defs(*cf, "kismet.source").lines == (vec{"one", "two", "wlan1:name=WLAN0"}), v);
+        }
+
+        {
+            auto cf = over(base_text, "kismet.source.wlan0\nkismet.source.wlan0.type=pcapfile\n");
+            CHECK_NAME(fetch_defs(*cf, "kismet.source").lines == (vec{"one", "two", "wlan0:type=pcapfile"}), v);
+        }
+
+        // Option lines alone replace just those options, and the group keeps its place
+        {
+            auto cf = over(base_text, "kismet.source.wlan0.channel_hop=true\nkismet.source.wlan0.channels+=1,6\n");
+            const auto f = fetch_defs(*cf, "kismet.source");
+            CHECK_NAME(f.lines == (vec{"one", "wlan0:channel_hop=true,channels=\"1,6\",name=a", "two"}), v);
+            CHECK_NAME(f.errors.empty(), v);
+        }
+
+        // Groups in an override add to the earlier one-line sources (the M2 case), both ways
+        {
+            auto cf = over("kismet.source=wlan1\n", "kismet.source.wlan2\n");
+            CHECK_NAME(fetch_defs(*cf, "kismet.source").lines == (vec{"wlan1", "wlan2"}), v);
+
+            auto cg = over("kismet.source.wlan2\n", "kismet.source+=wlan1\n");
+            CHECK_NAME(fetch_defs(*cg, "kismet.source").lines == (vec{"wlan2", "wlan1"}), v);
+        }
+
+        // kismet.source= in an override drops the base group, so options for it have no root line
+        {
+            auto cf = over(base_text, "kismet.source=over\nkismet.source.wlan0.name=hunter2\n");
+            const auto f = fetch_defs(*cf, "kismet.source");
+            CHECK_NAME(f.lines == vec{"over"}, v);
+            CHECK_NAME(contains(f.errors, "Ignoring config groups under kismet.source with options but no "
+                        "kismet.source.<label> line: wlan0 ("), v);
+            CHECK_NAME(!contains(f.errors, "hunter2"), v);
+        }
+
+        // GPS groups follow the same rules
+        {
+            auto cf = over("kismet.gps.boat=virtual\nkismet.gps.boat.lat=-40.0\n", "kismet.gps.boat.lat=-41.0\n");
+            CHECK_NAME(fetch_defs(*cf, "gps").lines == vec{"virtual:lat=-41.0,name=boat"}, v);
+        }
+    }
+
+    // Old name mixed with groups, a root twice in one scope, and an override that sets a root line twice
+    {
+        config_file cf;
+        cf.parse_config(conf("source=old0\nkismet.source.t\nkismet.source.t=hunter2\n"));
+        const auto f = fetch_defs(cf, "kismet.source");
+        CHECK(f.lines == (vec{"old0", "t"}));
+        CHECK(contains(f.errors, "set more than once, using the first: t ("));
+        CHECK(!contains(f.errors, "hunter2"));
+    }
+
+    // Stray lines: an option with no value, trees under the old names, and a label with a typo
+    {
+        config_file cf;
+        const auto p = conf("kismet.source.wlan0\nkismet.source.wlan0.channel_hop\nsource.wlan0.name=hunter2\n"
+                "gps.virtual\nkismet.source.wlan1 hunter2\nkismet.source.\nkismet.gps.a.b\n");
+        cf.parse_config(p);
+
+        const auto f = fetch_defs(cf, "kismet.source");
+        CHECK(f.lines == vec{"wlan0"});
+        CHECK(contains(f.errors, "Ignoring config lines under kismet.source. with no value; a group's options are "
+                    "written kismet.source.<label>.<option>=<value> (" + p + ":2, " + p + ":6)"));
+        CHECK(contains(f.errors, "Ignoring config lines under source.; groups are only read under kismet.source. (" +
+                    p + ":3)"));
+        CHECK(contains(f.errors, "whose label isn't") && contains(f.errors, p + ":5"));
+        CHECK(!contains(f.errors, "hunter2"));
+
+        const auto g = fetch_defs(cf, "kismet.gps");
+        CHECK(g.lines.empty());
+        CHECK(contains(g.errors, "under gps.; groups are only read under kismet.gps. (" + p + ":4)"));
+        CHECK(contains(g.errors, "under kismet.gps. with no value") && contains(g.errors, p + ":7"));
+    }
+
+    // Stray lines are kept as at most 10 locations, and counted
+    {
+        std::string text;
+        for (int i = 0; i < 50; i++)
+            text += "kismet.source.a.b" + std::to_string(i) + "\n";
+        config_file cf;
+        cf.parse_config(conf(text));
+        const auto f = fetch_defs(cf, "kismet.source");
+        CHECK(contains(f.errors, ":10, and 40 more)") && !contains(f.errors, ":11,"));
+    }
+
+    // No groups in saved files or plugin manifests
+    {
+        config_file plain;
+        plain.set_plain(true);
+        plain.parse_config(conf("kismet.source.wlan0\nkismet.source.wlan0.name=a\nsource.x.y=1\n"));
+        const auto f = fetch_defs(plain, "kismet.source");
+        CHECK(f.lines.empty());
+        CHECK(!contains(f.errors, "with no value") && !contains(f.errors, "under source."));
+
+        config_file manifest;
+        manifest.set_config_names(false);
+        manifest.parse_config(conf("kismet.source.wlan0\nkismet.source=one\n"));
+        CHECK(fetch_defs(manifest, "kismet.source").lines == vec{"one"});
+    }
+
+    // Saved and read back as the same groups; a bare root stays bare and gains no name
+    {
+        config_file cf;
+        cf.parse_config(conf("kismet.source.WLAN0\nkismet.source.wlan0.a=1\nkismet.source.up=eth0\nkismet.source=one\n"));
+        const auto before = fetch_defs(cf, "kismet.source");
+        CHECK(before.lines == (vec{"WLAN0:a=1", "eth0:name=up", "one"}));
+
+        const auto p = path_of("groups_save.conf");
+        CHECK(cf.save_config(p) == 1);
+        CHECK(contains(read_file(p), "\nkismet.source.WLAN0\n"));
+
+        config_file in;
+        in.parse_config(p);
+        const auto after = fetch_defs(in, "kismet.source");
+        CHECK(after.errors.empty());
+        CHECK(std::set<std::string>(after.lines.begin(), after.lines.end()) ==
+                std::set<std::string>(before.lines.begin(), before.lines.end()));
+        unlink(p.c_str());
+    }
+
+    // A group at the line cap is one the config could hold as one line
+    {
+        const size_t cap = config_file::max_line_len - std::string{"kismet.source"}.size() - 3;
+        const std::string pre = "wlan0:v=";
+
+        config_file cf;
+        cf.parse_config(conf("kismet.source.wlan0\nkismet.source.wlan0.v=" + std::string(cap - pre.size(), 'x') + "\n"));
+        const auto f = fetch_defs(cf, "kismet.source");
+        CHECK(f.lines.size() == 1 && f.lines[0].size() == cap && f.errors.empty());
+
+        if (f.lines.size() == 1) {
+            config_file one;
+            one.parse_config(conf("kismet.source=" + f.lines[0] + "\n"));
+            CHECK(one.fetch_opt_vec("kismet.source") == f.lines);
+
+            config_file over;
+            over.parse_config(conf("kismet.source=" + f.lines[0] + "x\n"));
+            CHECK(over.fetch_opt_vec("kismet.source").empty());
+        }
+
+        // One character over, from lines that each fit
+        config_file big;
+        big.parse_config(conf("kismet.source.wlan0\nkismet.source.wlan0.w=1\nkismet.source.wlan0.v=" +
+                    std::string(cap - pre.size() - 3, 'x') + "\n"));
+        const auto b = fetch_defs(big, "kismet.source");
+        CHECK(b.lines.empty() && contains(b.errors, "longer than 8176 characters"));
+    }
+
+    // A group line too long to read keeps its group from opening without it
+    {
+        const std::string huge(config_file::max_line_len + 100, 'x');
+
+        config_file cf;
+        const auto p = conf("kismet.source.wlan0\nkismet.source.wlan0.password=" + huge + "\nkismet.source=one\n"
+                "kismet.source.up=" + huge + "\nkismet.source.up.type=t\nkismet.source=" + huge + "\n");
+        cf.parse_config(p);
+        const auto f = fetch_defs(cf, "kismet.source");
+        CHECK(f.lines == vec{"one"});
+        CHECK(contains(f.errors, "Ignoring config group kismet.source.wlan0: it is longer than 8176 characters as one "
+                    "kismet.source= line (" + p + ":2)"));
+        CHECK(contains(f.errors, "Ignoring config group kismet.source.up: it is longer than 8176 characters as one "
+                    "kismet.source= line (" + p + ":4)"));
+        CHECK(!contains(f.errors, "xxxx"));
+        CHECK(cf.fetch_opt_vec("kismet.source") == vec{"one"});
+
+        // An override that sets the option again replaces the overlong line; += keeps it
+        config_file fixed;
+        parse_with_override(fixed, "kismet.source.wlan0\nkismet.source.wlan0.password=" + huge + "\n",
+                "kismet.source.wlan0.password=short\n", override_via::opt_override);
+        CHECK(fetch_defs(fixed, "kismet.source").lines == vec{"wlan0:password=short"});
+
+        config_file kept;
+        parse_with_override(kept, "kismet.source.wlan0\nkismet.source.wlan0.password=short\n",
+                "kismet.source.wlan0.password+=" + huge + "\n", override_via::opt_override);
+        CHECK(fetch_defs(kept, "kismet.source").lines.empty());
+    }
+
+    // An empty value is a bad line: its group isn't opened without it, as an option or the root
+    {
+        config_file cf;
+        const auto p = conf("kismet.source.wlan0\nkismet.source.wlan0.channels=\nkismet.source.up=\n"
+                "kismet.source.up.type=t\nkismet.source.ok\nkismet.source.ok.a+=\nkismet.source=one\n");
+        cf.parse_config(p);
+        const auto f = fetch_defs(cf, "kismet.source");
+        CHECK(f.lines == vec{"one"});
+        CHECK(contains(f.errors, "Ignoring config group kismet.source.wlan0: an option value is empty (" + p + ":2)"));
+        CHECK(contains(f.errors, "Ignoring config group kismet.source.up: the value of kismet.source.up is empty"));
+        CHECK(contains(f.errors, "Ignoring config group kismet.source.ok: an option value is empty (" + p + ":6)"));
+
+        // In an override, an empty option replaces the earlier one and rejects the group
+        config_file over;
+        parse_with_override(over, "kismet.source.wlan0\nkismet.source.wlan0.channels=1,6\n",
+                "kismet.source.wlan0.channels=\n", override_via::opt_override);
+        CHECK(fetch_defs(over, "kismet.source").lines.empty());
+
+        // A group line kept only to reject its group is never saved
+        const auto s = path_of("marker_save.conf");
+        CHECK(cf.save_config(s) == -1);
+        CHECK(access(s.c_str(), F_OK) != 0);
+
+        // Other empty values are ignored as before
+        config_file other;
+        other.parse_config(conf("httpd.port=\nkismet.sources.retry=\n"));
+        CHECK(other.fetch_opt_vec("httpd.port").empty() && other.fetch_opt_vec("kismet.sources.retry").empty());
+    }
+
+    // Set at run time: a group root with a value, seq after the files
+    {
+        config_file cf;
+        cf.parse_config(conf("kismet.source=one\n"));
+        cf.set_opt("kismet.source.rt", std::string{"wlan9"}, 1);
+        CHECK(fetch_defs(cf, "kismet.source").lines == (vec{"one", "wlan9:name=rt"}));
+    }
+}
+
 // Saved files keep the old names, so the master reader (and an older Kismet) reads them
 static void test_saved_files() {
     const auto p = path_of("login.conf");
@@ -892,6 +1201,7 @@ int main(int argc, char *argv[]) {
     test_merged_names();
     test_hide_data();
     test_definitions(tree_conf_dir(argv[0]));
+    test_tree_groups();
     test_saved_files();
 
     if (failures) {
