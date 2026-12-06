@@ -166,6 +166,10 @@ public:
     void add_sample(double in_s, time_t in_time) {
         kis_lock_guard<kis_mutex> lk(mutex, "kis_tracked_rrd add_sample");
 
+        // A negative time would index outside the buckets
+        if (in_time < 0)
+            return;
+
         size_t sec_bucket = in_time % 60;
         size_t min_bucket = (in_time / 60) % 60;
         size_t hour_bucket = (in_time / 3600) % 24;
@@ -179,21 +183,28 @@ public:
         // The hour of the day the last known data would go in
         const size_t last_hour_bucket = (ltime / 3600) % 24;
 
-        last_value_n1 = last_value;
-        if (in_time == ltime) {
-            last_value = M_Aggregator::combine(last_value, in_s);
-        } else {
-            last_value = in_s;
-        }
-
-        // Allow backfilling w/in the past minute because packets might come out-of-order
+        // Allow backfilling w/in the past minute because packets might come out-of-order.
+        // A late sample joins its own second and the rollups of the newest second; the
+        // last time and values stay with the newest second.  60 s back is the newest
+        // second's own slot, so anything that old is dropped.
         if (in_time < ltime) {
-            if (ltime - in_time > 60)
+            if (ltime - in_time >= 60)
                 return;
 
             double v = m_array[sec_bucket];
             m_array[sec_bucket] = M_Aggregator::combine(v, in_s);
+
+            update_rollups(last_min_bucket, last_hour_bucket);
+
+            return;
         } else {
+            last_value_n1 = last_value;
+            if (in_time == ltime) {
+                last_value = M_Aggregator::combine(last_value, in_s);
+            } else {
+                last_value = in_s;
+            }
+
             // If we haven't seen data in a day, we reset everything because
             // none of it is valid.  This is the simplest case.
             if (in_time - ltime > (60 * 60 * 24)) {
@@ -276,11 +287,7 @@ public:
                     m_array[sec_bucket] = in_s;
                 }
 
-                double min_val = M_Aggregator::combine(m_array.begin(), m_array.end());
-                h_array[min_bucket] = min_val;
-
-                double hr_val = H_Aggregator::combine(h_array.begin(), h_array.end());
-                d_array[hour_bucket] = hr_val;
+                update_rollups(min_bucket, hour_bucket);
             }
         }
 
@@ -290,7 +297,8 @@ public:
 	virtual void pre_serialize() override {
 		serial_time = Globalreg::globalreg->last_tv_sec;
 
-		if (update_first) {
+		// An empty sample behind the newest second would only dilute an older second
+		if (update_first && serial_time >= last_time) {
 			add_sample(M_Aggregator::default_value(), serial_time);
 		}
 	}
@@ -379,6 +387,12 @@ public:
     }
 
 protected:
+    // Mutex must be held
+    void update_rollups(size_t min_bucket, size_t hour_bucket) {
+        h_array[min_bucket] = M_Aggregator::combine(m_array.begin(), m_array.end());
+        d_array[hour_bucket] = H_Aggregator::combine(h_array.begin(), h_array.end());
+    }
+
     constexpr size_t minutes_different(size_t m1, size_t m2) const {
         m1 = m1 % 60;
         m2 = m2 % 60;
@@ -483,6 +497,10 @@ public:
     void add_sample(double in_s, time_t in_time) {
         kis_lock_guard<kis_mutex> lk(mutex, "kis_tracked_rrd add_sample");
 
+        // A negative time would index outside the buckets
+        if (in_time < 0)
+            return;
+
         size_t sec_bucket = in_time % 60;
 
         time_t ltime = last_time;
@@ -490,21 +508,25 @@ public:
         // The second slot for the last time
         const size_t last_sec_bucket = ltime % 60;
 
-        last_value_n1 = last_value;
-        if (in_time == ltime) {
-            last_value = M_Aggregator::combine(last_value, in_s);
-        } else {
-            last_value = in_s;
-        }
-
-        // Allow backfilling w/in the past minute because packets might come out-of-order
+        // Allow backfilling w/in the past minute because packets might come out-of-order;
+        // the last time and values stay with the newest second
         if (in_time < ltime) {
-            if (ltime - in_time > 60)
+            if (ltime - in_time >= 60)
                 return;
 
             double v = m_array[sec_bucket];
             m_array[sec_bucket] = M_Aggregator::combine(v, in_s);
+
+            return;
         } else {
+            last_value_n1 = last_value;
+            if (in_time == ltime) {
+                last_value = M_Aggregator::combine(last_value, in_s);
+            } else {
+                last_value = in_s;
+            }
+
+            // If we haven't seen data in a minute, wipe and keep only this sample
 			if (in_time - ltime > 60) {
                 m_array.fill(M_Aggregator::default_value());
                 m_array[sec_bucket] = in_s;
@@ -527,7 +549,8 @@ public:
 	virtual void pre_serialize() override {
 		serial_time = Globalreg::globalreg->last_tv_sec;
 
-		if (update_first) {
+		// An empty sample behind the newest second would only dilute an older second
+		if (update_first && serial_time >= last_time) {
 			add_sample(M_Aggregator::default_value(), serial_time);
 		}
 	}
