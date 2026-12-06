@@ -89,7 +89,7 @@ namespace kismetdb_packet_query {
         "packet_full_len INT" // original full length
         ")";
 
-    // Packet time ranges (alert downloads, timestamp filters, kis_log_packet_timeout deletes)
+    // Packet time ranges (alert downloads, timestamp filters, logging.kismetdb.packet_timeout deletes)
     // read the index instead of scanning the table
     constexpr const char *packets_ts_index_sql = "CREATE INDEX packets_ts ON packets (ts_sec)";
 

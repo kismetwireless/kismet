@@ -227,7 +227,7 @@ public:
         range.store(rt, std::memory_order_release);
     }
 
-    // Called for each device forgotten (expired, trimmed to tracker_max_devices or evicted by
+    // Called for each device forgotten (expired, trimmed to tracker.devices.max or evicted by
     // a phy) after it's marked removed, with the device list mutex held and no device lock.
     // A hook may only take leaf locks.  Returns the id remove_removed_hook takes.
     using removed_hook_t = std::function<void (const kis_tracked_device_base&)>;

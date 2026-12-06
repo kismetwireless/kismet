@@ -194,7 +194,7 @@ void datasource_tracker_source_probe::probe_sources(std::function<void (unsigned
 
     if ((comma_pos != std::string::npos && colon_pos == std::string::npos) || comma_pos < colon_pos) {
         _MSG_ERROR("Found a ',' in the source definition '{}'.  Sources should be defined as "
-                "interface:option1,option2,... this is likely a typo in your 'source=' config "
+                "interface:option1,option2,... this is likely a typo in your 'kismet.source=' config "
                 "or in your '-c' option on the command line.", definition.substr(0, comma_pos) + ",...");
         cancel();
         return;
@@ -379,7 +379,7 @@ void datasource_tracker_source_list::list_sources(std::shared_ptr<datasource_tra
     }
 
     auto list_timeout_s =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("datasource_list_timeout", 10);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.sources.list_timeout", 10);
     if (list_timeout_s == 0)
         list_timeout_s = 10;
 
@@ -423,10 +423,10 @@ datasource_tracker::datasource_tracker() :
                 tracker_element_factory<tracker_element_vector>(), "Configured sources");
 
     auto_masked_types =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("mask_datasource_type");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.sources.mask_type");
 
     masked_ifnames =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("mask_datasource_interface");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.sources.mask_interface");
 }
 
 datasource_tracker::~datasource_tracker() {
@@ -491,83 +491,83 @@ void datasource_tracker::trigger_deferred_startup() {
     next_source_num = 0;
 
     tcp_buffer_sz =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<size_t>("tcp_buffer_kb", 512);
+        Globalreg::globalreg->kismet_config->fetch_opt_as<size_t>("kismet.remote_capture.tcp_buffer_kb", 512);
 
     config_defaults =
         Globalreg::globalreg->entrytracker->register_and_get_field_as<datasource_tracker_defaults>("kismet.datasourcetracker.defaults",
                 tracker_element_factory<datasource_tracker_defaults>(),
                 "Datasource default values");
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("channel_hop", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.channels.hop", true)) {
         _MSG("Enabling channel hopping by default on sources which support channel "
                 "control.", MSGFLAG_INFO);
         config_defaults->set_hop(true);
     }
 
     std::string optval;
-    if ((optval = Globalreg::globalreg->kismet_config->fetch_opt("channel_hop_speed")) != "") {
+    if ((optval = Globalreg::globalreg->kismet_config->fetch_opt("kismet.channels.hop_speed")) != "") {
         try {
             double dv = string_to_rate(optval, 1);
             config_defaults->set_hop_rate(dv);
             _MSG("Setting default channel hop rate to " + optval, MSGFLAG_INFO);
         } catch (const std::exception& e) {
-            _MSG_FATAL("Could not parse channel_hop_speed= config: {}", e.what());
+            _MSG_FATAL("Could not parse kismet.channels.hop_speed= config: {}", e.what());
             Globalreg::globalreg->fatal_condition = 1;
             return;
         }
     } else {
-        _MSG("No channel_hop_speed= in kismet config, setting hop "
+        _MSG("No kismet.channels.hop_speed= in kismet config, setting hop "
                 "rate to 1/sec", MSGFLAG_INFO);
         config_defaults->set_hop_rate(1);
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("split_source_hopping", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.channels.split", true)) {
         _MSG("Enabling channel list splitting on sources which share the same list "
                 "of channels", MSGFLAG_INFO);
         config_defaults->set_split_same_sources(true);
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("randomized_hopping", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.channels.randomized", true)) {
         _MSG("Enabling channel list shuffling to optimize overlaps", MSGFLAG_INFO);
         config_defaults->set_random_channel_order(true);
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("retry_on_source_error", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.sources.retry", true)) {
         _MSG("Sources will be re-opened if they encounter an error", MSGFLAG_INFO);
         config_defaults->set_retry_on_error(true);
     }
 
-    auto remotecap_enable = Globalreg::globalreg->kismet_config->fetch_opt_bool("remote_capture_enabled", true);
+    auto remotecap_enable = Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.remote_capture.enabled", true);
 
     if (remotecap_enable) {
-        remotecap_listen = Globalreg::globalreg->kismet_config->fetch_opt("remote_capture_listen");
+        remotecap_listen = Globalreg::globalreg->kismet_config->fetch_opt("kismet.remote_capture.listen");
         remotecap_port =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("remote_capture_port", 0);
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.remote_capture.port", 0);
 
         if (remotecap_listen.length() == 0) {
-            _MSG("No remote_capture_listen= found in kismet.conf; no remote "
+            _MSG("No kismet.remote_capture.listen= found in kismet.conf; no remote "
                     "capture will be enabled.", MSGFLAG_INFO);
             remotecap_enabled = false;
         }
 
         if (remotecap_port == 0) {
-            _MSG("No remote_capture_port= line in kismet.conf; no remote capture will be enabled.", MSGFLAG_INFO);
+            _MSG("No kismet.remote_capture.port= line in kismet.conf; no remote capture will be enabled.", MSGFLAG_INFO);
             remotecap_enabled = false;
         }
     } else {
-        _MSG("Remote capture disabled via remote_capture_enabled; no remote capture will be enabled.", MSGFLAG_INFO);
+        _MSG("Remote capture disabled via kismet.remote_capture.enabled; no remote capture will be enabled.", MSGFLAG_INFO);
     }
 
     // Still read, so a config that sets it is told it no longer does anything
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("remote_capture_allow_http_auth", false))
-        _MSG_ERROR("remote_capture_allow_http_auth is no longer supported and is ignored: web login "
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.remote_capture.allow_http_auth", false))
+        _MSG_ERROR("kismet.remote_capture.allow_http_auth is no longer supported and is ignored: web login "
                 "tokens are only given to external plugins Kismet launches itself, never to capture "
                 "sources or remote captures.");
 
     config_defaults->set_remote_cap_listen(remotecap_listen);
     config_defaults->set_remote_cap_port(remotecap_port);
 
-    config_defaults->set_remote_cap_timestamp(Globalreg::globalreg->kismet_config->fetch_opt_bool("override_remote_timestamp", true));
+    config_defaults->set_remote_cap_timestamp(Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.remote_capture.override_timestamp", true));
 
     // Register js module for UI
     std::shared_ptr<kis_httpd_registry> httpregistry =
@@ -577,11 +577,9 @@ void datasource_tracker::trigger_deferred_startup() {
 
     database_log_enabled = false;
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_datasources", true)) {
-        // kis_log_datasource_rate is the old name of the option
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.datasources", true)) {
         unsigned int lograte =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_datasources_rate",
-                    Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_datasource_rate", 30));
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.datasources_rate", 30);
 
         _MSG_INFO("Saving datasources to the Kismet database log every {} seconds", lograte);
 
@@ -596,7 +594,7 @@ void datasource_tracker::trigger_deferred_startup() {
                             _MSG("Attempting to log datasources, but datasources are still "
                                     "being saved from the last logging attempt.  It's possible "
                                     "your system is extremely over capacity; try increasing the "
-                                    "delay in 'kis_log_datasources_rate' in kismet_logging.conf",
+                                    "delay in 'logging.kismetdb.datasources_rate' in kismet_logging.conf",
                                     MSGFLAG_ERROR);
                             return 1;
                         }
@@ -681,8 +679,8 @@ void datasource_tracker::trigger_deferred_startup() {
                 remotecap_v4 = std::make_shared<datasource_tracker_remote_server>(v4_ep);
             }
         } catch (const std::exception& e) {
-            _MSG_FATAL("Failed to create IPV4 remote capture server; check your remote_capture_listen= "
-                    "and remote_capture_port= configuration: {}", e.what());
+            _MSG_FATAL("Failed to create IPV4 remote capture server; check your kismet.remote_capture.listen= "
+                    "and kismet.remote_capture.port= configuration: {}", e.what());
             Globalreg::globalreg->fatal_condition = 1;
             remotecap_enabled = false;
             return;
@@ -1359,7 +1357,7 @@ void datasource_tracker::trigger_deferred_startup() {
                 }));
 }
 
-// Open the sources from -c or source=.  Called by main() once plugins are active, so sources of a
+// Open the sources from -c or kismet.source=.  Called by main() once plugins are active, so sources of a
 // type a plugin registers can be opened too.
 void datasource_tracker::launch_configured_sources() {
     bool used_args = false;
@@ -1389,9 +1387,9 @@ void datasource_tracker::launch_configured_sources() {
 
     if (used_args) {
         _MSG("Data sources passed on the command line (via -c source), ignoring "
-                "source= definitions in the Kismet config file.", MSGFLAG_INFO);
+                "kismet.source= definitions in the Kismet config file.", MSGFLAG_INFO);
     } else {
-        src_vec = Globalreg::globalreg->kismet_config->fetch_opt_vec("source");
+        src_vec = Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.source");
     }
 
     if (src_vec.size() == 0) {
@@ -1401,11 +1399,11 @@ void datasource_tracker::launch_configured_sources() {
     }
 
     auto stagger_thresh =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("source_stagger_threshold", 16);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.sources.stagger_threshold", 16);
     auto simul_open =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("source_launch_group", 10);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.sources.launch_group", 10);
     auto simul_open_delay =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("source_launch_delay", 10);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.sources.launch_delay", 10);
 
     // Each group waits for its turn, and stops waiting or launching once shutdown starts
     auto launch_group = [this, simul_open_delay](std::stop_token st,

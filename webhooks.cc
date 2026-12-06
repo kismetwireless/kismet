@@ -72,7 +72,7 @@ constexpr size_t purge_per_tick = 1000;
 constexpr time_t purge_idle = 600;
 // Longer change values are compared by hash
 constexpr size_t max_change_value = 1024;
-// 'new' remembers this many times webhook_max_tracked devices that stopped matching
+// 'new' remembers this many times webhooks.max_tracked devices that stopped matching
 constexpr size_t new_sent_factor = 4;
 
 constexpr const char *default_fields[] = {
@@ -586,7 +586,7 @@ void webhook_endpoint::note_suppressed(uint64_t n) {
 
 std::string webhook_endpoint::envelope(const std::vector<event>& batch, uint64_t dropped, uint64_t suppressed) {
     nlohmann::json head;
-    head["server_name"] = Globalreg::globalreg->kismet_config->fetch_opt("server_name");
+    head["server_name"] = Globalreg::globalreg->kismet_config->fetch_opt("kismet.server.name");
     if (Globalreg::globalreg->server_uuid != nullptr)
         head["server_uuid"] = Globalreg::globalreg->server_uuid->get().as_string();
     head["version"] = version_string();
@@ -1034,13 +1034,13 @@ kis_webhooks::kis_webhooks() :
 
     auto conf = Globalreg::globalreg->kismet_config;
 
-    max_tracked = conf->fetch_opt_uint("webhook_max_tracked", 100000);
+    max_tracked = conf->fetch_opt_uint("webhooks.max_tracked", 100000);
 
     uint32_t grate = 600;
     int64_t gperiod = 60;
-    auto gr = conf->fetch_opt("webhook_global_rate");
+    auto gr = conf->fetch_opt("webhooks.global_rate");
     if (!gr.empty() && !parse_rate(gr, grate, gperiod))
-        _MSG_ERROR("Ignoring webhook_global_rate={}; expected a rate such as 600/1m", gr);
+        _MSG_ERROR("Ignoring webhooks.global_rate={}; expected a rate such as 600/1m", gr);
     global_rate.init(grate, gperiod, std::max<uint32_t>(grate / 6, 1));
 
     load_endpoints();
@@ -1060,7 +1060,7 @@ kis_webhooks::~kis_webhooks() {
 void kis_webhooks::load_endpoints() {
     auto conf = Globalreg::globalreg->kismet_config;
 
-    for (const auto& line : conf->fetch_opt_vec("webhook_endpoint")) {
+    for (const auto& line : conf->fetch_opt_vec("webhooks.endpoint")) {
         auto colon = line.find(':');
         auto name = line.substr(0, colon);
 
@@ -1069,7 +1069,7 @@ void kis_webhooks::load_endpoints() {
         };
 
         if (colon == std::string::npos || !valid_name(name)) {
-            _MSG_ERROR("Webhook endpoint not loaded: expected webhook_endpoint=<name>:url=...; names "
+            _MSG_ERROR("Webhook endpoint not loaded: expected webhooks.endpoint=<name>:url=...; names "
                     "are letters, digits, - and _");
             continue;
         }
@@ -1221,7 +1221,7 @@ std::shared_ptr<webhook_binding> kis_webhooks::bind(const devicerules::rule_def&
     auto ei = endpoints.find(def.endpoint);
     if (ei == endpoints.end())
         throw devicerules::parse_error("rule '" + rd.name + "': no webhook endpoint '" + def.endpoint +
-                "' in the config (webhook_endpoint=" + def.endpoint + ":url=...)", def.line, def.col);
+                "' in the config (webhooks.endpoint=" + def.endpoint + ":url=...)", def.line, def.col);
 
     auto b = std::make_shared<webhook_binding>();
     b->key = fmt::format("{}/{}", rd.name, idx);
@@ -1622,7 +1622,7 @@ void kis_webhooks::device_event(const std::shared_ptr<webhook_binding>& b, dev_e
     }
 
     if (warn_full)
-        _MSG_ERROR("The webhook for device rule '{}' is keeping state for webhook_max_tracked={} "
+        _MSG_ERROR("The webhook for device rule '{}' is keeping state for webhooks.max_tracked={} "
                 "devices; more devices are skipped until some stop matching", b->rule, max_tracked);
 
     if (f.trigger == nullptr)
@@ -1799,7 +1799,7 @@ std::shared_ptr<tracker_element> kis_webhooks::status_endpoint() {
         auto f_tracked = status_field<tracker_element_uint64>(et, "kismet.webhooks.rule.tracked",
                 "devices with webhook state");
         auto f_untracked = status_field<tracker_element_uint64>(et, "kismet.webhooks.rule.untracked",
-                "devices skipped at webhook_max_tracked");
+                "devices skipped at webhooks.max_tracked");
         auto f_priming = status_field<tracker_element_uint8>(et, "kismet.webhooks.rule.priming",
                 "still recording the devices that matched at load");
 

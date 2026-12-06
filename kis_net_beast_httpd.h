@@ -186,7 +186,7 @@ public:
     bool check_admin_login(const std::string& username, const std::string& password);
 
     // A web login password from a client address, with failures limited per address
-    // (httpd_login_max_failures).  While the address is locked out the password isn't
+    // (httpd.login.max_failures).  While the address is locked out the password isn't
     // checked at all, and retry_after is set to the time left.
     enum class password_login : uint8_t { valid, invalid, locked_out };
     password_login check_password_login(const std::string& addr, const std::string& username,
@@ -327,7 +327,7 @@ protected:
     time_t ws_limit_warned_;
     size_t ws_max_queue_;
 
-    // Large lists being built at once (httpd_max_large_lists)
+    // Large lists being built at once (httpd.limits.large_lists)
     concurrency_limit large_lists_{default_max_large_lists};
 
     kis_mutex ws_auth_mutex;

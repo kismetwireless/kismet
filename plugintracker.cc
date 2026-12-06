@@ -78,7 +78,7 @@ plugin_tracker::plugin_tracker() :
         }
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt("allowplugins") == "true") {
+    if (Globalreg::globalreg->kismet_config->fetch_opt("kismet.plugins.allow") == "true") {
         config_disable = 0;
     } else {
         config_disable = 1;
@@ -128,9 +128,9 @@ int plugin_tracker::scan_plugins() {
     }
 
     std::string config_path;
-    if ((config_path = Globalreg::globalreg->kismet_config->fetch_opt("configdir")) == "") {
+    if ((config_path = Globalreg::globalreg->kismet_config->fetch_opt("kismet.config_dir")) == "") {
         _MSG(
-            "Failed to find a 'configdir' path in the Kismet config file, "
+            "Failed to find a 'kismet.config_dir' path in the Kismet config file, "
             "ignoring local plugins.",
             MSGFLAG_INFO);
         return 0;

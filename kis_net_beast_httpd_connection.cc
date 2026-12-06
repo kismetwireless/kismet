@@ -96,8 +96,8 @@ std::unique_ptr<kis_net_beast_conn_slot> kis_net_beast_httpd::claim_connection(c
     }
 
     _MSG_ERROR("Refusing HTTP connections from {}: too many open connections ({} from "
-            "this address, {} total; httpd_max_connections_per_ip={}, "
-            "httpd_max_connections={})", key, addr_count, total_count,
+            "this address, {} total; httpd.limits.connections_per_ip={}, "
+            "httpd.limits.connections={})", key, addr_count, total_count,
             max_connections_per_addr_, max_connections_);
 
     return nullptr;
@@ -148,7 +148,7 @@ bool kis_net_beast_httpd::claim_websocket(const std::string& addr) {
         if (now - ws_limit_warned_ >= 60) {
             ws_limit_warned_ = now;
             _MSG_ERROR("Refusing websockets from {}: too many open ({} from this address, {} "
-                    "total; httpd_max_websockets_per_ip={}, httpd_max_websockets={})", addr,
+                    "total; httpd.limits.websockets_per_ip={}, httpd.limits.websockets={})", addr,
                     addr_count, ws_count_, max_websockets_per_addr_, max_websockets_);
         }
 
@@ -606,7 +606,7 @@ void kis_net_beast_httpd_connection::log_list_refused() {
     constexpr size_t max_log_uri = 128;
 
     _MSG_INFO("(HTTP) Turned away a request for a list of {} ({}): the server is already building "
-            "httpd_max_large_lists={} large lists ({} more turned away since the last report)",
+            "httpd.limits.large_lists={} large lists ({} more turned away since the last report)",
             list_refused_, munge_to_printable(uri_.data(), std::min(uri_.size(), max_log_uri)),
             httpd->large_list_limit().max(), suppressed);
 }

@@ -48,7 +48,7 @@ public:
     kis_pcapng_ring_logfile(shared_log_builder in_builder);
     virtual ~kis_pcapng_ring_logfile();
 
-    // pcapng_ring_file_size_mb in bytes, and pcapng_ring_file_count
+    // logging.pcapng_ring.file_size_mb in bytes, and logging.pcapng_ring.file_count
     static uint64_t configured_file_size_bytes();
     static unsigned int configured_file_count();
 

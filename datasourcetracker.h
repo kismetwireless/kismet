@@ -170,7 +170,7 @@ typedef std::shared_ptr<datasource_tracker_source_probe> shared_dst_source_probe
 //
 // IPC sources spawned concurrently, and results aggregated.
 //
-// List requests end after datasource_list_timeout seconds (default 10), answering
+// List requests end after kismet.sources.list_timeout seconds (default 10), answering
 // with whatever listers have reported
 class datasource_tracker_source_list : public std::enable_shared_from_this<datasource_tracker_source_list> {
 public:
@@ -344,7 +344,7 @@ public:
     // the main select loop in kismet
     virtual void trigger_deferred_startup() override;
 
-    // Open the sources from -c or source=, once plugins are active
+    // Open the sources from -c or kismet.source=, once plugins are active
     void launch_configured_sources();
 
     size_t get_num_datasources() {

@@ -66,7 +66,7 @@ std::string kis_net_beast_httpd::admin_login_problem(const std::string& value) {
 
 bool kis_net_beast_httpd::set_admin_login(const std::string& username, const std::string& password) {
     auto user_config_path =
-        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd_auth_file",
+        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd.auth.file",
                 "%h/.kismet/kismet_httpd.conf");
 
     config_file user_httpd_config;
@@ -75,8 +75,8 @@ bool kis_net_beast_httpd::set_admin_login(const std::string& username, const std
 
     kis_lock_guard<kis_mutex> lk(admin_login_mutex, "httpd set_admin_login");
 
-    user_httpd_config.set_opt("httpd_username", username, true);
-    user_httpd_config.set_opt("httpd_password", password, true);
+    user_httpd_config.set_opt("httpd.username", username, true);
+    user_httpd_config.set_opt("httpd.password", password, true);
 
     // A login that isn't saved would be gone after a restart, leaving the server open to
     // the next first-run request, so the old one stays until the new one is saved
@@ -159,11 +159,11 @@ kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(co
         if (log_lockout) {
             if (unlogged > 0)
                 _MSG_ERROR("Refusing web login passwords from {} for {} seconds after {} wrong passwords "
-                        "(httpd_login_max_failures); {} more lockout(s) were not logged", censor::ip(key),
+                        "(httpd.login.max_failures); {} more lockout(s) were not logged", censor::ip(key),
                         lockout->length.count(), lockout->failures, unlogged);
             else
                 _MSG_ERROR("Refusing web login passwords from {} for {} seconds after {} wrong passwords "
-                        "(httpd_login_max_failures)", censor::ip(key), lockout->length.count(), lockout->failures);
+                        "(httpd.login.max_failures)", censor::ip(key), lockout->length.count(), lockout->failures);
         }
 
         auto alertracker = Globalreg::fetch_global_as<alert_tracker>();
@@ -171,7 +171,7 @@ kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(co
             alertracker->raise_alert(alert_ref, nullptr, mac_addr{}, mac_addr{},
                     mac_addr{}, mac_addr{}, "",
                     censor::format("Refusing web login passwords from {} for {} seconds after {} wrong "
-                        "passwords (httpd_login_max_failures)", censor::ip(key), lockout->length.count(),
+                        "passwords (httpd.login.max_failures)", censor::ip(key), lockout->length.count(),
                         lockout->failures));
     }
 
@@ -349,7 +349,7 @@ void kis_net_beast_httpd::store_auth() {
     */
 
     auto sessiondb_file =
-        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd_session_db", "%h/.kismet/session.db");
+        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd.auth.session_db", "%h/.kismet/session.db");
     // The tokens are logins, so only the user may read them
     std::string err;
     if (!write_private_file(sessiondb_file, ((nlohmann::json) vec).dump(), err))
@@ -362,7 +362,7 @@ void kis_net_beast_httpd::load_auth() {
     auth_vec.clear();
 
     auto sessiondb_file =
-        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd_session_db",
+        Globalreg::globalreg->kismet_config->fetch_opt_path("httpd.auth.session_db",
                 "%h/.kismet/session.db");
     auto sf = std::ifstream(sessiondb_file, std::ifstream::binary);
 

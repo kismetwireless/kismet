@@ -1036,7 +1036,7 @@ bool kis_datasource::begin_graceful_close() {
     if (grace == 0 || io == nullptr || io->stopped() || cancelled)
         return false;
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("datasource_graceful_close", true))
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.sources.graceful_close", true))
         return false;
 
     grace = std::min(grace, graceful_close_max_ms);
@@ -1372,9 +1372,9 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
 
     hop_sync = get_definition_opt_bool("hopsync",
             hop_group.length() != 0 ||
-            Globalreg::globalreg->kismet_config->fetch_opt_bool("channel_hop_sync", false));
+            Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.channels.sync", false));
     hop_report_ms =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("channel_hop_report_ms", 10000);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.channels.report_ms", 10000);
 
     set_source_info_antenna_type(get_definition_opt("info_antenna_type"));
     set_source_info_antenna_gain(get_definition_opt_double("info_antenna_gain", 0.0f));
@@ -2658,7 +2658,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     close_grace_ms = close_grace;
 
     if (close_grace > 0 &&
-            Globalreg::globalreg->kismet_config->fetch_opt_bool("datasource_graceful_close", true)) {
+            Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.sources.graceful_close", true)) {
         auto packetchain = Globalreg::fetch_global_as<packet_chain>();
         if (packetchain != nullptr)
             packetchain->set_drain_at_shutdown();

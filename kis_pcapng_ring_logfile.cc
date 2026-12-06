@@ -170,13 +170,13 @@ uint64_t dir_size_bytes(const std::string& path) {
 } // anonymous namespace
 
 uint64_t kis_pcapng_ring_logfile::configured_file_size_bytes() {
-    auto file_size_mb = Globalreg::globalreg->kismet_config->fetch_opt_ulong("pcapng_ring_file_size_mb", 8L);
+    auto file_size_mb = Globalreg::globalreg->kismet_config->fetch_opt_ulong("logging.pcapng_ring.file_size_mb", 8L);
     return static_cast<uint64_t>(file_size_mb) * 1024UL * 1024UL;
 }
 
 unsigned int kis_pcapng_ring_logfile::configured_file_count() {
     auto count = static_cast<unsigned int>(
-            Globalreg::globalreg->kismet_config->fetch_opt_ulong("pcapng_ring_file_count", 8L));
+            Globalreg::globalreg->kismet_config->fetch_opt_ulong("logging.pcapng_ring.file_count", 8L));
     // a one-file "ring" is just rotation; need >=2
     return std::max(count, 2U);
 }
@@ -192,46 +192,46 @@ kis_pcapng_ring_logfile::kis_pcapng_ring_logfile(shared_log_builder in_builder) 
 
     auto cfg = Globalreg::globalreg->kismet_config;
 
-    ring_dir = cfg->fetch_opt_dfl("pcapng_ring_dir", "/run/kismet/ring");
-    persist_dir = cfg->fetch_opt_dfl("pcapng_ring_persist_dir",
+    ring_dir = cfg->fetch_opt_dfl("logging.pcapng_ring.dir", "/run/kismet/ring");
+    persist_dir = cfg->fetch_opt_dfl("logging.pcapng_ring.persist.dir",
             "/var/lib/kismet/captures");
 
     // 64 MB total (8 files * 8 MB) by default — chosen conservatively so
     // the ring fits comfortably on small/embedded targets. Bump on larger
-    // sensors via the pcapng_ring_file_size_mb / _file_count config keys.
+    // sensors via the logging.pcapng_ring.file_size_mb / file_count config keys.
     ring_file_size_bytes = configured_file_size_bytes();
     ring_file_count = configured_file_count();
 
     default_post_seconds = static_cast<unsigned int>(
-            cfg->fetch_opt_ulong("pcapng_ring_default_post_seconds", 30L));
+            cfg->fetch_opt_ulong("logging.pcapng_ring.default_post_seconds", 30L));
 
-    auto persist_max_mb = cfg->fetch_opt_ulong("pcapng_ring_persist_max_total_mb",
+    auto persist_max_mb = cfg->fetch_opt_ulong("logging.pcapng_ring.persist.max_total_mb",
             2048L);
     persist_max_total_bytes =
         static_cast<uint64_t>(persist_max_mb) * 1024UL * 1024UL;
 
     persist_max_age_days = static_cast<unsigned int>(
-            cfg->fetch_opt_ulong("pcapng_ring_persist_max_age_days", 14L));
+            cfg->fetch_opt_ulong("logging.pcapng_ring.persist.max_age_days", 14L));
 
     auto persist_min_free_mb = cfg->fetch_opt_ulong(
-            "pcapng_ring_persist_min_free_mb", 256L);
+            "logging.pcapng_ring.persist.min_free_mb", 256L);
     persist_min_free_bytes =
         static_cast<uint64_t>(persist_min_free_mb) * 1024UL * 1024UL;
 
     persist_prune_interval = static_cast<unsigned int>(
-            cfg->fetch_opt_ulong("pcapng_ring_persist_prune_interval", 60L));
+            cfg->fetch_opt_ulong("logging.pcapng_ring.persist.prune_interval", 60L));
     if (persist_prune_interval < 5)
         persist_prune_interval = 5;
 
     log_duplicate_packets = cfg->fetch_opt_bool(
-            "pcapng_ring_log_duplicate_packets",
-            cfg->fetch_opt_bool("pcapng_log_duplicate_packets", true));
+            "logging.pcapng_ring.duplicate_packets",
+            cfg->fetch_opt_bool("logging.pcapng.duplicate_packets", true));
     truncate_duplicate_packets = cfg->fetch_opt_bool(
-            "pcapng_ring_truncate_duplicate_packets",
-            cfg->fetch_opt_bool("pcapng_truncate_duplicate_packets", false));
+            "logging.pcapng_ring.truncate_duplicate_packets",
+            cfg->fetch_opt_bool("logging.pcapng.truncate_duplicate_packets", false));
     log_data_packets = cfg->fetch_opt_bool(
-            "pcapng_ring_log_data_packets",
-            cfg->fetch_opt_bool("pcapng_log_data_packets", true));
+            "logging.pcapng_ring.data_packets",
+            cfg->fetch_opt_bool("logging.pcapng.data_packets", true));
 
     auto packetchain = Globalreg::fetch_mandatory_global_as<packet_chain>("PACKETCHAIN");
     pack_comp_l1data = packetchain->register_packet_component("L1RAW");
@@ -317,7 +317,7 @@ bool kis_pcapng_ring_logfile::open_log(const std::string& /*in_template*/,
     // The ring directory MUST exist and be writable. Kismet (per docs) does
     // not create log directories implicitly — operators are expected to
     // provision /run/kismet/ring (tmpfs) at boot via systemd-tmpfiles or
-    // equivalent. Same convention as log_prefix.
+    // equivalent. Same convention as logging.prefix.
     if (mkdir_p(ring_dir, 0700) != 0) {
         _MSG_ERROR("pcapng_ring: failed to create ring directory '{}' - {}",
                 ring_dir, kis_strerror_r(errno));

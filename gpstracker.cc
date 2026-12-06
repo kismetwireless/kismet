@@ -77,7 +77,7 @@ void gps_tracker::trigger_deferred_startup() {
     log_satellites_timer = -1;
 
     database_logging = 
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_gps_track", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.gps_track", true);
 
     if (database_logging) {
         _MSG("GPS track will be logged to the Kismet logfile", MSGFLAG_INFO);
@@ -97,7 +97,7 @@ void gps_tracker::trigger_deferred_startup() {
 
     // The satellites in view change slowly, and are much larger than a location
     const auto sat_rate =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_gps_satellites_rate", 30);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.gps_satellites_rate", 30);
 
     if (database_logging && sat_rate > 0) {
         log_satellites_timer =
@@ -116,7 +116,7 @@ void gps_tracker::trigger_deferred_startup() {
     register_gps_builder(shared_gps_builder(new gps_cellmodem_builder()));
 
     // Process any gps options in the config file
-    std::vector<std::string> gpsvec = Globalreg::globalreg->kismet_config->fetch_opt_vec("gps");
+    std::vector<std::string> gpsvec = Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.gps");
     for (auto g : gpsvec) {
         create_gps(g);
     }

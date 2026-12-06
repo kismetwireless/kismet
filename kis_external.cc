@@ -678,7 +678,7 @@ bool kis_external_interface::check_ipc(const std::string& in_binary) {
     struct stat fstat;
 
     std::vector<std::string> bin_paths =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("helper_binary_path");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.helpers.path");
 
     if (bin_paths.size() == 0) {
         bin_paths.push_back("%B");
@@ -719,10 +719,10 @@ bool kis_external_interface::run_ipc() {
 
     // Get allowed paths for binaries
     auto bin_paths =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("helper_binary_path");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.helpers.path");
 
     if (bin_paths.size() == 0) {
-        _MSG("No helper_binary_path found in kismet.conf, make sure your config "
+        _MSG("No kismet.helpers.path found in kismet.conf, make sure your config "
              "files are up to date; using the default binary path where Kismet "
              "is installed.", MSGFLAG_ERROR);
         bin_paths.push_back("%B");

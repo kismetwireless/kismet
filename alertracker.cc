@@ -152,7 +152,7 @@ alert_tracker::alert_tracker() : lifetime_global() {
     }
 
 #ifdef PRELUDE
-    prelude_alerts = Globalreg::globalreg->kismet_config->fetch_opt_bool("prelude_alerts", true);
+    prelude_alerts = Globalreg::globalreg->kismet_config->fetch_opt_bool("alerts.prelude", true);
 
     // Start client Prelude
     if (prelude_alerts) {
@@ -172,11 +172,11 @@ alert_tracker::alert_tracker() : lifetime_global() {
     }
 #endif
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt("alertbacklog") != "") {
+    if (Globalreg::globalreg->kismet_config->fetch_opt("alerts.backlog") != "") {
         int scantmp;
-        if (sscanf(Globalreg::globalreg->kismet_config->fetch_opt("alertbacklog").c_str(),
+        if (sscanf(Globalreg::globalreg->kismet_config->fetch_opt("alerts.backlog").c_str(),
                     "%d", &scantmp) != 1 || scantmp < 0) {
-            _MSG("Illegal value for 'alertbacklog' in kismet.conf, expected number greater than zero.",
+            _MSG("Illegal value for 'alerts.backlog' in kismet.conf, expected number greater than zero.",
                     MSGFLAG_FATAL);
             Globalreg::globalreg->fatal_condition = 1;
             return;
@@ -656,7 +656,7 @@ int alert_tracker::parse_rate_unit(std::string in_ru, alert_time_unit *ret_unit,
 }
 
 int alert_tracker::parse_alert_config(config_file *in_conf) {
-    std::vector<std::string> clines = in_conf->fetch_opt_vec("alert");
+    std::vector<std::string> clines = in_conf->fetch_opt_vec("alerts.rate");
 
     for (unsigned int x = 0; x < clines.size(); x++) {
         auto rec = std::make_unique<alert_conf_rec>();
@@ -664,14 +664,14 @@ int alert_tracker::parse_alert_config(config_file *in_conf) {
         if (parse_alert_str(clines[x], &(rec->header), &(rec->limit_unit),
                     &(rec->limit_rate), &(rec->burst_unit),
                     &(rec->limit_burst)) < 0) {
-            _MSG_FATAL("Invalid 'alert' config option {}; expected HEADER,rate,burstrate", clines[x]);
+            _MSG_FATAL("Invalid 'alerts.rate' config option {}; expected HEADER,rate,burstrate", clines[x]);
             Globalreg::globalreg->fatal_condition = 1;
             return -1;
         }
 
         auto header = rec->header;
         if (!alert_conf_map.emplace(header, std::move(rec)).second)
-            _MSG_ERROR("Duplicate 'alert' config option for {}, using the first one", header);
+            _MSG_ERROR("Duplicate 'alerts.rate' config option for {}, using the first one", header);
     }
 
     return 1;
