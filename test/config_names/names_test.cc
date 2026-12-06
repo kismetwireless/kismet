@@ -159,7 +159,54 @@ static void test_shape() {
 static void test_group_roots() {
     CHECK(config_group_roots.size() == 2);
 
-    for (const auto root : config_group_roots) {
+    // The rows' rules: sources and GPS read groups as T-271 did
+    for (const auto root : {"kismet.gps", "kismet.source"}) {
+        const auto i = config_group_root_index(root);
+        CHECK_NAME(i.has_value(), root);
+
+        if (!i)
+            continue;
+
+        const auto& r = config_group_roots[*i];
+        CHECK_NAME(r.name == root, root);
+        CHECK_NAME(r.label_names, root);
+        CHECK_NAME(!r.implicit_root, root);
+        CHECK_NAME(r.any_option(), root);
+
+        for (const auto o : r.options)
+            CHECK_NAME(o.empty(), root);
+    }
+
+    // The static_asserts again, at run time for the message
+    CHECK(config_names_detail::group_roots_sorted(config_group_roots));
+    CHECK(config_names_detail::group_root_options_all_valid(config_group_roots));
+    CHECK(config_names_detail::group_roots_disjoint(config_group_roots));
+
+    for (size_t i = 0; i < config_group_roots.size(); i++)
+        CHECK_NAME(config_group_root_index(config_group_roots[i].name) == i, config_group_roots[i].name);
+
+    CHECK(!config_group_root_index("kismet.sources"));
+    CHECK(!config_group_root_index("kismet"));
+    CHECK(!config_group_root_index("Kismet.source"));
+    CHECK(!config_group_root_index(""));
+    CHECK(!config_group_root_index("source"));
+
+    // The checks catch a table that breaks them
+    {
+        constexpr auto unsorted = std::to_array<config_group_root>({{"b", true, false, {}}, {"a", true, false, {}}});
+        constexpr auto twice = std::to_array<config_group_root>({{"a", true, false, {}}, {"a", true, false, {}}});
+        constexpr auto nested = std::to_array<config_group_root>({{"a.b", true, false, {}}, {"a.b.c", true, false, {}}});
+        constexpr auto sibling = std::to_array<config_group_root>({{"a.b", true, false, {}}, {"a.bc", true, false, {}}});
+        constexpr auto bad_opt = std::to_array<config_group_root>({{"a", false, true, {"x-y"}}});
+        static_assert(!config_names_detail::group_roots_sorted(unsorted));
+        static_assert(!config_names_detail::group_roots_sorted(twice));
+        static_assert(!config_names_detail::group_roots_disjoint(nested));
+        static_assert(config_names_detail::group_roots_disjoint(sibling));
+        static_assert(!config_names_detail::group_root_options_all_valid(bad_opt));
+    }
+
+    for (const auto& gr : config_group_roots) {
+        const auto root = gr.name;
         const auto row = find_config_name(root);
         CHECK_NAME(row && row->kind == config_name_kind::multi, root);
 
