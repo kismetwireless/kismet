@@ -356,6 +356,11 @@ TEST_CONFIG_NAMES_FILE_O = \
 	test/config_names/config_test.cc.o configfile.cc.o util.cc.o censor.cc.o globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
 	timetracker.cc.o
+TEST_CONFIG_NAMES_GOLDEN = test/config_names/golden_test
+TEST_CONFIG_NAMES_GOLDEN_O = \
+	test/config_names/golden_test.cc.o configfile.cc.o util.cc.o censor.cc.o globalregistry.cc.o \
+	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
+	timetracker.cc.o
 
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
@@ -854,6 +859,9 @@ $(TEST_CONFIG_NAMES):	$(TEST_CONFIG_NAMES_O)
 
 $(TEST_CONFIG_NAMES_FILE):	$(TEST_CONFIG_NAMES_FILE_O)
 	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_FILE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_NAMES_GOLDEN):	$(TEST_CONFIG_NAMES_GOLDEN_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_GOLDEN) $(TEST_CONFIG_NAMES_GOLDEN_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
@@ -1674,7 +1682,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
 	@-rm -f test/httpd_decode/*.o $(TEST_HTTPD_DECODE) $(TEST_HTTPD_DECODE_FUZZ)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
-	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE)
+	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW)

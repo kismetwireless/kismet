@@ -39,7 +39,7 @@ for e in data_loaded:
             print("# {}".format(c))
 
     uav["count"] = 1
-    confstr = "uav_match={id}"
+    confstr = "uav.match={id}"
 
     if 'mac' in uav and len(uav['mac']) > 1:
         confstr = confstr + "_{count}"
