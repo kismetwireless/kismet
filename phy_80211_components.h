@@ -1574,7 +1574,7 @@ struct dot11_dropped_ssids {
 
 // Karma / mana detection for a BSSID; added with the first SSID it answers probes for, or
 // sends only unicast beacons for, without broadcast-beaconing it, or with the second SSID it
-// broadcast-beacons.  The counts are within dot11_karma_window of the newest frame counted.
+// broadcast-beacons.  The counts are within dot11.karma.window of the newest frame counted.
 class dot11_tracked_karma : public tracker_component {
 public:
     dot11_tracked_karma() :
@@ -1657,11 +1657,11 @@ protected:
         register_field("dot11.karma.directed_beacons",
                 "unbeaconed SSIDs seen in unicast beacons", &directed_beacons);
         register_field("dot11.karma.pool_ssids",
-                "different SSIDs this BSSID broadcast-beaconed within dot11_karma_window, once "
+                "different SSIDs this BSSID broadcast-beaconed within dot11.karma.window, once "
                 "it beaconed more than one; about this many, estimated from a sample, when "
                 "pool_estimated is set.  An SSID counts once beaconed twice within the window, "
                 "so a slower pool (below the flood rate) isn't counted, and a pool mixed with "
-                "random one-off SSIDs can stay under dot11_karma_min_pool; once the pool is "
+                "random one-off SSIDs can stay under dot11.karma.min_pool; once the pool is "
                 "sampled, a long run of one-off SSIDs below the flood rate can hide a later "
                 "flood (flood_ssids); capture times aren't corrected for sensor clock skew",
                 &pool_ssids);
@@ -1669,21 +1669,21 @@ protected:
                 "SSIDs this BSSID answered probes for and also broadcast-beacons, counted while "
                 "it beacons more than one", &answered_pool_ssids);
         register_field("dot11.karma.pool_current",
-                "the BSSID beacons a pool now: pool_ssids reaches dot11_karma_min_pool, or a "
-                "beacon flood within dot11_karma_window; as of counts_until", &pool_current);
+                "the BSSID beacons a pool now: pool_ssids reaches dot11.karma.min_pool, or a "
+                "beacon flood within dot11.karma.window; as of counts_until", &pool_current);
         register_field("dot11.karma.pool_estimated",
                 "pool_ssids is an estimate from a sample of a pool too big for the SSID list",
                 &pool_estimated);
         register_field("dot11.karma.flood_ssids",
                 "the most new broadcast SSIDs within 5 seconds, estimated from a sample once the "
-                "pool is sampled, while a beacon flood is within dot11_karma_window; 0 otherwise.  "
+                "pool is sampled, while a beacon flood is within dot11.karma.window; 0 otherwise.  "
                 "Estimated, it can count a stream of one-off SSIDs somewhat below the flood rate "
                 "as a flood, and a long run of one-offs below the flood rate can hide a later one; "
                 "heavy SSID corruption from a source without FCS checks can look like a flood",
                 &flood_ssids);
         register_field("dot11.karma.counts_until",
                 "capture time the counts hold until, the newest frame counted at their last "
-                "update plus dot11_karma_window (a pool's are updated while it beacons); past "
+                "update plus dot11.karma.window (a pool's are updated while it beacons); past "
                 "it, the BSSID no longer has them",
                 &counts_until);
         register_field("dot11.karma.first_time",
@@ -1963,7 +1963,7 @@ public:
     // Only present on devices with a locally administered address
     __ProxyDynamic(randomized_mac, uint8_t, bool, bool, randomized_mac, randomized_mac_id);
 
-    // Set when dot11_link_randomized links this address to others of the same device
+    // Set when dot11.link.randomized links this address to others of the same device
     __ProxyDynamic(alias_group, std::string, std::string, std::string, alias_group, alias_group_id);
     __ProxyDynamic(alias_method, std::string, std::string, std::string, alias_method, alias_method_id);
 
@@ -2051,7 +2051,7 @@ public:
     __ProxyDynamicTrackable(karma, dot11_tracked_karma, karma, karma_id);
 
     // Rate history of a client and its summary, allocated together with the first rated HT
-    // or later data frame (dot11_rate_history=true); caller holds the device lock
+    // or later data frame (dot11.rate_history.enabled=true); caller holds the device lock
     __ProxyDynamicTrackable(rate_summary, dot11_tracked_rate_summary, rate_summary, rate_summary_id);
     dot11_tracked_rate_summary *rate_summary_if_any() const { return rate_summary.get(); }
 
@@ -2336,7 +2336,7 @@ protected:
 
         rate_summary_id =
             register_dynamic_field("dot11.device.rate_summary",
-                    "newest PHY rates of the client's data frames, with dot11_rate_history enabled",
+                    "newest PHY rates of the client's data frames, with dot11.rate_history.enabled on",
                     &rate_summary);
     }
 
@@ -2441,7 +2441,7 @@ protected:
     std::shared_ptr<tracker_element_uint64> client_disconnects_last;
 
 	uint16_t csa_count;
-    // The advertised or responded SSID list reached dot11_max_device_ssids and dropped an
+    // The advertised or responded SSID list reached dot11.ssids.max_per_device and dropped an
     // SSID; new SSIDs are no longer announced, since a device cycling through more names
     // than the list holds would announce every one again
     bool ssids_trimmed = false;

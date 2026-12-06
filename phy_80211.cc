@@ -455,7 +455,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "a pool of access points, as a Wi-Fi Pineapple can).  Hidden "
                 "networks, Wi-Fi Direct and multiple BSSID sets are allowed for; old access "
                 "points serving several hidden SSIDs from one BSSID can be listed in "
-                "dot11_karma_ignore_bssids.",
+                "dot11.karma.ignore_bssids.",
                 phyid);
     alert_directed_beacon_ref =
         alertracker->activate_configured_alert("DOT11DIRECTEDBEACON",
@@ -467,7 +467,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "to one client.  The BSSID of a beacon can be spoofed.  Only frames with a "
                 "valid FCS count, or without an FCS, frames not addressed close to broadcast; "
                 "hardware which sends unicast beacons can be listed in "
-                "dot11_directed_beacon_ignore_bssids.",
+                "dot11.directed_beacon.ignore_bssids.",
                 phyid);
     alert_tooloud_ref =
         alertracker->activate_configured_alert("OVERPOWERED",
@@ -641,12 +641,12 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
     // Threshold
     signal_too_loud_threshold =
-        Globalreg::globalreg->kismet_config->fetch_opt_int("dot11_max_signal", -10);
+        Globalreg::globalreg->kismet_config->fetch_opt_int("dot11.max_signal", -10);
 
-    // Do we process the whole data packet?  hidedata and dontbeevil are one option; either one
-    // set to true hides data, so a stray false can't turn it off
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool_any("hidedata")) {
-        _MSG("hidedata= set in Kismet config.  Kismet will cut data frames to their 802.11 "
+    // Do we process the whole data packet?  dot11.hide_data is on when any of its values is true
+    // (the old hidedata and dontbeevil both read as it), so a stray false can't turn it off
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool_any("dot11.hide_data")) {
+        _MSG("dot11.hide_data set in Kismet config.  Kismet will cut data frames to their 802.11 "
                 "headers (EAPOL-Key frames excepted) and will not decode or log their contents", MSGFLAG_INFO);
         dissect_data = 0;
     } else {
@@ -658,30 +658,30 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "IEEE802.11 data frame content filtering");
 
     auto content_filter_dfl =
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("dot11_content_filter_default", "pass");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("dot11.content_filter.default", "pass");
 
     if (content_filter_dfl == "pass" || content_filter_dfl == "false") {
         content_filter->set_filter_default(false);
     } else if (content_filter_dfl == "block" || content_filter_dfl == "true") {
         content_filter->set_filter_default(true);
     } else {
-        _MSG_ERROR("Couldn't parse 'dot11_content_filter_default', expected 'pass' or 'block', filter "
+        _MSG_ERROR("Couldn't parse 'dot11.content_filter.default', expected 'pass' or 'block', filter "
                 "defaulting to 'pass'.");
     }
 
-    for (const auto& cfi : Globalreg::globalreg->kismet_config->fetch_opt_vec("dot11_content_filter")) {
+    for (const auto& cfi : Globalreg::globalreg->kismet_config->fetch_opt_vec("dot11.content_filter.rule")) {
         // block,mac,value
         auto filter_toks = str_tokenize(cfi, ",");
 
         if (filter_toks.size() != 3) {
-            _MSG_ERROR("Skipping invalid dot11_content_filter option '{}', expected "
+            _MSG_ERROR("Skipping invalid dot11.content_filter.rule option '{}', expected "
                     "filterblock,mac,filtertype.", cfi);
             continue;
         }
 
         mac_addr m(filter_toks[1]);
         if (m.state.error) {
-            _MSG_ERROR("Skipping invalid dot11_content_filter option '{}', expected "
+            _MSG_ERROR("Skipping invalid dot11.content_filter.rule option '{}', expected "
                     "filterblock,mac,filtertype but got error parsing '{}' as a MAC address.",
                     cfi, filter_toks[1]);
             continue;
@@ -693,7 +693,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         } else if (filter_toks[2] == "block" || filter_toks[2] == "true") {
             filter_opt = true;
         } else {
-            _MSG_ERROR("Skipping invalid dot11_content_filter option '{}', expected "
+            _MSG_ERROR("Skipping invalid dot11.content_filter.rule option '{}', expected "
                     "filterblock,mac,filtertype but got an error parsing '{}' as a filter block "
                     "or pass.", cfi, filter_toks[2]);
             continue;
@@ -702,23 +702,23 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         try {
             content_filter->set_filter(m, "IEEE802.11", filter_toks[0], filter_opt);
         } catch (const std::exception& e) {
-            _MSG_ERROR("Skipping invalid dot11_content_filter option '{}': {}", cfi, e.what());
+            _MSG_ERROR("Skipping invalid dot11.content_filter.rule option '{}': {}", cfi, e.what());
         }
     }
 
     // Before the loggers and streams, which run at -100
     packetchain->register_handler(&packet_dot11_content_filter, this, CHAINPOS_LOGGING, -1000);
 
-    associate_by_bssts = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_link_bssts", false);
+    associate_by_bssts = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.link.bssts", false);
     if (associate_by_bssts) {
         _MSG_INFO("PHY80211 will try to associate hardware via BSS timestamp.  This can have SIGNIFICANT performance implications in some environments!");
     }
 
-    signal_from_beacon = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_ap_signal_from_beacon", true);
+    signal_from_beacon = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.ap_signal_from_beacon", true);
 
-    global_device_lock = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_global_device_lock", false);
+    global_device_lock = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.global_device_lock", false);
     if (global_device_lock)
-        _MSG_INFO("Processing 802.11 packets under the global device list lock (dot11_global_device_lock)");
+        _MSG_INFO("Processing 802.11 packets under the global device list lock (dot11.global_device_lock)");
     if (signal_from_beacon) {
         _MSG_INFO("PHY80211 will only process AP signal levels from beacons");
     }
@@ -735,11 +735,11 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
     // Set up the device timeout
     device_idle_expiration =
-        Globalreg::globalreg->kismet_config->fetch_opt_int("tracker_device_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_int("tracker.devices.timeout", 0);
 
     if (device_idle_expiration != 0) {
         device_idle_min_packets =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker_device_packets", 0);
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker.devices.timeout_packets", 0);
 
         std::stringstream ss;
         ss << "Removing 802.11 device info which has been inactive for more than " <<
@@ -759,13 +759,13 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     ssidtracker = phy_80211_ssid_tracker::create_dot11_ssidtracker();
 
     // Parse the ssid regex options
-    auto apspoof_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("apspoof");
+    auto apspoof_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.apspoof.rule");
 
     for (const auto& l : apspoof_lines) {
         size_t cpos = l.find(':');
 
         if (cpos == std::string::npos) {
-            _MSG("Invalid 'apspoof' configuration line, expected 'name:ssid=\"...\","
+            _MSG("Invalid 'alerts.apspoof.rule' configuration line, expected 'name:ssid=\"...\","
                     "validmacs=\"...\" but got '" + l + "'", MSGFLAG_ERROR);
             continue;
         }
@@ -778,7 +778,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         std::string ssid = fetch_opt("ssid", &optvec);
 
         if (ssid.length() == 0) {
-            _MSG("Invalid 'apspoof' configuration line, expected 'name:ssid=\"...\","
+            _MSG("Invalid 'alerts.apspoof.rule' configuration line, expected 'name:ssid=\"...\","
                     "validmacs=\"...\" but got '" + l + "'", MSGFLAG_ERROR);
             continue;
         }
@@ -796,7 +796,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         }
 
         if (macvec.size() == 0) {
-            _MSG("Invalid 'apspoof' configuration line, expected 'name:ssid=\"...\","
+            _MSG("Invalid 'alerts.apspoof.rule' configuration line, expected 'name:ssid=\"...\","
                     "validmacs=\"...\" but got '" + l + "'", MSGFLAG_ERROR);
             continue;
         }
@@ -809,7 +809,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
             ssida->set_regex(ssid);
             ssida->set_allowed_macs(macvec);
         } catch (std::runtime_error &e) {
-            _MSG("Invalid 'apspoof' configuration line '" + l + "': " + e.what(),
+            _MSG("Invalid 'alerts.apspoof.rule' configuration line '" + l + "': " + e.what(),
                     MSGFLAG_ERROR);
             continue;
         }
@@ -818,7 +818,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     }
 
     // Parse the wifi canary options
-    auto apcanary_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("ssidcanary");
+    auto apcanary_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.ssidcanary.rule");
 
     for (const auto& l : apcanary_lines) {
         _MSG_DEBUG("ssid canary {}", l);
@@ -826,7 +826,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         size_t cpos = l.find(':');
 
         if (cpos == std::string::npos) {
-            _MSG("Invalid 'ssidcanary' configuration line, expected 'name:ssid=\"...\" "
+            _MSG("Invalid 'alerts.ssidcanary.rule' configuration line, expected 'name:ssid=\"...\" "
                     "but got '" + l + "'", MSGFLAG_ERROR);
             continue;
         }
@@ -839,7 +839,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         std::string ssid = fetch_opt("ssid", &optvec);
 
         if (ssid.length() == 0) {
-            _MSG("Invalid 'ssidcanary' configuration line, expected 'name:ssid=\"...\" "
+            _MSG("Invalid 'alerts.ssidcanary.rule' configuration line, expected 'name:ssid=\"...\" "
                     "but got '" + l + "'", MSGFLAG_ERROR);
             continue;
         }
@@ -852,10 +852,10 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
 
     fingerprint_devices =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_fingerprint_devices", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.fingerprint.enabled", true);
     if (fingerprint_devices) {
         auto fingerprint_s =
-            Globalreg::globalreg->kismet_config->fetch_opt_dfl("dot11_beacon_ie_fingerprint",
+            Globalreg::globalreg->kismet_config->fetch_opt_dfl("dot11.fingerprint.beacon_ies",
                     "0,1,45,48,50,61,74,127,191,195,221-00156D-00,221-0050F2-2,221-001018-2,221-506F9A-28");
         auto fingerprint_v = quote_str_tokenize(fingerprint_s, ",");
 
@@ -868,7 +868,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
             } else {
                 if (sscanf(i.c_str(), "%u", &t1) == 1) {
                     if (t1 > 255) {
-                        _MSG_ERROR("Invalid IE tag number (>255) in dot11_beacon_ie_fingerprint, skipping.  This "
+                        _MSG_ERROR("Invalid IE tag number (>255) in dot11.fingerprint.beacon_ies, skipping.  This "
                                 "may cause errors in device fingerprinting.");
                         continue;
                     }
@@ -876,7 +876,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     auto tp = std::tuple<uint8_t, uint32_t, uint8_t>{t1, 0, 0};
                     beacon_ie_fingerprint_list.push_back(tp);
                 } else {
-                    _MSG_ERROR("Invalid IE tag entry in dot11_beacon_ie_fingerprint, skipping.  This "
+                    _MSG_ERROR("Invalid IE tag entry in dot11.fingerprint.beacon_ies, skipping.  This "
                             "may cause errors in device fingerprinting.");
                     continue;
                 }
@@ -884,7 +884,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         }
 
         auto pfingerprint_s =
-            Globalreg::globalreg->kismet_config->fetch_opt_dfl("dot11_probe_ie_fingerprint",
+            Globalreg::globalreg->kismet_config->fetch_opt_dfl("dot11.fingerprint.probe_ies",
                     "1,50,59,107,127,221-001018-2,221-00904c-51");
         auto pfingerprint_v = quote_str_tokenize(pfingerprint_s, ",");
 
@@ -897,7 +897,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     auto tp = std::tuple<uint8_t, uint32_t, uint8_t>{t1, 0, 0};
                     probe_ie_fingerprint_list.push_back(tp);
                 } else {
-                    _MSG_ERROR("Invalid IE tag entry in dot11_probe_ie_fingerprint config, skipping.  This "
+                    _MSG_ERROR("Invalid IE tag entry in dot11.fingerprint.probe_ies config, skipping.  This "
                             "may cause errors in device fingerpriting.");
                     continue;
                 }
@@ -906,19 +906,19 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     }
 
     link_randomized =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_link_randomized", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.link.randomized", false);
 
     track_control =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_track_control", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.track_control", true);
 
-    dhcp_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_dhcp_names", true);
+    dhcp_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.dhcp_names", true);
 
     infer_clients = track_control &&
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_infer_clients", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.infer_clients.enabled", false);
     infer_min_frames = std::max(2U, static_cast<unsigned int>(
-                Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_infer_min_frames", 10)));
+                Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11.infer_clients.min_frames", 10)));
     infer_min_span = static_cast<time_t>(
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_infer_min_seconds", 10));
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11.infer_clients.min_seconds", 10));
 
     if (infer_clients)
         _MSG_INFO("Inferring Wi-Fi clients seen only in control frames with an access point, "
@@ -930,13 +930,13 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         _MSG_INFO("Linking randomized Wi-Fi client addresses which appear to be the same device.");
 
     keep_ie_tags_per_bssid =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_keep_ietags", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.keep_ietags", false);
     if (keep_ie_tags_per_bssid)
         _MSG_INFO("Keeping a copy of advertised IE tags for each SSID; this can use more CPU and RAM.");
 
 
     keep_eapol_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_keep_eapol", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.keep_eapol", true);
     if (keep_eapol_packets)
         _MSG_INFO("Keeping EAPOL packets in memory for easy download and WIDS functionality; this can use "
                 "more RAM.");
@@ -945,30 +945,30 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "be available.");
 
     filter_survey_only =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_ap_only_survey", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.ap_only_survey", false);
 
     process_11d_country_list =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_11d_country_full", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.country_ie_full", false);
 
     max_device_ssids =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_max_device_ssids", 128);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11.ssids.max_per_device", 128);
 
     rate_history =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_rate_history", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.rate_history.enabled", false);
 
     if (rate_history && devicetracker->get_ram_no_rrd()) {
-        _MSG_INFO("Not keeping Wi-Fi client rate history (dot11_rate_history) because device history "
-                "is turned off (track_device_rrds=false)");
+        _MSG_INFO("Not keeping Wi-Fi client rate history (dot11.rate_history.enabled) because device history "
+                "is turned off (tracker.devices.rrds=false)");
         rate_history = false;
     }
 
     if (rate_history) {
         const size_t n =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_rate_history_max_clients",
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11.rate_history.max_clients",
                     rate_history_default_clients);
 
         if (n < 1 || n > rate_history_max_clients_limit) {
-            _MSG_ERROR("dot11_rate_history_max_clients must be between 1 and {}; using {}",
+            _MSG_ERROR("dot11.rate_history.max_clients must be between 1 and {}; using {}",
                     rate_history_max_clients_limit, rate_history_default_clients);
             rate_history_max_clients = rate_history_default_clients;
         } else {
@@ -984,7 +984,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     }
 
     karma_detect =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_karma_detect", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.karma.detect", true);
 
     if (karma_detect) {
         auto cfg = Globalreg::globalreg->kismet_config;
@@ -993,31 +993,31 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         constexpr unsigned int max_karma_ssids = 1024;
 
         karma_params.min_matched =
-            std::clamp(cfg->fetch_opt_uint("dot11_karma_min_matched", karma_params.min_matched),
+            std::clamp(cfg->fetch_opt_uint("dot11.karma.min_matched", karma_params.min_matched),
                     1U, max_karma_ssids);
         karma_params.min_unbeaconed =
-            std::clamp(cfg->fetch_opt_uint("dot11_karma_min_unbeaconed", karma_params.min_unbeaconed),
+            std::clamp(cfg->fetch_opt_uint("dot11.karma.min_unbeaconed", karma_params.min_unbeaconed),
                     1U, max_karma_ssids);
         // One beaconed SSID is any AP
         karma_params.min_pool =
-            std::clamp(cfg->fetch_opt_uint("dot11_karma_min_pool", karma_params.min_pool),
+            std::clamp(cfg->fetch_opt_uint("dot11.karma.min_pool", karma_params.min_pool),
                     2U, max_karma_ssids);
-        karma_params.window = std::max(1U, cfg->fetch_opt_uint("dot11_karma_window", 600));
-        karma_params.probe_window = cfg->fetch_opt_uint("dot11_karma_probe_window", 60);
+        karma_params.window = std::max(1U, cfg->fetch_opt_uint("dot11.karma.window", 600));
+        karma_params.probe_window = cfg->fetch_opt_uint("dot11.karma.probe_window", 60);
 
         const size_t min_karma_ssids =
             std::max({karma_params.min_matched, karma_params.min_unbeaconed, karma_params.min_pool});
         karma_params.max_ssids =
-            std::clamp<size_t>(cfg->fetch_opt_uint("dot11_karma_max_ssids", 64),
+            std::clamp<size_t>(cfg->fetch_opt_uint("dot11.karma.max_ssids", 64),
                     min_karma_ssids, max_karma_ssids);
 
         std::random_device rd;
         karma_params.sample_seed = rd();
 
-        karma_ignore_bssids = fetch_ignore_bssids("dot11_karma_ignore_bssids");
+        karma_ignore_bssids = fetch_ignore_bssids("dot11.karma.ignore_bssids");
 
         if (!ssidtracker->get_tracking_enabled())
-            _MSG_INFO("Wi-Fi SSID tracking (dot11_view_ssids) is off, so karma detection can't match "
+            _MSG_INFO("Wi-Fi SSID tracking (dot11.views.ssids) is off, so karma detection can't match "
                     "probe responses with the probes clients sent; only access points answering for "
                     "{} or more networks they don't advertise will raise DOT11KARMA.",
                     karma_params.min_unbeaconed);
@@ -1025,11 +1025,11 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
     directed_beacon_min =
         dot11_directed_beacon::clamp_min_count(Globalreg::globalreg->kismet_config->fetch_opt_uint(
-                    "dot11_directed_beacon_min", dot11_directed_beacon::default_min_count));
-    directed_beacon_ignore_bssids = fetch_ignore_bssids("dot11_directed_beacon_ignore_bssids");
+                    "dot11.directed_beacon.min", dot11_directed_beacon::default_min_count));
+    directed_beacon_ignore_bssids = fetch_ignore_bssids("dot11.directed_beacon.ignore_bssids");
 
     // access-point view
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_view_accesspoints", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.views.accesspoints", true)) {
         ap_view =
             std::make_shared<device_tracker_view>("phydot11_accesspoints",
                     "IEEE802.11 Access Points",
@@ -1061,14 +1061,14 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     });
         devicetracker->add_view(ap_view);
 
-        bss_ts_group_usec = Globalreg::globalreg->kismet_config->fetch_opt_ulong("dot11_related_bss_window", 10'000'000);
+        bss_ts_group_usec = Globalreg::globalreg->kismet_config->fetch_opt_ulong("dot11.link.bssts_window", 10'000'000);
     } else {
         _MSG_INFO("Phy80211 access point views are turned off; this will prevent matching related devices by timestamp "
                 "and other features.");
     }
 
     // Suspected karma / mana access points; a null check per device unless one is flagged
-    if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_view_karma", true)) {
+    if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.views.karma", true)) {
         auto karma_filter = [this](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
             auto dot11 = dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id);
 
@@ -1088,14 +1088,14 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
     // One radio beaconing as many BSSIDs, found by their shared sequence counter; about 225 KB
     // when on
-    if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_karma_seq_detect", true)) {
+    if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.karma.seq_detect", true)) {
         // Stream ids start at random, so ids of different runs (kismetdb device records)
         // rarely meet
         std::random_device rd;
         const uint64_t id_seed = (static_cast<uint64_t>(rd()) << 32) | rd();
 
         seqstream = std::make_unique<dot11_seqstream::tracker>(
-                Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11_karma_seq_min_bssids",
+                Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11.karma.seq_min_bssids",
                     dot11_seqstream::default_min_bssids),
                 dot11_seqstream::first_stream_id(id_seed));
     }
@@ -1385,13 +1385,13 @@ std::string kis_80211_phy::khz_to_channel(const double in_khz) {
 int kis_80211_phy::load_wepkeys() {
     // Convert the WEP mappings to our real map
     std::vector<std::string> raw_wepmap_vec;
-    raw_wepmap_vec = Globalreg::globalreg->kismet_config->fetch_opt_vec("wepkey");
+    raw_wepmap_vec = Globalreg::globalreg->kismet_config->fetch_opt_vec("dot11.wepkey");
     for (size_t rwvi = 0; rwvi < raw_wepmap_vec.size(); rwvi++) {
         std::string wepline = raw_wepmap_vec[rwvi];
 
         size_t rwsplit = wepline.find(",");
         if (rwsplit == std::string::npos) {
-            _MSG_FATAL("Malformed 'wepkey' option in the config file");
+            _MSG_FATAL("Malformed 'dot11.wepkey' option in the config file");
             Globalreg::globalreg->fatal_condition = 1;
             return -1;
         }
@@ -1399,7 +1399,7 @@ int kis_80211_phy::load_wepkeys() {
         mac_addr bssid_mac = wepline.substr(0, rwsplit).c_str();
 
         if (bssid_mac.state.error == 1) {
-            _MSG_FATAL("Malformed 'wepkey' option in the config file");
+            _MSG_FATAL("Malformed 'dot11.wepkey' option in the config file");
             Globalreg::globalreg->fatal_condition = 1;
             return -1;
         }
@@ -1410,7 +1410,7 @@ int kis_80211_phy::load_wepkeys() {
         int len = hex_to_uchar((unsigned char *) rawkey.c_str(), key);
 
         if (len != 5 && len != 13 && len != 16) {
-            _MSG_FATAL("Invalid key '{}' length {} in a wepkey= config file entry", rawkey, len);
+            _MSG_FATAL("Invalid key '{}' length {} in a dot11.wepkey= config file entry", rawkey, len);
             Globalreg::globalreg->fatal_condition = 1;
             return -1;
         }
@@ -1423,7 +1423,7 @@ int kis_80211_phy::load_wepkeys() {
         memcpy(keyinfo->key, key, sizeof(unsigned char) * WEPKEY_MAX);
 
         if (!wepkeys.emplace(bssid_mac, std::move(keyinfo)).second) {
-            _MSG_ERROR("Duplicate 'wepkey' for BSSID '{}', using the first one", bssid_mac);
+            _MSG_ERROR("Duplicate 'dot11.wepkey' for BSSID '{}', using the first one", bssid_mac);
             continue;
         }
 
@@ -2636,7 +2636,7 @@ static uint64_t dot11_android_capability_crypt(std::string element) {
 int kis_80211_phy::packet_dot11_content_filter(CHAINCALL_PARMS) {
     auto *d11phy = (kis_80211_phy *) auxdata;
 
-    // With hidedata= every data frame is already cut
+    // With dot11.hide_data every data frame is already cut
     if (!d11phy->dissect_data || in_pack->error)
         return 0;
 
@@ -7789,9 +7789,9 @@ int kis_80211_phy::timetracker_event(int eventid) {
         if (rate_history_last_cap_log == 0 || now - rate_history_last_cap_log >= rate_history_cap_log_s) {
             rate_history_refused_unlogged.store(false, std::memory_order_relaxed);
             rate_history_last_cap_log = now;
-            _MSG_INFO("Wi-Fi rate history (dot11_rate_history) reached its maximum of {} clients; "
+            _MSG_INFO("Wi-Fi rate history (dot11.rate_history.enabled) reached its maximum of {} clients; "
                     "expiring the histories of the least recently active clients so new clients "
-                    "get one.  Raise dot11_rate_history_max_clients to keep more.", rate_history_max_clients);
+                    "get one.  Raise dot11.rate_history.max_clients to keep more.", rate_history_max_clients);
         }
     }
 

@@ -109,7 +109,7 @@ kis_sensor_phy::kis_sensor_phy(int in_phyid) :
 	packetchain->register_handler(&packet_handler, this, CHAINPOS_CLASSIFIER, -100);
 
     track_last_record = 
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("rtl433_track_last", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("rtl433.track_last", false);
 }
 
 kis_sensor_phy::~kis_sensor_phy() {

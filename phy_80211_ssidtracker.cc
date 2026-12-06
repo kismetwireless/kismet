@@ -151,10 +151,10 @@ phy_80211_ssid_tracker::phy_80211_ssid_tracker() {
     ssid_tracking_enabled = true;
 
     max_ssid_groups =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<size_t>("dot11_max_ssid_groups", 10000);
+        Globalreg::globalreg->kismet_config->fetch_opt_as<size_t>("dot11.ssids.max_groups", 10000);
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_view_ssids", true)) {
-        _MSG_INFO("Disabling 802.11 SSID view (dot11_view_ssids=false in configuration)");
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.views.ssids", true)) {
+        _MSG_INFO("Disabling 802.11 SSID view (dot11.views.ssids=false in configuration)");
         ssid_tracking_enabled = false;
     }
 

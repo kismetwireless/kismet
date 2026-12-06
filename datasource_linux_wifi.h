@@ -34,7 +34,7 @@ public:
         // Set the capture binary
         set_int_source_ipc_binary("kismet_cap_linux_wifi");
 
-        auto opts_override = get_config_overrides("dot11_datasource_opt");
+        auto opts_override = get_config_overrides("dot11.sources.option");
         for (const auto& opt : opts_override) {
             append_source_definition(opt.first, opt.second);
         }

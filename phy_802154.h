@@ -164,7 +164,7 @@ public:
     bool key_checked = false;
     bool key_matched = false;
 
-    // The name of the user's key (zigbee_key=) that matched, when one did
+    // The name of the user's key (zigbee.key=) that matched, when one did
     std::string user_key_name;
 
     // Thread: the version and joining state a Discovery Response or Thread 1.1 beacon gives, whether
@@ -191,7 +191,7 @@ public:
     uint32_t mle_key_seq = 0;
 };
 
-// A key the user gave (zigbee_key=name,key): tried after the publicly known keys, as the network
+// A key the user gave (zigbee.key=name,key): tried after the publicly known keys, as the network
 // key and as a link key (by key identifier: the key itself, its key-transport and key-load keys)
 struct zigbee_user_key {
     std::string name;
@@ -203,7 +203,7 @@ enum class zigbee_key_state : uint8_t {
     none = 0,           // no secured frame checked, no key seen
     not_known = 1,      // secured frames checked, no known key matched
     known = 2,          // a publicly known or exposed key seen in use
-    user = 3,           // one of the user's keys (zigbee_key=) in use
+    user = 3,           // one of the user's keys (zigbee.key=) in use
 };
 
 /* Largely a placeholder for future possible data; right now we can't decode
@@ -309,9 +309,9 @@ protected:
         known_network_key_id =
             register_dynamic_field("802154.device.known_network_key", "The publicly known network key its NWK security uses", &known_network_key);
         key_state_id =
-            register_dynamic_field("802154.device.key_state", "Key check: 0 nothing checked, 1 no known key, 2 a known or exposed key in use, 3 a key of the user's (zigbee_key) in use", &key_state);
+            register_dynamic_field("802154.device.key_state", "Key check: 0 nothing checked, 1 no known key, 2 a known or exposed key in use, 3 a key of the user's (zigbee.key) in use", &key_state);
         user_key_id =
-            register_dynamic_field("802154.device.user_key", "The name of the user's key (zigbee_key) its frames matched", &user_key);
+            register_dynamic_field("802154.device.user_key", "The name of the user's key (zigbee.key) its frames matched", &user_key);
         key_status_id =
             register_dynamic_field("802154.device.key_status", "Key check, in words", &key_status);
         key_first_time_id =
@@ -495,11 +495,11 @@ protected:
     // Most alerts held back at once; when full the oldest is dropped
     unsigned int weak_key_backlog_max;
 
-    // Whether key values appear in device records, alerts and messages (zigbee_show_keys);
+    // Whether key values appear in device records, alerts and messages (zigbee.show_keys);
     // otherwise only the key's name or type
     bool show_keys;
 
-    // The user's keys, from zigbee_key= in kismet_zigbee.conf; read once at startup
+    // The user's keys, from zigbee.key= in kismet_zigbee.conf; read once at startup
     std::vector<zigbee_user_key> user_keys;
 
     // PANs known to be Thread networks (from a beacon, a Discovery Response or MLE), so devices

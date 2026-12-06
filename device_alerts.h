@@ -113,9 +113,9 @@ protected:
         register_field("kismet.device.alerts.sent_headers", "names of the alerts this device sent", &sent_headers);
         register_field("kismet.device.alerts.sent_classes", "classes of the alerts this device sent", &sent_classes);
         register_field("kismet.device.alerts.own_sent",
-                "alerts this device sent outside device_rules_alert_ignore_classes", &own_sent);
+                "alerts this device sent outside device_rules.baseline.alert_ignore_classes", &own_sent);
         register_field("kismet.device.alerts.own_severity",
-                "highest severity of the alerts this device sent outside device_rules_alert_ignore_classes",
+                "highest severity of the alerts this device sent outside device_rules.baseline.alert_ignore_classes",
                 &own_severity);
     }
 

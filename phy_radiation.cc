@@ -436,7 +436,7 @@ kis_radiation_phy::kis_radiation_phy(int in_phyid) :
         alertracker->activate_configured_alert("RADIATIONDOSE",
                 "SYSTEM", kis_alert_severity::medium,
                 "A radiation sensor's dose rate, averaged over 10 seconds, reached the level "
-                "set by radiation_alert_dose.  Readings depend on the detector, its calibration, "
+                "set by alerts.radiation.dose.  Readings depend on the detector, its calibration, "
                 "and how it is held; never rely on Kismet to decide whether an area is safe.", phyid);
     alert_rise_ref =
         alertracker->activate_configured_alert("RADIATIONRISE",
@@ -447,11 +447,11 @@ kis_radiation_phy::kis_radiation_phy(int in_phyid) :
 
     auto conf = Globalreg::globalreg->kismet_config;
 
-    alert_dose_level = conf->fetch_opt_as<double>("radiation_alert_dose", 1.0);
+    alert_dose_level = conf->fetch_opt_as<double>("alerts.radiation.dose", 1.0);
     if (!std::isfinite(alert_dose_level) || alert_dose_level < 0)
         alert_dose_level = 0;
 
-    alert_rise_sigma = conf->fetch_opt_as<double>("radiation_alert_rise_sigma", 6.0);
+    alert_rise_sigma = conf->fetch_opt_as<double>("alerts.radiation.rise_sigma", 6.0);
     if (!std::isfinite(alert_rise_sigma) || alert_rise_sigma < 0)
         alert_rise_sigma = 0;
 

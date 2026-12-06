@@ -895,7 +895,7 @@ protected:
     int dissect_data;
 
     // Data frames this filter blocks (by source, destination, network or transmitter) are
-    // cut to their 802.11 headers before they are logged or streamed, like hidedata= does
+    // cut to their 802.11 headers before they are logged or streamed, like dot11.hide_data does
     // for every data frame
     std::shared_ptr<packet_filter_mac_addr> content_filter;
 
@@ -976,7 +976,7 @@ protected:
 
     bool track_control;
 
-    // dot11_dhcp_names: name non-AP devices from the hostname in their own DHCP DISCOVERs
+    // dot11.dhcp_names: name non-AP devices from the hostname in their own DHCP DISCOVERs
     bool dhcp_names = true;
 
     // Inferring clients from control frames: off by default, and only with track_control
@@ -1056,7 +1056,7 @@ protected:
 
     std::shared_ptr<dot11_tracked_device> dot11_builder;
 
-    // Per-client rate history (dot11_rate_history), off by default and with track_device_rrds=false;
+    // Per-client rate history (dot11.rate_history.enabled), off by default and with tracker.devices.rrds=false;
     // clients past the cap get none until the timer frees the least recently active ones
     static constexpr size_t rate_history_default_clients = 5000;
     static constexpr size_t rate_history_max_clients_limit = 1'000'000;

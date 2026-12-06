@@ -195,7 +195,7 @@ kis_uav_phy::kis_uav_phy(int in_phyid) :
     httpregistry->register_js_module("kismet_ui_uav", "js/kismet.ui.uav.js");
 
     // Parse the ssid regex options
-    auto uav_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("uav_match");
+    auto uav_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("uav.match");
     for (auto l : uav_lines)
         parse_manuf_definition(l);
 
@@ -822,7 +822,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
     size_t cpos = in_def.find(':');
 
     if (cpos == std::string::npos) {
-        _MSG("Invalid 'uav_match' configuration line, expected 'name:option1=\"...\","  
+        _MSG("Invalid 'uav.match' configuration line, expected 'name:option1=\"...\","
                 "option2=\"...\" but got '" + in_def + "'", MSGFLAG_ERROR);
         return false;
     }
@@ -833,7 +833,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
         auto mi = std::static_pointer_cast<uav_manuf_match>(i);
 
         if (mi->get_uav_match_name() == name) {
-            _MSG_INFO("Invalid 'uav_match=' configuration line, match name '{}' already in use.",
+            _MSG_INFO("Invalid 'uav.match=' configuration line, match name '{}' already in use.",
                     name);
             return false;
         }
@@ -849,7 +849,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
     bool matchany = fetch_opt_bool("match_any", &optvec, false);
 
     if (manuf_name == "") {
-        _MSG("Invalid 'uav_match' configuration line, expected 'name=\"...\"' in definition, "
+        _MSG("Invalid 'uav.match' configuration line, expected 'name=\"...\"' in definition, "
                 "but got '" + in_def + "'", MSGFLAG_ERROR);
         return false;
     }
@@ -860,7 +860,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
         mac = mac_addr(macstr);
 
         if (mac.state.error) {
-            _MSG("Invalid 'uav_match' configuration line, expected 'mac=macaddr' in definition, "
+            _MSG("Invalid 'uav.match' configuration line, expected 'mac=macaddr' in definition, "
                     "but got an invalid mac in '" + in_def + "'", MSGFLAG_ERROR);
             return false;
         }
@@ -884,7 +884,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
 
         manufmatch->set_uav_manuf_partial(matchany);
     } catch (const std::exception& e) {
-        _MSG_ERROR("Invalid 'uav_match=' configuration line: {} in devinition '{}'",
+        _MSG_ERROR("Invalid 'uav.match=' configuration line: {} in devinition '{}'",
                 e.what(), in_def);
         return false;
     }

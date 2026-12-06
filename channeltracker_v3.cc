@@ -163,14 +163,14 @@ channel_tracker_v3::channel_tracker_v3() :
 
     auto conf = Globalreg::globalreg->kismet_config;
 
-    noise_enabled = conf->fetch_opt_bool("dot11_channel_noise", true);
-    noise_window_sec = std::clamp(conf->fetch_opt_uint("dot11_channel_noise_window", 10), 1U, 600U);
-    noise_min_frames = std::clamp(conf->fetch_opt_uint("dot11_channel_noise_min_frames", 50), 1U, 1000000U);
-    noise_min_tx = std::clamp(conf->fetch_opt_uint("dot11_channel_noise_min_transmitters", 3), 1U,
+    noise_enabled = conf->fetch_opt_bool("dot11.channel_noise.enabled", true);
+    noise_window_sec = std::clamp(conf->fetch_opt_uint("dot11.channel_noise.window", 10), 1U, 600U);
+    noise_min_frames = std::clamp(conf->fetch_opt_uint("dot11.channel_noise.min_frames", 50), 1U, 1000000U);
+    noise_min_tx = std::clamp(conf->fetch_opt_uint("dot11.channel_noise.min_transmitters", 3), 1U,
             static_cast<unsigned int>(channel_noise_window::max_tx));
-    noise_set_pct = std::clamp(conf->fetch_opt_as<double>("dot11_channel_noise_retry_pct", 30.0), 0.0, 100.0);
-    noise_clear_pct = std::clamp(conf->fetch_opt_as<double>("dot11_channel_noise_clear_pct", 15.0), 0.0, noise_set_pct);
-    noise_hold_sec = std::clamp(conf->fetch_opt_uint("dot11_channel_noise_hold", 60), noise_window_sec, 86400U);
+    noise_set_pct = std::clamp(conf->fetch_opt_as<double>("dot11.channel_noise.retry_pct", 30.0), 0.0, 100.0);
+    noise_clear_pct = std::clamp(conf->fetch_opt_as<double>("dot11.channel_noise.clear_pct", 15.0), 0.0, noise_set_pct);
+    noise_hold_sec = std::clamp(conf->fetch_opt_uint("dot11.channel_noise.hold", 60), noise_window_sec, 86400U);
 
     alert_noise_ref = -1;
     if (noise_enabled) {

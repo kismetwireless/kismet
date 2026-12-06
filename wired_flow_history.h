@@ -121,6 +121,6 @@ private:
 static_assert(static_cast<size_t>(flow_history::series::bytes_ba) == 1 &&
         static_cast<size_t>(flow_history::series::packets_ab) == 2 &&
         static_cast<size_t>(flow_history::series::packets_ba) == 3);
-static_assert(sizeof(flow_history) <= 3264, "flow_history grew; update the wired_flow_history_max memory figures");
+static_assert(sizeof(flow_history) <= 3264, "flow_history grew; update the wired.flows.history.max memory figures");
 
 #endif

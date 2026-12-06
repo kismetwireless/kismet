@@ -21,7 +21,7 @@
 
 // IEEE802.3 (Ethernet) phy: frames of DLT_EN10MB, and Linux cooked SLL / SLL2 from "any"
 // captures.  Devices are keyed by MAC; VLANs are a set on the device.  Only source MACs make
-// devices, and a MAC flood is held back by wired_max_devices and wired_new_device_rate.
+// devices, and a MAC flood is held back by wired.devices.max and wired.devices.new_rate.
 // Never inserts DATAPAYLOAD, so the 802.11 IP dissector never sees Ethernet frames.
 
 #include "config.h"
@@ -174,7 +174,7 @@ protected:
         register_field("ethernet.device.ip.address", "IP address", &address);
         register_field("ethernet.device.ip.source",
                 "where the address was learned: arp, dhcp, dhcpv6, or traffic (the source address "
-                "of IP packets the device sent; only local addresses unless wired_learn_remote_ips "
+                "of IP packets the device sent; only local addresses unless wired.learn_remote_ips "
                 "is set)", &source);
         register_field("ethernet.device.ip.first_time", "first time seen", &first_time);
         register_field("ethernet.device.ip.last_time", "last time seen", &last_time);
@@ -494,7 +494,7 @@ public:
     static constexpr size_t max_vlan_inventory = 4096;
     static constexpr size_t max_service_ips = 64;
 
-    // wired_max_devices, fixed at startup; 0 for no limit
+    // wired.devices.max, fixed at startup; 0 for no limit
     size_t get_max_devices() const {
         return max_devices;
     }
@@ -509,7 +509,7 @@ protected:
 
     device_display_type type_device, type_router, type_server;
 
-    // wired_max_devices / wired_new_device_rate / wired_learn_remote_ips / wired_dhcp_names
+    // wired.devices.max / wired.devices.new_rate / wired.learn_remote_ips / wired.dhcp_names
     size_t max_devices;
     unsigned int new_device_rate;
     bool learn_remote_ips;
@@ -626,7 +626,7 @@ protected:
     void prune_services(time_t now);
 
     // Whether a source address of traffic is worth listing on the device: local addresses,
-    // or any of them with wired_learn_remote_ips
+    // or any of them with wired.learn_remote_ips
     bool local_ip(const kis_l3::ip_addr& ip);
 
     // VLAN inventory

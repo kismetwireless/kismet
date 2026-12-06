@@ -834,7 +834,7 @@ kis_802154_phy::kis_802154_phy(int in_phyid) :
                 "with the network's joining credential.  Networks open for joining while a device "
                 "is added; one left open, or opened unexpectedly, lets other devices join.", phyid);
 
-    // The user's own keys, zigbee_key=name,key (16 octets in hex, colons and spaces allowed)
+    // The user's own keys, zigbee.key=name,key (16 octets in hex, colons and spaces allowed)
     auto sv_trim = [](std::string_view s) {
         while (!s.empty() && isspace((unsigned char) s.front()))
             s.remove_prefix(1);
@@ -843,16 +843,16 @@ kis_802154_phy::kis_802154_phy(int in_phyid) :
         return s;
     };
 
-    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("zigbee_key")) {
+    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("zigbee.key")) {
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid zigbee_key '{}', expected name,key", k);
+            _MSG_ERROR("Invalid zigbee.key '{}', expected name,key", k);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0) {
-            _MSG_ERROR("Invalid zigbee_key '{}', the name is empty", k);
+            _MSG_ERROR("Invalid zigbee.key '{}', the name is empty", k);
             continue;
         }
 
@@ -873,7 +873,7 @@ kis_802154_phy::kis_802154_phy(int in_phyid) :
         kis_aes::secure_zero(hex.data(), hex.size());
 
         if (!ok) {
-            _MSG_ERROR("Invalid zigbee_key for '{}', the key must be 16 octets in hex", name);
+            _MSG_ERROR("Invalid zigbee.key for '{}', the key must be 16 octets in hex", name);
             continue;
         }
 
@@ -882,9 +882,9 @@ kis_802154_phy::kis_802154_phy(int in_phyid) :
     }
 
     if (!user_keys.empty())
-        _MSG_INFO("Loaded {} Zigbee key(s) from zigbee_key", user_keys.size());
+        _MSG_INFO("Loaded {} Zigbee key(s) from zigbee.key", user_keys.size());
 
-    show_keys = Globalreg::globalreg->kismet_config->fetch_opt_bool("zigbee_show_keys", false);
+    show_keys = Globalreg::globalreg->kismet_config->fetch_opt_bool("zigbee.show_keys", false);
 
     // Held-back alerts also go out without new frames, as the rate limit allows
     weak_key_timer =
@@ -899,7 +899,7 @@ kis_802154_phy::kis_802154_phy(int in_phyid) :
                     return 1;
                 });
     weak_key_backlog_max =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("zigbee_alert_backlog", 64);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("zigbee.alert_backlog", 64);
 
     kis_802154_device_entry_id =
         entrytracker->register_field("802154.device",
@@ -1570,13 +1570,13 @@ int kis_802154_phy::commonclassifier802154(CHAINCALL_PARMS) {
                 source_kis_802154->set_weak_keys(all);
                 source_kis_802154->set_weak_key(desc);
 
-                // Key values only with zigbee_show_keys; otherwise the key's type or name
+                // Key values only with zigbee.show_keys; otherwise the key's type or name
                 const std::string exposed_value = mphy->show_keys ? " " + pi->exposed_key : "";
 
                 if (!pi->exposed_key.empty())
                     source_kis_802154->set_exposed_key(mphy->show_keys ?
                             pi->exposed_key_type + " key " + pi->exposed_key :
-                            pi->exposed_key_type + " key (value hidden; set zigbee_show_keys=true to record it)");
+                            pi->exposed_key_type + " key (value hidden; set zigbee.show_keys=true to record it)");
 
                 const std::string exposed = pi->exposed_key.empty() ? "" :
                     fmt::format("; its Transport Key command gives the {} key{}",
@@ -1850,7 +1850,7 @@ int kis_802154_phy::commonclassifier802154(CHAINCALL_PARMS) {
                         source, dest, mac_addr{}, in_pack->common_info.channel, text) == 1)
                 continue;
 
-            // Held back; the backlog is capped (zigbee_alert_backlog), dropping the oldest
+            // Held back; the backlog is capped (zigbee.alert_backlog), dropping the oldest
             if (mphy->weak_key_backlog_max == 0)
                 continue;
             while (backlog.size() >= mphy->weak_key_backlog_max)

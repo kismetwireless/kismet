@@ -56,8 +56,8 @@ class kis_tracked_device_base;
 // rescan of the Ethernet records once it has room, a batch of view slots per pass.  A pass
 // that fails puts back the MACs and dirty records it took.
 //
-// With entity_link_names, a linked Wi-Fi record that isn't an AP, at or above
-// entity_link_name_min_confidence, shows the Ethernet record's DHCP name when it has no other
+// With entity.names.enabled, a linked Wi-Fi record that isn't an AP, at or above
+// entity.names.min_confidence, shows the Ethernet record's DHCP name when it has no other
 // (dhcp_name::decide_inherit).  The Ethernet phy queues the MAC when that name changes.
 //
 // Lock order:
@@ -82,7 +82,7 @@ public:
 
     // Client records read per Wi-Fi device, and its records behind a WDS radio checked
     static constexpr size_t max_client_records = 16;
-    // When wired_max_devices and tracker_max_devices are both 0
+    // When wired.devices.max and tracker.devices.max are both 0
     static constexpr size_t index_unlimited_cap = 65536;
     static constexpr size_t index_max_cap = 1048576;
     // Most often a walk of the Ethernet records for MACs a full index refused starts, and the
@@ -119,7 +119,7 @@ protected:
         std::array<uint64_t, entity::max_via> via{};
         uint8_t n_via = 0;
         std::vector<uint32_t> ips;
-        // Read only with entity_link_names; the name only while it's a DHCP name
+        // Read only with entity.names.enabled; the name only while it's a DHCP name
         bool real_name = false;
         dhcp_name::source name_src = dhcp_name::source::none;
         std::string name;
@@ -133,7 +133,7 @@ protected:
         uint64_t iid = 0;
         bool ips_usable = false;
         std::vector<std::array<uint8_t, 4>> ips;
-        // Its own DHCP name, read only with entity_link_names
+        // Its own DHCP name, read only with entity.names.enabled
         dhcp_name::source name_src = dhcp_name::source::none;
         std::string name;
         int64_t name_ts = 0;
@@ -183,7 +183,7 @@ protected:
     size_t evidence_per_tick = 2048;
     size_t sweep_per_tick = 1024;
     size_t index_cap = 0;
-    // entity_link_names / entity_link_name_min_confidence; set before any thread reads them
+    // entity.names.enabled / entity.names.min_confidence; set before any thread reads them
     bool link_names = true;
     uint8_t link_name_min_confidence = default_link_name_min_confidence;
 
@@ -221,8 +221,8 @@ protected:
     bool rescanning = false;
     device_tracker_view::walk_cursor rescan_cursor;
 
-    // Debug only, to time the event and removal costs alone: entity_debug_timer=false keeps
-    // the listener and hook but makes no links, entity_debug_removed_hook=false drops the hook
+    // Debug only, to time the event and removal costs alone: entity.debug.timer=false keeps
+    // the listener and hook but makes no links, entity.debug.removed_hook=false drops the hook
     bool debug_timer = true, debug_removed_hook = true;
 
     std::array<int, n_status_fields> f_status_fields{};

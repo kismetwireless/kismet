@@ -80,7 +80,7 @@ device_alert_linker::device_alert_linker() :
 
     // Denial of service alerts name the address they claim to come from, which can be
     // their victim's, and system alerts aren't about a device
-    auto ign = Globalreg::globalreg->kismet_config->fetch_opt_dfl("device_rules_alert_ignore_classes",
+    auto ign = Globalreg::globalreg->kismet_config->fetch_opt_dfl("device_rules.baseline.alert_ignore_classes",
             "DENIAL,SYSTEM");
     for (auto c : str_tokenize(ign, ",")) {
         c.erase(0, c.find_first_not_of(" \t"));
@@ -88,7 +88,7 @@ device_alert_linker::device_alert_linker() :
         if (c.empty())
             continue;
         if (c.size() > max_class_len || ignore_classes.size() >= max_ignore_classes) {
-            _MSG_ERROR("device_rules_alert_ignore_classes: skipping '{}'; classes are up to {} characters, "
+            _MSG_ERROR("device_rules.baseline.alert_ignore_classes: skipping '{}'; classes are up to {} characters, "
                     "and up to {} of them", c.substr(0, max_class_len), max_class_len, max_ignore_classes);
             continue;
         }

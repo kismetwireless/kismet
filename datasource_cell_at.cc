@@ -367,7 +367,7 @@ void kis_datasource_cell_at::handle_rx_jsonlayer_v3(std::shared_ptr<kis_packet> 
                                 set_int_source_hardware(label);
                             // Rewrite this source's kismetdb `datasources` row
                             // now.  It is otherwise rewritten only every
-                            // kis_log_datasource_rate (30 s), and the shutdown
+                            // logging.kismetdb.datasources_rate (30 s), and the shutdown
                             // rewrite does not land, so a shorter session would
                             // persist empty modem fields.
                             auto dbf = Globalreg::fetch_global_as<kis_database_logfile>(

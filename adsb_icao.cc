@@ -80,13 +80,13 @@ kis_adsb_icao::kis_adsb_icao() {
     unknown_icao->set_atype(atype_map['U']);
     unknown_icao->set_atype_short('U');
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("icao_lookup", true) == false) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.icao.lookup", true) == false) {
         _MSG_INFO("Disabling ADSB ICAO lookup");
         return;
     }
 
     auto fname = 
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("icaofile", 
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("kismet.icao.file",
                 "%S/kismet/kismet_adsb_icao.txt.gz");
 
     auto expanded =

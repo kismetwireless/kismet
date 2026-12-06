@@ -266,34 +266,34 @@ kis_meshcore_phy::kis_meshcore_phy(int in_phyid) :
     auto httpregistry = Globalreg::fetch_mandatory_global_as<kis_httpd_registry>();
     httpregistry->register_js_module("kismet_ui_meshcore", "js/kismet.ui.meshcore.js");
 
-    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshcore_num_messages", 128);
+    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshcore.messages.max", 128);
 
     add_channel(std::string{meshcore::public_channel_name},
             std::string(reinterpret_cast<const char *>(meshcore::public_psk.data()),
                 meshcore::public_psk.size()));
 
-    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore_key")) {
+    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore.key")) {
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid meshcore_key '{}', expected channelname,base64key", k);
+            _MSG_ERROR("Invalid meshcore.key '{}', expected channelname,base64key", k);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0) {
-            _MSG_ERROR("Invalid meshcore_key '{}', missing channel name", k);
+            _MSG_ERROR("Invalid meshcore.key '{}', missing channel name", k);
             continue;
         }
 
         auto b64 = normalize_b64(sv_trim(toks[1]));
         if (!b64) {
-            _MSG_ERROR("Invalid meshcore_key for channel '{}', key is not valid base64", name);
+            _MSG_ERROR("Invalid meshcore.key for channel '{}', key is not valid base64", name);
             continue;
         }
 
         auto secret = base64::decode(*b64);
         if (secret.size() != 16 && secret.size() != 32) {
-            _MSG_ERROR("Invalid meshcore_key for channel '{}', keys must be 16 or 32 bytes", name);
+            _MSG_ERROR("Invalid meshcore.key for channel '{}', keys must be 16 or 32 bytes", name);
             continue;
         }
 
@@ -301,11 +301,11 @@ kis_meshcore_phy::kis_meshcore_phy(int in_phyid) :
     }
 
     // Hashtag channels use the first 16 bytes of the sha256 of the name, including the #
-    for (const auto& h : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore_hashtag")) {
+    for (const auto& h : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore.hashtag")) {
         auto name = std::string{sv_trim(h)};
 
         if (name.length() == 0 || name == "#") {
-            _MSG_ERROR("Invalid meshcore_hashtag '{}', expected a channel name", h);
+            _MSG_ERROR("Invalid meshcore.hashtag '{}', expected a channel name", h);
             continue;
         }
 
