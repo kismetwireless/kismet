@@ -32,11 +32,20 @@
 #include <map>
 #include <vector>
 
+#include "config_names.h"
 #include "globalregistry.h"
 #include "macaddr.h"
 #include "kis_mutex.h"
 
 class header_value_config;
+
+// Warn at startup about old option names in the config; off until the shipped config files
+// use the namespaced names
+inline constexpr bool report_legacy_config_names = false;
+
+// Write the old option names into saved files (the web login, the server uuid), so an older
+// Kismet still reads them after a downgrade
+inline constexpr bool save_legacy_config_names = true;
 
 class config_file {
 public:
@@ -72,22 +81,40 @@ public:
     // as plain to ignore include and override lines in it
     void set_plain(bool in_plain) { plain = in_plain; }
 
+    // Files that aren't Kismet configs (plugin manifests) keep their keys as written, without
+    // the option name table; set before parsing
+    void set_config_names(bool in_names) { use_names = in_names; }
+
     // Set a final override file that takes place after all other loading
     void set_final_override(const std::string& in_fname) {
         final_override = in_fname;
     }
 
+    // Report the old option names the config used, and options set under two names with
+    // different values; sent once, and only after the message clients exist
+    void report_legacy_names();
+
+    // The messages report_legacy_names sends, built from the final config; no values are
+    // ever included, since options can hold passwords and keys.  Empty after the first call.
+    std::vector<std::string> legacy_name_reports(bool in_legacy_names);
+
+    // Each old option name the config used, as "old -> new (file:line)" at its first use
+    std::vector<std::string> legacy_name_uses();
+
+    // Config files listed in the warning before the rest are counted
+    static constexpr size_t max_reported_legacy_files = 5;
+
     std::string fetch_opt(std::string in_key);
     std::string fetch_opt_dfl(std::string in_key, std::string in_dfl);
-    std::string fetch_opt_nl(std::string in_key);
     std::vector<std::string> fetch_opt_vec(std::string in_key);
 
-    // A value with the file and line it came from
+    // A value with the file and line it came from, and the option name as it was written
     struct sourced_value {
         std::string value;
         std::string file;
         int line;
         int col;
+        std::string key;
     };
 
     std::vector<sourced_value> fetch_opt_vec_sourced(const std::string& in_key);
@@ -95,6 +122,10 @@ public:
 	// Fetch a true/false t/f value with a default (ie value returned if not
 	// equal to true, or missing.)
 	int fetch_opt_bool(std::string in_key, int dvalue);
+
+    // True when any value of the option is true, for a switch several old names share where
+    // any one of them turned it on
+    bool fetch_opt_bool_any(const std::string& in_key);
 
     // Fetch an opt as a simple path
     std::string fetch_opt_path(const std::string& in_key, const std::string& in_dfl);
@@ -115,11 +146,13 @@ public:
         config_entity ent{"", ""};
 
         {
+            const auto key = option_name(in_key);
+
             kis_lock_guard<kis_mutex> lk(config_locker);
 
-            auto ki = config_map.find(str_lower(in_key));
+            auto ki = config_map.find(key);
 
-            if (ki == config_map.end())
+            if (ki == config_map.end() || ki->second.empty())
                 return dvalue;
 
             ent = ki->second[0];
@@ -143,11 +176,12 @@ public:
     // Set a value, converting the arbitrary input into a string
     template<typename T>
     void set_opt(const std::string& in_key, const T in_value, int in_dirty) {
+        const auto key = option_name(in_key);
         kis_lock_guard<kis_mutex> lg(config_locker);
         std::vector<config_entity> v;
         config_entity e(fmt::format("{}", in_value), "::dynamic::");
         v.push_back(e);
-        config_map[str_lower(in_key)] = v;
+        config_map[key] = v;
         set_opt_dirty(in_key, in_dirty);
     }
 
@@ -177,12 +211,14 @@ protected:
             append = false;
         }
 
-        config_entity(std::string v, std::string sf, bool ap, int ln = 0, int cl = 0) {
+        config_entity(std::string v, std::string sf, bool ap, int ln = 0, int cl = 0,
+                std::string kw = "") {
             value = v;
             sourcefile = sf;
             append = ap;
             line = ln;
             col = cl;
+            key_as_written = kw;
         }
 
         std::string value;
@@ -190,7 +226,30 @@ protected:
         bool append;
         int line = 0;
         int col = 0;
+        // The option name as the config file spelled it, for messages
+        std::string key_as_written;
     };
+
+    // An old option name seen while parsing, with where it was first seen; the names are views
+    // into the option name table
+    struct legacy_name_use {
+        std::string_view legacy;
+        std::string_view name;
+        std::string file;
+        int line;
+    };
+
+    enum class config_directive : uint8_t { none, include, opt_include, opt_override, opt_override_dir };
+
+    // The lowercased key, turned into its namespaced name when it's an old one
+    std::string option_name(const std::string& in_key) const;
+
+    // Which directive a key is, matched as written (Include= is an ordinary key)
+    config_directive directive_of(const std::string& in_key) const;
+
+    // Remember an old option name the first time a config uses it; called while parsing,
+    // with config_locker held
+    void note_legacy_name(const config_name_alias& in_alias, const char *in_fname, int in_line);
 
 	void calculate_file_checksum();
 
@@ -237,6 +296,12 @@ protected:
     std::string final_override;
 
     bool plain = false;
+
+    bool use_names = true;
+
+    // At most one entry per row of the option name table
+    std::vector<legacy_name_use> legacy_names;
+    bool legacy_reported = false;
 
     kis_mutex config_locker;
 };
