@@ -434,16 +434,162 @@ static_assert(config_names_detail::names_are_lists(config_names_detail::override
     return std::find(t.begin(), t.end(), name) != t.end();
 }
 
+// Option names in a tree group: 1-64 of [a-z0-9_], starting with a letter
+inline constexpr size_t max_config_group_option_len = 64;
+
+[[nodiscard]] constexpr bool config_group_option_name_valid(std::string_view in_name) noexcept {
+    if (in_name.empty() || in_name.size() > max_config_group_option_len)
+        return false;
+
+    if (in_name[0] < 'a' || in_name[0] > 'z')
+        return false;
+
+    for (const auto c : in_name) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+    }
+
+    return true;
+}
+
+inline constexpr size_t max_config_group_options = 4;
+
+// How the tree groups under one root are read
+struct config_group_root {
+    std::string_view name;
+    // <root>.<label>=<header> adds name=<label> when the group sets no name (sources, GPS)
+    bool label_names = false;
+    // <root>.<label>.<option> lines make a group alone, as if a bare root line stood at the
+    // first of them; a root line is optional
+    bool implicit_root = false;
+    // The option names a group may set, sorted; none listed allows any valid name
+    std::array<std::string_view, max_config_group_options> options{};
+
+    [[nodiscard]] constexpr bool any_option() const noexcept {
+        return options[0].empty();
+    }
+
+    [[nodiscard]] constexpr bool allows_option(std::string_view in_name) const noexcept {
+        if (any_option())
+            return true;
+
+        // Empty entries are never copied; gcc 12 can't in a constant expression
+        for (size_t i = 0; i < options.size(); i++) {
+            if (!options[i].empty() && options[i] == in_name)
+                return true;
+        }
+
+        return false;
+    }
+};
+
 // Options read as header:key=value,... definitions, through config_file::fetch_opt_definitions.
 // They may also be written as tree groups (kismet.source.<label>.<option>=...), so they are the
 // documented exceptions to "a name is a leaf or a namespace": the keys under them are definition
 // data, never option names, and no name in the table may sit under one.
-inline constexpr auto config_group_roots = std::to_array<std::string_view>({
-    "kismet.gps",
-    "kismet.source",
+//
+// Sorted by name; columns are name, label_names, implicit_root, options
+inline constexpr auto config_group_roots = std::to_array<config_group_root>({
+    {"kismet.gps", true, false, {}},
+    {"kismet.source", true, false, {}},
 });
+
+// The rules a group root had before they were per root: any option, a root line required, and
+// a valued root line names the definition
+inline constexpr config_group_root default_config_group_rules{"", true, false, {}};
+
+// The row of a group root in config_group_roots, or nullopt
+[[nodiscard]] constexpr std::optional<size_t> config_group_root_index(std::string_view name) noexcept {
+    for (size_t i = 0; i < config_group_roots.size(); i++) {
+        if (config_group_roots[i].name == name)
+            return i;
+    }
+
+    return std::nullopt;
+}
+
+namespace config_names_detail {
+    template<size_t N>
+    constexpr bool names_are_lists(const std::array<config_group_root, N>& t) {
+        for (const auto& r : t) {
+            const auto a = find_config_name(r.name);
+
+            if (!a || a->kind != config_name_kind::multi)
+                return false;
+        }
+
+        return true;
+    }
+
+    template<size_t N>
+    constexpr bool group_roots_sorted(const std::array<config_group_root, N>& t) {
+        for (size_t i = 1; i < N; i++) {
+            if (!(t[i - 1].name < t[i].name))
+                return false;
+        }
+
+        return true;
+    }
+
+    // Each list is sorted valid option names, with no empty entry before a name; a root whose
+    // label adds name= lists name, so the name it adds is one a group may set
+    constexpr bool group_root_options_valid(const config_group_root& r) {
+        if (r.label_names && !r.allows_option("name"))
+            return false;
+
+        bool ended = false;
+
+        // By reference: gcc 12 can't copy an empty (value-initialized) entry in a constant expression
+        for (size_t i = 0; i < r.options.size(); i++) {
+            const auto& o = r.options[i];
+
+            if (o.empty()) {
+                ended = true;
+                continue;
+            }
+
+            if (ended || !config_group_option_name_valid(o))
+                return false;
+
+            if (i > 0 && !(r.options[i - 1] < o))
+                return false;
+        }
+
+        return true;
+    }
+
+    // No root is under another, or a group of one would be read as an option of the other
+    template<size_t N>
+    constexpr bool group_roots_disjoint(const std::array<config_group_root, N>& t) {
+        for (const auto& a : t) {
+            for (const auto& b : t) {
+                if (a.name.size() > b.name.size() && a.name.substr(0, b.name.size()) == b.name &&
+                        a.name[b.name.size()] == '.')
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    template<size_t N>
+    constexpr bool group_root_options_all_valid(const std::array<config_group_root, N>& t) {
+        for (const auto& r : t) {
+            if (!group_root_options_valid(r))
+                return false;
+        }
+
+        return true;
+    }
+}
 
 static_assert(config_names_detail::names_are_lists(config_group_roots),
         "a group root must be a list in config_name_aliases");
+static_assert(config_names_detail::group_roots_sorted(config_group_roots),
+        "config_group_roots must be sorted by name, with no name twice");
+static_assert(config_names_detail::group_root_options_all_valid(config_group_roots),
+        "a group root's options must be sorted valid option names, empty entries last");
+static_assert(config_names_detail::group_roots_disjoint(config_group_roots),
+        "a group root may not sit under another");
 
 #endif

@@ -73,15 +73,53 @@ static std::vector<config_definition_entry> parse(const std::string& in_root, co
     return r;
 }
 
-static config_definition_set assemble(const std::string& in_root, const vec& in_lines) {
-    return assemble_config_definitions(in_root, parse(in_root, in_lines), line_len);
-}
-
 static vec lines_of(const config_definition_set& s) {
     vec r;
     for (const auto& d : s.definitions)
         r.push_back(d.line());
     return r;
+}
+
+static bool same_sets(const config_definition_set& a, const config_definition_set& b) {
+    if (a.errors != b.errors || lines_of(a) != lines_of(b))
+        return false;
+
+    for (size_t i = 0; i < a.definitions.size(); i++) {
+        const auto& x = a.definitions[i];
+        const auto& y = b.definitions[i];
+
+        if (x.get_origin() != y.get_origin() || x.label() != y.label() || x.header() != y.header() ||
+                x.file() != y.file() || x.file_line() != y.file_line() || x.seq() != y.seq() ||
+                x.last_seq() != y.last_seq())
+            return false;
+    }
+
+    return true;
+}
+
+// Assemblies of a real root through its config_group_roots row
+static size_t real_row_runs = 0;
+
+// Through the root's real row when it has one, which must read exactly as the default rules
+// (T-271's behavior) do
+static config_definition_set assemble(const std::string& in_root, const vec& in_lines) {
+    const auto entries = parse(in_root, in_lines);
+    auto dfl = assemble_config_definitions(in_root, entries, line_len);
+    const auto row = config_group_root_index(in_root);
+
+    if (!row)
+        return dfl;
+
+    auto real = assemble_config_definitions(in_root, entries, line_len, config_group_roots[*row]);
+    CHECK_IN(same_sets(real, dfl), in_lines.empty() ? std::string{} : in_lines[0]);
+    real_row_runs++;
+
+    return real;
+}
+
+static config_definition_set assemble_with(const std::string& in_root, const vec& in_lines,
+        const config_group_root& in_rules) {
+    return assemble_config_definitions(in_root, parse(in_root, in_lines), line_len, in_rules);
 }
 
 static bool contains(const std::string& s, const std::string& what) {
@@ -688,6 +726,269 @@ static void test_override_drops() {
     CHECK(drops({{"kismet.sources.retry", true}, {"kismet.source_x", true}}, base).empty());
 }
 
+// Test-only per-root rules: an alert-like root (no root line needed, no name=, two options), and
+// the other combinations
+static const std::string alert_root{"t.alert"};
+static constexpr config_group_root alert_rules{"", false, true, {"burst", "limit"}};
+static constexpr config_group_root implicit_any{"", true, true, {}};
+static constexpr config_group_root unnamed_rooted{"", false, false, {}};
+static constexpr config_group_root named_listed{"", true, false, {"name", "type"}};
+
+static_assert(config_names_detail::group_root_options_valid(alert_rules));
+static_assert(config_names_detail::group_root_options_valid(named_listed));
+static_assert(alert_rules.allows_option("limit") && alert_rules.allows_option("burst"));
+static_assert(!alert_rules.allows_option("limt") && !alert_rules.allows_option("") && !alert_rules.allows_option("name"));
+static_assert(implicit_any.any_option() && implicit_any.allows_option("anything"));
+
+// Lists that can't be a row: unsorted, a gap, a bad name, label_names without name listed
+static_assert(!config_names_detail::group_root_options_valid({"", false, true, {"limit", "burst"}}));
+static_assert(!config_names_detail::group_root_options_valid({"", false, true, {"burst", "", "limit"}}));
+static_assert(!config_names_detail::group_root_options_valid({"", false, true, {"Burst"}}));
+static_assert(!config_names_detail::group_root_options_valid({"", false, true, {"burst", "burst"}}));
+static_assert(!config_names_detail::group_root_options_valid({"", true, false, {"type"}}));
+static_assert(config_names_detail::group_root_options_valid({"", true, false, {}}));
+
+// The rows sources and GPS read through are exactly T-271's rules
+static void test_real_rows() {
+    for (const auto& root : {src_root, gps_root}) {
+        const auto i = config_group_root_index(root);
+        CHECK_IN(i.has_value(), root);
+
+        if (!i)
+            continue;
+
+        const auto& r = config_group_roots[*i];
+        CHECK_IN(r.name == root, root);
+        CHECK_IN(r.label_names && !r.implicit_root && r.any_option(), root);
+        CHECK_IN(r.label_names == default_config_group_rules.label_names, root);
+        CHECK_IN(r.implicit_root == default_config_group_rules.implicit_root, root);
+        CHECK_IN(r.options == default_config_group_rules.options, root);
+    }
+
+    CHECK(!config_group_root_index("kismet.sources").has_value());
+    CHECK(!config_group_root_index("kismet.source.wlan0").has_value());
+    CHECK(!config_group_root_index("").has_value());
+}
+
+// A group with options and no root line reads as if a bare root line stood at its first option
+static void test_implicit_root() {
+    // The header and label are the first option's spelling (the label as written, not lowercased)
+    {
+        const auto s = assemble_with(alert_root, {"t.alert.ApSpoof.limit=20/min", "t.alert.apspoof.burst=2/sec"},
+                alert_rules);
+        CHECK(s.errors.empty());
+        CHECK(lines_of(s) == vec{"ApSpoof:burst=2/sec,limit=20/min"});
+
+        if (s.definitions.size() == 1) {
+            const auto& d = s.definitions[0];
+            CHECK(d.get_origin() == config_definition::origin::group);
+            CHECK(d.header() == "ApSpoof" && d.label() == "ApSpoof");
+            CHECK(d.file() == "t.conf" && d.file_line() == 1);
+            CHECK(d.seq() == 1 && d.last_seq() == 2);
+            CHECK(d.first("limit") == "20/min" && d.first("burst") == "2/sec");
+            check_round_trip(d);
+        }
+    }
+
+    // The earliest option in load order gives the spelling, whatever order the lines arrive in
+    {
+        auto e = parse(alert_root, {"t.alert.foo.burst=1", "t.alert.FOO.limit=1"});
+        std::swap(e[0], e[1]);
+        const auto s = assemble_config_definitions(alert_root, e, line_len, alert_rules);
+        CHECK(lines_of(s) == vec{"foo:burst=1,limit=1"});
+        CHECK(s.definitions.size() == 1 && s.definitions[0].seq() == 1 && s.definitions[0].last_seq() == 2);
+    }
+
+    // A group stands at its first option, among the one-line values
+    {
+        const auto s = assemble_with(alert_root, {"t.alert=APSPOOF,10/min,1/sec", "t.alert.apspoof.limit=20/min",
+                "t.alert=X,1,1", "t.alert.apspoof.burst=2/sec"}, alert_rules);
+        CHECK(s.errors.empty());
+        CHECK(lines_of(s) == (vec{"APSPOOF,10/min,1/sec", "apspoof:burst=2/sec,limit=20/min", "X,1,1"}));
+
+        if (s.definitions.size() == 3) {
+            CHECK(s.definitions[0].seq() == 1 && s.definitions[0].last_seq() == 1);
+            CHECK(s.definitions[1].seq() == 2 && s.definitions[1].last_seq() == 4);
+            CHECK(s.definitions[2].seq() == 3 && s.definitions[2].last_seq() == 3);
+        }
+    }
+
+    // A root line, when there is one, still gives the position and the header
+    {
+        const auto s = assemble_with(alert_root, {"t.alert.ApSpoof.limit=1", "t.alert.APSPOOF"}, alert_rules);
+        CHECK(s.errors.empty());
+        CHECK(lines_of(s) == vec{"APSPOOF:limit=1"});
+        CHECK(s.definitions.size() == 1 && s.definitions[0].seq() == 2 && s.definitions[0].last_seq() == 2 &&
+                s.definitions[0].file_line() == 2);
+
+        const auto v = assemble_with(alert_root, {"t.alert.my_alert=MY.ALERT", "t.alert.my_alert.limit=1"}, alert_rules);
+        CHECK(lines_of(v) == vec{"MY.ALERT:limit=1"});
+        CHECK(v.definitions.size() == 1 && v.definitions[0].label() == "my_alert");
+
+        // A bare root alone is still a group with no options
+        CHECK(lines_of(assemble_with(alert_root, {"t.alert.Lone"}, alert_rules)) == vec{"Lone"});
+
+        // A root line twice is still reported once, first wins
+        const auto t = assemble_with(alert_root, {"t.alert.a.limit=1", "t.alert.a=B", "t.alert.a=C"}, alert_rules);
+        CHECK(lines_of(t) == vec{"B:limit=1"});
+        CHECK(t.errors.size() == 1 && contains(all_errors(t), "set more than once"));
+    }
+
+    // Set at run time, with no spelling: the lowercased label
+    {
+        config_definition_entry e;
+        e.key = "t.alert.apspoof.limit";
+        e.value = "1";
+        e.seq = 5;
+        const auto s = assemble_config_definitions(alert_root, {e}, line_len, alert_rules);
+        CHECK(lines_of(s) == vec{"apspoof:limit=1"});
+        CHECK(s.definitions.size() == 1 && s.definitions[0].label() == "apspoof" && s.definitions[0].seq() == 5);
+    }
+
+    // An option an override replaced is later than the rest; the group keeps its place
+    {
+        auto base = parse(alert_root, {"t.alert=A,1,1", "t.alert.a.limit=1", "t.alert.a.burst=1", "t.alert=B,1,1"});
+        auto over = parse(alert_root, {"t.alert.a.limit=9"}, 100, "site.conf");
+        base.erase(base.begin() + 1);
+        base.insert(base.end(), over.begin(), over.end());
+        const auto s = assemble_config_definitions(alert_root, base, line_len, alert_rules);
+        CHECK(lines_of(s) == (vec{"A,1,1", "a:burst=1,limit=9", "B,1,1"}));
+
+        if (s.definitions.size() == 3) {
+            CHECK(s.definitions[1].seq() == 3 && s.definitions[1].last_seq() == 100);
+            CHECK(s.definitions[1].file() == "t.conf" && s.definitions[1].file_line() == 3);
+        }
+    }
+
+    // Any option names when the root lists none; name= only from a valued root line
+    {
+        const auto s = assemble_with(src_root, {"kismet.source.Wlan0.channels=1,6", "kismet.source.wlan0.type=x"},
+                implicit_any);
+        CHECK(s.errors.empty());
+        CHECK(lines_of(s) == vec{"Wlan0:channels=\"1,6\",type=x"});
+        CHECK(lines_of(assemble_with(src_root, {"kismet.source.up.type=x", "kismet.source.up=wlan0"}, implicit_any)) ==
+                vec{"wlan0:name=up,type=x"});
+    }
+
+    // Without implicit_root the same lines are rejected, as T-271 does
+    {
+        const auto s = assemble_with(alert_root, {"t.alert.apspoof.limit=1"}, unnamed_rooted);
+        CHECK(s.definitions.empty());
+        CHECK(all_errors(s) == "Ignoring config group under t.alert with options but no t.alert.<label> line: "
+                "apspoof (t.conf:1)\n");
+    }
+
+    // Problems in an implicit group: the group is left out whole, at its first option's line
+    {
+        const std::string m = "MARK3R";
+        auto e = parse(alert_root, {"t.alert.a.limit=" + m, "t.alert.a.burst=" + m, "t.alert.b.limit=\"\"",
+                "t.alert.c.limit=1"});
+        e[1].overlong = true;
+        e[1].value.clear();
+        const auto s = assemble_config_definitions(alert_root, e, line_len, alert_rules);
+        CHECK(lines_of(s) == vec{"c:limit=1"});
+        CHECK(s.errors.size() == 2);
+        CHECK(contains(all_errors(s), "Ignoring config group t.alert.a: it is longer than"));
+        CHECK(contains(all_errors(s), "Ignoring config group t.alert.b: an option value is empty (t.conf:3)"));
+        CHECK(!contains(all_errors(s), m));
+    }
+
+    // Implicit groups count toward the group cap like any other
+    {
+        vec lines;
+        for (size_t i = 0; i <= max_config_definition_groups; i++)
+            lines.push_back("t.alert.g" + std::to_string(i) + ".limit=hunter2");
+
+        const auto s = assemble_with(alert_root, lines, alert_rules);
+        CHECK(s.definitions.size() == max_config_definition_groups);
+        CHECK(s.errors.size() == 1 && contains(all_errors(s), "More than 1024 config groups under t.alert"));
+        CHECK(!contains(all_errors(s), "hunter2"));
+    }
+
+    // Bad labels are still never echoed
+    {
+        const auto s = assemble_with(alert_root, {"t.alert.0a.limit=1", "t.alert.a b.limit=1", "t.alert.ok.limit=1"},
+                alert_rules);
+        CHECK(lines_of(s) == vec{"ok:limit=1"});
+        CHECK(s.errors.size() == 1 && !contains(all_errors(s), "0a") && !contains(all_errors(s), "a b"));
+    }
+}
+
+// label_names off: a valued root line is the header and adds nothing
+static void test_label_names_off() {
+    CHECK(lines_of(assemble_with(src_root, {"kismet.source.uplink=wlan0"}, unnamed_rooted)) == vec{"wlan0"});
+    CHECK(lines_of(assemble_with(src_root, {"kismet.source.uplink=wlan0", "kismet.source.uplink.type=x"},
+                    unnamed_rooted)) == vec{"wlan0:type=x"});
+    CHECK(lines_of(assemble_with(alert_root, {"t.alert.x=Y", "t.alert.x.limit=1"}, alert_rules)) == vec{"Y:limit=1"});
+
+    // A written name is an option like any other where any option is allowed
+    CHECK(lines_of(assemble_with(src_root, {"kismet.source.uplink=wlan0", "kismet.source.uplink.name=n"},
+                    unnamed_rooted)) == vec{"wlan0:name=n"});
+
+    // The label still keeps its case for label()
+    const auto s = assemble_with(src_root, {"kismet.source.UpLink=wlan0"}, unnamed_rooted);
+    CHECK(s.definitions.size() == 1 && s.definitions[0].label() == "UpLink");
+}
+
+// An option a root doesn't list rejects its group, naming the allowed options but never the line's
+// name or value
+static void test_allowlist() {
+    const std::string m = "MARK3R";
+
+    {
+        const auto s = assemble_with(alert_root, {"t.alert.good.limit=1", "t.alert.apspoof.limt=" + m,
+                "t.alert.apspoof.burst=" + m, "t.alert=one," + m}, alert_rules);
+        CHECK(lines_of(s) == (vec{"good:limit=1", "one," + m}));
+        CHECK(all_errors(s) == "Ignoring config group t.alert.apspoof: an option name isn't one of burst, limit "
+                "(t.conf:2)\n");
+        CHECK(!contains(all_errors(s), m) && !contains(all_errors(s), "limt"));
+    }
+
+    // Option names are lowercased keys, so any case of an allowed name is allowed
+    CHECK(lines_of(assemble_with(alert_root, {"t.alert.a.LIMIT=1", "t.alert.a.Burst=2"}, alert_rules)) ==
+            vec{"a:burst=2,limit=1"});
+
+    // name isn't listed for alerts, so a written one is unknown too
+    CHECK(assemble_with(alert_root, {"t.alert.a.limit=1", "t.alert.a.name=x"}, alert_rules).definitions.empty());
+
+    // Every kind of problem in one group, in one message, the unknown names after the bad ones
+    {
+        const auto s = assemble_with(alert_root, {"t.alert.a.b-c=" + m, "t.alert.a.x=" + m, "t.alert.a.y=" + m,
+                "t.alert.a.limit=\"\""}, alert_rules);
+        CHECK(s.errors.size() == 1);
+        CHECK(contains(all_errors(s), "an option name isn't one level of a-z, 0-9 and _ (at most 64) (t.conf:1); "
+                    "an option name isn't one of burst, limit (t.conf:2, t.conf:3); an option value is empty (t.conf:4)"));
+        CHECK(!contains(all_errors(s), m));
+    }
+
+    // With label_names and a list, the added name is the root line's and needs name listed
+    CHECK(lines_of(assemble_with(src_root, {"kismet.source.up=wlan0", "kismet.source.up.type=x"}, named_listed)) ==
+            vec{"wlan0:name=up,type=x"});
+    CHECK(assemble_with(src_root, {"kismet.source.up=wlan0", "kismet.source.up.hop=x"}, named_listed)
+            .definitions.empty());
+}
+
+// last_seq: a one-line value's own position; a group's latest line
+static void test_last_seq() {
+    const auto s = assemble(src_root, {"kismet.source=one", "kismet.source.b", "kismet.source.b.x=1",
+            "kismet.source=two", "kismet.source.b.y=1"});
+    CHECK(lines_of(s) == (vec{"one", "b:x=1,y=1", "two"}));
+
+    if (s.definitions.size() == 3) {
+        CHECK(s.definitions[0].seq() == 1 && s.definitions[0].last_seq() == 1);
+        CHECK(s.definitions[1].seq() == 2 && s.definitions[1].last_seq() == 5);
+        CHECK(s.definitions[2].seq() == 4 && s.definitions[2].last_seq() == 4);
+    }
+
+    // A root line after its options is the latest line
+    const auto r = assemble(src_root, {"kismet.source.b.x=1", "kismet.source.b"});
+    CHECK(r.definitions.size() == 1 && r.definitions[0].seq() == 2 && r.definitions[0].last_seq() == 2);
+
+    // Not from a config file
+    const auto d = config_definition::from_line("wlan0");
+    CHECK(d.seq() == 0 && d.last_seq() == 0);
+}
+
 int main() {
     test_charsets();
     test_locations_text();
@@ -701,6 +1002,14 @@ int main() {
     test_ordering();
     test_generated();
     test_override_drops();
+    test_real_rows();
+    test_implicit_root();
+    test_label_names_off();
+    test_allowlist();
+    test_last_seq();
+
+    // T-271's cases above ran through the real kismet.source and kismet.gps rows
+    CHECK(real_row_runs > 2000);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

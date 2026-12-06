@@ -100,10 +100,31 @@ void run(const uint8_t *data, size_t size) {
 constexpr char value_mark = '\x01';
 const std::string root{"kismet.source"};
 
+// The per-root rules, picked by the second byte: label_names, implicit_root, and an option list
+// (with name listed whenever label_names is set, as every table row must)
+config_group_root rules_of(uint8_t in_b) {
+    config_group_root r;
+    r.label_names = (in_b & 1) != 0;
+    r.implicit_root = (in_b & 2) != 0;
+
+    if (in_b & 4) {
+        if (r.label_names)
+            r.options = {"channels", "name", "type"};
+        else
+            r.options = {"channels", "type"};
+    }
+
+    return r;
+}
+
 void run_groups(const uint8_t *data, size_t size) {
     const std::string in(reinterpret_cast<const char *>(data), size);
     const size_t line_len = 16 + (size > 0 ? data[0] : 0) * 4;
     const size_t cap = line_len - root.size() - 3;
+    const auto rules = rules_of(size > 1 ? data[1] : 0);
+
+    if (!config_names_detail::group_root_options_valid(rules))
+        fail("rules_of made a list no row may have", in);
 
     std::vector<config_definition_entry> entries;
     // One-line values with their load position
@@ -160,7 +181,7 @@ void run_groups(const uint8_t *data, size_t size) {
 
     // Bare labels hold no value mark, so a valid one may be echoed; nothing else may be
     const auto lines = entries.size();
-    const auto s = assemble_config_definitions(root, std::move(entries), line_len);
+    const auto s = assemble_config_definitions(root, std::move(entries), line_len, rules);
 
     if (s.errors.size() > lines + 3)
         fail("more errors than lines", in);
@@ -170,6 +191,9 @@ void run_groups(const uint8_t *data, size_t size) {
             fail("a value in an error", e);
         if (e.size() > 1024)
             fail("error length", e);
+        // Every group with options stands alone when the root needs no root line
+        if (rules.implicit_root && e.find("with options but no") != std::string::npos)
+            fail("a group with no root line under implicit_root", e);
     }
 
     uint64_t last = 0;
@@ -181,12 +205,28 @@ void run_groups(const uint8_t *data, size_t size) {
             fail("load order", d.line());
         last = d.seq();
 
+        if (d.last_seq() < d.seq())
+            fail("last_seq before seq", d.line());
+
         if (d.get_origin() == config_definition::origin::line) {
             if (lines_seen >= one_line.size() || d.line() != one_line[lines_seen].second)
                 fail("one-line value changed", d.line());
+            if (d.last_seq() != d.seq())
+                fail("one-line last_seq", d.line());
             lines_seen++;
             continue;
         }
+
+        // A listed root's groups hold only listed names
+        for (const auto& o : d.elements()) {
+            if (!rules.allows_option(o.opt))
+                fail("an option the root doesn't list", d.line());
+        }
+
+        // With label_names off, a group's name= can only be one written as an option
+        if (!rules.label_names && d.first("name") == d.label() && !d.label().empty() &&
+                d.first("name").find(value_mark) == std::string::npos)
+            fail("name= added with label_names off", d.line());
 
         groups++;
 

@@ -103,14 +103,7 @@ bool config_group_label_valid(std::string_view in_label) {
 }
 
 bool config_group_option_valid(std::string_view in_name) {
-    if (in_name.empty() || in_name.size() > max_config_group_option_len)
-        return false;
-
-    if (!ascii_lower(in_name[0]))
-        return false;
-
-    return std::all_of(in_name.begin(), in_name.end(),
-            [](char c) { return ascii_lower(c) || ascii_digit(c) || c == '_'; });
+    return config_group_option_name_valid(in_name);
 }
 
 namespace {
@@ -119,17 +112,37 @@ namespace {
 enum class group_problem : uint8_t {
     bad_header,
     bad_option,
+    unknown_option,
     empty_value,
     too_long,
     unrepresentable,
 };
 
-constexpr size_t group_problem_count = 5;
+constexpr size_t group_problem_count = 6;
 
 struct pending_group {
     std::vector<const config_definition_entry *> roots;
     std::vector<const config_definition_entry *> options;
+    // The bare root line a root with implicit_root stands in for a group with none
+    std::optional<config_definition_entry> implicit;
 };
+
+// "burst, limit"; names in the table are checked option names, safe to echo
+std::string allowed_options_text(const config_group_root& in_rules) {
+    std::string r;
+
+    for (const auto o : in_rules.options) {
+        if (o.empty())
+            continue;
+
+        if (!r.empty())
+            r += ", ";
+
+        r += o;
+    }
+
+    return r;
+}
 
 struct group_problems {
     std::array<std::vector<config_location>, group_problem_count> where;
@@ -143,13 +156,16 @@ struct group_problems {
     }
 };
 
-std::string problem_text(group_problem p, std::string_view root, std::string_view label, size_t cap) {
+std::string problem_text(group_problem p, std::string_view root, std::string_view label, size_t cap,
+        std::string_view allowed) {
     switch (p) {
         case group_problem::bad_header:
             return fmt::format("the value of {}.{} is empty or holds a ':'", root, label);
         case group_problem::bad_option:
             return fmt::format("an option name isn't one level of a-z, 0-9 and _ (at most {})",
                     max_config_group_option_len);
+        case group_problem::unknown_option:
+            return fmt::format("an option name isn't one of {}", allowed);
         case group_problem::empty_value:
             return "an option value is empty";
         case group_problem::too_long:
@@ -163,7 +179,7 @@ std::string problem_text(group_problem p, std::string_view root, std::string_vie
 
 // One message for every problem in a group, with at most max_reported_config_locations lines in it
 std::string group_problems_text(const group_problems& in_problems, std::string_view root,
-        std::string_view label, size_t cap) {
+        std::string_view label, size_t cap, std::string_view allowed) {
     auto r = fmt::format("Ignoring config group {}.{}:", root, label);
     auto budget = max_reported_config_locations;
     bool first = true;
@@ -177,7 +193,7 @@ std::string group_problems_text(const group_problems& in_problems, std::string_v
         const auto n = std::min(budget, w.size());
         budget -= n;
 
-        r += fmt::format("{} {} ({})", first ? "" : ";", problem_text(static_cast<group_problem>(i), root, label, cap),
+        r += fmt::format("{} {} ({})", first ? "" : ";", problem_text(static_cast<group_problem>(i), root, label, cap, allowed),
                 config_locations_text(std::vector<config_location>(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(n)), w.size()));
         first = false;
     }
@@ -238,6 +254,26 @@ std::string label_as_written(const config_definition_entry& in_root, size_t in_p
     return r;
 }
 
+// The bare root line a group with only options reads as: at its first option in load order, with
+// the label as that option spelled it
+config_definition_entry implicit_root_line(const config_definition_entry& in_first, const std::string& in_prefix,
+        const std::string& in_label) {
+    config_definition_entry r;
+
+    r.key = in_prefix + in_label;
+
+    // Cut to the key's length, so label_as_written can take the label's case from it
+    if (in_first.key_as_written.size() > r.key.size())
+        r.key_as_written = in_first.key_as_written.substr(0, r.key.size());
+
+    r.value = label_as_written(r, in_prefix.size(), in_label);
+    r.bare = true;
+    r.where = in_first.where;
+    r.seq = in_first.seq;
+
+    return r;
+}
+
 bool needs_quotes(const opt_pair& in_opt) {
     return in_opt.quoted || in_opt.val.find(',') != std::string::npos;
 }
@@ -245,12 +281,14 @@ bool needs_quotes(const opt_pair& in_opt) {
 }
 
 config_definition_set assemble_config_definitions(std::string_view in_root,
-        std::vector<config_definition_entry> in_entries, size_t in_max_line_len) {
+        std::vector<config_definition_entry> in_entries, size_t in_max_line_len,
+        const config_group_root& in_rules) {
     config_definition_set ret;
     std::vector<config_definition> defs;
 
     const std::string root{in_root};
     const std::string prefix = root + ".";
+    const auto allowed = allowed_options_text(in_rules);
 
     // A group fits in one root=line, with its newline and fgets' terminator
     const size_t cap = in_max_line_len > root.size() + 3 ? in_max_line_len - root.size() - 3 : 0;
@@ -263,6 +301,7 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
         if (e.key == root) {
             auto d = config_definition::from_line(std::move(e.value), std::move(e.where.file), e.where.line);
             d.load_seq = e.seq;
+            d.last_load_seq = e.seq;
             defs.push_back(std::move(d));
             continue;
         }
@@ -300,7 +339,7 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
         return a->seq < b->seq;
     };
 
-    // Groups with a root line, in the order of their first one
+    // Groups with a root line (written, or implicit), in the order of their first one
     std::vector<std::pair<const std::string *, pending_group *>> rooted;
 
     // Groups with no root line, and groups set more than once, each get one message per root
@@ -310,6 +349,11 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
     for (auto& [label, g] : groups) {
         std::stable_sort(g.roots.begin(), g.roots.end(), by_seq);
         std::stable_sort(g.options.begin(), g.options.end(), by_seq);
+
+        if (g.roots.empty() && in_rules.implicit_root && !g.options.empty()) {
+            g.implicit = implicit_root_line(*g.options[0], prefix, label);
+            g.roots.push_back(&*g.implicit);
+        }
 
         if (g.roots.empty()) {
             no_root.add(label, g.options, 0);
@@ -379,6 +423,11 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
                 continue;
             }
 
+            if (!in_rules.allows_option(name)) {
+                problems.add(group_problem::unknown_option, o->where);
+                continue;
+            }
+
             // The same quote handling as an option in one line: every '"' is dropped
             opt_pair p;
             p.opt = name;
@@ -402,7 +451,7 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
         const auto written_label = label_as_written(r, prefix.size(), label);
 
         // A label given with an explicit header names the source
-        if (problems.empty() && !r.bare && !named)
+        if (problems.empty() && !r.bare && !named && in_rules.label_names)
             opts.push_back({"name", written_label, 0});
 
         // Duplicates of one name keep their load order
@@ -421,7 +470,7 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
         }
 
         if (!problems.empty()) {
-            ret.errors.push_back(group_problems_text(problems, root, label, cap));
+            ret.errors.push_back(group_problems_text(problems, root, label, cap, allowed));
             continue;
         }
 
@@ -450,13 +499,14 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
 
         if (!same) {
             problems.add(group_problem::unrepresentable, r.where);
-            ret.errors.push_back(group_problems_text(problems, root, label, cap));
+            ret.errors.push_back(group_problems_text(problems, root, label, cap, allowed));
             continue;
         }
 
         d.def_origin = config_definition::origin::group;
         d.group_label = written_label;
         d.load_seq = r.seq;
+        d.last_load_seq = g->options.empty() ? r.seq : std::max(r.seq, g->options.back()->seq);
         defs.push_back(std::move(d));
     }
 

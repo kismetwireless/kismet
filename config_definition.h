@@ -27,8 +27,11 @@
 //
 //   kismet.source.<label>                 bare root line: the label, as written, is the header
 //   kismet.source.<label>=<header>        root line with a value; adds name=<label> when the
-//                                         group sets no name
+//                                         group sets no name and the root's label_names is set
 //   kismet.source.<label>.<option>=<v>    one option; the whole value, commas included
+//
+// Each root's rules (config_group_root) say whether a root line is required, whether a valued
+// root line adds name=, and which option names a group may set.
 //
 // A group's line() is header:options with the options stable-sorted by name, so it doesn't
 // change when the lines are reordered or one is overridden.  An option set twice keeps both,
@@ -44,6 +47,7 @@
 #include <string_view>
 #include <vector>
 
+#include "config_names.h"
 #include "util.h"
 
 // Where a config line is, for messages
@@ -114,12 +118,18 @@ public:
     const std::string& file() const { return source_file; }
     int file_line() const { return source_line; }
 
-    // Load order position in the config; 0 when not from a config file
+    // Load order position in the config; 0 when not from a config file.  A group stands at its
+    // root line, or at its first option when the root doesn't need one.
     uint64_t seq() const { return load_seq; }
+
+    // The load order position of its latest line: seq() for a one-line definition, the latest
+    // of the root line and options for a group (an option an override replaced is that late)
+    uint64_t last_seq() const { return last_load_seq; }
 
 private:
     friend config_definition_set assemble_config_definitions(std::string_view in_root,
-            std::vector<config_definition_entry> in_entries, size_t in_max_line_len);
+            std::vector<config_definition_entry> in_entries, size_t in_max_line_len,
+            const config_group_root& in_rules);
 
     config_definition() = default;
 
@@ -135,6 +145,7 @@ private:
     std::string source_file;
     int source_line = 0;
     uint64_t load_seq = 0;
+    uint64_t last_load_seq = 0;
 };
 
 struct config_definition_set {
@@ -155,9 +166,8 @@ inline constexpr size_t max_config_definition_groups = 1024;
 // Groups with no root line, or set twice, share one message per root naming up to this many
 inline constexpr size_t max_reported_config_groups = 10;
 
-// Label and option name lengths
+// Label length; option names are capped by max_config_group_option_len (config_names.h)
 inline constexpr size_t max_config_group_label_len = 64;
-inline constexpr size_t max_config_group_option_len = 64;
 
 // 1-64 of [a-z0-9_-], starting with a letter or '_'; the label as the key holds it, lowercased
 bool config_group_label_valid(std::string_view in_label);
@@ -168,8 +178,10 @@ bool config_group_option_valid(std::string_view in_name);
 // Every definition of in_root from its config lines: one-line values and tree groups, in load
 // order.  A group with any bad line is left out whole, with one error.  in_max_line_len is the
 // config parser's line limit, newline included; a group must fit in one in_root= line.
+// in_rules are the root's group rules; its name isn't read.
 config_definition_set assemble_config_definitions(std::string_view in_root,
-        std::vector<config_definition_entry> in_entries, size_t in_max_line_len);
+        std::vector<config_definition_entry> in_entries, size_t in_max_line_len,
+        const config_group_root& in_rules = default_config_group_rules);
 
 // A key an override file sets under a group root; replaces is false when every line for it is +=
 struct config_override_key {
