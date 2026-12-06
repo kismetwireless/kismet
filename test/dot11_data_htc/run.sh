@@ -70,7 +70,7 @@ replay() {
     # The first copy of a key wins, so the run's own lines go first
     : > "$WORK/$run/override.conf"
     [ -n "$extra" ] && printf "%s\n" "$extra" >> "$WORK/$run/override.conf"
-    printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=true\nlog_types=pcapng\nlog_prefix=%s/\nlog_title=htc\nhttpd_username=htctest\nhttpd_password=htctest\nhelper_binary_path=%s\n" \
+    printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=true\nlogging.types=pcapng\nlogging.prefix=%s/\nlogging.title=htc\nhttpd.username=htctest\nhttpd.password=htctest\nkismet.helpers.path=%s\n" \
         "$PORT" "$WORK/$run" "$K" >> "$WORK/$run/override.conf"
 
     (cd "$K" && exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/$run/home" --confdir "$K/conf" \
@@ -106,10 +106,10 @@ replay() {
 
 fail=0
 replay normal frames "" || fail=1
-replay hidedata frames "hidedata=true" || fail=1
-replay filter frames "dot11_content_filter_default=block" || fail=1
+replay hidedata frames "dot11.hide_data=true" || fail=1
+replay filter frames "dot11.content_filter.default=block" || fail=1
 replay sweep sweep "" || fail=1
-replay sweep_hidedata sweep "hidedata=true" || fail=1
+replay sweep_hidedata sweep "dot11.hide_data=true" || fail=1
 
 python3 -I - "$WORK" <<'EOF' || fail=1
 import glob, json, struct, sys

@@ -272,7 +272,7 @@ def build(name):
         out += pool_beacons(AP, homes + names(b"kbp", 20), 5_000 * MS, 600)
         return [out]
     if name == "pool9":
-        # one BSSID beaconing 9 SSIDs: under dot11_karma_min_pool
+        # one BSSID beaconing 9 SSIDs: under dot11.karma.min_pool
         return [pool_beacons(AP, names(b"nine", 9), 0, 600)]
     if name == "threebss":
         # three BSSIDs, one SSID each

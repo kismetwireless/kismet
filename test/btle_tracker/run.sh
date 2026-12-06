@@ -1,6 +1,6 @@
 #!/bin/bash
 # Replay the BTLE tracker test pcap through a Kismet build and check the decoded tracker fields,
-# once with the default settings and once with btle_ignore_random=true.
+# once with the default settings and once with btle.random.ignore=true.
 #
 # Usage: test/btle_tracker/run.sh [kismet build dir]
 # Needs python3 and curl; uses port $BTLE_TRACKER_TEST_PORT (2598 by default) on 127.0.0.1, and
@@ -92,7 +92,7 @@ for mac in ("42:00:00:5a:fd:03", "42:00:00:4c:00:03", "42:00:00:aa:fe:02", "42:0
     d = devs.get(mac)
     if ignore_random:
         if d is not None:
-            bad.append(mac + " kept with btle_ignore_random")
+            bad.append(mac + " kept with btle.random.ignore")
     elif d is None:
         bad.append(mac + " missing")
     elif "btle.device.tracker" in d.get("btle.device", {}):
@@ -125,7 +125,7 @@ print("\n".join(bad))
 fail=0
 for ignore in false true; do
     mkdir -p "$WORK/$ignore/home"
-    printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=trackertest\nhttpd_password=trackertest\nhelper_binary_path=%s\nbtle_ignore_random=%s\n" \
+    printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=trackertest\nhttpd.password=trackertest\nkismet.helpers.path=%s\nbtle.random.ignore=%s\n" \
         "$PORT" "$K" "$ignore" > "$WORK/$ignore/override.conf"
 
     (cd "$K" && exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/$ignore/home" --confdir "$K/conf" \
@@ -136,7 +136,7 @@ for ignore in false true; do
     up=0
     for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && { up=1; break; }; sleep 1; done
     if [ $up = 0 ]; then
-        echo "FAIL btle_ignore_random=$ignore: Kismet did not start:"; tail -5 "$WORK/$ignore/kismet.log"
+        echo "FAIL btle.random.ignore=$ignore: Kismet did not start:"; tail -5 "$WORK/$ignore/kismet.log"
         kill $pid 2>/dev/null; wait $pid 2>/dev/null; fail=1; continue
     fi
     sleep 5
@@ -147,9 +147,9 @@ for ignore in false true; do
 
     bad=$(check $ignore < "$WORK/$ignore/devices.json")
     if [ -z "$bad" ]; then
-        echo "ok   btle_ignore_random=$ignore"
+        echo "ok   btle.random.ignore=$ignore"
     else
-        echo "FAIL btle_ignore_random=$ignore:"; echo "$bad" | sed 's/^/     /'
+        echo "FAIL btle.random.ignore=$ignore:"; echo "$bad" | sed 's/^/     /'
         fail=1
     fi
 done

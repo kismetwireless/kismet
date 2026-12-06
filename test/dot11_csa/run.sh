@@ -47,7 +47,7 @@ ORDER="realswitch realswitch5 realecsa lossy multisource probes cancel reboot ba
        air14 air11 owntsf hold rise badchan crossband actbadchan actcrossband actvalid actflood
        poison_owntsf poison_air11 poison_hold"
 
-printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=csatest\nhttpd_password=csatest\nhelper_binary_path=%s\n" \
+printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=csatest\nhttpd.password=csatest\nkismet.helpers.path=%s\n" \
     "$PORT" "$K" > "$WORK/override.conf"
 
 fail=0

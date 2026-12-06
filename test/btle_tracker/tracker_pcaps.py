@@ -14,7 +14,7 @@
 #   42:00:00:b2:fc:01  DULT only, separated, network ID 7, proprietary payload
 #   42:00:00:b2:fc:02  Google FMDN (normal) and DULT (separated, network ID 2) in turns
 #   42:00:00:00:00:99  plain advertiser with a name and no service data
-#   c2:00:00:00:00:98  plain advertiser with a static address, kept with btle_ignore_random,
+#   c2:00:00:00:00:98  plain advertiser with a static address, kept with btle.random.ignore,
 #                      with 16-bit service data (FEAF)
 #   c2:00:00:00:00:97  static address, a service UUID list (FEAF), 32-bit and 128-bit service data
 #   c2:00:00:00:00:96  iBeacon, UUID 00..0f, major 1, minor 2, -59 dBm at 1 m

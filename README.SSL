@@ -16,21 +16,25 @@ xx. Enabling SSL
 
     SSL is enabled in the kismet_httpd.conf configuration file by setting
 
-    httpd_ssl=true
+    httpd.ssl.enabled=true
 
-    Kismet then serves HTTPS on httpd_ssl_port (2502 by default), alongside
-    plain HTTP on httpd_port.
+    Kismet then serves HTTPS on httpd.ssl.port (2502 by default), alongside
+    plain HTTP on httpd.port.
 
     To use your own certificate, provide a PEM-formatted certificate and key:
 
-    httpd_ssl_cert=/path/to/cert
+    httpd.ssl.cert=/path/to/cert
     and
-    httpd_ssl_key=/path/to/key
+    httpd.ssl.key=/path/to/key
 
     Otherwise Kismet makes its own certificate authority in
-    httpd_ssl_dir (~/.kismet/ssl/ by default) and a certificate for this
+    httpd.ssl.dir (~/.kismet/ssl/ by default) and a certificate for this
     host's name, name.local, and private IPv4 addresses.  More names and
-    addresses can be added with httpd_ssl_names=name,address,...
+    addresses can be added with httpd.ssl.names=name,address,...
+
+    Older configs name these options httpd_ssl, httpd_ssl_port,
+    httpd_ssl_cert, httpd_ssl_key, httpd_ssl_dir and httpd_ssl_names; the old
+    names still work.
 
     Install the CA (kismet_ca.pem, or download it from the "Install as an
     app" settings in the web UI) on the phones and browsers that will use
@@ -40,7 +44,7 @@ xx. Enabling SSL
     private addresses, so it can't be used to impersonate other sites.
 
     To start over with a new CA, stop Kismet and remove the files in
-    httpd_ssl_dir.
+    httpd.ssl.dir.
 
 xx. Getting a certificate
 
@@ -140,9 +144,9 @@ xx. Generating a self-signed certificate
     copied your .pem and .key files into ~/.kismet/ssl/, you would configure
     Kismet:
 
-        httpd_ssl=true
-        httpd_ssl_cert=%h/.kismet/ssl/kismet.pem
-        httpd_ssl_key=%h/.kismet/ssl/kismet.key
+        httpd.ssl.enabled=true
+        httpd.ssl.cert=%h/.kismet/ssl/kismet.pem
+        httpd.ssl.key=%h/.kismet/ssl/kismet.key
 
 xx. Converting certificates
 
@@ -176,7 +180,7 @@ xx. Intermediary certificates
 
     And use the combined certificate in your kismet_httpd.conf:
 
-        httpd_ssl_cert=%h/.kismet/ssl/combo.pem
+        httpd.ssl.cert=%h/.kismet/ssl/combo.pem
 
     The order of certificate files is important:  Your server certificate 
     must come before the intermediary certificate.

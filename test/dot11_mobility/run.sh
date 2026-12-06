@@ -32,7 +32,7 @@ expect() {
 }
 ORDER="rsn rsn_mdie mdie_rsn mdie"
 
-printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=mobilitytest\nhttpd_password=mobilitytest\nhelper_binary_path=%s\n" \
+printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=mobilitytest\nhttpd.password=mobilitytest\nkismet.helpers.path=%s\n" \
     "$PORT" "$K" > "$WORK/override.conf"
 
 fail=0

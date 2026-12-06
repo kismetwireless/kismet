@@ -316,7 +316,7 @@ the `END` slice and the `END` clock anchor all land. Whether the stop is a REST
 process group), the in-db stream is byte-identical to what the port produced
 and ends in a confirmed `END` with no gaps. The rest of this note is about a stop
 WITHOUT it: an older helper, a close that ran out of its grace, or
-`datasource_graceful_close=false`.
+`kismet.sources.graceful_close=false`.
 
 **Without the graceful close, the in-db stream can end one read before the
 stop.** Every delivered slice still equals the port's bytes at its offset, but the read
@@ -337,7 +337,7 @@ witnesses:
   - A Kismet-driven stop reaches the teardown through the graceful close, so
     it ends in `END`. A stream still has none when it comes from an older
     helper, a close that ran out of its grace, a server run with
-    `datasource_graceful_close=false`, or a source that died (next witness but
+    `kismet.sources.graceful_close=false`, or a source that died (next witness but
     one). Its end is then unconfirmed: whole, or short by the read(s) in flight
     at the close (see above).
 - **The `RawDiagDrop` row.** The first time a live source drops a slice, it also
@@ -443,7 +443,7 @@ is found only after about 250 ms of quiet, so a writer that opens within about
 stop cancels the capture thread first, so on that path there is no totals
 line and no `END`. The stream can also end short by the read(s) in flight at
 the close, in whole frames (see above). Setting
-`kis_log_packets=false` in `kismet_logging.conf` keeps the slices out of the
+`logging.kismetdb.packets=false` in `kismet_logging.conf` keeps the slices out of the
 kismetdb entirely.
 
 ## F3: armed, not relayed

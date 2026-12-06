@@ -1,5 +1,5 @@
 # Synthetic pcaps for Wi-Fi devices taking the DHCP name of the Ethernet device linked to them
-# (entity_link_names): Ethernet (DLT 1) and raw 802.11 (DLT 105) captures, each with a second
+# (entity.names.enabled): Ethernet (DLT 1) and raw 802.11 (DLT 105) captures, each with a second
 # capture of frames that must come after the names are inherited (replayed throttled behind
 # filler frames), and a pair for the run where the Ethernet record expires.  Every address is
 # synthetic: MACs 02:xx or 00:00:5e:00:53:xx, IPv4 192.0.2/24 and 198.51.100/24, generic names.
@@ -7,7 +7,7 @@
 # Usage: link_pcaps.py <outdir>
 # writes wire.pcap wifi.pcap wire-late.pcap wifi-late.pcap expire-wire.pcap expire-wifi.pcap
 # and manifest.json: per Wi-Fi MAC the link's expected confidence and kind, and the name and
-# name source expected with entity_link_names on and off, a name it must have shown on the
+# name source expected with entity.names.enabled on and off, a name it must have shown on the
 # way (ever), and a user name the runner sets.  check_link_names.py reads it.
 import json, os, struct, sys
 
@@ -47,7 +47,7 @@ def wire_name(o, m, name, t=WIRED_T):
 expect = {}
 aid = [0]
 
-# on/off: (name, source) at the end with entity_link_names on and off; source None, "dhcp" or
+# on/off: (name, source) at the end with entity.names.enabled on and off; source None, "dhcp" or
 # "linked_dhcp".  ever: (name, source) seen at some point with it on.
 def want(m, conf, kind, on, off, ever=None, user=None, wired=None):
     expect[macs(m).upper()] = {"confidence": conf, "kind": kind, "on": list(on), "off": list(off),
@@ -177,7 +177,7 @@ def expire_captures(d):
     m = mac("00:00:5e:00:53:70")
 
     air.add(beacon(AP, SSID, nseq()))
-    # More frames than tracker_device_packets (link_run.sh: 10), so only the Ethernet record expires
+    # More frames than tracker.devices.timeout_packets (link_run.sh: 10), so only the Ethernet record expires
     client(air, m, n=12, ip="198.51.100.112")
     wire.add(wire_arp(m, "192.0.2.112"))
     wire_name(wire, m, b"wired-exp")

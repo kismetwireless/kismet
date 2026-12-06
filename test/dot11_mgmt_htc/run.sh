@@ -77,9 +77,9 @@ fi
 
 # The reason code alerts are off by default; the HT Control field read as a reason is invalid.
 # The reason capture raises several of each in one burst, so none may be throttled
-printf "alert=DEAUTHCODEINVALID,100/min,100/sec\nalert=DISCONCODEINVALID,100/min,100/sec\n" > "$WORK/override.conf"
-printf "alert=BCMWPSMONITOR,100/min,100/sec\nalert=WPSFRAGPROBE,100/min,100/sec\n" >> "$WORK/override.conf"
-printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=htctest\nhttpd_password=htctest\nhelper_binary_path=%s\n" \
+printf "alerts.rate=DEAUTHCODEINVALID,100/min,100/sec\nalerts.rate=DISCONCODEINVALID,100/min,100/sec\n" > "$WORK/override.conf"
+printf "alerts.rate=BCMWPSMONITOR,100/min,100/sec\nalerts.rate=WPSFRAGPROBE,100/min,100/sec\n" >> "$WORK/override.conf"
+printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=htctest\nhttpd.password=htctest\nkismet.helpers.path=%s\n" \
     "$PORT" "$K" >> "$WORK/override.conf"
 
 # replay <capture>: leaves the summary in $WORK/<capture>/summary.json

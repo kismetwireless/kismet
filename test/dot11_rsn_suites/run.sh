@@ -20,7 +20,7 @@ fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rsn-suites-test.XXXXXX") || exit 1
 if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT; fi
 
-printf "httpd_bind_address=127.0.0.1\nhttpd_port=%s\nremote_capture_enabled=false\nenable_logging=false\nhttpd_username=rsntest\nhttpd_password=rsntest\nhelper_binary_path=%s\n" \
+printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=rsntest\nhttpd.password=rsntest\nkismet.helpers.path=%s\n" \
     "$PORT" "$K" > "$WORK/override.conf"
 
 mkdir -p "$WORK/home"

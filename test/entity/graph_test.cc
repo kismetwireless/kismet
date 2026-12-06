@@ -729,7 +729,7 @@ static void test_index_defer() {
     CHECK(y.check(why));
 }
 
-// The tracker's loop over a graph and index: a link refused at entity_max_edges is retried
+// The tracker's loop over a graph and index: a link refused at entity.graph.max_edges is retried
 // after an edge is removed, and made
 static void test_retry_after_cap() {
     params p;

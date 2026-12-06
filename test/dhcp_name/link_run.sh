@@ -1,6 +1,6 @@
 #!/bin/bash
 # Replay the linked-name test captures (link_pcaps.py) through a Kismet build: with
-# entity_link_names on (polling the device list while the late captures play, and setting a user
+# entity.names.enabled on (polling the device list while the late captures play, and setting a user
 # name on one client), off, and in a run where the Ethernet record expires.  Checks names, links
 # and status over the REST API and in the kismetdb log (check_link_names.py), and that KML, GPX
 # and WiGLE CSV from the log parse strictly.  Takes about two and a half minutes (the expiry run
@@ -86,40 +86,40 @@ PY
 fail=0
 bad() { echo "FAIL $*"; fail=1; }
 
-# run MODE: replay with entity_link_names on or off, or the expiry captures, then check
+# run MODE: replay with entity.names.enabled on or off, or the expiry captures, then check
 run() {
     local mode=$1 d=$WORK/$1 names=true pid i n prev=-1 same=0 rc db min=16 max=90 user_set=0 key body
     mkdir -p "$d/home" "$d/logs"
     [ "$mode" = off ] && names=false
     cp "$WORK"/pcaps/*.pcap "$d/"
     {
-        echo "entity_link_names=$names"
+        echo "entity.names.enabled=$names"
         if [ "$mode" = expire ]; then
             # Devices with fewer than 10 packets expire at the first minute check
-            echo "tracker_device_timeout=1"
-            echo "tracker_device_packets=10"
+            echo "tracker.devices.timeout=1"
+            echo "tracker.devices.timeout_packets=10"
         fi
-        echo "httpd_bind_address=127.0.0.1"
-        echo "httpd_port=$PORT"
-        echo "httpd_username=linktest"
-        echo "httpd_password=linktest"
-        echo "remote_capture_enabled=false"
-        echo "enable_logging=true"
-        echo "log_types=kismet"
-        echo "log_prefix=$d/logs/"
-        echo "log_title=links"
-        echo "helper_binary_path=$K"
+        echo "httpd.bind_address=127.0.0.1"
+        echo "httpd.port=$PORT"
+        echo "httpd.username=linktest"
+        echo "httpd.password=linktest"
+        echo "kismet.remote_capture.enabled=false"
+        echo "logging.enabled=true"
+        echo "logging.types=kismet"
+        echo "logging.prefix=$d/logs/"
+        echo "logging.title=links"
+        echo "kismet.helpers.path=$K"
         # Open ocean, so the KML and GPX exports have devices to name
-        echo "gps=virtual:lat=-30.0,lon=-25.0,alt=0"
+        echo "kismet.gps=virtual:lat=-30.0,lon=-25.0,alt=0"
         if [ "$mode" = expire ]; then
-            echo "source=$d/expire-wire.pcap:name=wire,type=pcapfile"
-            echo "source=$d/expire-wifi.pcap:name=wifi,type=pcapfile"
+            echo "kismet.source=$d/expire-wire.pcap:name=wire,type=pcapfile"
+            echo "kismet.source=$d/expire-wifi.pcap:name=wifi,type=pcapfile"
         else
-            echo "source=$d/wire.pcap:name=wire,type=pcapfile"
-            echo "source=$d/wifi.pcap:name=wifi,type=pcapfile"
+            echo "kismet.source=$d/wire.pcap:name=wire,type=pcapfile"
+            echo "kismet.source=$d/wifi.pcap:name=wifi,type=pcapfile"
             # Throttled behind filler frames, so their frames come after the names are inherited
-            echo "source=$d/wire-late.pcap:name=wirelate,type=pcapfile,pps=10"
-            echo "source=$d/wifi-late.pcap:name=wifilate,type=pcapfile,pps=10"
+            echo "kismet.source=$d/wire-late.pcap:name=wirelate,type=pcapfile,pps=10"
+            echo "kismet.source=$d/wifi-late.pcap:name=wifilate,type=pcapfile,pps=10"
         fi
     } > "$d/override.conf"
 
