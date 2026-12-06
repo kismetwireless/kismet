@@ -316,21 +316,23 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
             continue;
         }
 
-        // The first in load order wins, as for any option set twice
+        // The first in load order wins, as for any option set twice; its line is listed first
         if (g.roots.size() > 1)
-            twice.add(label, g.roots, 1);
+            twice.add(label, g.roots, 0);
 
         rooted.emplace_back(&label, &g);
     }
 
     if (no_root.groups > 0) {
-        ret.errors.push_back(fmt::format("Ignoring config groups under {} with options but no {}.<label> line: {} ({})",
-                    root, root, no_root.labels_text(), config_locations_text(no_root.where, no_root.lines)));
+        ret.errors.push_back(fmt::format("Ignoring config group{} under {} with options but no {}.<label> line: {} ({})",
+                    no_root.groups == 1 ? "" : "s", root, root, no_root.labels_text(),
+                    config_locations_text(no_root.where, no_root.lines)));
     }
 
     if (twice.groups > 0) {
-        ret.errors.push_back(fmt::format("Config groups under {} are set more than once, using the first: {} ({})",
-                    root, twice.labels_text(), config_locations_text(twice.where, twice.lines)));
+        ret.errors.push_back(fmt::format("Config group{} under {} {} set more than once, using the first line "
+                    "of each: {} ({})", twice.groups == 1 ? "" : "s", root, twice.groups == 1 ? "is" : "are",
+                    twice.labels_text(), config_locations_text(twice.where, twice.lines)));
     }
 
     std::stable_sort(rooted.begin(), rooted.end(), [](const auto& a, const auto& b) {
