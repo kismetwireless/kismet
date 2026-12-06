@@ -664,6 +664,29 @@ std::vector<config_file::sourced_value> config_file::fetch_opt_vec_sourced(const
     return ret;
 }
 
+std::vector<config_definition> config_file::fetch_opt_definitions(const std::string& in_key) {
+    const auto key = option_name(in_key);
+
+    std::vector<config_entity> ents;
+
+    {
+        kis_lock_guard<kis_mutex> lk(config_locker, "config_file fetch_opt_definitions");
+
+        auto cmitr = config_map.find(key);
+        if (cmitr != config_map.end())
+            ents = cmitr->second;
+    }
+
+    // Split outside the lock
+    std::vector<config_definition> ret;
+    ret.reserve(ents.size());
+
+    for (auto& e : ents)
+        ret.push_back(config_definition::from_line(std::move(e.value), std::move(e.sourcefile), e.line));
+
+    return ret;
+}
+
 int config_file::fetch_opt_bool(std::string in_key, int dvalue) {
     // Don't lock, we're locked in fetchopt
     // local_locker lock(&config_locker);
