@@ -19,6 +19,7 @@
 #include "config.h"
 
 #include "kis_datasource.h"
+#include "config_definition.h"
 #include "configfile.h"
 #include "environment_report.h"
 #include "datasourcetracker.h"
@@ -1274,35 +1275,26 @@ namespace {
 }
 
 bool kis_datasource::parse_source_definition(std::string in_definition) {
+    const auto def = config_definition::from_line(std::move(in_definition));
+
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource parse_interface");
 
     local_uuid = false;
 
-    std::string interface;
-
-    size_t cpos = in_definition.find(":");
-
-    // Turn the rest into an opt vector
-    std::vector<opt_pair> options;
+    set_int_source_interface(def.header());
 
     // If there's no ':' then there are no options
-    if (cpos == std::string::npos) {
-        set_int_source_interface(in_definition);
-        set_source_name(in_definition);
+    if (!def.has_options()) {
+        set_source_name(def.header());
     } else {
-        // Slice the interface
-        set_int_source_interface(in_definition.substr(0, cpos));
-
         // Blow up if we fail parsing
-        if (string_to_opts(in_definition.substr(cpos + 1,
-                        in_definition.size() - cpos - 1), ",", &options) < 0) {
+        if (!def.options_split())
             return false;
-        }
 
-        // Throw into a nice keyed dictionary so other elements of the DS can use it
-        for (auto i = options.begin(); i != options.end(); ++i) {
-            source_definition_opts[str_lower((*i).opt)] = (*i).val;
-        }
+        // Merged into the keyed dictionary other elements of the DS use; lowercased names,
+        // the last of a repeated option wins, and options from an earlier definition stay
+        for (const auto& [k, v] : def.last_wins_map())
+            source_definition_opts[k] = v;
     }
 
     // Append and override
@@ -1443,23 +1435,22 @@ bool kis_datasource::is_secret_definition_opt(const std::string& in_key) {
 }
 
 std::string kis_datasource::redact_source_definition(const std::string& in_definition) {
-    auto cpos = in_definition.find(':');
+    const auto def = config_definition::from_line(in_definition);
 
-    if (cpos == std::string::npos)
+    if (!def.has_options())
         return in_definition;
 
-    std::vector<opt_pair> options;
-
     // Never echo a definition we can't split into options; it might hold a secret
-    if (string_to_opts(in_definition.substr(cpos + 1), ",", &options) < 0)
-        return in_definition.substr(0, cpos) + ":<redacted>";
+    if (!def.options_split())
+        return def.header() + ":<redacted>";
 
     std::stringstream ss;
-    ss << in_definition.substr(0, cpos) << ":";
+    ss << def.header() << ":";
 
     bool comma = false;
 
-    for (const auto& o : options) {
+    // In the order written, duplicates kept
+    for (const auto& o : def.elements()) {
         if (comma)
             ss << ",";
         comma = true;

@@ -54,6 +54,7 @@
 
 #include "globalregistry.h"
 
+#include "config_definition.h"
 #include "configfile.h"
 #include "messagebus.h"
 
@@ -1056,14 +1057,15 @@ int main(int argc, char *argv[], char *envp[]) {
     // Load alerts from the config
     auto config_alerts = Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.startup");
 
+    // HEADER:free text; the text after the first ':' is the alert, not options
     for (const auto& a : config_alerts) {
-        header_value_config hc(a);
+        const auto def = config_definition::from_line(a);
 
-        if (hc.get_raw().length() == 0)
+        if (def.options_text().length() == 0)
             continue;
 
-        alertracker->raise_one_shot(hc.get_header(), "SYSTEM", kis_alert_severity::critical,
-                hc.get_raw(), -1);
+        alertracker->raise_one_shot(def.header(), "SYSTEM", kis_alert_severity::critical,
+                def.options_text(), -1);
     }
 
     // Complain about running as root

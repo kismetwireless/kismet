@@ -18,6 +18,7 @@
 
 #include "config.h"
 #include "kis_gps.h"
+#include "config_definition.h"
 
 #include "messagebus.h"
 #include "timetracker.h"
@@ -68,29 +69,18 @@ bool kis_gps::open_gps(std::string in_definition) {
     // here but it's easier to just do it again and happens very very rarely
 
     // kismet.gps=type:name=whatever,etc=something
-   
-    size_t cpos = in_definition.find(":");
-
-    // Turn the rest into an opt vector
-    std::vector<opt_pair> options;
-
-    std::string types;
+    const auto def = config_definition::from_line(in_definition);
 
     // If there's no ':' then there are no options
-    if (cpos == std::string::npos) {
-        types = in_definition;
-    } else {
-        types = in_definition.substr(0, cpos);
-
+    if (def.has_options()) {
         // Blow up if we fail parsing
-        if (string_to_opts(in_definition.substr(cpos + 1, 
-                        in_definition.size() - cpos - 1), ",", &options) < 0) {
+        if (!def.options_split())
             return false;
-        }
 
-        for (auto i = options.begin(); i != options.end(); ++i) {
-            source_definition_opts[str_lower((*i).opt)] = (*i).val;
-        }
+        // Lowercased names, the last of a repeated option wins, and options from an
+        // earlier definition stay
+        for (const auto& [k, v] : def.last_wins_map())
+            source_definition_opts[k] = v;
     }
 
     // A reconnect reopens with the same definition; keep the name instead of finding

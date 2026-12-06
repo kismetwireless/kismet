@@ -1,0 +1,466 @@
+/* The source and GPS definition readers themselves, on the reader corpus
+ * (test/config_definition/reader_corpus.h), with the server's own objects:
+ *
+ *  - kis_datasource::redact_source_definition;
+ *  - kis_datasource::parse_source_definition, on a fresh source and over an earlier definition:
+ *    interface, name, uuid, the definition as stored (raw and redacted), every option;
+ *  - datasource_tracker::open_datasource as given (type and uuid lookups, the probe's ','
+ *    typo check, a uuid already in use) and with type=rdtest added, through a test source type
+ *    that opens without a helper;
+ *  - gps_tracker::create_gps and kis_gps::open_gps through a test GPS type: name, uuid,
+ *    definition, priority, flags and every option; and the corpus as given (the type lookup).
+ *
+ * It prints one record per reader call plus the messages each sent, so the output of a build
+ * of master and a build of the change can be compared byte for byte (--dump), and checks known
+ * values either way.  Only API both have is used.
+ *
+ *   make test/datasource_definition/readers_test && test/datasource_definition/readers_test [--dump]
+ */
+
+#include "config.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "alertracker.h"
+#include "configfile.h"
+#include "datasourcetracker.h"
+#include "dlttracker.h"
+#include "entrytracker.h"
+#include "eventbus.h"
+#include "globalregistry.h"
+#include "gpstracker.h"
+#include "ipctracker_v2.h"
+#include "kis_datasource.h"
+#include "kis_gps.h"
+#include "kis_httpd_registry.h"
+#include "kis_net_beast_httpd.h"
+#include "messagebus.h"
+#include "packetchain.h"
+#include "streamtracker.h"
+#include "timetracker.h"
+
+#include "../config_definition/reader_corpus.h"
+
+static int failures = 0;
+static bool dump = false;
+
+#define CHECK(c) do { \
+    if (!(c)) { \
+        fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+        failures++; \
+    } \
+} while (0)
+
+// Printable and on one line: bytes outside 0x20-0x7e as \xNN, backslash doubled
+static std::string esc(const std::string& in) {
+    std::string r;
+
+    for (unsigned char c : in) {
+        if (c == '\\') {
+            r += "\\\\";
+        } else if (c < 0x20 || c > 0x7e) {
+            char b[8];
+            snprintf(b, sizeof(b), "\\x%02x", c);
+            r += b;
+        } else {
+            r += static_cast<char>(c);
+        }
+    }
+
+    return r;
+}
+
+template<typename... T>
+static void out(fmt::format_string<T...> in_fmt, T&&... in_args) {
+    if (dump)
+        printf("%s\n", fmt::format(in_fmt, std::forward<T>(in_args)...).c_str());
+}
+
+static std::string map_text(const std::map<std::string, std::string>& in) {
+    std::string r{"{"};
+
+    for (const auto& [k, v] : in)
+        r.append("[").append(esc(k)).append("]=[").append(esc(v)).append("]");
+
+    return r.append("}");
+}
+
+// Messages from the message bus, in order; collect() waits for a marker sent after them
+class message_capture {
+public:
+    void attach(const std::shared_ptr<event_bus>& in_eventbus) {
+        in_eventbus->register_listener(message_bus::event_message(),
+                [this](std::shared_ptr<eventbus_event> evt) {
+                    auto k = evt->get_event_content()->find(message_bus::event_message());
+                    if (k == evt->get_event_content()->end())
+                        return;
+
+                    auto msg = std::static_pointer_cast<tracked_message>(k->second);
+
+                    std::lock_guard<std::mutex> lk(m);
+                    lines.push_back(msg->get_message());
+                    cv.notify_all();
+                });
+    }
+
+    std::vector<std::string> collect() {
+        const auto marker = std::string{"@@readers-test-sync-"}.append(std::to_string(++sync_n));
+        _MSG(marker, MSGFLAG_INFO);
+
+        std::unique_lock<std::mutex> lk(m);
+        const bool seen = cv.wait_for(lk, std::chrono::seconds(10),
+                [&]() { return !lines.empty() && lines.back() == marker; });
+        CHECK(seen);
+
+        std::vector<std::string> r;
+        if (seen)
+            r.assign(lines.begin(), lines.end() - 1);
+        lines.clear();
+        return r;
+    }
+
+private:
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<std::string> lines;
+    unsigned int sync_n = 0;
+};
+
+static message_capture messages;
+
+static void out_messages() {
+    for (const auto& m : messages.collect())
+        out("  msg {}", esc(m));
+}
+
+// A source type that opens without a helper: it reads the definition as every source does
+class rd_datasource : public kis_datasource {
+public:
+    rd_datasource(shared_datasource_builder in_builder) :
+        kis_datasource(in_builder) { }
+
+    virtual ~rd_datasource() { }
+
+    virtual void open_interface(std::string in_definition, unsigned int in_transaction,
+            open_callback_t in_cb) override {
+        const bool ok = parse(in_definition);
+
+        if (ok && !local_uuid)
+            set_source_uuid(uuid(fmt::format("BBBBBBBB-0000-0000-0000-{:012X}", ++next_uuid)));
+
+        if (in_cb != nullptr)
+            in_cb(in_transaction, ok, ok ? "" : "definition not parsed");
+    }
+
+    bool parse(const std::string& in_definition) {
+        return parse_source_definition(in_definition);
+    }
+
+    std::map<std::string, std::string> opts() {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "readers_test opts");
+        return source_definition_opts;
+    }
+
+    // A failed open gets a random provisional UUID, which can't be compared between runs
+    std::string record(bool in_uuid = true) {
+        return fmt::format("iface=[{}] name=[{}] uuid=[{}] local_uuid={} def=[{}] redacted=[{}] hopgroup=[{}] "
+                "retry={} opts={}", esc(get_source_interface()), esc(get_source_name()),
+                in_uuid ? get_source_uuid().uuid_to_string() : "provisional", local_uuid, esc(get_source_definition()),
+                esc(get_source_definition_redacted()), esc(get_source_hop_group()), get_source_retry(),
+                map_text(opts()));
+    }
+
+    static unsigned int next_uuid;
+};
+
+unsigned int rd_datasource::next_uuid = 0;
+
+class rd_datasource_builder : public kis_datasource_builder {
+public:
+    rd_datasource_builder() :
+        kis_datasource_builder() {
+        register_fields();
+        reserve_fields(nullptr);
+        initialize();
+    }
+
+    virtual ~rd_datasource_builder() { }
+
+    virtual shared_datasource build_datasource(shared_datasource_builder in_sh_this) override {
+        return std::make_shared<rd_datasource>(in_sh_this);
+    }
+
+    virtual void initialize() override {
+        set_source_type("rdtest");
+        set_source_description("Definition reader test source");
+        set_probe_capable(false);
+        set_list_capable(false);
+        set_local_capable(true);
+        set_remote_capable(false);
+        set_passive_capable(false);
+        set_tune_capable(false);
+    }
+};
+
+// A GPS type that reads its definition as every GPS does and never connects
+class rd_gps : public kis_gps {
+public:
+    rd_gps(shared_gps_builder in_builder, uint64_t in_id) :
+        kis_gps(in_builder, in_id) { }
+
+    std::string record() {
+        std::map<std::string, std::string> o;
+        {
+            kis_lock_guard<kis_mutex> lk(gps_mutex, "readers_test gps opts");
+            o = source_definition_opts;
+        }
+
+        return fmt::format("name=[{}] uuid=[{}] def=[{}] priority={} dataonly={} reconnect={} opts={}",
+                esc(get_gps_name()), get_gps_uuid().uuid_to_string(), esc(get_gps_definition()),
+                get_gps_priority(), get_gps_data_only(), get_gps_reconnect(), map_text(o));
+    }
+};
+
+class rd_gps_builder : public kis_gps_builder {
+public:
+    rd_gps_builder() :
+        kis_gps_builder() {
+        initialize();
+    }
+
+    virtual void initialize() override {
+        set_int_gps_class("rdtest");
+        set_int_gps_class_description("Definition reader test GPS");
+        set_int_gps_priority(7);
+        set_int_default_name("rdgps");
+        set_int_singleton(false);
+    }
+
+    virtual shared_gps build_gps(shared_gps_builder in_builder, uint64_t in_id) override {
+        return std::make_shared<rd_gps>(in_builder, in_id);
+    }
+};
+
+static std::string header_of(const std::string& in_line) {
+    return in_line.substr(0, in_line.find(':'));
+}
+
+// The corpus line with its header replaced
+static std::string with_header(const std::string& in_header, const std::string& in_line,
+        const std::string& in_first_opt = "") {
+    std::string r{in_header};
+    const auto cpos = in_line.find(':');
+    const std::string opts = cpos == std::string::npos ? "" : in_line.substr(cpos + 1);
+
+    if (in_first_opt.empty() && cpos == std::string::npos)
+        return r;
+
+    r.append(":").append(in_first_opt);
+
+    if (!in_first_opt.empty() && cpos != std::string::npos)
+        r.append(",");
+
+    return r.append(opts);
+}
+
+static void test_redact(const std::vector<std::string>& corpus) {
+    for (const auto& l : corpus)
+        out("redact [{}] -> [{}]", esc(l), esc(kis_datasource::redact_source_definition(l)));
+
+    CHECK(kis_datasource::redact_source_definition("wlan0:password=hunter2,channels=\"1,6\",password=two") ==
+            "wlan0:password=<redacted>,channels=\"1,6\",password=<redacted>");
+    CHECK(kis_datasource::redact_source_definition("wlan0") == "wlan0");
+    CHECK(kis_datasource::redact_source_definition("wlan0:") == "wlan0:");
+}
+
+static void test_parse(const std::vector<std::string>& corpus, const shared_datasource_builder& in_builder) {
+    for (const auto& l : corpus) {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        const bool ok = ds->parse(l);
+        out("parse [{}] ok={} {}", esc(l), ok, ds->record());
+
+        // Over an earlier definition: its options stay unless this one sets them
+        auto ds2 = std::make_shared<rd_datasource>(in_builder);
+        ds2->parse("earlier:name=earlier,zz_held=kept,a=old,hopgroup=held");
+        const bool ok2 = ds2->parse(l);
+        out("reparse [{}] ok={} {}", esc(l), ok2, ds2->record());
+        out_messages();
+    }
+
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        CHECK(ds->parse("wlan0:Name=first,NAME=last,a=1"));
+        CHECK(ds->get_source_interface() == "wlan0");
+        CHECK(ds->get_source_name() == "last");
+        CHECK(ds->opts().at("a") == "1");
+    }
+
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        ds->parse("earlier:zz_held=kept");
+        CHECK(ds->parse("wlan0"));
+        CHECK(ds->get_source_name() == "wlan0");
+        CHECK(ds->opts().at("zz_held") == "kept");
+    }
+
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        CHECK(!ds->parse("wlan0:uuid=not-a-uuid"));
+    }
+
+    messages.collect();
+}
+
+static void test_open(const std::vector<std::string>& corpus, const std::shared_ptr<datasource_tracker>& dst) {
+    // Every path through open_datasource answers before it returns here: the test type opens
+    // at once, and no type can be probed
+    auto open = [&](const std::string& in_def) {
+        auto r = std::make_shared<std::string>("no answer");
+
+        dst->open_datasource(in_def, [r](bool success, std::string reason, shared_datasource ds) {
+                *r = fmt::format("success={} reason=[{}]", success, esc(reason));
+                if (ds != nullptr)
+                    r->append(" ").append(std::static_pointer_cast<rd_datasource>(ds)->record(success));
+            });
+
+        return *r;
+    };
+
+    for (const auto& l : corpus) {
+        out("open [{}] {}", esc(l), open(l));
+        out_messages();
+
+        const auto typed = with_header(header_of(l), l, "type=rdtest");
+        out("open-typed [{}] {}", esc(typed), open(typed));
+        out_messages();
+    }
+
+    // Known results either way
+    {
+        const auto r = open("wlan0,channel=6:name=x");
+        const auto m = messages.collect();
+        CHECK(r.find("success=false") == 0);
+        CHECK(std::any_of(m.begin(), m.end(), [](const std::string& s) {
+                    return s.find("Found a ',' in the source definition 'wlan0,...'") == 0; }));
+    }
+
+    {
+        const auto r = open("known0:TYPE=nosuch,type=rdtest,type=other,name=k0,uuid=CCCCCCCC-0000-0000-0000-000000000001");
+        messages.collect();
+        CHECK(r.find("success=true") == 0);
+        CHECK(r.find("name=[k0]") != std::string::npos);
+
+        const auto again = open("known1:type=rdtest,uuid=CCCCCCCC-0000-0000-0000-000000000001");
+        const auto m = messages.collect();
+        CHECK(again.find("success=false") == 0);
+        CHECK(again.find("already uses UUID") != std::string::npos);
+    }
+
+    {
+        const auto r = open("known2:type=nosuch");
+        messages.collect();
+        CHECK(r.find("Unable to find datasource for 'nosuch'") != std::string::npos);
+    }
+}
+
+static void test_gps(const std::vector<std::string>& corpus, const std::shared_ptr<gps_tracker>& gpstracker) {
+    auto create = [&](const std::string& in_def) {
+        auto g = gpstracker->create_gps(in_def);
+
+        if (g == nullptr)
+            return std::string{"null"};
+
+        if (g->get_gps_prototype()->get_gps_class() != "rdtest")
+            return fmt::format("class={}", g->get_gps_prototype()->get_gps_class());
+
+        return std::static_pointer_cast<rd_gps>(g)->record();
+    };
+
+    for (const auto& l : corpus) {
+        out("gps [{}] {}", esc(l), create(l));
+        out_messages();
+
+        const auto typed = with_header("rdtest", l);
+        out("gps-typed [{}] {}", esc(typed), create(typed));
+        out_messages();
+    }
+
+    {
+        const auto r = create("rdtest:NAME=a,name=b,priority=3,uuid=DDDDDDDD-0000-0000-0000-000000000001");
+        messages.collect();
+        CHECK(r.find("name=[b") == 0);
+        CHECK(r.find("priority=3") != std::string::npos);
+        CHECK(r.find("DDDDDDDD-0000-0000-0000-000000000001") != std::string::npos);
+    }
+
+    {
+        CHECK(create("RDTEST:name=c") == "null");
+        const auto m = messages.collect();
+        CHECK(!m.empty() && m[0].find("Failed to find driver for gps type 'RDTEST'") != std::string::npos);
+    }
+}
+
+int main(int argc, char **argv) {
+    dump = argc > 1 && strcmp(argv[1], "--dump") == 0;
+
+    Globalreg::globalreg = new global_registry;
+    Globalreg::globalreg->kismet_config = new config_file;
+
+    // No listeners, logs or remote capture in a test
+    Globalreg::globalreg->kismet_config->set_opt("kismet.remote_capture.enabled", "false", 0);
+    Globalreg::globalreg->kismet_config->set_opt("logging.kismetdb.datasources", "false", 0);
+
+    auto entrytracker = entry_tracker::create_entrytracker();
+    auto timetracker = time_tracker::create_timetracker();
+    auto eventbus = event_bus::create_eventbus();
+    Globalreg::globalreg->messagebus = message_bus::create_messagebus();
+    auto httpd = kis_net_beast_httpd::create_httpd();
+    auto httpregistry = kis_httpd_registry::create_http_registry();
+    auto ipctracker = ipc_tracker_v2::create_ipctracker();
+    auto packetchain = packet_chain::create_packetchain();
+    auto dlttracker = dlt_tracker::create_dltt();
+    auto streamtracker = stream_tracker::create_streamtracker();
+    auto alertracker = alert_tracker::create_alertracker();
+
+    if (httpd == nullptr || packetchain == nullptr) {
+        fprintf(stderr, "could not create the server components the readers need\n");
+        return 1;
+    }
+
+    messages.attach(eventbus);
+
+    auto dst = datasource_tracker::create_dst();
+    auto builder = std::make_shared<rd_datasource_builder>();
+    dst->register_datasource(builder);
+
+    auto gpstracker = gps_tracker::create_gpsmanager();
+    gpstracker->register_gps_builder(std::make_shared<rd_gps_builder>());
+
+    Globalreg::globalreg->start_deferred();
+    messages.collect();
+
+    const auto corpus = reader_corpus();
+
+    test_redact(corpus);
+    test_parse(corpus, builder);
+    test_open(corpus, dst);
+    test_gps(corpus, gpstracker);
+
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+
+    fprintf(stderr, "definition readers tests passed: %zu corpus lines\n", corpus.size());
+    return 0;
+}

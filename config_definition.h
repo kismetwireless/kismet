@@ -90,6 +90,10 @@ public:
     // In the order written, with duplicates and the quoted flag kept
     const std::vector<opt_pair>& elements() const { return option_elements; }
 
+    // string_to_opts accepted the options text.  It never refuses one today; readers that
+    // must fail closed (redaction) still check it.
+    bool options_split() const { return options_ok; }
+
     // The definition to hand to the code that opens it
     const std::string& line() const { return line_text; }
 
@@ -123,6 +127,7 @@ private:
     std::string header_text;
     std::string options_raw;
     bool options_present = false;
+    bool options_ok = true;
     std::vector<opt_pair> option_elements;
 
     origin def_origin = origin::line;
