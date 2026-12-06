@@ -937,7 +937,7 @@ static void test_tree_groups() {
             auto cf = over(base_text, "kismet.source=over\nkismet.source.wlan0.name=hunter2\n");
             const auto f = fetch_defs(*cf, "kismet.source");
             CHECK_NAME(f.lines == vec{"over"}, v);
-            CHECK_NAME(contains(f.errors, "Ignoring config groups under kismet.source with options but no "
+            CHECK_NAME(contains(f.errors, "Ignoring config group under kismet.source with options but no "
                         "kismet.source.<label> line: wlan0 ("), v);
             CHECK_NAME(!contains(f.errors, "hunter2"), v);
         }
@@ -955,7 +955,8 @@ static void test_tree_groups() {
         cf.parse_config(conf("source=old0\nkismet.source.t\nkismet.source.t=hunter2\n"));
         const auto f = fetch_defs(cf, "kismet.source");
         CHECK(f.lines == (vec{"old0", "t"}));
-        CHECK(contains(f.errors, "set more than once, using the first: t ("));
+        CHECK(contains(f.errors, "Config group under kismet.source is set more than once, using the first "
+                    "line of each: t ("));
         CHECK(!contains(f.errors, "hunter2"));
     }
 

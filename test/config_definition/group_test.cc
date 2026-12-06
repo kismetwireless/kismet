@@ -422,8 +422,8 @@ static void test_rejections() {
                 "kismet.source.a"});
         CHECK(lines_of(s) == vec{"wlan0:name=x"});
         CHECK(s.errors.size() == 1);
-        CHECK(all_errors(s) == "Config groups under kismet.source are set more than once, using the first: a "
-                "(t.conf:3, t.conf:4)\n");
+        CHECK(all_errors(s) == "Config group under kismet.source is set more than once, using the first line "
+                "of each: a (t.conf:2, t.conf:3, t.conf:4)\n");
         CHECK(!contains(all_errors(s), m));
     }
 
@@ -432,7 +432,7 @@ static void test_rejections() {
         const auto s = assemble(src_root, {"kismet.source.good", "kismet.source.a.name=" + m,
                 "kismet.source.a.type=" + m});
         CHECK(lines_of(s) == vec{"good"});
-        CHECK(all_errors(s) == "Ignoring config groups under kismet.source with options but no "
+        CHECK(all_errors(s) == "Ignoring config group under kismet.source with options but no "
                 "kismet.source.<label> line: a (t.conf:2, t.conf:3)\n");
     }
 }
@@ -479,8 +479,8 @@ static void test_messages() {
         const auto e = all_errors(s);
         CHECK(contains(e, "Ignoring config groups under kismet.source with options but no kismet.source.<label> "
                     "line: n0, n1, n10, n11, n12, n13, n14, n15, n16, n17, and 15 more (t.conf:1, t.conf:4,"));
-        CHECK(contains(e, "Config groups under kismet.source are set more than once, using the first: t0, t1, "
-                    "t10, t11, t12, t13, t14, t15, t16, t17, and 15 more (t.conf:3, t.conf:6,"));
+        CHECK(contains(e, "Config groups under kismet.source are set more than once, using the first line of "
+                    "each: t0, t1, t10, t11, t12, t13, t14, t15, t16, t17, and 15 more (t.conf:2, t.conf:3,"));
         CHECK(count_of(e, "and 15 more (") == 2);
         CHECK(!contains(e, "hunter2"));
         for (const auto& m : s.errors)
