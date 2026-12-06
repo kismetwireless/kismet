@@ -203,25 +203,34 @@ public:
         // The hour of the day the last known data would go in
         size_t last_hour_bucket = (ltime / 3600) % 24;
 
-        if (in_time == ltime) {
-            last_value_n1.set(last_value.get());
-            last_value.set(m_agg.combine_element(last_value.get(), in_s));
-        } else {
-            // A backfill changes the seconds without rebuilding the upper levels.
-            // Finish the previous second before either a backfill or a rotation.
-            finish_pending_rollup();
-            last_value_n1.set(last_value.get());
-            last_value.set(in_s);
-        }
-
-        // Allow backfilling w/in the past minute because packets might come out-of-order
+        // Allow backfilling w/in the past minute because packets might come out-of-order.
+        // A late sample joins its own second and the rollups of the newest second; the
+        // last time and values stay with the newest second.  60 s back is the newest
+        // second's own slot, so anything that old is dropped.
         if (in_time < ltime) {
-            if (ltime - in_time > 60)
+            if (ltime - in_time >= 60)
                 return;
 
             double v = minute_vec[sec_bucket];
             minute_vec[sec_bucket] = m_agg.combine_element(v, in_s);
+
+            if (defer_rollups)
+                rollup_pending = true;
+            else
+                update_rollups(last_min_bucket, last_hour_bucket);
+
+            return;
         } else {
+            if (in_time == ltime) {
+                last_value_n1.set(last_value.get());
+                last_value.set(m_agg.combine_element(last_value.get(), in_s));
+            } else {
+                // Finish the previous second before the rotation
+                finish_pending_rollup();
+                last_value_n1.set(last_value.get());
+                last_value.set(in_s);
+            }
+
             // If we haven't seen data in a day, we reset everything because
             // none of it is valid.  This is the simplest case.
             if (in_time - ltime > (60 * 60 * 24)) {
@@ -678,27 +687,32 @@ public:
         // The second slot for the last time
         size_t last_sec_bucket = ltime % 60;
 
-        if (in_time == ltime) {
-            last_value_n1.set(last_value.get());
-            last_value.set(agg.combine_element(last_value.get(), in_s));
-        } else {
-            last_value_n1.set(last_value.get());
-            last_value.set(in_s);
-        }
-
-        // Allow backfilling w/in the past minute because packets might come out-of-order
+        // Allow backfilling w/in the past minute because packets might come out-of-order;
+        // the last time and values stay with the newest second
         if (in_time < ltime) {
-            if (ltime - in_time > 60)
+            if (ltime - in_time >= 60)
                 return;
 
             double v = minute_vec[sec_bucket];
             minute_vec[sec_bucket] = agg.combine_element(v, in_s);
+
+            return;
         } else {
-            // If we haven't seen data in a minute, wipe
+            if (in_time == ltime) {
+                last_value_n1.set(last_value.get());
+                last_value.set(agg.combine_element(last_value.get(), in_s));
+            } else {
+                last_value_n1.set(last_value.get());
+                last_value.set(in_s);
+            }
+
+            // If we haven't seen data in a minute, wipe and keep only this sample
             if (in_time - ltime > 60) {
                 for (size_t x = 0; x < 60; x++) {
                     minute_vec[x] = agg.default_val();
                 }
+
+                minute_vec[sec_bucket] = in_s;
             } else {
                 // If in_time == last_time then we're updating an existing record, so
                 // add that in.
