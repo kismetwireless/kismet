@@ -227,6 +227,7 @@ namespace config_names_detail {
         {"kis_log_alert_pcap_seconds", "logging.kismetdb.alert_pcap.seconds", single},
         {"kis_log_alert_timeout", "logging.kismetdb.alert_timeout", single},
         {"kis_log_alerts", "logging.kismetdb.alerts", single},
+        {"kis_log_commit_interval", "logging.kismetdb.commit_interval", single},
         {"kis_log_data_packets", "logging.kismetdb.data_packets", single},
         {"kis_log_datasource_rate", "logging.kismetdb.datasources_rate", single, false},
         {"kis_log_datasources", "logging.kismetdb.datasources", single},

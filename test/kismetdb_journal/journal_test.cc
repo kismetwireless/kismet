@@ -1916,6 +1916,29 @@ static void test_busy_scope() {
     sqlite3_close_v2(h);
 }
 
+// WAL checkpoints come every checkpoint_every_commits commits: every commit at the default and
+// longer intervals, and at shorter ones the fewest commits that make at least 10 s
+static void test_checkpoint_every_commits() {
+    CHECK(checkpoint_every_commits(commit_interval_default_s) == 1);
+    CHECK(checkpoint_every_commits(0) == 1);
+    CHECK(checkpoint_every_commits(1) == 10);
+    CHECK(checkpoint_every_commits(2) == 5);
+    CHECK(checkpoint_every_commits(3) == 4);
+    CHECK(checkpoint_every_commits(4) == 3);
+    CHECK(checkpoint_every_commits(9) == 2);
+    CHECK(checkpoint_every_commits(10) == 1);
+    CHECK(checkpoint_every_commits(60) == 1);
+    CHECK(checkpoint_every_commits(0xFFFFFFFF) == 1);
+
+    for (unsigned int s = commit_interval_min_s; s <= commit_interval_max_s; s++) {
+        const auto n = checkpoint_every_commits(s);
+        CHECK(n >= 1);
+        // At most every checkpoint_interval_s, and no later than one commit past it
+        CHECK(n == 1 || n * s >= checkpoint_interval_s);
+        CHECK((n - 1) * s < checkpoint_interval_s);
+    }
+}
+
 static void test_helpers() {
     CHECK(parse_mode("wal") == journal_mode::wal);
     CHECK(parse_mode("WAL") == journal_mode::wal);
@@ -2814,6 +2837,7 @@ int main(int argc, char **argv) {
     atexit(remove_dir);
 
     if (!legacy) {
+        test_checkpoint_every_commits();
         test_helpers();
         test_wal_fallback();
         test_shm_blocked();
