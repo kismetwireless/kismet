@@ -4769,7 +4769,8 @@ void kis_datasource::register_fields() {
     register_field("kismet.datasource.name", "Human-readable name", &source_name);
     register_field("kismet.datasource.uuid", "UUID", &source_uuid);
 
-    register_field("kismet.datasource.definition", "Original source= definition", &source_definition);
+    register_field("kismet.datasource.definition",
+            "Source definition as opened (options merged, secrets redacted)", &source_definition);
     register_field("kismet.datasource.interface", "Interface", &source_interface);
     register_field("kismet.datasource.capture_interface", "Interface", &source_cap_interface);
     register_field("kismet.datasource.hardware", "Hardware / chipset", &source_hardware);
