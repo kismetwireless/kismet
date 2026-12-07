@@ -266,6 +266,7 @@ servername single kismet.server.name
 source multi kismet.source
 source_launch_delay single kismet.sources.launch_delay
 source_launch_group single kismet.sources.launch_group
+source_retry_max_delay single kismet.sources.retry_max_delay
 source_stagger_threshold single kismet.sources.stagger_threshold
 split_source_hopping single kismet.channels.split
 ssidcanary multi alerts.ssidcanary.rule

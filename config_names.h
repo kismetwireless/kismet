@@ -322,6 +322,7 @@ namespace config_names_detail {
         {"source", "kismet.source", multi},
         {"source_launch_delay", "kismet.sources.launch_delay", single},
         {"source_launch_group", "kismet.sources.launch_group", single},
+        {"source_retry_max_delay", "kismet.sources.retry_max_delay", single},
         {"source_stagger_threshold", "kismet.sources.stagger_threshold", single},
         {"split_source_hopping", "kismet.channels.split", single},
         {"ssidcanary", "alerts.ssidcanary.rule", multi},

@@ -1314,6 +1314,9 @@ protected:
     // Do we clobber the remote timestamp?
     bool clobber_timestamp;
 
+    // kismet.sources.retry_max_delay, copied from the tracker defaults; 0 keeps the fixed wait
+    std::atomic<uint32_t> retry_max_delay_s{0};
+
     // Ask the source to hop on the shared slot grid, and how often to report hop timing
     std::atomic<bool> hop_sync{false};
     unsigned int hop_report_ms{0};
