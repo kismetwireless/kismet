@@ -57,6 +57,9 @@ test/config_definition/definition_test
 test/config_definition/definition_fuzz
 test/config_definition/group_test
 test/config_definition/reader_test
+test/alert_config/rate_test
+test/alert_config/rate_fuzz
+test/alert_config/names_lint_test
 test/ringbuf_c/ringbuf_wrap_test
 test/ringbuf_c/ringbuf_reserve_test
 test/capture_framework/capture_exit_test

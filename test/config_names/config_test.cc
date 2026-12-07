@@ -1,6 +1,7 @@
 /* Tests for config option names in config_file: every old name and its namespaced name read,
  * set, override, include and save alike; the old-name warning and the conflict message never
  * hold a value.  Source and GPS definitions, one-line and tree groups, read from real files.
+ * Alert rates of the shipped config read as the old reader read them, and with site overrides.
  *
  *   make test/config_names/config_test && test/config_names/config_test [legacy.txt]
  */
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -19,6 +21,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../alert_config/rate_oracle.h"
+#include "alert_config.h"
 #include "configfile.h"
 #include "entrytracker.h"
 #include "eventbus.h"
@@ -822,10 +826,14 @@ struct fetched {
 
 static fetched fetch_defs(config_file& cf, const std::string& in_key) {
     std::vector<std::string> errors;
+    std::vector<std::string> fatal;
     fetched r;
 
-    for (const auto& d : cf.fetch_opt_definitions(in_key, errors))
+    for (const auto& d : cf.fetch_opt_definitions(in_key, errors, fatal))
         r.lines.push_back(d.line());
+
+    // Source and GPS groups are never fatal
+    CHECK_NAME(fatal.empty(), in_key);
 
     for (const auto& e : errors)
         r.errors += e + "\n";
@@ -1170,6 +1178,240 @@ static void test_saved_files() {
     unlink(u.c_str());
 }
 
+// Alert rates as the alert tracker reads them, with the messages it would send
+struct read_rates {
+    std::map<std::string, alert_rate_line> rates;
+    std::string messages;
+    std::string fatal;
+};
+
+static read_rates resolve_rates(config_file& cf) {
+    std::vector<std::string> errors;
+    std::vector<std::string> fatal;
+    const auto defs = cf.fetch_opt_definitions("alerts.rate", errors, fatal);
+    read_rates r;
+
+    for (const auto& e : errors)
+        r.messages += e + "\n";
+
+    // A group line that can't be read stops the tracker before any rate is resolved
+    if (!fatal.empty()) {
+        for (const auto& e : fatal)
+            r.fatal += e + "\n";
+        return r;
+    }
+
+    const auto set = resolve_alert_rates(defs);
+
+    for (const auto& x : set.rates)
+        r.rates.emplace(x.rate.name, x.rate);
+
+    for (const auto& e : set.errors)
+        r.messages += e + "\n";
+
+    r.fatal = set.fatal;
+    return r;
+}
+
+static bool same_rate_line(const alert_rate_line& a, const alert_rate_line& b) {
+    return a.name == b.name && a.limit.unit == b.limit.unit && a.limit.count == b.limit.count &&
+        a.burst.unit == b.burst.unit && a.burst.count == b.burst.count;
+}
+
+static alert_rate_line rate_of(const std::string& in_line) {
+    alert_rate_line r;
+    CHECK_NAME(parse_alert_rate_line(in_line, r) == alert_rate_line_error::none, in_line);
+    return r;
+}
+
+// in_got is in_want except for the names in in_changed, which have those rates instead
+static bool rates_are(const read_rates& in_got, const std::map<std::string, alert_rate_line>& in_want,
+        const vec& in_changed) {
+    auto want = in_want;
+
+    for (const auto& c : in_changed) {
+        const auto r = rate_of(c);
+        want.insert_or_assign(r.name, r);
+    }
+
+    if (in_got.rates.size() != want.size())
+        return false;
+
+    for (const auto& [n, r] : want) {
+        const auto g = in_got.rates.find(n);
+        if (g == in_got.rates.end() || !same_rate_line(g->second, r))
+            return false;
+    }
+
+    return true;
+}
+
+static read_rates shipped_with(const std::string& confdir, const std::string& in_site) {
+    config_file cf;
+
+    if (!in_site.empty())
+        cf.set_final_override(conf(in_site));
+
+    CHECK(cf.parse_config(confdir + "/kismet.conf") >= 0);
+    return resolve_rates(cf);
+}
+
+// The shipped alert rates read the same as master's reader read them, alone and restated as
+// groups, and site files change one alert or all of them as kismet_alerts.conf says
+static void test_alert_rates(const std::string& confdir) {
+    const auto saved_etc = Globalreg::globalreg->etc_dir;
+    Globalreg::globalreg->etc_dir = confdir;
+
+    config_file shipped;
+    CHECK(shipped.parse_config(confdir + "/kismet.conf") >= 0);
+
+    std::map<std::string, alert_rate_line> old;
+    CHECK(rate_oracle::read_rates(shipped.fetch_opt_vec("alerts.rate"), old));
+
+    const auto now = resolve_rates(shipped);
+    CHECK(now.messages.empty() && now.fatal.empty());
+    CHECK(old.size() == 66);
+    CHECK(rates_are(now, old, {}));
+    CHECK(old.count("DISASSOCTRAFFIC") == 0 && old.count("APSPOOF") == 1 && old.count("BLEEDINGTOOTH") == 1);
+
+    // Every shipped rate restated as a group in a site file reads the same, quietly
+    {
+        std::string site;
+
+        for (const auto& [n, r] : old) {
+            const auto l = str_lower(n);
+            site += fmt::format("alerts.rate.{}.limit={}/{}\n", l, r.limit.count, r.limit.unit == sat_minute ? "min" : "sec");
+            site += fmt::format("alerts.rate.{}.burst={}/{}\n", l, r.burst.count, r.burst.unit == sat_minute ? "min" : "sec");
+            CHECK_NAME(r.limit.unit == sat_minute && r.burst.unit == sat_second, n);
+        }
+
+        const auto g = shipped_with(confdir, site);
+        CHECK(g.messages.empty() && g.fatal.empty());
+        CHECK(rates_are(g, old, {}));
+    }
+
+    // A group in the site file changes one alert, and takes its burst from the shipped line
+    {
+        const auto r = shipped_with(confdir, "alerts.rate.apspoof.limit=20/min\n");
+        CHECK(r.messages.empty());
+        CHECK(rates_are(r, old, {"APSPOOF,20/min,1/sec"}));
+
+        const auto off = shipped_with(confdir, "alerts.rate.apspoof.burst=0/sec\nalerts.rate.apspoof.limit=0/min\n");
+        CHECK(rates_are(off, old, {"APSPOOF,0/min,0/sec"}));
+
+        // Any override file, any case
+        for (auto via : {override_via::opt_override, override_via::opt_override_dir, override_via::final_override}) {
+            config_file cf;
+            parse_with_override(cf, "alerts.rate=APSPOOF,10/min,1/sec\nalerts.rate=OTHER,1/min,1/sec\n",
+                    "Alerts.Rate.ApSpoof.Limit=20/min\n", via);
+            auto v = resolve_rates(cf);
+            CHECK(v.messages.empty());
+            CHECK(v.rates.size() == 2 && same_rate_line(v.rates["APSPOOF"], rate_of("APSPOOF,20/min,1/sec")));
+        }
+    }
+
+    // A site alerts.rate= line replaces every rate: the alerts the shipped file turns off are
+    // back to the default when activated
+    {
+        const auto r = shipped_with(confdir, "alerts.rate=APSPOOF,20/min,2/sec\n");
+        CHECK(r.messages.empty());
+        CHECK(r.rates.size() == 1 && same_rate_line(r.rates.begin()->second, rate_of("APSPOOF,20/min,2/sec")));
+        CHECK(r.rates.count("BLEEDINGTOOTH") == 0);
+    }
+
+    // A site alerts.rate+= line now wins for its alert (the first one did before), with an error
+    {
+        const auto r = shipped_with(confdir, "alerts.rate+=APSPOOF,20/min,2/sec\n");
+        CHECK(rates_are(r, old, {"APSPOOF,20/min,2/sec"}));
+        CHECK(contains(r.messages, "Duplicate alerts.rate for APSPOOF, using the last one"));
+        CHECK(contains(r.messages, "kismet_alerts.conf:"));
+
+        std::map<std::string, alert_rate_line> was;
+        config_file cf;
+        cf.set_final_override(conf("alerts.rate+=APSPOOF,20/min,2/sec\n"));
+        CHECK(cf.parse_config(confdir + "/kismet.conf") >= 0);
+        CHECK(rate_oracle::read_rates(cf.fetch_opt_vec("alerts.rate"), was));
+        CHECK(same_rate_line(was["APSPOOF"], rate_of("APSPOOF,10/min,1/sec")));
+    }
+
+    // A bad value in a site group stops Kismet, as a bad one-line rate does, naming no value
+    {
+        const auto r = shipped_with(confdir, "alerts.rate.apspoof.limit=fast\n");
+        CHECK(contains(r.fatal, "Invalid alerts.rate.apspoof (") && !contains(r.fatal, "fast"));
+
+        const auto c = shipped_with(confdir, "alerts.rate.apspoof.limit=1,2\n");
+        CHECK(contains(c.fatal, "the limit holds a ','") && !contains(c.fatal, "1,2"));
+    }
+
+    // Groups in overrides follow the tree group rules: a root line replaces the group, a root=
+    // line drops every group, an option line replaces that option
+    {
+        const std::string base = "alerts.rate.foo.limit=1/min\nalerts.rate.foo.burst=2/sec\nalerts.rate=BAR,3/min,3/sec\n";
+
+        config_file root_line;
+        parse_with_override(root_line, base, "alerts.rate.foo\n", override_via::final_override);
+        auto r = resolve_rates(root_line);
+        CHECK(same_rate_line(r.rates["FOO"], rate_of("FOO,10/min,1/sec")) && r.rates.count("BAR") == 1);
+
+        config_file all;
+        parse_with_override(all, base, "alerts.rate=BAZ,4/min,4/sec\n", override_via::final_override);
+        r = resolve_rates(all);
+        CHECK(r.rates.size() == 1 && r.rates.count("BAZ") == 1);
+
+        config_file one;
+        parse_with_override(one, base, "alerts.rate.foo.burst=5/sec\n", override_via::final_override);
+        r = resolve_rates(one);
+        CHECK(same_rate_line(r.rates["FOO"], rate_of("FOO,1/min,5/sec")) && r.messages.empty());
+    }
+
+    // Trees under the old name are reported, not read; an option line with no value can't be
+    // read, so it's fatal
+    {
+        config_file cf;
+        cf.parse_config(conf("alerts.rate=APSPOOF,1/min,1/sec\nalert.apspoof.limit=9/min\n"));
+        auto r = resolve_rates(cf);
+        CHECK(r.fatal.empty() && same_rate_line(r.rates["APSPOOF"], rate_of("APSPOOF,1/min,1/sec")));
+        CHECK(contains(r.messages, "Ignoring config lines under alert.; groups are only read under alerts.rate."));
+        CHECK(!contains(r.messages, "9/min"));
+
+        config_file bare;
+        const auto p = conf("alerts.rate=APSPOOF,1/min,1/sec\nalerts.rate.apspoof.limit\n");
+        bare.parse_config(p);
+        r = resolve_rates(bare);
+        CHECK(r.rates.empty());
+        CHECK_NAME(r.fatal == "Invalid config lines under alerts.rate. with no value; a group's options are written "
+                "alerts.rate.<label>.<option>=<value> (" + p + ":2)\n", r.fatal);
+    }
+
+    // The code review's cases in a site (final override) file over the shipped config: each stops
+    // Kismet, naming the site file's line and never the value
+    {
+        const std::vector<std::pair<std::string, std::string>> cases{
+            {"alerts.rate.deauthflood.limt=0/min\n", "Invalid config group alerts.rate.deauthflood: an option name "
+                "isn't one of burst, limit ("},
+            {"alerts.rate.1foo.limit=0/min\n", "Invalid config lines under alerts.rate. whose label isn't"},
+            {"alerts.rate.apspoof=0/min\n", "Invalid alerts.rate.apspoof ("},
+            {"alerts.rate.chanchange.burst=1/hr\n", "Invalid alerts.rate.chanchange ("},
+            {"alerts.rate.foo=FOO,BAR\nalerts.rate.foo.limit=garbage\n", "Invalid alerts.rate.foo ("},
+            {"alerts.rate.apspoof.limit=\n", "Invalid config group alerts.rate.apspoof: an option value is empty ("},
+            {"alerts.rate=APSPOOF,1/min,1/hr\n", "Invalid alerts.rate for APSPOOF ("},
+        };
+
+        for (const auto& [site, msg] : cases) {
+            const auto r = shipped_with(confdir, site);
+            CHECK_NAME(contains(r.fatal, msg) && contains(r.fatal, ":1)") && r.rates.empty(), site + " -> " + r.fatal);
+            CHECK_NAME(!contains(r.fatal, "0/min") && !contains(r.fatal, "1/hr") && !contains(r.fatal, "BAR") &&
+                    !contains(r.fatal, "garbage"), r.fatal);
+        }
+
+        // The shipped CHANCHANGE line's burst unit, with a longer limit unit from the site, is fine
+        const auto ok = shipped_with(confdir, "alerts.rate.chanchange.limit=5/hr\nalerts.rate.chanchange.burst=1/hr\n");
+        CHECK(ok.fatal.empty() && rates_are(ok, old, {"CHANCHANGE,5/hr,1/hr"}));
+    }
+
+    Globalreg::globalreg->etc_dir = saved_etc;
+}
+
 static std::string default_fixture() {
     std::string f{__FILE__};
     auto slash = f.rfind('/');
@@ -1204,6 +1446,7 @@ int main(int argc, char *argv[]) {
     test_definitions(tree_conf_dir(argv[0]));
     test_tree_groups();
     test_saved_files();
+    test_alert_rates(tree_conf_dir(argv[0]));
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed; files left in %s\n", failures, tmpdir.c_str());

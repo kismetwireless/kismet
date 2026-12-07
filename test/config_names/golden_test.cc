@@ -1,6 +1,7 @@
 /* Golden test of the shipped config files: an older conf/ (old option names) and the current
  * conf/ (namespaced names) load to the same options, with the same values in the same order,
- * on their own and with the wardrive override.  The current files use no old names.
+ * on their own and with the wardrive override, except for the values listed in removed_values.
+ * The current files use no old names.
  *
  *   test/config_names/golden.sh [ref]     (prepares both dirs and runs this)
  *   test/config_names/golden_test <old conf dir> <new conf dir>
@@ -8,6 +9,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -144,6 +146,38 @@ static std::string first_value(const option_values& v, const std::string& key) {
     return i->second[0];
 }
 
+// Values deliberately removed since the old files, each with why
+struct removed_value {
+    const char *key;
+    const char *value;
+    const char *why;
+};
+
+static const removed_value removed_values[] = {
+    {"alerts.rate", "DISASSOCTRAFFIC,10/min,1/sec", "nothing raises DISASSOCTRAFFIC since 973b5ef7e"},
+};
+
+// The old values without the removed ones; each must still be in the old files once, and not in
+// the new ones, so the list can't outlive what it excuses
+static option_values without_removed(option_values in_old, const option_values& in_new, const std::string& what) {
+    for (const auto& r : removed_values) {
+        auto& ov = in_old[r.key];
+        const auto n = std::count(ov.begin(), ov.end(), r.value);
+
+        if (n != 1)
+            fprintf(stderr, "%s: removed %s=%s (%s) is in the old files %ld times, not once\n", what.c_str(),
+                    r.key, r.value, r.why, static_cast<long>(n));
+        CHECK(n == 1);
+
+        ov.erase(std::remove(ov.begin(), ov.end(), r.value), ov.end());
+
+        const auto ni = in_new.find(r.key);
+        CHECK(ni == in_new.end() || std::count(ni->second.begin(), ni->second.end(), r.value) == 0);
+    }
+
+    return in_old;
+}
+
 static void compare(const std::string& old_dir, const std::string& new_dir, const std::string& flavor) {
     const auto what = flavor.empty() ? std::string{"base"} : "--override " + flavor;
 
@@ -157,7 +191,8 @@ static void compare(const std::string& old_dir, const std::string& new_dir, cons
     CHECK(o.values.size() > 100);
     CHECK(first_value(o.values, "httpd.port") == "2501");
 
-    CHECK(same_options(o.values, n.values, what));
+    // Only the removed values differ
+    CHECK(same_options(without_removed(o.values, n.values, what), n.values, what));
 
     // The old files went through the old names, and the new ones through none
     CHECK(!o.legacy_uses.empty());

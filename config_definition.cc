@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "config_definition.h"
+#include "config_names.h"
 
 config_definition config_definition::from_line(std::string in_line, std::string in_file, int in_file_line) {
     config_definition d;
@@ -123,7 +124,7 @@ constexpr size_t group_problem_count = 6;
 struct pending_group {
     std::vector<const config_definition_entry *> roots;
     std::vector<const config_definition_entry *> options;
-    // The bare root line a root with implicit_root stands in for a group with none
+    // Under a root with implicit_root, the bare root line made up for a group written without one
     std::optional<config_definition_entry> implicit;
 };
 
@@ -178,9 +179,9 @@ std::string problem_text(group_problem p, std::string_view root, std::string_vie
 }
 
 // One message for every problem in a group, with at most max_reported_config_locations lines in it
-std::string group_problems_text(const group_problems& in_problems, std::string_view root,
+std::string group_problems_text(std::string_view in_verb, const group_problems& in_problems, std::string_view root,
         std::string_view label, size_t cap, std::string_view allowed) {
-    auto r = fmt::format("Ignoring config group {}.{}:", root, label);
+    auto r = fmt::format("{} config group {}.{}:", in_verb, root, label);
     auto budget = max_reported_config_locations;
     bool first = true;
 
@@ -281,6 +282,11 @@ bool needs_quotes(const opt_pair& in_opt) {
 }
 
 config_definition_set assemble_config_definitions(std::string_view in_root,
+        std::vector<config_definition_entry> in_entries, size_t in_max_line_len) {
+    return assemble_config_definitions(in_root, std::move(in_entries), in_max_line_len, default_config_group_rules);
+}
+
+config_definition_set assemble_config_definitions(std::string_view in_root,
         std::vector<config_definition_entry> in_entries, size_t in_max_line_len,
         const config_group_root& in_rules) {
     config_definition_set ret;
@@ -289,6 +295,10 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
     const std::string root{in_root};
     const std::string prefix = root + ".";
     const auto allowed = allowed_options_text(in_rules);
+
+    // Groups left out: errors, or under reject_fatal the problems that stop Kismet
+    auto& left_out = in_rules.reject_fatal ? ret.fatal : ret.errors;
+    const std::string_view verb = in_rules.reject_fatal ? "Invalid" : "Ignoring";
 
     // A group fits in one root=line, with its newline and fgets' terminator
     const size_t cap = in_max_line_len > root.size() + 3 ? in_max_line_len - root.size() - 3 : 0;
@@ -330,8 +340,8 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
     }
 
     if (bad_label_count > 0) {
-        ret.errors.push_back(fmt::format("Ignoring config lines under {}. whose label isn't 1-{} of a-z, 0-9, _ "
-                    "and -, starting with a letter or _ ({})", root, max_config_group_label_len,
+        left_out.push_back(fmt::format("{} config lines under {}. whose label isn't 1-{} of a-z, 0-9, _ "
+                    "and -, starting with a letter or _ ({})", verb, root, max_config_group_label_len,
                     config_locations_text(bad_labels, bad_label_count)));
     }
 
@@ -368,8 +378,8 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
     }
 
     if (no_root.groups > 0) {
-        ret.errors.push_back(fmt::format("Ignoring config group{} under {} with options but no {}.<label> line: {} ({})",
-                    no_root.groups == 1 ? "" : "s", root, root, no_root.labels_text(),
+        left_out.push_back(fmt::format("{} config group{} under {} with options but no {}.<label> line: {} ({})",
+                    verb, no_root.groups == 1 ? "" : "s", root, root, no_root.labels_text(),
                     config_locations_text(no_root.where, no_root.lines)));
     }
 
@@ -389,8 +399,8 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
         for (size_t i = max_config_definition_groups; i < rooted.size() && over.size() < max_reported_config_locations; i++)
             over.push_back(rooted[i].second->roots[0]->where);
 
-        ret.errors.push_back(fmt::format("More than {} config groups under {}; ignoring the rest ({})",
-                    max_config_definition_groups, root,
+        left_out.push_back(fmt::format("More than {} config groups under {}{} ({})",
+                    max_config_definition_groups, root, in_rules.reject_fatal ? "" : "; ignoring the rest",
                     config_locations_text(over, rooted.size() - max_config_definition_groups)));
 
         rooted.resize(max_config_definition_groups);
@@ -470,7 +480,7 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
         }
 
         if (!problems.empty()) {
-            ret.errors.push_back(group_problems_text(problems, root, label, cap, allowed));
+            left_out.push_back(group_problems_text(verb, problems, root, label, cap, allowed));
             continue;
         }
 
@@ -499,7 +509,7 @@ config_definition_set assemble_config_definitions(std::string_view in_root,
 
         if (!same) {
             problems.add(group_problem::unrepresentable, r.where);
-            ret.errors.push_back(group_problems_text(problems, root, label, cap, allowed));
+            left_out.push_back(group_problems_text(verb, problems, root, label, cap, allowed));
             continue;
         }
 

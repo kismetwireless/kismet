@@ -845,17 +845,24 @@ std::vector<config_file::sourced_value> config_file::fetch_opt_vec_sourced(const
 
 std::vector<config_definition> config_file::fetch_opt_definitions(const std::string& in_key) {
     std::vector<std::string> errors;
+    std::vector<std::string> fatal;
 
-    auto ret = fetch_opt_definitions(in_key, errors);
+    auto ret = fetch_opt_definitions(in_key, errors, fatal);
 
     for (const auto& e : errors)
         _MSG_ERROR("{}", e);
+
+    for (const auto& e : fatal)
+        _MSG_FATAL("{}", e);
+
+    if (!fatal.empty())
+        Globalreg::globalreg->fatal_condition = 1;
 
     return ret;
 }
 
 std::vector<config_definition> config_file::fetch_opt_definitions(const std::string& in_key,
-        std::vector<std::string>& out_errors) {
+        std::vector<std::string>& out_errors, std::vector<std::string>& out_fatal) {
     const auto key = option_name(in_key);
 
     const auto ri = config_group_root_index(key);
@@ -889,12 +896,15 @@ std::vector<config_definition> config_file::fetch_opt_definitions(const std::str
 
     // Assembled and reported outside the lock
     out_errors.clear();
+    out_fatal.clear();
 
     const auto& bare = strays[static_cast<size_t>(stray_group_line::bare_option)];
 
+    // A group option with no value is a group line that can't be read; fatal where those are
     if (bare.count > 0) {
-        out_errors.push_back(fmt::format("Ignoring config lines under {}. with no value; a group's options "
-                    "are written {}.<label>.<option>=<value> ({})", key, key,
+        (rules.reject_fatal ? out_fatal : out_errors).push_back(fmt::format("{} config lines under {}. with no value; "
+                    "a group's options are written {}.<label>.<option>=<value> ({})",
+                    rules.reject_fatal ? "Invalid" : "Ignoring", key, key,
                     config_locations_text(bare.where, bare.count)));
     }
 
@@ -908,6 +918,7 @@ std::vector<config_definition> config_file::fetch_opt_definitions(const std::str
     auto set = assemble_config_definitions(key, std::move(entries), max_line_len, rules);
 
     out_errors.insert(out_errors.end(), set.errors.begin(), set.errors.end());
+    out_fatal.insert(out_fatal.end(), set.fatal.begin(), set.fatal.end());
 
     return std::move(set.definitions);
 }

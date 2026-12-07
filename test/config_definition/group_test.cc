@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "config_definition.h"
+#include "config_names.h"
 #include "util.h"
 
 static int failures = 0;
@@ -81,7 +82,7 @@ static vec lines_of(const config_definition_set& s) {
 }
 
 static bool same_sets(const config_definition_set& a, const config_definition_set& b) {
-    if (a.errors != b.errors || lines_of(a) != lines_of(b))
+    if (a.errors != b.errors || a.fatal != b.fatal || lines_of(a) != lines_of(b))
         return false;
 
     for (size_t i = 0; i < a.definitions.size(); i++) {
@@ -763,6 +764,7 @@ static void test_real_rows() {
         CHECK_IN(r.label_names == default_config_group_rules.label_names, root);
         CHECK_IN(r.implicit_root == default_config_group_rules.implicit_root, root);
         CHECK_IN(r.options == default_config_group_rules.options, root);
+        CHECK_IN(!r.reject_fatal && !default_config_group_rules.reject_fatal, root);
     }
 
     CHECK(!config_group_root_index("kismet.sources").has_value());
@@ -914,6 +916,79 @@ static void test_implicit_root() {
     }
 }
 
+// reject_fatal: every group left out is reported in fatal instead of errors, "Invalid" for
+// "Ignoring", with the same locations and no value; other errors and the definitions are as without
+static void test_reject_fatal() {
+    static constexpr config_group_root fatal_rules{"", false, true, {"burst", "limit"}, true};
+    static constexpr config_group_root fatal_rooted{"", false, false, {}, true};
+    const std::string m = "MARK3R";
+
+    const auto as_fatal = [](std::string e) {
+        if (e.compare(0, 9, "Ignoring ") == 0)
+            e = "Invalid " + e.substr(9);
+        const auto rest = e.find("; ignoring the rest");
+        if (rest != std::string::npos)
+            e.erase(rest, 19);
+        return e;
+    };
+
+    const std::vector<std::pair<const config_group_root *, vec>> cases{
+        {&fatal_rules, {"t.alert.a.limt=" + m, "t.alert.ok.limit=1"}},
+        {&fatal_rules, {"t.alert.0a.limit=" + m, "t.alert.ok.limit=1"}},
+        {&fatal_rules, {"t.alert.a.limit=", "t.alert.a.burst=\"\""}},
+        {&fatal_rules, {"t.alert.a=A:" + m}},
+        {&fatal_rules, {"t.alert.a=", "t.alert.b.x.y=" + m}},
+        {&fatal_rules, {"t.alert.a.limit=" + std::string(9000, 'x') + m}},
+        {&fatal_rooted, {"t.alert.a.limit=" + m}},
+        // Not left out: a root line twice stays an error
+        {&fatal_rules, {"t.alert.a=B", "t.alert.a=C"}},
+    };
+
+    for (const auto& [rules, lines] : cases) {
+        auto plain_rules = *rules;
+        plain_rules.reject_fatal = false;
+
+        const auto f = assemble_with(alert_root, lines, *rules);
+        const auto p = assemble_with(alert_root, lines, plain_rules);
+
+        CHECK_IN(p.fatal.empty(), lines[0]);
+        CHECK_IN(lines_of(f) == lines_of(p), lines[0]);
+
+        vec want_fatal;
+        vec want_errors;
+
+        for (const auto& e : p.errors) {
+            if (contains(e, "set more than once"))
+                want_errors.push_back(e);
+            else
+                want_fatal.push_back(as_fatal(e));
+        }
+
+        CHECK_IN(f.fatal == want_fatal, lines[0]);
+        CHECK_IN(f.errors == want_errors, lines[0]);
+
+        for (const auto& e : f.fatal)
+            CHECK_IN(!contains(e, m) && !contains(e, "Ignoring") && contains(e, "t.conf:"), e);
+    }
+
+    // The group cap
+    {
+        vec lines;
+        for (size_t i = 0; i <= max_config_definition_groups; i++)
+            lines.push_back("t.alert.g" + std::to_string(i) + ".limit=1");
+
+        const auto s = assemble_with(alert_root, lines, fatal_rules);
+        CHECK(s.errors.empty() && s.fatal.size() == 1);
+        CHECK(s.fatal.size() == 1 && s.fatal[0] == "More than 1024 config groups under t.alert (t.conf:1025)");
+    }
+
+    // Good lines alone: nothing reported
+    {
+        const auto s = assemble_with(alert_root, {"t.alert=A,1,1", "t.alert.a.limit=1", "t.alert.B=x"}, fatal_rules);
+        CHECK(s.errors.empty() && s.fatal.empty() && s.definitions.size() == 3);
+    }
+}
+
 // label_names off: a valued root line is the header and adds nothing
 static void test_label_names_off() {
     CHECK(lines_of(assemble_with(src_root, {"kismet.source.uplink=wlan0"}, unnamed_rooted)) == vec{"wlan0"});
@@ -1004,6 +1079,7 @@ int main() {
     test_override_drops();
     test_real_rows();
     test_implicit_root();
+    test_reject_fatal();
     test_label_names_off();
     test_allowlist();
     test_last_seq();

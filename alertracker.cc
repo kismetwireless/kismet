@@ -597,81 +597,73 @@ int alert_tracker::parse_alert_str(std::string alert_str, std::string *ret_name,
         alert_time_unit *ret_limit_unit, int *ret_limit_rate,
         alert_time_unit *ret_limit_burst,
         int *ret_burst_rate) {
+    alert_rate_line r;
 
-    std::vector<std::string> tokens = str_tokenize(alert_str, ",");
-
-    if (tokens.size() != 3) {
-        _MSG_ERROR("Malformed limits for alert '{}'", alert_str);
+    if (parse_alert_rate_line(alert_str, r) != alert_rate_line_error::none)
         return -1;
-    }
 
-    (*ret_name) = str_upper(tokens[0]);
-
-    if (parse_rate_unit(str_lower(tokens[1]), ret_limit_unit, ret_limit_rate) != 1 ||
-        parse_rate_unit(str_lower(tokens[2]), ret_limit_burst, ret_burst_rate) != 1) {
-        _MSG_ERROR("Malformed limits for alert '{}'", alert_str);
-        return -1;
-    }
+    *ret_name = r.name;
+    *ret_limit_unit = r.limit.unit;
+    *ret_limit_rate = r.limit.count;
+    *ret_limit_burst = r.burst.unit;
+    *ret_burst_rate = r.burst.count;
 
     return 1;
 }
 
-// Split up a rate/unit string into real values
 int alert_tracker::parse_rate_unit(std::string in_ru, alert_time_unit *ret_unit,
         int *ret_rate) {
-    std::vector<std::string> units = str_tokenize(in_ru, "/");
+    const auto r = parse_alert_rate(in_ru);
 
-    if (units.empty() || units.size() > 2) {
-        _MSG_ERROR("Invalid alert rate '{}'", in_ru);
+    if (!r)
         return -1;
-    }
 
-    if (units.size() == 1) {
-        // Unit is per minute if not specified
-        (*ret_unit) = sat_minute;
-    } else {
-        // Parse the string unit
-        if (units[1] == "sec" || units[1] == "second") {
-            (*ret_unit) = sat_second;
-        } else if (units[1] == "min" || units[1] == "minute") {
-            (*ret_unit) = sat_minute;
-        } else if (units[1] == "hr" || units[1] == "hour") {
-            (*ret_unit) = sat_hour;
-        } else if (units[1] == "day") {
-            (*ret_unit) = sat_day;
-        } else {
-            _MSG("Invalid time unit for alert rate '" + units[1] + "'",
-                    MSGFLAG_ERROR);
-            return -1;
-        }
-    }
-
-    // Get the number
-    if (sscanf(units[0].c_str(), "%d", ret_rate) != 1 || *ret_rate < 0) {
-        _MSG("Invalid rate '" + units[0] + "' for alert", MSGFLAG_ERROR);
-        return -1;
-    }
+    *ret_unit = r->unit;
+    *ret_rate = r->count;
 
     return 1;
 }
 
 int alert_tracker::parse_alert_config(config_file *in_conf) {
-    std::vector<std::string> clines = in_conf->fetch_opt_vec("alerts.rate");
+    // One-line rates and alerts.rate.<alert> groups; the latest definition of each alert wins
+    std::vector<std::string> def_errors;
+    std::vector<std::string> def_fatal;
+    const auto defs = in_conf->fetch_opt_definitions("alerts.rate", def_errors, def_fatal);
 
-    for (unsigned int x = 0; x < clines.size(); x++) {
+    for (const auto& e : def_errors)
+        _MSG_ERROR("{}", e);
+
+    // A group line that can't be read stops Kismet, as a bad one-line rate does
+    if (!def_fatal.empty()) {
+        for (const auto& e : def_fatal)
+            _MSG_FATAL("{}", e);
+        Globalreg::globalreg->fatal_condition = 1;
+        return -1;
+    }
+
+    auto rates = resolve_alert_rates(defs);
+
+    for (const auto& e : rates.errors)
+        _MSG_ERROR("{}", e);
+
+    if (!rates.fatal.empty()) {
+        _MSG_FATAL("{}", rates.fatal);
+        Globalreg::globalreg->fatal_condition = 1;
+        return -1;
+    }
+
+    kis_lock_guard<kis_mutex> lk(alert_mutex, "alert_tracker parse_alert_config");
+
+    // One rate per name, so nothing here is replaced
+    for (const auto& r : rates.rates) {
         auto rec = std::make_unique<alert_conf_rec>();
+        rec->header = r.rate.name;
+        rec->limit_unit = r.rate.limit.unit;
+        rec->limit_rate = r.rate.limit.count;
+        rec->burst_unit = r.rate.burst.unit;
+        rec->limit_burst = r.rate.burst.count;
 
-        if (parse_alert_str(clines[x], &(rec->header), &(rec->limit_unit),
-                    &(rec->limit_rate), &(rec->burst_unit),
-                    &(rec->limit_burst)) < 0) {
-            _MSG_FATAL("Invalid 'alerts.rate' config option {}; expected HEADER,rate,burstrate", clines[x]);
-            Globalreg::globalreg->fatal_condition = 1;
-            return -1;
-        }
-
-        auto header = rec->header;
-        if (!alert_conf_map.emplace(header, std::move(rec)).second)
-            _MSG_ERROR("Duplicate 'alerts.rate' config option for {}, using the first one", header);
+        alert_conf_map.insert_or_assign(rec->header, std::move(rec));
     }
 
     return 1;
@@ -717,8 +709,10 @@ int alert_tracker::activate_configured_alert(std::string in_header, std::string 
         auto hi = alert_conf_map.find(hdr);
 
         if (hi == alert_conf_map.end()) {
-            _MSG_INFO("Using default rates of 10/min, 1/sec for alert '{}'", in_header);
-            define_alert(in_header, sat_minute, 10, sat_second, 1);
+            _MSG_INFO("Using default rates of {}, {} for alert '{}'", alert_default_limit_text,
+                    alert_default_burst_text, in_header);
+            define_alert(in_header, alert_default_limit.unit, alert_default_limit.count,
+                    alert_default_burst.unit, alert_default_burst.count);
 
             auto hi_full = alert_conf_map.find(hdr);
             if (hi_full == alert_conf_map.end()) {

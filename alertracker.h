@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <string>
 
+#include "alert_config.h"
 #include "censor.h"
 #include "eventbus.h"
 #include "globalregistry.h"
@@ -354,14 +355,6 @@ protected:
 };
 
 
-static const int alert_time_unit_conv[] = {
-    1, 60, 3600, 86400
-};
-
-enum alert_time_unit {
-    sat_second, sat_minute, sat_hour, sat_day
-};
-
 class tracked_alert_definition : public tracker_component {
 public:
     tracked_alert_definition() :
@@ -556,7 +549,8 @@ public:
     int raise_one_shot(const std::string& in_header, const std::string& in_class,
             kis_alert_severity in_severity, const censor::marked_string& in_text, int in_phy);
 
-    // parse an alert config string
+    // Parse a NAME,limit,burst alert rate string (parse_alert_rate_line); 1, or -1 when it doesn't
+    // parse.  Sends no messages.
     int parse_alert_str(std::string alert_str, std::string *ret_name,
             alert_time_unit *ret_limit_unit, int *ret_limit_rate,
             alert_time_unit *ret_limit_burst, int *ret_burst_rate);
@@ -606,7 +600,7 @@ protected:
     // Check and age times
     int check_times(shared_alert_def arec);
 
-    // Parse a foo/bar rate/unit option
+    // Parse an N/unit rate (parse_alert_rate); 1, or -1 when it doesn't parse.  Sends no messages.
     int parse_rate_unit(std::string in_ru, alert_time_unit *ret_unit, int *ret_rate);
 
     int pack_comp_alert;
