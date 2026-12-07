@@ -32,6 +32,13 @@
 #include "kis_databaselogfile.h"
 #include "trackedelement_workers.h"
 
+static_assert(alert_api_severities[0] == static_cast<unsigned int>(kis_alert_severity::info) &&
+        alert_api_severities[1] == static_cast<unsigned int>(kis_alert_severity::low) &&
+        alert_api_severities[2] == static_cast<unsigned int>(kis_alert_severity::medium) &&
+        alert_api_severities[3] == static_cast<unsigned int>(kis_alert_severity::high) &&
+        alert_api_severities[4] == static_cast<unsigned int>(kis_alert_severity::critical),
+        "alert_api_severities must list every kis_alert_severity");
+
 alert_tracker::alert_tracker() : lifetime_global() {
     alert_mutex.set_name("alertracker");
 
@@ -612,19 +619,6 @@ int alert_tracker::parse_alert_str(std::string alert_str, std::string *ret_name,
     return 1;
 }
 
-int alert_tracker::parse_rate_unit(std::string in_ru, alert_time_unit *ret_unit,
-        int *ret_rate) {
-    const auto r = parse_alert_rate(in_ru);
-
-    if (!r)
-        return -1;
-
-    *ret_unit = r->unit;
-    *ret_rate = r->count;
-
-    return 1;
-}
-
 int alert_tracker::parse_alert_config(config_file *in_conf) {
     // One-line rates and alerts.rate.<alert> groups; the latest definition of each alert wins
     std::vector<std::string> def_errors;
@@ -836,8 +830,13 @@ void alert_tracker::define_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_co
                 Globalreg::fetch_mandatory_global_as<device_tracker>();
             kis_phy_handler *phyh = devicetracker->fetch_phy_handler_by_name(def.phyname);
 
-            if (phyh == NULL)
-                throw std::runtime_error("could not find phy");
+            if (phyh == NULL) {
+                con->set_status(404);
+
+                std::ostream os(&con->response_stream());
+                os << "Invalid request: no phy matches 'phyname'\n";
+                return;
+            }
 
             phyid = phyh->fetch_phy_id();
         }
@@ -871,46 +870,24 @@ void alert_tracker::raise_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_con
     std::ostream os(&con->response_stream());
 
     try {
-        std::string name = con->json()["name"];
-        std::string text = con->json()["text"];
+        alert_api_raise req;
 
-        auto aref = fetch_alert_ref(name);
+        const auto error = read_alert_api_raise(con->json(), req);
+        if (!error.empty())
+            throw std::runtime_error(error);
+
+        auto aref = fetch_alert_ref(req.name);
 
         if (aref < 0) {
-            con->set_status(400);
-            os << "Invalid request:  Unknown alert type '" << con->escape_html(name) << "'\n";
+            con->set_status(404);
+            os << "Invalid request: no alert matches 'name'\n";
             return;
         }
-
-        std::string bssid = con->json().value("bssid", "");
-        std::string source = con->json().value("source", "");
-        std::string dest = con->json().value("dest", "");
-        std::string other = con->json().value("other", "");
-        std::string channel = con->json().value("channel", "");
-
-        mac_addr bssid_mac, source_mac, dest_mac, other_mac;
-
-        if (bssid.length() != 0)
-            bssid_mac = mac_addr(bssid);
-
-        if (source.length() != 0)
-            source_mac = mac_addr(source);
-
-        if (dest.length() != 0)
-            dest_mac = mac_addr(dest);
-
-        if (other.length() != 0)
-            other_mac = mac_addr(other);
-
-        if (bssid_mac.state.error || source_mac.state.error ||
-                dest_mac.state.error || other_mac.state.error)
-            throw std::runtime_error("invalid MAC address");
 
         if (!potential_alert(aref))
             throw std::runtime_error("alert throttle reached, alert not raised.");
 
-        raise_alert(aref, nullptr, bssid_mac, source_mac, dest_mac, other_mac,
-                channel, text);
+        raise_alert(aref, nullptr, req.bssid, req.source, req.dest, req.other, req.channel, req.text);
 
     } catch (const std::exception& e) {
         con->set_status(400);
@@ -948,19 +925,14 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
     auto dt_draw_elem = std::make_shared<tracker_element_uint64>();
 
     try {
-        auto fields = con->json().value("fields", nlohmann::json::array_t{});
+        alert_api_fields fields;
 
-        for (const auto& i : fields) {
-            if (i.is_string()) {
-                summary_vec.push_back(std::make_shared<tracker_element_summary>(i.get<std::string>()));
-            } else if (i.is_array()) {
-                if (i.size() != 2)
-                    throw std::runtime_error("Invalid field map, expected [field, rename]");
+        const auto error = read_alert_api_fields(con->json(), fields);
+        if (!error.empty())
+            throw std::runtime_error(error);
 
-                summary_vec.push_back(std::make_shared<tracker_element_summary>(i[0].get<std::string>(),
-                            i[1].get<std::string>()));
-            }
-        }
+        for (const auto& [path, rename] : fields)
+            summary_vec.push_back(std::make_shared<tracker_element_summary>(path, rename));
     } catch (const std::exception& e) {
         con->set_status(400);
         fmt::print(os, "Invalid request: {}\n", e.what());
@@ -975,8 +947,6 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
 
     // Parse DT data
     try {
-        auto column_number_map = con->json()["colmap"];
-
         // Generic pagination
         auto start_k = con->http_variables().find("page");
         if (start_k != con->http_variables().end()) {
