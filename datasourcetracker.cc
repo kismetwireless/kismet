@@ -748,7 +748,7 @@ void datasource_tracker::trigger_deferred_startup() {
                     std::string error_reason;
                     bool success;
 
-                    auto definition = con->json()["definition"].get<std::string>();
+                    const auto definition = kis_net_web_request_string(con->json(), "definition");
 
                     auto create_promise = std::promise<void>();
                     auto create_ft = create_promise.get_future();
