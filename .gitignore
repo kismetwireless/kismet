@@ -62,6 +62,7 @@ test/alert_config/rate_fuzz
 test/alert_config/names_lint_test
 test/alert_config/rule_test
 test/alert_config/rule_fuzz
+test/alert_config/api_test
 test/ringbuf_c/ringbuf_wrap_test
 test/ringbuf_c/ringbuf_reserve_test
 test/capture_framework/capture_exit_test

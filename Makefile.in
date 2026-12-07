@@ -402,6 +402,11 @@ TEST_ALERT_CONFIG_RULE_O = \
 TEST_ALERT_CONFIG_RULE_FUZZ = test/alert_config/rule_fuzz
 TEST_ALERT_CONFIG_RULE_FUZZ_O = \
 	test/alert_config/rule_fuzz.cc.o alert_config.cc.o config_definition.cc.o util.cc.o
+# The define_alert REST body refused when a field is missing, of the wrong type or out of range;
+# built on request
+TEST_ALERT_CONFIG_API = test/alert_config/api_test
+TEST_ALERT_CONFIG_API_O = \
+	test/alert_config/api_test.cc.o alert_config.cc.o config_definition.cc.o util.cc.o
 
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
@@ -945,6 +950,9 @@ $(TEST_ALERT_CONFIG_RULE):	$(TEST_ALERT_CONFIG_RULE_O)
 
 $(TEST_ALERT_CONFIG_RULE_FUZZ):	$(TEST_ALERT_CONFIG_RULE_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_RULE_FUZZ) $(TEST_ALERT_CONFIG_RULE_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ALERT_CONFIG_API):	$(TEST_ALERT_CONFIG_API_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_API) $(TEST_ALERT_CONFIG_API_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
@@ -1777,7 +1785,8 @@ clean: all-plugins-clean depclean
 	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ) \
 		$(TEST_CONFIG_DEFINITION_GROUP) $(TEST_CONFIG_DEFINITION_READER)
 	@-rm -f test/alert_config/*.o $(TEST_ALERT_CONFIG_RATE) $(TEST_ALERT_CONFIG_RATE_FUZZ) \
-		$(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_FUZZ)
+		$(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_FUZZ) \
+		$(TEST_ALERT_CONFIG_API)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW)

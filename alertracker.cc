@@ -23,6 +23,7 @@
 #include <vector>
 #include <sstream>
 
+#include "alert_api.h"
 #include "alertracker.h"
 #include "base64.h"
 #include "configfile.h"
@@ -820,41 +821,20 @@ alert_tracker::last_alerts_endpoint(std::shared_ptr<kis_net_beast_httpd_connecti
 
 void alert_tracker::define_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     try {
-        std::string name = con->json()["name"];
-        std::string description = con->json()["description"];
-        std::string alertclass = con->json()["class"];
-        auto severity = int_to_alert_severity(con->json()["severity"]);
+        alert_api_definition def;
 
-        alert_time_unit limit_unit;
-        int limit_rate;
+        const auto error = read_alert_api_definition(con->json(), def);
+        if (!error.empty())
+            throw std::runtime_error(error);
 
-        alert_time_unit burst_unit;
-        int burst_rate;
-
-        if (parse_rate_unit(str_lower(con->json().value("throttle", "")),
-                    &limit_unit, &limit_rate) < 0) {
-            throw std::runtime_error("could not parse throttle limits");
-        }
-
-        if (parse_rate_unit(str_lower(con->json().value("burst", "")),
-                    &burst_unit, &burst_rate) < 0) {
-            throw std::runtime_error("could not parse burst limits");
-        }
-
-        if (name.empty())
-            throw std::runtime_error("missing alert name");
-
-        if (burst_unit > limit_unit)
-            throw std::runtime_error("burst time unit must not be longer than the throttle time unit");
+        auto severity = int_to_alert_severity(def.severity);
 
         int phyid = KIS_PHY_ANY;
 
-        auto phyname = con->json().value("phyname", "");
-
-        if (phyname != "any" && phyname != "") {
+        if (def.phyname != "any" && def.phyname != "") {
             auto devicetracker =
                 Globalreg::fetch_mandatory_global_as<device_tracker>();
-            kis_phy_handler *phyh = devicetracker->fetch_phy_handler_by_name(phyname);
+            kis_phy_handler *phyh = devicetracker->fetch_phy_handler_by_name(def.phyname);
 
             if (phyh == NULL)
                 throw std::runtime_error("could not find phy");
@@ -862,7 +842,7 @@ void alert_tracker::define_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_co
             phyid = phyh->fetch_phy_id();
         }
 
-        if (define_alert(name, limit_unit, limit_rate, burst_unit, burst_rate) < 0) {
+        if (define_alert(def.name, def.limit.unit, def.limit.count, def.burst.unit, def.burst.count) < 0) {
             con->set_status(503);
 
             std::ostream os(&con->response_stream());
@@ -870,7 +850,7 @@ void alert_tracker::define_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_co
             return;
         }
 
-        if (activate_configured_alert(name, alertclass, severity, description, phyid) < 0) {
+        if (activate_configured_alert(def.name, def.alertclass, severity, def.description, phyid) < 0) {
             con->set_status(504);
 
             std::ostream os(&con->response_stream());
