@@ -118,6 +118,11 @@ static void check_equivalent(const std::string& in) {
         CHECK_IN(d.first(k, "dfl") == fetch_opt(k, &opts, "dfl"), k);
         CHECK_IN(d.all(k) == ref_all(k, &opts), k);
         CHECK_IN(d.all(k) == fetch_opt_vec(k, &opts), k);
+
+        // last_wins is the map's value for the key in any case
+        const auto m = ref_map(opts);
+        const auto mi = m.find(str_lower(k));
+        CHECK_IN(d.last_wins(k, "dfl") == (mi == m.end() ? "dfl" : mi->second), k);
     }
 
     CHECK_IN(d.last_wins_map() == ref_map(opts), in);
@@ -227,13 +232,14 @@ static void test_known_values() {
     }
 
     {
-        // Names keep their case: the tracker's exact-case type lookup misses TYPE, the
-        // datasource's lowercased map sees it
+        // Names keep their case: an exact-case lookup misses TYPE, the lowercased map and
+        // last_wins see it
         const auto d = config_definition::from_line("wlan0:TYPE=x, b = 2 ");
         CHECK(d.first("type").empty());
         CHECK(d.first("TYPE") == "x");
         CHECK(d.all("TYPE").empty());
         CHECK(d.last_wins_map().at("type") == "x");
+        CHECK(d.last_wins("type") == "x" && d.last_wins("Type") == "x");
         CHECK(d.first(" b ") == " 2 ");
     }
 

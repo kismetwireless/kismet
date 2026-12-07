@@ -111,6 +111,10 @@ public:
     std::vector<std::string> all(const std::string& in_key) const;
     std::map<std::string, std::string> last_wins_map() const;
 
+    // One option as last_wins_map() holds it, so a check made before the open (a UUID already
+    // in use) reads the value the source itself will use
+    std::string last_wins(const std::string& in_key, const std::string& in_dfl = "") const;
+
     origin get_origin() const { return def_origin; }
 
     // The group label as written; empty for a one-line definition

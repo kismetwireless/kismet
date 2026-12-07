@@ -4,6 +4,9 @@
  *
  *  - datasource_tracker::open_datasource: interface, type (first match, exact case, then
  *    lowercased; "auto" when unset) and uuid (first match, exact case), read only with a ':';
+ *    since T-272 type and uuid are the source's own reading instead (last match, any case),
+ *    checked against the source's option map, and equal to master where every name is
+ *    lowercase and given once;
  *  - datasource_tracker_source_probe::probe_sources: the ',' typo check and the text it shows;
  *  - kis_datasource::parse_source_definition and kis_gps::open_gps: the interface, the name
  *    with no options, and the lowercased last-wins map merged over the options already held;
@@ -262,12 +265,12 @@ open_fields open_datasource(const std::string& in_source) {
     r.type = "auto";
 
     if (def.has_options()) {
-        r.type = str_lower(def.first("type"));
+        r.type = str_lower(def.last_wins("type"));
 
         if (r.type == "")
             r.type = "auto";
 
-        r.uuid = def.first("uuid");
+        r.uuid = def.last_wins("uuid");
     }
 
     return r;
@@ -368,9 +371,46 @@ startup_alert alerts_startup(const std::string& in_confline) {
 
 }
 
+// Since T-272 the tracker reads type and uuid as the source reads them: the same interface as
+// master, and the type and uuid the source's own option map holds
+static void check_open_reading(const std::string& in) {
+    const auto o = moved::open_datasource(in);
+    const auto def = config_definition::from_line(in);
+
+    CHECK_IN(o.interface == master::open_datasource(in).interface, in);
+
+    if (!def.has_options()) {
+        CHECK_IN(o == master::open_datasource(in), in);
+        return;
+    }
+
+    parsed_source fresh;
+    for (const auto& [k, v] : def.last_wins_map())
+        fresh.opts[k] = v;
+
+    const auto t = fresh.opts.find("type");
+    const auto u = fresh.opts.find("uuid");
+    const std::string want_type = t == fresh.opts.end() || t->second.empty() ? "auto" : str_lower(t->second);
+
+    CHECK_IN(o.type == want_type, in);
+    CHECK_IN(o.uuid == (u == fresh.opts.end() ? "" : u->second), in);
+
+    // Where every name is lowercase and appears once, nothing changed
+    std::map<std::string, int> seen;
+    bool plain = true;
+
+    for (const auto& e : def.elements()) {
+        if (e.opt != str_lower(e.opt) || ++seen[e.opt] > 1)
+            plain = false;
+    }
+
+    if (plain)
+        CHECK_IN(o == master::open_datasource(in), in);
+}
+
 static void check_readers(const std::string& in) {
     CHECK_IN(config_definition::from_line(in).options_split(), in);
-    CHECK_IN(master::open_datasource(in) == moved::open_datasource(in), in);
+    check_open_reading(in);
     CHECK_IN(master::probe_typo(in) == moved::probe_typo(in), in);
     CHECK_IN(master::parse_source_definition(in) == moved::parse_source_definition(in), in);
     CHECK_IN(master::open_gps(in) == moved::open_gps(in), in);
@@ -381,8 +421,19 @@ static void check_readers(const std::string& in) {
 
 // Known values, so a reader that changed on both sides still shows here
 static void test_known_values() {
+    // The last type and uuid, names in any case (T-272); master took the first exact match
     const std::string dup_type{"wlan0:TYPE=nosuch,type=rdtest,type=other"};
-    CHECK_IN(moved::open_datasource(dup_type).type == "rdtest", dup_type);
+    CHECK_IN(moved::open_datasource(dup_type).type == "other", dup_type);
+    CHECK_IN(master::open_datasource(dup_type).type == "rdtest", dup_type);
+
+    const std::string dup_uuid{"wlan0:uuid=A,UUID=B"};
+    CHECK_IN(moved::open_datasource(dup_uuid).uuid == "B", dup_uuid);
+    CHECK_IN(master::open_datasource(dup_uuid).uuid == "A", dup_uuid);
+    CHECK_IN(moved::parse_source_definition(dup_uuid).opts.at("uuid") == "B", dup_uuid);
+
+    const std::string upper{"wlan0:TYPE=rdtest,Uuid=C"};
+    CHECK_IN(moved::open_datasource(upper).type == "rdtest" && moved::open_datasource(upper).uuid == "C", upper);
+    CHECK_IN(master::open_datasource(upper).type == "auto" && master::open_datasource(upper).uuid.empty(), upper);
 
     const std::string no_opts{"wlan0"};
     CHECK_IN(moved::open_datasource(no_opts).type == "auto", no_opts);

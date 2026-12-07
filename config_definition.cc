@@ -67,6 +67,17 @@ std::map<std::string, std::string> config_definition::last_wins_map() const {
     return r;
 }
 
+std::string config_definition::last_wins(const std::string& in_key, const std::string& in_dfl) const {
+    const auto key = str_lower(in_key);
+
+    for (auto e = option_elements.rbegin(); e != option_elements.rend(); ++e) {
+        if (str_lower(e->opt) == key)
+            return e->val;
+    }
+
+    return in_dfl;
+}
+
 std::string config_locations_text(const std::vector<config_location>& in_where, size_t in_total) {
     const auto shown = std::min({in_where.size(), in_total, max_reported_config_locations});
 

@@ -1676,16 +1676,17 @@ void datasource_tracker::open_datasource(const std::string& in_source,
     const auto& interface = def.header();
     std::string type = "auto";
 
-    // Extract the type; type and uuid are the first match, with the name exactly as written
+    // Type and uuid are read as the source reads its options: names in any case, the last of a
+    // repeated option wins
     if (def.has_options()) {
-        type = str_lower(def.first("type"));
+        type = str_lower(def.last_wins("type"));
 
         if (type == "")
             type = "auto";
 
         // A source that names its UUID can't be opened next to one that already has it;
         // say so before a helper touches the hardware of the running source
-        auto uuidstr = def.first("uuid");
+        auto uuidstr = def.last_wins("uuid");
 
         if (uuidstr != "") {
             uuid u(uuidstr);

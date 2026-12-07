@@ -5,8 +5,8 @@
  *  - line() is the input byte for byte;
  *  - the header is everything before the first ':', and the options text everything after;
  *  - elements() is what string_to_opts gives for the options text, name, value and quoted;
- *  - first(), all() and last_wins_map() give what the util.h lookups and the datasource's
- *    lowercased map give, for every element name and other cases of it.
+ *  - first(), all(), last_wins_map() and last_wins() give what the util.h lookups and the
+ *    datasource's lowercased map give, for every element name and other cases of it.
  *
  * The same input as a set of config lines under kismet.source (one per '\n'; the first byte of
  * each picks a one-line value, a bare line or key=value, and its load position), assembled with
@@ -99,6 +99,12 @@ void run(const uint8_t *data, size_t size) {
 
     if (d.last_wins_map() != m)
         fail("last_wins_map", in);
+
+    for (const auto& k : keys) {
+        const auto mi = m.find(str_lower(k));
+        if (d.last_wins(k, "\x01") != (mi == m.end() ? std::string{"\x01"} : mi->second))
+            fail("last_wins", k);
+    }
 }
 
 constexpr char value_mark = '\x01';

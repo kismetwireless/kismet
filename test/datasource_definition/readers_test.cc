@@ -14,6 +14,9 @@
  * of master and a build of the change can be compared byte for byte (--dump), and checks known
  * values either way.  Only API both have is used.
  *
+ * Then the follow-ups to T-271, which fail on 254d4d737: the tracker's uuid check reads the
+ * uuid the source uses (the last one, any case) and the type in any case (T-272).
+ *
  *   make test/datasource_definition/readers_test && test/datasource_definition/readers_test [--dump]
  */
 
@@ -355,7 +358,7 @@ static void test_open(const std::vector<std::string>& corpus, const std::shared_
     }
 
     {
-        const auto r = open("known0:TYPE=nosuch,type=rdtest,type=other,name=k0,uuid=CCCCCCCC-0000-0000-0000-000000000001");
+        const auto r = open("known0:type=rdtest,name=k0,uuid=CCCCCCCC-0000-0000-0000-000000000001");
         messages.collect();
         CHECK(r.find("success=true") == 0);
         CHECK(r.find("name=[k0]") != std::string::npos);
@@ -410,6 +413,69 @@ static void test_gps(const std::vector<std::string>& corpus, const std::shared_p
     }
 }
 
+struct open_result {
+    bool success = false;
+    std::string reason;
+    shared_datasource ds;
+};
+
+static open_result open_source(const std::shared_ptr<datasource_tracker>& dst, const std::string& in_def) {
+    auto r = std::make_shared<open_result>();
+    r->reason = "no answer";
+
+    dst->open_datasource(in_def, [r](bool success, std::string reason, shared_datasource ds) {
+            r->success = success;
+            r->reason = reason;
+            r->ds = ds;
+        });
+
+    return *r;
+}
+
+// T-272: the uuid check before the open reads what the source will use
+static void test_uuid_check(const std::shared_ptr<datasource_tracker>& dst) {
+    const std::string held{"CCCCCCCC-0000-0000-0000-0000000000F1"};
+
+    const auto first = open_source(dst, "uuidhold:type=rdtest,name=uh,uuid=" + held);
+    messages.collect();
+    CHECK(first.success);
+
+    // Refused by the check, before the open; a source opened and then refused at the merge
+    // says "another datasource already uses UUID" instead
+    const auto refused = [](const open_result& r) {
+        return !r.success && r.reason.find("was not opened") != std::string::npos;
+    };
+
+    // The last uuid is the one the source takes
+    const auto dup = open_source(dst, "uuiddup:type=rdtest,uuid=CCCCCCCC-0000-0000-0000-0000000000F2,uuid=" + held);
+    messages.collect();
+    CHECK(refused(dup));
+
+    const auto upper = open_source(dst, "uuidup:type=rdtest,UUID=" + held);
+    messages.collect();
+    CHECK(refused(upper));
+
+    const auto mixed = open_source(dst, "uuidmix:type=rdtest,Uuid=" + held);
+    messages.collect();
+    CHECK(refused(mixed));
+
+    // A uuid repeated with the free one last opens, as the source uses the free one
+    const auto free_last = open_source(dst, "uuidfree:type=rdtest,uuid=" + held + ",uuid=CCCCCCCC-0000-0000-0000-0000000000F3");
+    messages.collect();
+    CHECK(free_last.success);
+    CHECK(free_last.ds != nullptr &&
+            free_last.ds->get_source_uuid() == uuid("CCCCCCCC-0000-0000-0000-0000000000F3"));
+
+    // The type in any case, the last one winning, as for every other option
+    const auto utype = open_source(dst, "utype0:TYPE=rdtest,name=ut0");
+    messages.collect();
+    CHECK(utype.success);
+
+    const auto ltype = open_source(dst, "utype1:type=nosuch,Type=rdtest,name=ut1");
+    messages.collect();
+    CHECK(ltype.success);
+}
+
 int main(int argc, char **argv) {
     dump = argc > 1 && strcmp(argv[1], "--dump") == 0;
 
@@ -455,6 +521,8 @@ int main(int argc, char **argv) {
     test_parse(corpus, builder);
     test_open(corpus, dst);
     test_gps(corpus, gpstracker);
+
+    test_uuid_check(dst);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
