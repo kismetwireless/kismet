@@ -18,6 +18,9 @@
 
 #include "ipctracker_v2.h"
 
+#include <string.h>
+#include <sys/wait.h>
+
 #include "messagebus.h"
 #include "timetracker.h"
 
@@ -104,7 +107,7 @@ void ipc_tracker_v2::shutdown_all(int in_soft_delay, int in_max_delay) {
         pid_t caught_pid;
         kis_ipc_record::close_func_t close_cb;
 
-        if ((caught_pid = waitpid(-1, &pid_status, WNOHANG | WUNTRACED)) > 0) {
+        if ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
             {
                 kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 shutdown_all");
 
@@ -136,7 +139,7 @@ int ipc_tracker_v2::dead_ipc_reaper_event() {
     int pid_status;
     pid_t caught_pid;
 
-    while ((caught_pid = waitpid(-1, &pid_status, WNOHANG | WUNTRACED)) > 0) {
+    while ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
         kis_ipc_record::error_func_t err_cb;
 
         {
@@ -148,8 +151,13 @@ int ipc_tracker_v2::dead_ipc_reaper_event() {
             }
         }
 
-        if (err_cb != nullptr)
-            err_cb(fmt::format("Process exited with status {}", WEXITSTATUS(pid_status)));
+        if (err_cb != nullptr) {
+            if (WIFSIGNALED(pid_status))
+                err_cb(fmt::format("Process killed by signal {} ({})", WTERMSIG(pid_status),
+                            strsignal(WTERMSIG(pid_status))));
+            else
+                err_cb(fmt::format("Process exited with status {}", WEXITSTATUS(pid_status)));
+        }
     }
 
     return 1;

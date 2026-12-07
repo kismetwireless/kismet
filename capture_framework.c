@@ -2218,7 +2218,7 @@ void cf_process_child_signals(kis_capture_handler_t *caph) {
         pthread_mutex_lock(&(caph->handler_lock));
         pthread_mutex_lock(&(caph->out_ringbuf_lock));
 
-        caught_pid = waitpid(-1, &pid_status, WNOHANG | WUNTRACED);
+        caught_pid = waitpid(-1, &pid_status, WNOHANG);
 
         if (caught_pid < 0 && errno == EINTR) {
             pthread_mutex_unlock(&(caph->out_ringbuf_lock));
