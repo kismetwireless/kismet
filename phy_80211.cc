@@ -24,6 +24,7 @@
 #include <map>
 #include <vector>
 #include <algorithm>
+#include <cctype>
 #include <optional>
 #include <random>
 #include <string>
@@ -3410,7 +3411,7 @@ void kis_80211_phy::handle_chan_switch(const std::shared_ptr<kis_tracked_device_
     unsigned int cur_channel = cs.cur_channel;
     const auto& dev_channel = bssid_dev->get_channel();
     if (cur_channel == 0 && !dev_channel.empty() && dev_channel.length() <= 3 &&
-            std::all_of(dev_channel.begin(), dev_channel.end(), ::isdigit))
+            std::all_of(dev_channel.begin(), dev_channel.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
         cur_channel = std::stoul(dev_channel);
 
     // The band from the radio if we know it, else from the channel number
