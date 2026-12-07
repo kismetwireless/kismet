@@ -157,7 +157,21 @@ static void test_shape() {
 // Group roots are lists and the documented exceptions to "a leaf or a namespace": the keys under
 // them, and under their old names, are definition data, so no name in the table may sit there
 static void test_group_roots() {
-    CHECK(config_group_roots.size() == 2);
+    CHECK(config_group_roots.size() == 3);
+
+    // Alert rates: no root line needed, the label is the alert name (no name=), limit and burst only
+    {
+        const auto i = config_group_root_index("alerts.rate");
+        CHECK(i.has_value());
+
+        if (i) {
+            const auto& r = config_group_roots[*i];
+            CHECK(!r.label_names && r.implicit_root && !r.any_option());
+            CHECK(r.reject_fatal);
+            CHECK(r.allows_option("burst") && r.allows_option("limit"));
+            CHECK(!r.allows_option("name") && !r.allows_option("throttle") && !r.allows_option(""));
+        }
+    }
 
     // The rows' rules: sources and GPS read groups as T-271 did
     for (const auto root : {"kismet.gps", "kismet.source"}) {
@@ -171,6 +185,7 @@ static void test_group_roots() {
         CHECK_NAME(r.name == root, root);
         CHECK_NAME(r.label_names, root);
         CHECK_NAME(!r.implicit_root, root);
+        CHECK_NAME(!r.reject_fatal, root);
         CHECK_NAME(r.any_option(), root);
 
         for (const auto o : r.options)

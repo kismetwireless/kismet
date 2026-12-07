@@ -464,6 +464,9 @@ struct config_group_root {
     bool implicit_root = false;
     // The option names a group may set, sorted; none listed allows any valid name
     std::array<std::string_view, max_config_group_options> options{};
+    // A group line that can't be read (a bad label or option, an empty value, too long) stops
+    // Kismet, as a bad one-line value of the root does, instead of leaving the group out
+    bool reject_fatal = false;
 
     [[nodiscard]] constexpr bool any_option() const noexcept {
         return options[0].empty();
@@ -483,13 +486,15 @@ struct config_group_root {
     }
 };
 
-// Options read as header:key=value,... definitions, through config_file::fetch_opt_definitions.
-// They may also be written as tree groups (kismet.source.<label>.<option>=...), so they are the
-// documented exceptions to "a name is a leaf or a namespace": the keys under them are definition
-// data, never option names, and no name in the table may sit under one.
+// Options read as definitions through config_file::fetch_opt_definitions: header:key=value,...
+// lines, and alerts.rate's NAME,limit,burst (alert_config.h).  They may also be written as tree
+// groups (kismet.source.<label>.<option>=...), so they are the documented exceptions to "a name
+// is a leaf or a namespace": the keys under them are definition data, never option names, and no
+// name in the table may sit under one.
 //
-// Sorted by name; columns are name, label_names, implicit_root, options
+// Sorted by name; columns are name, label_names, implicit_root, options, reject_fatal
 inline constexpr auto config_group_roots = std::to_array<config_group_root>({
+    {"alerts.rate", false, true, {"burst", "limit"}, true},   // the label is the alert name
     {"kismet.gps", true, false, {}},
     {"kismet.source", true, false, {}},
 });

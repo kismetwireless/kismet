@@ -121,12 +121,14 @@ public:
     // Every definition of a header:key=value,... option (kismet.source, kismet.gps) in load
     // order: its one-line values, whose line() is the value fetch_opt_vec returns, and for a
     // group root its tree groups (config_definition.h).  Problems are sent as errors, naming
-    // files and lines but never values.
+    // files and lines but never values; under a root with reject_fatal, a group line that can't
+    // be read is sent as fatal and sets the fatal condition.
     std::vector<config_definition> fetch_opt_definitions(const std::string& in_key);
 
-    // The same, returning the problems instead of sending them
+    // The same, returning the problems instead of sending them; out_fatal holds the ones that
+    // must stop Kismet (only under a root with reject_fatal)
     std::vector<config_definition> fetch_opt_definitions(const std::string& in_key,
-            std::vector<std::string>& out_errors);
+            std::vector<std::string>& out_errors, std::vector<std::string>& out_fatal);
 
 	// Fetch a true/false t/f value with a default (ie value returned if not
 	// equal to true, or missing.)

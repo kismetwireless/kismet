@@ -47,8 +47,10 @@
 #include <string_view>
 #include <vector>
 
-#include "config_names.h"
 #include "util.h"
+
+// The per-root group rules, in config_names.h
+struct config_group_root;
 
 // Where a config line is, for messages
 struct config_location {
@@ -119,11 +121,13 @@ public:
     int file_line() const { return source_line; }
 
     // Load order position in the config; 0 when not from a config file.  A group stands at its
-    // root line, or at its first option when the root doesn't need one.
+    // first root line, wherever its options are, even when its options come first; only a group
+    // with no root line under a root that doesn't need one stands at its first option.
     uint64_t seq() const { return load_seq; }
 
     // The load order position of its latest line: seq() for a one-line definition, the latest
-    // of the root line and options for a group (an option an override replaced is that late)
+    // of the root line and options for a group (an option an override replaced is that late).
+    // Root lines after the first are ignored, so they never count here.
     uint64_t last_seq() const { return last_load_seq; }
 
 private:
@@ -152,6 +156,8 @@ struct config_definition_set {
     std::vector<config_definition> definitions;
     // One per problem, naming labels, option names, files and lines but never a value
     std::vector<std::string> errors;
+    // Under a root with reject_fatal, the groups left out, in the same form; they stop Kismet
+    std::vector<std::string> fatal;
 };
 
 // Messages name at most this many lines, then "and N more"
@@ -176,12 +182,16 @@ bool config_group_label_valid(std::string_view in_label);
 bool config_group_option_valid(std::string_view in_name);
 
 // Every definition of in_root from its config lines: one-line values and tree groups, in load
-// order.  A group with any bad line is left out whole, with one error.  in_max_line_len is the
+// order.  A group with any bad line is left out whole, with one error (in fatal under a root with
+// reject_fatal, as are bad labels and groups past the cap).  in_max_line_len is the
 // config parser's line limit, newline included; a group must fit in one in_root= line.
-// in_rules are the root's group rules; its name isn't read.
+// in_rules are the root's group rules; its name isn't read.  Without them, the rules of
+// default_config_group_rules (config_names.h).
+config_definition_set assemble_config_definitions(std::string_view in_root,
+        std::vector<config_definition_entry> in_entries, size_t in_max_line_len);
 config_definition_set assemble_config_definitions(std::string_view in_root,
         std::vector<config_definition_entry> in_entries, size_t in_max_line_len,
-        const config_group_root& in_rules = default_config_group_rules);
+        const config_group_root& in_rules);
 
 // A key an override file sets under a group root; replaces is false when every line for it is +=
 struct config_override_key {

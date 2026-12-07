@@ -12,8 +12,11 @@
  * each picks a one-line value, a bare line or key=value, and its load position), assembled with
  * a line limit taken from the first byte, checked on every input:
  *
- *  - no error holds any part of a value (every value carries a byte no key or file can);
- *  - at most one error per line plus three, each of bounded length;
+ *  - no error or fatal message holds any part of a value (every value carries a byte no key or
+ *    file can);
+ *  - at most one message per line plus three, each of bounded length;
+ *  - fatal messages only under reject_fatal, and there every group left out is one (only a
+ *    repeated root line stays an error);
  *  - one-line values come back byte for byte, everything in load order;
  *  - each group has a valid label, a header with no ':', options sorted by name, fits the
  *    line limit, and reads back from its own line() to the same header and options.
@@ -37,6 +40,7 @@
 #include <vector>
 
 #include "config_definition.h"
+#include "config_names.h"
 #include "util.h"
 
 namespace {
@@ -106,6 +110,7 @@ config_group_root rules_of(uint8_t in_b) {
     config_group_root r;
     r.label_names = (in_b & 1) != 0;
     r.implicit_root = (in_b & 2) != 0;
+    r.reject_fatal = (in_b & 8) != 0;
 
     if (in_b & 4) {
         if (r.label_names)
@@ -183,8 +188,23 @@ void run_groups(const uint8_t *data, size_t size) {
     const auto lines = entries.size();
     const auto s = assemble_config_definitions(root, std::move(entries), line_len, rules);
 
-    if (s.errors.size() > lines + 3)
+    if (s.errors.size() + s.fatal.size() > lines + 3)
         fail("more errors than lines", in);
+
+    // Under reject_fatal every group left out is fatal, and only a repeated root line is an error
+    if (!rules.reject_fatal && !s.fatal.empty())
+        fail("fatal without reject_fatal", in);
+
+    for (const auto& e : s.fatal) {
+        if (e.find(value_mark) != std::string::npos)
+            fail("a value in a fatal message", e);
+        if (e.size() > 1024)
+            fail("fatal message length", e);
+        // A label may spell anything in [a-z0-9_-], so only the message's own words are checked
+        if ((e.compare(0, 8, "Invalid ") != 0 && e.compare(0, 10, "More than ") != 0) ||
+                e.find("; ignoring the rest") != std::string::npos)
+            fail("a fatal message that says ignoring", e);
+    }
 
     for (const auto& e : s.errors) {
         if (e.find(value_mark) != std::string::npos)
@@ -194,6 +214,8 @@ void run_groups(const uint8_t *data, size_t size) {
         // Every group with options stands alone when the root needs no root line
         if (rules.implicit_root && e.find("with options but no") != std::string::npos)
             fail("a group with no root line under implicit_root", e);
+        if (rules.reject_fatal && e.find("set more than once") == std::string::npos)
+            fail("a group left out as an error under reject_fatal", e);
     }
 
     uint64_t last = 0;
