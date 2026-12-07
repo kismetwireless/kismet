@@ -40,6 +40,7 @@ test/datasource_definition/readers_test
 test/httpd_login_conf/login_conf_test
 test/environment/env_test
 test/util_utf8/utf8_test
+test/util_regex/compiled_regex_test
 test/dhcp_name/name_test
 test/dhcp_name/name_fuzz
 test/util_ipv4/ipv4_text_test
