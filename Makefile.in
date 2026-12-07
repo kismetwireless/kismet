@@ -359,7 +359,8 @@ TEST_CONFIG_NAMES_FILE_O = \
 	timetracker.cc.o
 TEST_CONFIG_NAMES_GOLDEN = test/config_names/golden_test
 TEST_CONFIG_NAMES_GOLDEN_O = \
-	test/config_names/golden_test.cc.o configfile.cc.o config_definition.cc.o util.cc.o censor.cc.o globalregistry.cc.o \
+	test/config_names/golden_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o util.cc.o censor.cc.o \
+	globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
 	timetracker.cc.o
 # Every option name the source passes to config_file is a namespaced name; run from the tree

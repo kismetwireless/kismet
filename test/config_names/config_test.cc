@@ -17,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -1248,6 +1249,26 @@ static bool rates_are(const read_rates& in_got, const std::map<std::string, aler
     return true;
 }
 
+// The rates of a loaded config as one-line values, for master's reader: one-line rates as
+// written, and each group rebuilt from its limit and burst (the shipped groups set both, once)
+static vec rate_lines(config_file& in_cf) {
+    vec r = in_cf.fetch_opt_vec("alerts.rate");
+
+    for (const auto& d : in_cf.fetch_opt_definitions("alerts.rate")) {
+        if (d.label().empty())
+            continue;
+
+        const auto limit = d.all("limit");
+        const auto burst = d.all("burst");
+        CHECK_NAME(limit.size() == 1 && burst.size() == 1, d.label());
+
+        if (limit.size() == 1 && burst.size() == 1)
+            r.push_back(d.header() + "," + limit[0] + "," + burst[0]);
+    }
+
+    return r;
+}
+
 static read_rates shipped_with(const std::string& confdir, const std::string& in_site) {
     config_file cf;
 
@@ -1268,7 +1289,7 @@ static void test_alert_rates(const std::string& confdir) {
     CHECK(shipped.parse_config(confdir + "/kismet.conf") >= 0);
 
     std::map<std::string, alert_rate_line> old;
-    CHECK(rate_oracle::read_rates(shipped.fetch_opt_vec("alerts.rate"), old));
+    CHECK(rate_oracle::read_rates(rate_lines(shipped), old));
 
     const auto now = resolve_rates(shipped);
     CHECK(now.messages.empty() && now.fatal.empty());
@@ -1292,7 +1313,7 @@ static void test_alert_rates(const std::string& confdir) {
         CHECK(rates_are(g, old, {}));
     }
 
-    // A group in the site file changes one alert, and takes its burst from the shipped line
+    // A group in the site file changes one value of an alert, keeping the shipped other
     {
         const auto r = shipped_with(confdir, "alerts.rate.apspoof.limit=20/min\n");
         CHECK(r.messages.empty());
@@ -1321,19 +1342,11 @@ static void test_alert_rates(const std::string& confdir) {
         CHECK(r.rates.count("BLEEDINGTOOTH") == 0);
     }
 
-    // A site alerts.rate+= line now wins for its alert (the first one did before), with an error
+    // A site alerts.rate+= line wins for its alert, quietly: it replaces a shipped group
     {
         const auto r = shipped_with(confdir, "alerts.rate+=APSPOOF,20/min,2/sec\n");
         CHECK(rates_are(r, old, {"APSPOOF,20/min,2/sec"}));
-        CHECK(contains(r.messages, "Duplicate alerts.rate for APSPOOF, using the last one"));
-        CHECK(contains(r.messages, "kismet_alerts.conf:"));
-
-        std::map<std::string, alert_rate_line> was;
-        config_file cf;
-        cf.set_final_override(conf("alerts.rate+=APSPOOF,20/min,2/sec\n"));
-        CHECK(cf.parse_config(confdir + "/kismet.conf") >= 0);
-        CHECK(rate_oracle::read_rates(cf.fetch_opt_vec("alerts.rate"), was));
-        CHECK(same_rate_line(was["APSPOOF"], rate_of("APSPOOF,10/min,1/sec")));
+        CHECK(r.messages.empty() && r.fatal.empty());
     }
 
     // A bad value in a site group stops Kismet, as a bad one-line rate does, naming no value
@@ -1386,22 +1399,23 @@ static void test_alert_rates(const std::string& confdir) {
     }
 
     // The code review's cases in a site (final override) file over the shipped config: each stops
-    // Kismet, naming the site file's line and never the value
+    // Kismet, naming where the definition stands and never the value: the site file's line, or
+    // for a value of a shipped group, the group's first line in kismet_alerts.conf
     {
-        const std::vector<std::pair<std::string, std::string>> cases{
+        const std::vector<std::tuple<std::string, std::string, std::string>> cases{
             {"alerts.rate.deauthflood.limt=0/min\n", "Invalid config group alerts.rate.deauthflood: an option name "
-                "isn't one of burst, limit ("},
-            {"alerts.rate.1foo.limit=0/min\n", "Invalid config lines under alerts.rate. whose label isn't"},
-            {"alerts.rate.apspoof=0/min\n", "Invalid alerts.rate.apspoof ("},
-            {"alerts.rate.chanchange.burst=1/hr\n", "Invalid alerts.rate.chanchange ("},
-            {"alerts.rate.foo=FOO,BAR\nalerts.rate.foo.limit=garbage\n", "Invalid alerts.rate.foo ("},
-            {"alerts.rate.apspoof.limit=\n", "Invalid config group alerts.rate.apspoof: an option value is empty ("},
-            {"alerts.rate=APSPOOF,1/min,1/hr\n", "Invalid alerts.rate for APSPOOF ("},
+                "isn't one of burst, limit (", ":1)"},
+            {"alerts.rate.1foo.limit=0/min\n", "Invalid config lines under alerts.rate. whose label isn't", ":1)"},
+            {"alerts.rate.apspoof=0/min\n", "Invalid alerts.rate.apspoof (", ":1)"},
+            {"alerts.rate.chanchange.burst=1/hr\n", "Invalid alerts.rate.chanchange (", "kismet_alerts.conf:"},
+            {"alerts.rate.foo=FOO,BAR\nalerts.rate.foo.limit=garbage\n", "Invalid alerts.rate.foo (", ":1)"},
+            {"alerts.rate.apspoof.limit=\n", "Invalid config group alerts.rate.apspoof: an option value is empty (", ":1)"},
+            {"alerts.rate=APSPOOF,1/min,1/hr\n", "Invalid alerts.rate for APSPOOF (", ":1)"},
         };
 
-        for (const auto& [site, msg] : cases) {
+        for (const auto& [site, msg, where] : cases) {
             const auto r = shipped_with(confdir, site);
-            CHECK_NAME(contains(r.fatal, msg) && contains(r.fatal, ":1)") && r.rates.empty(), site + " -> " + r.fatal);
+            CHECK_NAME(contains(r.fatal, msg) && contains(r.fatal, where) && r.rates.empty(), site + " -> " + r.fatal);
             CHECK_NAME(!contains(r.fatal, "0/min") && !contains(r.fatal, "1/hr") && !contains(r.fatal, "BAR") &&
                     !contains(r.fatal, "garbage"), r.fatal);
         }
@@ -1460,6 +1474,30 @@ static std::string rule_ssid(const read_rules& in_r, const std::string& in_name)
     return "(none)";
 }
 
+// The rules of a loaded config as one-line values, for master's readers: one-line rules as
+// written, and each group rebuilt in its order with its values quoted (no shipped value holds a '"')
+static vec rule_lines(config_file& in_cf, const std::string& in_root) {
+    vec r = in_cf.fetch_opt_vec(in_root);
+
+    for (const auto& d : in_cf.fetch_opt_definitions(in_root)) {
+        if (d.label().empty())
+            continue;
+
+        std::string l = d.header() + ":";
+
+        for (const auto& opt : {std::string{"ssid"}, std::string{"validmacs"}}) {
+            for (const auto& v : d.all(opt)) {
+                CHECK_NAME(v.find('"') == std::string::npos, d.label());
+                l += fmt::format("{}{}=\"{}\"", l.back() == ':' ? "" : ",", opt, v);
+            }
+        }
+
+        r.push_back(l);
+    }
+
+    return r;
+}
+
 static read_rules shipped_rules_with(const std::string& confdir, const std::string& in_root, const std::string& in_site) {
     config_file cf;
 
@@ -1484,7 +1522,7 @@ static void test_alert_rules(const std::string& confdir) {
 
     // As master read them
     {
-        const auto old_spoof = rule_oracle::read_apspoof(shipped.fetch_opt_vec(spoof));
+        const auto old_spoof = rule_oracle::read_apspoof(rule_lines(shipped, spoof));
         const auto now = resolve_rules(shipped, spoof);
         CHECK(now.messages.empty() && now.fatal.empty());
         CHECK(old_spoof.size() == 2 && now.rules.size() == 2);
@@ -1494,7 +1532,7 @@ static void test_alert_rules(const std::string& confdir) {
             CHECK(old_spoof[i].macs.size() == now.rules[i].validmacs.size());
         }
 
-        const auto old_canary = rule_oracle::read_canary(shipped.fetch_opt_vec(canary));
+        const auto old_canary = rule_oracle::read_canary(rule_lines(shipped, canary));
         const auto c = resolve_rules(shipped, canary);
         CHECK(c.messages.empty() && c.fatal.empty());
         CHECK(old_canary.size() == 2 && c.rules.size() == 2);
@@ -1507,7 +1545,7 @@ static void test_alert_rules(const std::string& confdir) {
     {
         std::string site;
 
-        for (const auto& l : shipped.fetch_opt_vec(spoof)) {
+        for (const auto& l : rule_lines(shipped, spoof)) {
             const auto d = config_definition::from_line(l);
             const auto label = str_lower(d.header());
             site += fmt::format("{}.{}.ssid={}\n{}.{}.validmacs={}\n", spoof, label, d.first("ssid"), spoof, label,
@@ -1541,25 +1579,25 @@ static void test_alert_rules(const std::string& confdir) {
     }
 
     // A site alerts.apspoof.rule= line replaces every shipped rule; += adds, and a repeated name
-    // now replaces the shipped one, with a message
+    // replaces the shipped group, quietly
     {
         const auto all = shipped_rules_with(confdir, spoof, "alerts.apspoof.rule=Mine:ssid=x,validmacs=02:00:00:00:00:01\n");
         CHECK((rule_names(all) == std::vector<std::string>{"Mine"}) && all.messages.empty());
 
         const auto add = shipped_rules_with(confdir, spoof, "alerts.apspoof.rule+=FOO1:ssid=x,validmacs=02:00:00:00:00:01\n");
         CHECK((rule_names(add) == std::vector<std::string>{"Foo2", "FOO1"}));
-        CHECK(contains(add.messages, "Duplicate alerts.apspoof.rule for FOO1, using the last one of each (") &&
-                contains(add.messages, "kismet_alerts.conf:"));
+        CHECK(add.messages.empty() && add.fatal.empty());
     }
 
-    // A site rule that's left out replaces nothing
+    // One site value of a shipped group replaces just that value, and the rule keeps its place;
+    // a bad one leaves the rule out
     {
         const auto r = shipped_rules_with(confdir, spoof, "alerts.apspoof.rule.foo1.ssid=only\n");
-        CHECK((rule_names(r) == std::vector<std::string>{"Foo1", "Foo2"}) && r.fatal.empty());
-        CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule foo1: no validmacs (") && !contains(r.messages, "only"));
+        CHECK((rule_names(r) == std::vector<std::string>{"Foo1", "Foo2"}) && r.fatal.empty() && r.messages.empty());
+        CHECK(rule_ssid(r, "Foo1") == "only" && r.rules.size() == 2 && r.rules[0].validmacs.size() == 2);
 
         const auto c = shipped_rules_with(confdir, canary, "alerts.ssidcanary.rule.FooCanary.ssid=(bad\n");
-        CHECK((rule_names(c) == std::vector<std::string>{"FooCanary", "FooCanart2"}));
+        CHECK((rule_names(c) == std::vector<std::string>{"FooCanart2"}));
         CHECK(contains(c.messages, "the ssid isn't a valid regular expression (") && !contains(c.messages, "(bad"));
     }
 
