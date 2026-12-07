@@ -566,13 +566,15 @@ std::string munge_to_display(std::string_view in_str, size_t max_len) {
 
 std::string str_lower(const std::string& in_str) {
     std::string retstr(in_str);
-    std::transform(retstr.begin(), retstr.end(), retstr.begin(), (int(*)(int)) std::tolower);
+    std::transform(retstr.begin(), retstr.end(), retstr.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return retstr;
 }
 
 std::string str_upper(const std::string& in_str) {
     std::string retstr(in_str);
-    std::transform(retstr.begin(), retstr.end(), retstr.begin(), (int(*)(int)) std::toupper);
+    std::transform(retstr.begin(), retstr.end(), retstr.begin(),
+            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return retstr;
 }
 
@@ -1550,7 +1552,7 @@ bool regex_string_compare(const std::string& restr, const std::string& content) 
         pcre2_get_error_message(errornumber, buffer, sizeof(buffer));
         pcre2_code_free(re);
         const auto e = fmt::format("could not parse PCRE regex: {} at {}",
-                (int) erroroffset, (char *) buffer);
+                reinterpret_cast<const char *>(buffer), erroroffset);
         throw std::runtime_error(e);
     }
 
