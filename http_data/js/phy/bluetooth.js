@@ -141,7 +141,7 @@ function registerProbeSection(kismet) {
     async function setMode(ctx, s, want) {
         if (want !== 'off' && !await confirm({ title: `Turn on active probing (${want})?`,
             text: `${probeNotes[want]}\n\nThis lasts until the source re-opens or Kismet restarts; to keep it, add ` +
-                `probe=${want} to the source= line.`, ok: 'Turn on' }))
+                `probe=${want} to the kismet.source= line (or kismet.source.<label>.probe=${want}).`, ok: 'Turn on' }))
             return;
         ctx.busy(sources.setting(s[`${ds}.uuid`], `probe=${want}`), 'Changing probing...');
     }
@@ -175,7 +175,7 @@ function registerProbeSection(kismet) {
                 options: scanModes, current: s[`${lbt}.scan`],
                 onApply: (want) => ctx.busy(sources.setting(s[`${ds}.uuid`], `scan=${want}`), 'Changing the scan...'),
             }), help: 'Which advertisements the controller listens for.  Scanning is passive either way.  ' +
-                'A change lasts until the source re-opens; scan= on the source line keeps it.' },
+                'A change lasts until the source re-opens; scan= on the kismet.source line keeps it.' },
             { title: 'Scanning', field: `${lbt}.scan_active`,
                 show: (v, s) => !!v && v !== s[`${lbt}.scan`],
                 format: (v) => el('span', { class: 'warn-text' },
@@ -189,7 +189,7 @@ function registerProbeSection(kismet) {
         fields: [
             { id: 'mode', title: 'Probing', draw: (cell, v, s, state, ctx) => chooser(cell, state, {
                 options: probeModes, current: s[`${lbt}.probe`] ?? '',
-                note: 'Probing transmits; it is off unless turned on here or with probe= on the source line.',
+                note: 'Probing transmits; it is off unless turned on here or with probe= on the kismet.source line.',
                 onApply: (want) => setMode(ctx, s, want),
             }), help: 'Off listens only.  Names asks classic devices for their names.  Info also connects to devices ' +
                 'to read their controller\'s version and features.' },

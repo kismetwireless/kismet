@@ -1,6 +1,6 @@
 // The API keys of the Kismet server in use: list, show, copy, revoke, and
 // create them.  Keys stay hidden until asked for, and are only put in the page
-// while shown.  A server with httpd_allow_auth_view=false never sends them, so
+// while shown.  A server with httpd.auth.allow_view=false never sends them, so
 // a key made here is kept until the window closes, to show or copy it once.
 
 import { el } from '../core/dom.js';
@@ -107,7 +107,7 @@ export function openApiKeys() {
                 status);
         } else {
             keyPart = el('div', { class: 'muted apikey-keyrow' },
-                'This server doesn\'t show keys (httpd_allow_auth_view=false).');
+                'This server doesn\'t show keys (httpd.auth.allow_view=false).');
         }
 
         const own = ownName !== null && name === ownName;

@@ -62,7 +62,7 @@ export function register(kismet) {
         create(body) {
             // On: fetch tiles from the tile server shown now, and ask again if it
             // changes.  Off: never.  Until the user picks one, the map does what
-            // the server says (httpd_map_tiles), by default asking when it opens.
+            // the server says (httpd.map.tiles), by default asking when it opens.
             const fetchTiles = el('input', { type: 'checkbox', role: 'switch',
                 onchange: () => {
                     if (fetchTiles.checked && map.acceptedTileUrl() !== map.anyTiles)

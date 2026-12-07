@@ -253,7 +253,7 @@ export function register(kismet) {
                 return el('div', {}, a, ' ', muted(`${x.phy}${x.linked ? '' : ', possible link'}`));
             })),
             help: 'Records on other phys that Kismet linked to this MAC address\'s Ethernet record: the same device ' +
-                'seen on Wi-Fi, say.  A possible link is below entity_link_min_confidence.' },
+                'seen on Wi-Fi, say.  A possible link is below entity.link.min_confidence.' },
     ];
 
     // ---- flow history ------------------------------------------------------
@@ -856,7 +856,7 @@ export function register(kismet) {
         'Devices counts the source MAC addresses that sent on the VLAN.  Frames and bytes count every frame sent on it, as on the wire.',
         'On Linux, captures of the "any" interface can lose their VLAN tags, so their frames show as untagged.',
         'Linked to Wi-Fi counts the Ethernet records Kismet linked to the Wi-Fi record with the same MAC address, and the ' +
-            'possible links below entity_link_min_confidence.  A linked device lists them under Linked devices.',
+            'possible links below entity.link.min_confidence.  A linked device lists them under Linked devices.',
     ];
 
     let vlanWindow = null;
@@ -932,8 +932,8 @@ export function register(kismet) {
             'address is usually a router.',
         'The newest flows come first, a page at a time.  Filter by a MAC address (either side), an IP address (either side) ' +
             'or a VLAN ID; the search box then searches the page shown.  Click a flow to open its details window.',
-        'Flows are kept in memory only, never logged, and are forgotten after they go idle (wired_flow_tcp_timeout and ' +
-            'wired_flow_udp_timeout in kismet_wired.conf).',
+        'Flows are kept in memory only, never logged, and are forgotten after they go idle (wired.flows.tcp_timeout and ' +
+            'wired.flows.udp_timeout in kismet_wired.conf).',
         'Flow table graphs the whole table over the past minute, hour or day: how many flows it held, new flows per ' +
             'second, and the bytes and packets per second of every flow.  The hour and day are averages per second.',
     ];
@@ -977,7 +977,7 @@ export function register(kismet) {
             icons.icon('first'));
         const notes = statusBox();
         const off = el('p', { class: 'muted', hidden: true },
-            'Flow tracking is off on this server (wired_max_flows is 0 in kismet_wired.conf).');
+            'Flow tracking is off on this server (wired.flows.max is 0 in kismet_wired.conf).');
         const about = aboutView({ setting: 'ethernet.flows.about' });
         about.set(flowAbout);
         const tableView = tableHistoryView();
@@ -1149,7 +1149,7 @@ export function register(kismet) {
             },
             {
                 group: 'Addresses', show: (dev) => hasList(`${e}/${e}.ipv4`)(dev) || hasList(`${e}/${e}.ipv6`)(dev),
-                help: 'IP addresses the device used or was given.  ARP and DHCP addresses are always listed; addresses from the traffic it sent only when they are local, unless wired_learn_remote_ips is set.',
+                help: 'IP addresses the device used or was given.  ARP and DHCP addresses are always listed; addresses from the traffic it sent only when they are local, unless wired.learn_remote_ips is set.',
                 fields: [
                     { id: 'eth_addresses', wide: true, value: (dev) => [...list(dev[e]?.[`${e}.ipv4`]), ...list(dev[e]?.[`${e}.ipv6`])],
                         draw: smallTable(['Address', 'Source', 'First seen', 'Last seen'], (v) => v.map((a) => {

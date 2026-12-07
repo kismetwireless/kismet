@@ -1040,7 +1040,7 @@ const cell_definition_row = (source, sdiv, set_row) => {
             .append($('<code>', { style: 'word-break: break-all;' }).text(def))
             .append($('<div>', { style: 'font-size: 0.85em; color: var(--ds-muted-color);' })
                 .text('Changes made here last until Kismet restarts. To keep ' +
-                      'them, put this in kismet_site.conf as source=' + def)));
+                      'them, put this in kismet_site.conf as kismet.source=' + def)));
 }
 
 /* Render the celldiag stats rows into this source's detail table.

@@ -208,7 +208,7 @@ export function register(kismet) {
                 help: 'Add the devices you know to the baseline; the Baseline devices and Unknown devices views ' +
                     'list the devices in it and not in it, and the Default view leaves it out (the baseline-hide ' +
                     'device rule).  Kept by the server, with the device\'s name and notes.  With ' +
-                    'device_rules_baseline=true, baseline filters add and remove devices on their own; ' +
+                    'device_rules.baseline.enabled=true, baseline filters add and remove devices on their own; ' +
                     'taking a device out by hand keeps the filters from adding it back, and adding it by hand ' +
                     'lets them again.',
                 draw: (cell, _v, dev, state) => {
@@ -315,7 +315,7 @@ export function register(kismet) {
             {
                 group: 'Signal',
                 show: (dev) => api.field(dev, `${sig}.last_signal`, 0) !== 0,
-                help: 'Signal strength in dBm; closer to 0 is stronger.  The graph shows the strongest reading in each second, minute, or hour, joined across the times the device wasn\'t heard.  When more than one datasource heard the device, each gets its own line: the loudest is usually the closest to it, or has the best antenna for it.  The server only keeps each datasource\'s signal when keep_per_datasource_stats=true is set in kismet_memory.conf.',
+                help: 'Signal strength in dBm; closer to 0 is stronger.  The graph shows the strongest reading in each second, minute, or hour, joined across the times the device wasn\'t heard.  When more than one datasource heard the device, each gets its own line: the loudest is usually the closest to it, or has the best antenna for it.  The server only keeps each datasource\'s signal when tracker.devices.per_source_stats=true is set in kismet_memory.conf.',
                 fields: [
                     {
                         // Servers without the longer signal history only have the past minute

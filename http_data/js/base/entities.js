@@ -54,7 +54,7 @@ export function register(kismet) {
                     out.push(muted(t === null ? ' below the linking threshold' : ` below the linking threshold of ${t}`));
                 return out;
             }),
-            help: 'Records are linked when the confidence reaches entity_link_min_confidence in kismet_wired.conf.  ' +
+            help: 'Records are linked when the confidence reaches entity.link.min_confidence in kismet_wired.conf.  ' +
                 'Below it they are a possible link: listed here, but not given an entity id.  A conflicted link is one the wire contradicts.' },
         { id: 'confidence', title: 'Confidence', value: (x) => ({ c: confidence(x), linked: !!x[`${ed}.linked`] }),
             draw: stable(({ c, linked }) => el('div', { class: ['fill-bar', 'entity-confidence', !linked && 'possible'],

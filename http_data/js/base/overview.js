@@ -725,7 +725,7 @@ export function register(kismet) {
                         extra.hidden = true;
                     note.textContent = !env ? 'This server doesn\'t report environmental sensors' :
                         !temps.length ? 'Neither the server nor its data sources report a temperature' :
-                            graphed ? '' : 'No history; set environment_history=true for graphs';
+                            graphed ? '' : 'No history; set environment.history=true for graphs';
                     note.hidden = !note.textContent;
                     draw();
                 },

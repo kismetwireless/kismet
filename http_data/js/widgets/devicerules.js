@@ -64,7 +64,7 @@ function baselineStats(r) {
     const runs = num(r, 'runs');
     if (!runs)
         return r['kismet.devicerules.rule.baseline_active'] === 0 ?
-            'Baseline filters are off (device_rules_baseline=false).' : 'Hasn\'t run yet.';
+            'Baseline filters are off (device_rules.baseline.enabled=false).' : 'Hasn\'t run yet.';
     const parts = [
         `Last ran ${new Date(num(r, 'last_run') * 1000).toLocaleString()}`,
         plural(runs, 'run'),
@@ -132,7 +132,7 @@ function ruleEntry(r, onToggle, countEls) {
         num(r, 'expire') ? el('span', { class: 'dr-mark',
             title: 'Its baseline tag comes off again after this long' }, `Expires after ${period(num(r, 'expire'))}`) : null,
         on && r['kismet.devicerules.rule.baseline_active'] === 0 ? el('span', { class: 'dr-mark',
-            title: 'Baseline filters only run with device_rules_baseline=true in kismet_baseline_rules.conf' }, 'Not running') : null,
+            title: 'Baseline filters only run with device_rules.baseline.enabled=true in kismet_baseline_rules.conf' }, 'Not running') : null,
     ];
     const flags = [
         r['kismet.devicerules.rule.live'] ? 'live' : null,

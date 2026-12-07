@@ -106,8 +106,9 @@ export function openServers() {
 
     const help = el('p', { class: 'muted' },
         'Other servers have to allow this app.  In their kismet_site.conf, set ',
-        el('code', {}, 'httpd_allow_cors=true'), ' and ',
-        el('code', {}, `httpd_allowed_origin=${location.origin}`), '.');
+        el('code', {}, 'httpd.cors.enabled=true'), ' and ',
+        el('code', {}, `httpd.cors.allowed_origin=${location.origin}`),
+        ' (httpd_allow_cors and httpd_allowed_origin on a Kismet from before late 2026).');
 
     fill();
     const d = dialog({ title: 'Servers', body: el('div', { class: 'servers' }, listEl, form, help), className: 'servers-dialog',

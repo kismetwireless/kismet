@@ -798,7 +798,7 @@ export function register(kismet) {
         if (!chans.length) {
             if (state.mode !== 'off')
                 replace(cell, muted('Locking is off for this source.'),
-                    hint('Add bandlock=true to the source definition to turn it on.  A lock changes the modem\'s saved settings.'));
+                    hint('Add bandlock=true to the source definition (its kismet.source line) to turn it on.  A lock changes the modem\'s saved settings.'));
             state.mode = 'off';
             return;
         }

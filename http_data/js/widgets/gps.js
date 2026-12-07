@@ -284,7 +284,7 @@ export function openGps() {
     });
     const stop = subscribe((gpses) => {
         if (!gpses.length) {
-            body.replaceChildren(el('div', { class: 'muted' }, 'No GPS is configured.  Add one with gps= in kismet_site.conf.'));
+            body.replaceChildren(el('div', { class: 'muted' }, 'No GPS is configured.  Add one with kismet.gps= in kismet_site.conf.'));
             return;
         }
         const scroller = body.closest('.dialog-body') ?? body;

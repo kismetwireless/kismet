@@ -17,8 +17,8 @@
 // until the user agrees to that server (see askTiles); agreeing covers that
 // tile address only, and a different one is asked about again.  Without tiles
 // the devices are drawn on a blank map.  The server can set a default tile
-// server, and ask or deny as the default policy (httpd_map_tile_url,
-// httpd_map_tiles); a browser's own settings win.
+// server, and ask or deny as the default policy (httpd.map.tile_url,
+// httpd.map.tiles); a browser's own settings win.
 
 import { el } from '../core/dom.js';
 import * as api from '../core/api.js';
@@ -1109,8 +1109,8 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
             'so the paths are collected by this browser.  They only cover the time since the web UI was loaded' +
             (collecting() ? '' : ', and only while the map is shown') +
             ', and reloading the page starts them over.' +
-            (legacy ? '' : '  To keep the history on the server, set keep_location_cloud_history=true in the Kismet ' +
-                'configuration; it takes more memory for each device.');
+            (legacy ? '' : '  To keep the history on the server, set tracker.devices.location_cloud=true in ' +
+                'kismet_memory.conf; it takes more memory for each device.');
     }
 
     // The faint path every device leaves, from the browser's own collection

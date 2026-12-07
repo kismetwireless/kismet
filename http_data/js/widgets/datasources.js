@@ -438,7 +438,7 @@ export function openSources() {
         el('button', { type: 'submit', class: 'primary' }, 'Add'),
         el('button', { type: 'button', onclick: () => { addForm.hidden = true; } }, 'Cancel'),
         addNote,
-        el('p', { class: 'muted ds-add-help' }, 'The same text as a source= line in kismet.conf, such as wlan0 or ' +
+        el('p', { class: 'muted ds-add-help' }, 'The same text as a kismet.source= line in kismet.conf, such as wlan0 or ' +
             'wlan0:name=outside,channel_hop=false.  A source added here lasts until Kismet restarts.'));
 
     const body = el('div', { class: 'datasources' },

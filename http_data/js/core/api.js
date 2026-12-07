@@ -88,7 +88,7 @@ function withAuth(options) {
     return { ...options, credentials: 'omit', headers };
 }
 
-// A server already building as many large lists as it allows (httpd_max_large_lists)
+// A server already building as many large lists as it allows (httpd.limits.large_lists)
 // answers a request for another with 503 and Retry-After.  Reads wait and ask again a
 // few times while the caller keeps showing what it has.  They give up early, throwing
 // the 503 with err.stopped set, when options.alive() turns false or the tab is hidden,

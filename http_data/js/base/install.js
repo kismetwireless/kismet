@@ -1,8 +1,8 @@
 // Settings section for installing the UI as an app on a phone, which browsers
 // only allow over HTTPS they trust.  Kismet can serve HTTPS with a certificate
-// from a small CA of its own (httpd_ssl=true); the phone needs that CA first.
-// Behind an HTTPS proxy (httpd_https_proxy=true) the proxy's certificate is
-// used instead, at the address in httpd_public_url.
+// from a small CA of its own (httpd.ssl.enabled=true); the phone needs that CA first.
+// Behind an HTTPS proxy (httpd.https_proxy=true) the proxy's certificate is
+// used instead, at the address in httpd.public_url.
 
 export function register(kismet) {
     const { ui, api, dom, servers, pwa, icons } = kismet;
@@ -16,7 +16,7 @@ export function register(kismet) {
             el('ol', {}, items.map((i) => el('li', {}, i))));
     }
 
-    // httpd_public_url, if it's a usable address
+    // httpd.public_url, if it's a usable address
     function publicUrl(status) {
         try {
             const u = new URL(status.public_url ?? '');
@@ -99,9 +99,9 @@ export function register(kismet) {
 
         if (!u)
             return [
-                el('p', {}, 'This server is set up behind an HTTPS proxy (httpd_https_proxy), but doesn\'t know the ' +
+                el('p', {}, 'This server is set up behind an HTTPS proxy (httpd.https_proxy), but doesn\'t know the ' +
                     'proxy\'s address.'),
-                el('p', {}, 'Set ', el('code', {}, 'httpd_public_url'), ' in kismet_site.conf to the https:// address ' +
+                el('p', {}, 'Set ', el('code', {}, 'httpd.public_url'), ' in kismet_site.conf to the https:// address ' +
                     'the proxy serves Kismet at, and restart Kismet.'),
             ];
 
@@ -120,9 +120,9 @@ export function register(kismet) {
         return [
             el('p', {}, 'Phones only install the Kismet UI as an app when it comes from an HTTPS address they trust, ' +
                 'and this server doesn\'t have HTTPS turned on.'),
-            el('p', {}, 'To turn it on, add ', el('code', {}, 'httpd_ssl=true'), ' to kismet_site.conf and restart Kismet.  ' +
-                'Kismet then also answers HTTPS on port 2502 (', el('code', {}, 'httpd_ssl_port'), '), with a certificate ' +
-                'it makes itself, or your own with ', el('code', {}, 'httpd_ssl_cert'), ' and ', el('code', {}, 'httpd_ssl_key'), '.'),
+            el('p', {}, 'To turn it on, add ', el('code', {}, 'httpd.ssl.enabled=true'), ' to kismet_site.conf and restart Kismet.  ' +
+                'Kismet then also answers HTTPS on port 2502 (', el('code', {}, 'httpd.ssl.port'), '), with a certificate ' +
+                'it makes itself, or your own with ', el('code', {}, 'httpd.ssl.cert'), ' and ', el('code', {}, 'httpd.ssl.key'), '.'),
         ];
     }
 
@@ -134,10 +134,10 @@ export function register(kismet) {
             out.push(el('p', { class: 'muted' }, 'From a phone, use this computer\'s name or network address in place of ' +
                 `${https.hostname}.  Kismet's certificate covers its host name, the name with .local, and its private ` +
                 'IPv4 addresses; ' +
-                'add others with httpd_ssl_names.'));
+                'add others with httpd.ssl.names.'));
 
         if (!status.generated) {
-            out.push(el('p', { class: 'muted' }, 'This server uses its own certificate (httpd_ssl_cert).  If a phone doesn\'t ' +
+            out.push(el('p', { class: 'muted' }, 'This server uses its own certificate (httpd.ssl.cert).  If a phone doesn\'t ' +
                 'trust it, install the authority that signed it on the phone.'));
             return out;
         }

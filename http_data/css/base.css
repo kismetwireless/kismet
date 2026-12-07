@@ -1523,7 +1523,8 @@ body.ov-no-messages #split, body.ov-no-messages #bottom { display: none; }
 @media (max-width: 640px) {
     .mem-row { grid-template-columns: minmax(0, 1fr) auto; }
     .mem-row-note { grid-column: 1 / -1; margin-top: -0.2rem; }
-    .mem-settings { grid-template-columns: max-content auto; }
+    .mem-settings { grid-template-columns: minmax(0, 1fr) auto; }
+    .mem-settings .mem-row code { white-space: normal; }
 }
 
 /* Environment window (js/widgets/environment.js); its sensor rows are the thermal-* ones */

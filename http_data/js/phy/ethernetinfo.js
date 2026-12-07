@@ -102,11 +102,11 @@ export function statusNotes(st) {
     if (s('devices_capped'))
         notes.push({ id: 'capped', text: `${n(s('devices_capped'))} new MAC addresses not tracked: the limit of ` +
             `${n(s('max_devices'))} Ethernet devices was reached`,
-        help: 'Raise wired_max_devices in kismet_wired.conf for a larger network.  A MAC flood looks like this too.' });
+        help: 'Raise wired.devices.max in kismet_wired.conf for a larger network.  A MAC flood looks like this too.' });
     if (s('devices_rate_limited'))
         notes.push({ id: 'rate', text: `${n(s('devices_rate_limited'))} new MAC addresses not tracked: more than ` +
             `${n(s('new_device_rate'))} new devices a second`,
-        help: 'wired_new_device_rate in kismet_wired.conf limits new devices per second of capture time.  ' +
+        help: 'wired.devices.new_rate in kismet_wired.conf limits new devices per second of capture time.  ' +
             'A MAC that keeps sending is let in later.' });
     if (s('devices_evicted'))
         notes.push({ id: 'evicted', text: `${n(s('devices_evicted'))} devices which sent only a frame or two were ` +
@@ -118,7 +118,7 @@ export function statusNotes(st) {
     if (s('flows_dropped'))
         notes.push({ id: 'flows', text: `${n(s('flows_dropped'))} new flows not kept: the flow table of ` +
             `${n(s('max_flows'))} was full`,
-        help: 'Raise wired_max_flows in kismet_wired.conf, or shorten the flow timeouts.' });
+        help: 'Raise wired.flows.max in kismet_wired.conf, or shorten the flow timeouts.' });
     if (s('ip_bindings_dropped'))
         notes.push({ id: 'ips', text: `${n(s('ip_bindings_dropped'))} IP address bindings not kept: the table was full`,
             help: 'Kismet keeps at most 65,536 IP to MAC bindings.' });
@@ -409,16 +409,16 @@ export function historyNote(flow, st) {
     const max = s('max_flow_histories');
     const packets = num(flow?.['ethernet.flow.packets_ab']) + num(flow?.['ethernet.flow.packets_ba']);
     if (has('max_flow_histories') && max === 0)
-        return 'Traffic history is turned off on this server (wired_flow_history_max is 0).';
+        return 'Traffic history is turned off on this server (wired.flows.history.max is 0 in kismet_wired.conf).';
     if (min > 0 && packets < min)
         return `No traffic history yet: Kismet starts one once a flow has ${n(min)} packets ` +
-            '(wired_flow_history_min_packets).';
+            '(wired.flows.history.min_packets).';
     if (max > 0 && s('flow_histories') >= max)
-        return `No traffic history: all ${n(max)} are in use (wired_flow_history_max).`;
+        return `No traffic history: all ${n(max)} are in use (wired.flows.history.max).`;
     if (min > 0)
         return 'No traffic history: it was given back while the flow was idle, or every history was in use when ' +
             'the flow qualified.';
-    return 'No traffic history yet: Kismet starts one once a flow has a few packets (wired_flow_history_min_packets).';
+    return 'No traffic history yet: Kismet starts one once a flow has a few packets (wired.flows.history.min_packets).';
 }
 
 // Keeps open flow windows up to date by reading each flow by its server key

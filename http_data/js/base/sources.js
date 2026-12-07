@@ -86,7 +86,8 @@ export function register(kismet) {
             { title: 'Definition', field: `${ds}.definition`, hideEmpty: true,
                 format: (v) => el('span', { class: 'mono' }, v),
                 help: 'The source as Kismet opened it.  Changes made in this window last until Kismet restarts; to keep ' +
-                    'them, put this in kismet_site.conf as a source= line.' },
+                    'them, put this in kismet_site.conf as a kismet.source= line, or as a kismet.source.<label> group ' +
+                    'with one option per line.' },
             { title: 'Re-open on error', value: retryText },
         ],
     });
@@ -148,7 +149,7 @@ export function register(kismet) {
         fields: [
             { title: 'Sync', field: `${ht}.sync_state`, format: (v) => syncStates[v] ?? v,
                 help: 'Synced sources change channel on a shared schedule, so sources at the same hop rate ' +
-                    'switch at the same moment.  Turned on by channel_hop_sync in kismet.conf, or hopsync= on the source.' },
+                    'switch at the same moment.  Turned on by kismet.channels.sync in kismet.conf, or hopsync= on the source.' },
             { title: 'Clock error', field: `${ht}.sync_err_us`, format: (v) => `within ${usText(v)}`,
                 show: (v, s) => s[`${ds}.hop_timing`]?.[`${ds}.hop_timing.sync_state`] === 'synced',
                 help: 'How far the source\'s clock can be from the server\'s, from the round trip of the last sync.' },

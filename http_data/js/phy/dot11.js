@@ -258,7 +258,7 @@ export function register(kismet) {
     });
 
     // The newest counted rate each way, for clients with a rate history
-    // (dot11_rate_history); devices without one have 0
+    // (dot11.rate_history.enabled); devices without one have 0
     const rs = 'dot11.rate_summary';
     const rateColumn = (dir, title, priority, what) => {
         const f = (k) => `${rateSummary}/${rs}.${dir}_${k}`;
@@ -1122,7 +1122,7 @@ function registerDetails(kismet) {
                     'each minute or hour.  Counted: unicast data frames that aren\'t retries and have a rate in the ' +
                     'capture header.  Times are capture times, so the hour or day shown ends at the client\'s newest ' +
                     'counted frame, which may be long ago for a client that went quiet or a replayed capture.  Kismet ' +
-                    'keeps this only with dot11_rate_history=true, for at most dot11_rate_history_max_clients clients.',
+                    'keeps this only with dot11.rate_history.enabled=true, for at most dot11.rate_history.max_clients clients.',
                 fields: [
                     { id: 'rate_uplink', title: 'Newest uplink', value: (dev) => summaryText(api.field(dev, rateSummary), 'uplink'),
                         empty: muted('None yet'), hideEmpty: true,
@@ -1329,15 +1329,15 @@ function registerDetails(kismet) {
             {
                 group: 'Karma detection',
                 show: (dev) => hasKeys(api.field(dev, karmaRec)),
-                help: 'Kismet keeps this for an access point that answered probe requests for networks it doesn\'t send in broadcast beacons, sent beacons for them addressed to one device, sent broadcast beacons for two or more networks from one BSSID, or sent beacons with a sequence number counter shared with enough other BSSIDs (dot11_karma_seq_min_bssids).  An access point normally answers only for its own networks; one that answers for the names nearby devices look for, or beacons a long list of names (an SSID pool), may be running a karma or mana attack, as a Wi-Fi Pineapple can.  A hidden network, answers heard before the access point\'s beacons, or an access point hosting a few networks on one address also start this record, so the record alone doesn\'t mean an attack.  The counts are of the names seen within dot11_karma_window (10 minutes by default) of the newest one, by capture time.',
+                help: 'Kismet keeps this for an access point that answered probe requests for networks it doesn\'t send in broadcast beacons, sent beacons for them addressed to one device, sent broadcast beacons for two or more networks from one BSSID, or sent beacons with a sequence number counter shared with enough other BSSIDs (dot11.karma.seq_min_bssids).  An access point normally answers only for its own networks; one that answers for the names nearby devices look for, or beacons a long list of names (an SSID pool), may be running a karma or mana attack, as a Wi-Fi Pineapple can.  A hidden network, answers heard before the access point\'s beacons, or an access point hosting a few networks on one address also start this record, so the record alone doesn\'t mean an attack.  The counts are of the names seen within dot11.karma.window (10 minutes by default) of the newest one, by capture time.',
                 fields: [
                     { title: 'Suspected karma AP', field: `${karmaRec}/dot11.karma.suspect`,
                         format: (v) => (v ? el('span', { class: 'warn-text' }, 'Yes: this may be a karma or mana attack') : 'No'),
-                        help: 'Yes once it raised the DOT11KARMA alert: it answered for enough networks it doesn\'t advertise (by default 3 that devices nearby had just probed for, or 10 in all, less one for a hidden network it beacons), it sent broadcast beacons for enough different networks from one BSSID (dot11_karma_min_pool), or it sent beacons with a sequence number counter shared by enough other BSSIDs (dot11_karma_seq_min_bssids).  It stays set for the rest of the session.  An old access point serving several hidden networks from one address can look the same; dot11_karma_ignore_bssids leaves it out.' },
+                        help: 'Yes once it raised the DOT11KARMA alert: it answered for enough networks it doesn\'t advertise (by default 3 that devices nearby had just probed for, or 10 in all, less one for a hidden network it beacons), it sent broadcast beacons for enough different networks from one BSSID (dot11.karma.min_pool), or it sent beacons with a sequence number counter shared by enough other BSSIDs (dot11.karma.seq_min_bssids).  It stays set for the rest of the session.  An old access point serving several hidden networks from one address can look the same; dot11.karma.ignore_bssids leaves it out.' },
                     { title: 'Unadvertised networks', field: `${karmaRec}/dot11.karma.unbeaconed_ssids`, format: count,
                         help: 'Network names it answered probe requests for, or sent only in beacons addressed to one device, without sending them in broadcast beacons.' },
                     { title: 'Probed for nearby', field: `${karmaRec}/dot11.karma.probe_matched_ssids`, format: count,
-                        help: 'Of those, the names another device probed for shortly before or after the answer (dot11_karma_probe_window, 60 seconds by default).' },
+                        help: 'Of those, the names another device probed for shortly before or after the answer (dot11.karma.probe_window, 60 seconds by default).' },
                     { title: 'Directed beacons', field: `${karmaRec}/dot11.karma.directed_beacons`, format: count,
                         help: 'Of those, the names seen only in beacons addressed to one device.  Some karma tools answer this way instead of with probe responses.' },
                     { title: 'Networks beaconed', field: `${karmaRec}/dot11.karma.pool_ssids`, show: (v) => v > 1,
@@ -1348,10 +1348,10 @@ function registerDetails(kismet) {
                         help: 'Of the names it beacons, the ones it also answered probe requests for, counted once it was beaconing a pool.  These are advertised, so they aren\'t in the unadvertised count.' },
                     { title: 'Beacon flood', field: `${karmaRec}/dot11.karma.flood_ssids`, hideZero: true,
                         format: (v) => `${count(v)} new names within 5 seconds`,
-                        help: 'The most new network names it sent in broadcast beacons within 5 seconds, while a beacon flood is within dot11_karma_window.  A flood of names each sent once may leave none counted under networks beaconed.  A pool too long for Kismet\'s lists is counted from a sample, an estimate.' },
+                        help: 'The most new network names it sent in broadcast beacons within 5 seconds, while a beacon flood is within dot11.karma.window.  A flood of names each sent once may leave none counted under networks beaconed.  A pool too long for Kismet\'s lists is counted from a sample, an estimate.' },
                     { title: 'Shared sequence counter', field: `${karmaRec}/dot11.karma.seq_stream_bssids`, hideZero: true,
                         format: (v) => el('span', { class: 'warn-text' }, `${count(v)} BSSIDs when flagged, this one included`),
-                        help: 'The BSSIDs found sending beacons with one shared sequence number counter, this one included, when it was flagged for it; more may have joined since (dot11_karma_seq_min_bssids, 10 by default).  Each radio keeps one counter for the frames it sends, so these are one radio beaconing as many access points, as a karma tool beaconing a pool of impersonated networks from many BSSIDs can.  An access point hosting many networks on one radio can look the same; dot11_karma_ignore_bssids leaves it out.' },
+                        help: 'The BSSIDs found sending beacons with one shared sequence number counter, this one included, when it was flagged for it; more may have joined since (dot11.karma.seq_min_bssids, 10 by default).  Each radio keeps one counter for the frames it sends, so these are one radio beaconing as many access points, as a karma tool beaconing a pool of impersonated networks from many BSSIDs can.  An access point hosting many networks on one radio can look the same; dot11.karma.ignore_bssids leaves it out.' },
                     { title: 'First noticed', field: `${karmaRec}/dot11.karma.first_time`, hideZero: true, format: format.time,
                         help: 'The capture time of its first unadvertised answer or pool growth: an answer for a network it doesn\'t advertise, or a new name in its beacons.' },
                     { title: 'Last noticed', field: `${karmaRec}/dot11.karma.last_time`, hideZero: true, format: format.time,
