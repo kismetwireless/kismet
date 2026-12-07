@@ -24,6 +24,7 @@
 // both forms.  No Kismet state and no messages, so the tests and fuzzers build it alone (with
 // config_definition.cc and util.cc).
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -54,6 +55,12 @@ inline constexpr std::string_view alert_default_limit_text = "10/min";
 inline constexpr std::string_view alert_default_burst_text = "1/sec";
 inline constexpr alert_rate alert_default_limit{sat_minute, 10};
 inline constexpr alert_rate alert_default_burst{sat_second, 1};
+
+// An alert name a group's valued root, a message or the REST API may give: 1-64 of A-Z, a-z,
+// 0-9, _ and -
+inline constexpr size_t max_alert_name_len = 64;
+
+bool alert_name_valid(std::string_view in_name);
 
 // The burst time unit is no longer than the limit's; register_alert refuses an alert otherwise
 [[nodiscard]] constexpr bool alert_rate_units_valid(const alert_rate& in_limit, const alert_rate& in_burst) noexcept {

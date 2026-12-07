@@ -28,6 +28,18 @@
 #include "config_definition.h"
 #include "util.h"
 
+bool alert_name_valid(std::string_view in_name) {
+    if (in_name.empty() || in_name.size() > max_alert_name_len)
+        return false;
+
+    for (const auto c : in_name) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+
+    return true;
+}
+
 namespace {
 
 struct unit_name {
@@ -51,22 +63,6 @@ std::string ascii_lower(std::string in_text) {
     return in_text;
 }
 
-// What a message may echo of an alert name, and all a group's valued root may name: 1-64 of
-// A-Z, a-z, 0-9, _ and -
-constexpr size_t max_shown_alert_name_len = 64;
-
-bool alert_name_shown(std::string_view in_name) {
-    if (in_name.empty() || in_name.size() > max_shown_alert_name_len)
-        return false;
-
-    for (const auto c : in_name) {
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
-            return false;
-    }
-
-    return true;
-}
-
 config_location location_of(const config_definition& in_def) {
     return {in_def.file(), in_def.file_line()};
 }
@@ -80,7 +76,7 @@ struct reported_names {
 
     // in_name is only listed when it's safe to show
     void add(const std::string& in_name, const std::vector<config_location>& in_where) {
-        if (alert_name_shown(in_name) && names.size() < max_reported_config_groups)
+        if (alert_name_valid(in_name) && names.size() < max_reported_config_groups)
             names.push_back(in_name);
         count++;
 
@@ -128,14 +124,14 @@ std::string line_what(const config_definition& in_def) {
     const auto fields = str_tokenize(in_def.line(), ",");
     const auto name = fields.empty() ? std::string{} : str_upper(fields[0]);
 
-    if (alert_name_shown(name))
+    if (alert_name_valid(name))
         return fmt::format("Invalid alerts.rate for {} ({})", name, where);
 
     return fmt::format("Invalid alerts.rate at {}", where);
 }
 
 // "Invalid alerts.rate.<label> (file:line)" for a group, naming the alert when a valued root
-// names another; only for a group whose header passed alert_name_shown
+// names another; only for a group whose header passed alert_name_valid
 std::string group_what(const config_definition& in_def) {
     const auto where = config_locations_text({location_of(in_def)}, 1);
     const auto name = str_upper(in_def.header());
@@ -399,9 +395,9 @@ alert_rate_set resolve_alert_rates(const std::vector<config_definition>& in_defs
         // A valued root names the alert; anything else there (a rate, a ',' that would split the
         // rebuilt NAME,limit,burst line) is a mistake.  A bare or implicit root is its label,
         // which always passes.
-        if (!alert_name_shown(d.header())) {
+        if (!alert_name_valid(d.header())) {
             ret.fatal = fmt::format("Invalid alerts.rate.{} ({}): its value isn't an alert name, 1-{} of A-Z, a-z, "
-                    "0-9, _ and -", d.label(), config_locations_text({location_of(d)}, 1), max_shown_alert_name_len);
+                    "0-9, _ and -", d.label(), config_locations_text({location_of(d)}, 1), max_alert_name_len);
             return ret;
         }
 
