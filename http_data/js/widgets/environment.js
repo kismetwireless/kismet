@@ -54,7 +54,7 @@ const emptyText = {
     battery: 'Neither the server nor its data sources report a battery.',
 };
 
-const historyText = 'The server keeps only the current values; set environment_history=true in kismet_site.conf ' +
+const historyText = 'The server keeps only the current values; set environment.history=true in kismet_site.conf ' +
     'for history.';
 
 const aboutText = {

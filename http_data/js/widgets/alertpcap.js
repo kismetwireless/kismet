@@ -12,7 +12,7 @@
 // A download is fetched rather than linked, so a refusal (the alert left the
 // backlog, the log rotated, the server is busy) shows next to the link instead
 // of saving an error page as a .pcapng.  The file is held in memory until it is
-// saved, up to the server's kis_log_alert_pcap_max_mb.  Links for one alert in
+// saved, up to the server's logging.kismetdb.alert_pcap.max_mb.  Links for one alert in
 // several places share its progress and last result.
 
 import * as api from '../core/api.js';

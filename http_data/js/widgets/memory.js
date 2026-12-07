@@ -32,38 +32,54 @@ const detailSeconds = 10;
 const statusFields = [`${mem}.rss`, `${mem}.rrd`, `${sys}.devices.count`, `${sys}.devices.rrd`,
     `${sys}.timestamp.start_sec`];
 
-// What each setting does, for the settings list; in kismet_memory.conf, kismet_80211.conf for dot11_,
-// or kismet_logging.conf for pcapng_
+// The settings list, by the key /system/memory sends (the option's old name): the option's
+// name, what it does, and how its value reads.  In kismet_memory.conf, kismet_80211.conf for
+// dot11., or kismet_logging.conf for logging.
 const settingText = {
-    tracker_device_timeout: ['Forget devices idle for this many seconds', (v) => v ? format.duration(v) : 'never'],
-    tracker_device_packets: ['Only forget idle devices with fewer packets than this', (v) => v ? format.count(v) : 'any'],
-    tracker_max_devices: ['Most devices kept; the oldest are forgotten past it', (v) => v ? format.count(v) : 'no limit'],
-    track_device_rrds: ['Packet and data history graphs for each device', null],
-    track_device_seenby_views: ['Device lists for each data source', null],
-    track_device_phy_views: ['Device lists for each phy type', null],
-    keep_per_datasource_stats: ['Signal and packet history per data source, for each device', null],
-    keep_location_cloud_history: ['Location history cloud for each device', null],
-    tracker_device_presize: ['Room reserved in the device list at startup', (v) => format.count(v)],
-    manuf_lookup: ['Manufacturer names from the OUI list, loaded at startup', null],
-    alertbacklog: ['Alerts kept in the alert history', (v) => format.count(v)],
-    packet_backlog_warning: ['Warn when this many packets wait to be processed', (v) => v ? format.count(v) : 'off'],
-    packet_backlog_limit: ['Drop packets past this many waiting, about 1.5 kB each', (v) => v ? format.count(v) : 'no limit'],
-    ulimit_mbytes: ['Most memory Kismet may use before it exits', (v) => v ? format.size(v * 1024 * 1024) : 'no limit'],
-    rtl433_track_last: ['Keep the last message from each rtl433 sensor', null],
-    dot11_keep_eapol: ['Keep WPA handshake packets for each Wi-Fi device', null],
-    dot11_keep_ietags: ['Keep a copy of the IE tags for each SSID', null],
-    dot11_fingerprint_devices: ['Fingerprints of Wi-Fi devices, needed for allow lists', null],
-    dot11_11d_country_full: ['Full 802.11d channel lists for each access point', null],
-    dot11_view_accesspoints: ['Device list of Wi-Fi access points', null],
-    dot11_view_ssids: ['SSID list, separate from the devices', null],
-    dot11_max_ssid_groups: ['Most SSID groups the SSID list keeps', (v) => v ? format.count(v) : 'no limit'],
-    dot11_ap_only_survey: ['Only track Wi-Fi access points, not clients', null],
-    kismet_packet_threads: ['Packet threads; each keeps up to 1,024 packets from the last second to spot duplicates', (v) => format.count(v)],
-    pcapng_log_buffer_mb: ['Most packets each pcapng log holds while its writer catches up', (v) => format.size(v * 1024 * 1024)],
-    pcapng_ring_file_size_mb: ['Size of each pcapng ring file, on tmpfs when pcapng_ring logging is on', (v) => format.size(v * 1024 * 1024)],
-    pcapng_ring_file_count: ['Files in the pcapng ring; the ring holds about size times count of system memory',
+    tracker_device_timeout: ['tracker.devices.timeout', 'Forget devices idle for this many seconds', (v) => v ? format.duration(v) : 'never'],
+    tracker_device_packets: ['tracker.devices.timeout_packets', 'Only forget idle devices with fewer packets than this', (v) => v ? format.count(v) : 'any'],
+    tracker_max_devices: ['tracker.devices.max', 'Most devices kept; the oldest are forgotten past it', (v) => v ? format.count(v) : 'no limit'],
+    track_device_rrds: ['tracker.devices.rrds', 'Packet and data history graphs for each device', null],
+    track_device_seenby_views: ['tracker.views.seenby', 'Device lists for each data source', null],
+    track_device_phy_views: ['tracker.views.phy', 'Device lists for each phy type', null],
+    keep_per_datasource_stats: ['tracker.devices.per_source_stats', 'Signal and packet history per data source, for each device', null],
+    keep_location_cloud_history: ['tracker.devices.location_cloud', 'Location history cloud for each device', null],
+    tracker_device_presize: ['tracker.devices.presize', 'Room reserved in the device list at startup', (v) => format.count(v)],
+    manuf_lookup: ['kismet.oui.lookup', 'Manufacturer names from the OUI list, loaded at startup', null],
+    alertbacklog: ['alerts.backlog', 'Alerts kept in the alert history', (v) => format.count(v)],
+    packet_backlog_warning: ['kismet.packets.backlog_warning', 'Warn when this many packets wait to be processed', (v) => v ? format.count(v) : 'off'],
+    packet_backlog_limit: ['kismet.packets.backlog_limit', 'Drop packets past this many waiting, about 1.5 kB each', (v) => v ? format.count(v) : 'no limit'],
+    ulimit_mbytes: ['kismet.ulimit_mb', 'Most memory Kismet may use before it exits', (v) => v ? format.size(v * 1024 * 1024) : 'no limit'],
+    rtl433_track_last: ['rtl433.track_last', 'Keep the last message from each rtl433 sensor', null],
+    dot11_keep_eapol: ['dot11.keep_eapol', 'Keep WPA handshake packets for each Wi-Fi device', null],
+    dot11_keep_ietags: ['dot11.keep_ietags', 'Keep a copy of the IE tags for each SSID', null],
+    dot11_fingerprint_devices: ['dot11.fingerprint.enabled', 'Fingerprints of Wi-Fi devices, needed for allow lists', null],
+    dot11_11d_country_full: ['dot11.country_ie_full', 'Full 802.11d channel lists for each access point', null],
+    dot11_view_accesspoints: ['dot11.views.accesspoints', 'Device list of Wi-Fi access points', null],
+    dot11_view_ssids: ['dot11.views.ssids', 'SSID list, separate from the devices', null],
+    dot11_max_ssid_groups: ['dot11.ssids.max_groups', 'Most SSID groups the SSID list keeps', (v) => v ? format.count(v) : 'no limit'],
+    dot11_ap_only_survey: ['dot11.ap_only_survey', 'Only track Wi-Fi access points, not clients', null],
+    kismet_packet_threads: ['kismet.packets.threads', 'Packet threads; each keeps up to 1,024 packets from the last second to spot duplicates', (v) => format.count(v)],
+    pcapng_log_buffer_mb: ['logging.pcapng.buffer_mb', 'Most packets each pcapng log holds while its writer catches up', (v) => format.size(v * 1024 * 1024)],
+    pcapng_ring_file_size_mb: ['logging.pcapng_ring.file_size_mb', 'Size of each pcapng ring file, on tmpfs when pcapng_ring logging is on', (v) => format.size(v * 1024 * 1024)],
+    pcapng_ring_file_count: ['logging.pcapng_ring.file_count', 'Files in the pcapng ring; the ring holds about size times count of system memory',
         (v, set) => `${format.count(v)}, ${format.size(v * (set.pcapng_ring_file_size_mb ?? 0) * 1024 * 1024)}`],
 };
+
+// An option name that may wrap after its dots on a phone, never inside a word
+const nameBreaks = (name) => name.split('.').flatMap((p, i) => i ? [el('wbr'), `.${p}`] : [p]);
+
+// The settings by their old names, also when a server sends the namespaced names
+export function memorySettings(raw) {
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const out = { ...raw };
+    for (const [k, [name]] of Object.entries(settingText)) {
+        if (!(k in out) && name in out)
+            out[k] = out[name];
+    }
+    return out;
+}
 
 const kb = (v) => Number.isFinite(v) && v > 0 ? format.size(v * 1024) : '-';
 const mbText = (v) => Number.isFinite(v) ? format.size(v * 1024 * 1024) : '-';
@@ -217,7 +233,7 @@ function insights({ status, detail, hist, views }) {
         return out;
     }
 
-    const set = detail?.[`${mem}.settings`] ?? null;
+    const set = memorySettings(detail?.[`${mem}.settings`]);
     const total = detail?.[`${mem}.system_total`] ?? 0;
     const avail = detail?.[`${mem}.system_available`] ?? 0;
 
@@ -248,7 +264,7 @@ function insights({ status, detail, hist, views }) {
                 level = 'warn';
         }
         if (set && !forgets)
-            text.push('Devices are kept until Kismet restarts; tracker_device_timeout or tracker_max_devices in kismet_memory.conf caps them.');
+            text.push('Devices are kept until Kismet restarts; tracker.devices.timeout or tracker.devices.max in kismet_memory.conf caps them.');
         out.push({ id: 'growing', level, title: 'Memory is growing', text: text.join(' ') });
     } else if (g && Math.abs(g.rate) <= 1024) {
         out.push({ id: 'steady', level: 'ok', title: 'Memory is steady', text: `No real change over the last ${g.span}.` });
@@ -298,10 +314,10 @@ function insights({ status, detail, hist, views }) {
     if (set) {
         if (set.keep_location_cloud_history)
             out.push({ id: 'location-clouds', level: 'info', title: 'Location clouds are kept',
-                text: 'keep_location_cloud_history keeps a location history for every device; turning it off saves memory.' });
+                text: 'tracker.devices.location_cloud keeps a location history for every device; turning it off saves memory.' });
         if (set.keep_per_datasource_stats)
             out.push({ id: 'per-source-stats', level: 'info', title: 'Per data source history is kept',
-                text: 'keep_per_datasource_stats keeps signal and packet history for every device from each data source.' });
+                text: 'tracker.devices.per_source_stats keeps signal and packet history for every device from each data source.' });
     }
 
     const phys = (views ?? []).filter((v) => String(v['kismet.devices.view.id'] ?? '').startsWith('phy-') &&
@@ -362,7 +378,7 @@ export function openMemory() {
     const detailSections = el('div', { class: 'mem-detail', hidden: true },
         el('section', {}, el('h3', {}, 'What the memory is'), breakdown),
         el('section', {}, el('h3', {}, 'Settings that change memory use'), settingList,
-            el('p', { class: 'muted mem-note' }, 'Set in kismet_memory.conf, kismet_80211.conf for the dot11_ settings, or kismet_logging.conf for the pcapng_ ones; kismet_site.conf overrides them.')));
+            el('p', { class: 'muted mem-note' }, 'Set in kismet_memory.conf, kismet_80211.conf for the dot11.* settings, or kismet_logging.conf for the logging.* ones; kismet_site.conf overrides them.  Older names, such as tracker_max_devices, still work.')));
 
     const body = el('div', { class: 'mem-window' },
         el('div', { class: 'pk-bar' },
@@ -495,9 +511,9 @@ export function openMemory() {
             ['Cached strings', format.count(detail[`${sys}.string_cache_size`] ?? 0)],
             ['Web connections', format.count(detail[`${sys}.num_http_connections`] ?? 0)],
         ]));
-        const set = detail[`${mem}.settings`] ?? {};
-        settingList.replaceChildren(...rows(Object.entries(settingText).filter(([k]) => k in set).map(([k, [text, fmt]]) =>
-            [el('code', {}, k), fmt ? fmt(set[k], set) : set[k] ? 'on' : 'off', text])));
+        const set = memorySettings(detail[`${mem}.settings`]) ?? {};
+        settingList.replaceChildren(...rows(Object.entries(settingText).filter(([k]) => k in set).map(([k, [name, text, fmt]]) =>
+            [el('code', { title: `Formerly ${k}` }, ...nameBreaks(name)), fmt ? fmt(set[k], set) : set[k] ? 'on' : 'off', text])));
     }
 
     async function read(force = false) {

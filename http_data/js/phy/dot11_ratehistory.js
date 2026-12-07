@@ -138,10 +138,10 @@ export function rateHistoryView(kismet, key) {
         } else if (!ok) {
             const why = noHistoryReason(status);
             const max = Number(status?.[`${rh}.max_clients`]) || 0;
-            message.textContent = why === 'off' ? 'Rate history is off on this server; dot11_rate_history=true in ' +
+            message.textContent = why === 'off' ? 'Rate history is off on this server; dot11.rate_history.enabled=true in ' +
                 'kismet_site.conf turns it on.' :
                 why === 'cap' ? `No rate history for this client: the server keeps one for at most ` +
-                    `${max.toLocaleString()} clients (dot11_rate_history_max_clients), and that many had one.` :
+                    `${max.toLocaleString()} clients (dot11.rate_history.max_clients), and that many had one.` :
                     'No rate history for this client yet.';
         }
         message.hidden = ok;

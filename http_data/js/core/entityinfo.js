@@ -72,18 +72,18 @@ export function statusNotes(st) {
     if (s('index_refused'))
         notes.push({ id: 'index', text: `${n(s('index_refused'))} Ethernet MAC addresses not checked for a Wi-Fi link: ` +
             `the link index of ${n(s('index_capacity'))} was full`,
-        help: 'They are found again once the index has room.  It holds twice wired_max_devices in kismet_wired.conf.' });
+        help: 'They are found again once the index has room.  It holds twice wired.devices.max in kismet_wired.conf.' });
     if (s('refused_cap'))
         notes.push({ id: 'cap', text: `${n(s('refused_cap'))} links not kept: the limit of ${n(s('max_edges'))} links was reached`,
-            help: 'Raise entity_max_edges in kismet_wired.conf.' });
+            help: 'Raise entity.graph.max_edges in kismet_wired.conf.' });
     if (s('refused_per_device'))
         notes.push({ id: 'perdev', text: `${n(s('refused_per_device'))} links not kept: a record already had ` +
             `${n(s('max_edges_per_device'))} links`,
-        help: 'entity_max_edges_per_device in kismet_wired.conf limits the links of one record.' });
+        help: 'entity.graph.max_edges_per_device in kismet_wired.conf limits the links of one record.' });
     if (s('component_capped'))
         notes.push({ id: 'component', text: `${n(s('component_capped'))} links kept as possible links: the group of ` +
             `linked records would have passed ${n(s('max_component'))}`,
-        help: 'entity_max_component in kismet_wired.conf limits how many records one entity joins.' });
+        help: 'entity.graph.max_component in kismet_wired.conf limits how many records one entity joins.' });
     if (s('index_deferred'))
         notes.push({ id: 'deferred', text: `${n(s('index_deferred'))} MAC addresses waiting for room under the link limits`,
             help: 'They are linked once links are freed, as records are forgotten.' });

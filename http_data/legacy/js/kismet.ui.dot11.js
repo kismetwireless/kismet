@@ -908,7 +908,7 @@ function ssidMapDetails(map, title, help, beacon) {
                 filterOnEmpty: true,
                 id: "dot11_ssid_ietags",
                 title: '<b class="k_padding_title">IE tags</b>',
-                help: "IE tags in beacons define the network and the access point attributes; because dot11_keep_ietags is true, Kismet tracks these here.",
+                help: "IE tags in beacons define the network and the access point attributes; because dot11.keep_ietags is true, Kismet tracks these here.",
             },
 
             {

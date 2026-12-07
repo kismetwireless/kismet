@@ -2,7 +2,7 @@
 //
 // The server the UI was loaded from is always available as the "home"
 // server, and uses its session cookie as before.  Other servers are reached
-// directly: they need httpd_allow_cors=true (and httpd_allowed_origin set to
+// directly: they need httpd.cors.enabled=true (and httpd.cors.allowed_origin set to
 // this UI's address), and the UI logs in to each with an API key it makes
 // there, sent as a bearer token.  Passwords are never kept.
 //

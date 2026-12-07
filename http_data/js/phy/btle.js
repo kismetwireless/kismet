@@ -209,7 +209,7 @@ export function register(kismet) {
             {
                 group: 'BTLE Related Devices',
                 show: (dev) => (kismet.api.field(dev, `${b}/${b}.related_count`) ?? 0) > 0,
-                help: 'Rotating random addresses that advertised exactly the same payload as this one: most likely one device moving from address to address, or several identical devices.  An address is replaced once it has gone quiet and a newer one with the same payload has appeared.  The timeline shows when each address was heard: each bar runs from the first to the last time.  Green bars were heard in the last minute; replaced addresses are grey.  Kismet tracks a limited number of these groups and addresses per group to save memory: the least recently heard group is forgotten first, and a full group drops its longest quiet address.  Only set when btle_related is on.',
+                help: 'Rotating random addresses that advertised exactly the same payload as this one: most likely one device moving from address to address, or several identical devices.  An address is replaced once it has gone quiet and a newer one with the same payload has appeared.  The timeline shows when each address was heard: each bar runs from the first to the last time.  Green bars were heard in the last minute; replaced addresses are grey.  Kismet tracks a limited number of these groups and addresses per group to save memory: the least recently heard group is forgotten first, and a full group drops its longest quiet address.  Only set when btle.related.enabled is on.',
                 fields: [
                     { title: 'Count', field: `${b}/${b}.related_count`,
                         format: (v, dev) => {
@@ -218,10 +218,10 @@ export function register(kismet) {
                         } },
                     { title: 'Heard recently', field: `${b}/${b}.related_active`, hideEmpty: true,
                         format: (v) => (v === 1 ? '1 address' : `${v} addresses`),
-                        help: 'Addresses in the group heard within btle_related_quiet (60 seconds by default): about how many devices with this payload are around now.' },
+                        help: 'Addresses in the group heard within btle.related.quiet (60 seconds by default): about how many devices with this payload are around now.' },
                     { title: 'Incomplete', field: `${b}/${b}.related_truncated`, show: (v) => !!v,
                         format: () => kismet.dom.el('span', { class: 'warn-text' }, 'Older addresses were left out of this group to save memory'),
-                        help: 'The group reached btle_related_max_addresses, so its longest quiet addresses were dropped from it; the count and timeline only cover the addresses still tracked.' },
+                        help: 'The group reached btle.related.max_addresses, so its longest quiet addresses were dropped from it; the count and timeline only cover the addresses still tracked.' },
                     {
                         id: 'related_timeline', wide: true,
                         value: (dev) => dev[`${base}.key`],
@@ -238,13 +238,13 @@ export function register(kismet) {
             {
                 group: 'BTLE Similar Devices',
                 show: (dev) => (kismet.api.field(dev, `${b}/${b}.similar_count`) ?? 0) > 1,
-                help: 'Rotating random addresses whose advertisements have the same structure as this one: the same kinds of records, company and services, with bytes that change, as Apple Continuity, Fast Pair and Swift Pair advertisements do.  Many devices of the same model look alike, so these may be several devices; addresses are never marked replaced from this.  Only set when btle_related is on.',
+                help: 'Rotating random addresses whose advertisements have the same structure as this one: the same kinds of records, company and services, with bytes that change, as Apple Continuity, Fast Pair and Swift Pair advertisements do.  Many devices of the same model look alike, so these may be several devices; addresses are never marked replaced from this.  Only set when btle.related.enabled is on.',
                 fields: [
                     { title: 'Count', field: `${b}/${b}.similar_count`,
                         format: (v) => `${v} addresses` },
                     { title: 'Heard recently', field: `${b}/${b}.similar_active`, hideEmpty: true,
                         format: (v) => (v === 1 ? '1 address' : `${v} addresses`),
-                        help: 'Addresses in the group heard within btle_related_quiet: about how many devices like this are around now.' },
+                        help: 'Addresses in the group heard within btle.related.quiet: about how many devices like this are around now.' },
                     {
                         id: 'similar_timeline', wide: true,
                         value: (dev) => dev[`${base}.key`],

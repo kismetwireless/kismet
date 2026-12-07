@@ -502,7 +502,7 @@ kismet_ui.AddDeviceDetail("base", "Device Info", -1000, {
                 field: "kismet.device.base.manuf",
                 title: "Manufacturer",
                 empty: "<i>Unknown</i>",
-                help: "Manufacturer of the device, derived from the MAC address.  Manufacturers are registered with the IEEE and resolved in the files specified in kismet.conf under 'manuf='",
+                help: "Manufacturer of the device, derived from the MAC address.  Manufacturers are registered with the IEEE and resolved in the files specified in kismet.conf under 'kismet.oui.file='",
             },
             {
                 field: "kismet.device.base.type",

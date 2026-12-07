@@ -20,7 +20,7 @@ const fields = [
     [`dot11.device/dot11.device.karma`, 'd11_karma'],
 ];
 
-// The server's karma thresholds (dot11_karma_min_matched, _min_unbeaconed),
+// The server's karma thresholds (dot11.karma.min_matched, .min_unbeaconed),
 // for the guess made when an older server has no karma detection
 const karmaMinMatched = 3;
 const karmaMinAnswered = 10;
@@ -29,7 +29,7 @@ const karmaMinAnswered = 10;
 const karmaReasonAnswers = 1;
 const karmaReasonPool = 2;
 const karmaReasonSeq = 4;
-// The server's default dot11_karma_window: replayed device times further ahead of the
+// The server's default dot11.karma.window: replayed device times further ahead of the
 // server's clock than this are a bad clock, not the capture's present
 const karmaWindow = 600;
 // How often to ask the server whether it replays a capture file
@@ -249,7 +249,7 @@ export function registerInsights(kismet) {
         'An old access point serving several hidden networks from one address can look the same.';
     const seqAdvice = 'Each radio keeps one counter for the frames it sends, so BSSIDs that share one are sent by one radio.  ' +
         'A karma tool beaconing a pool of impersonated networks from many BSSIDs (as a Wi-Fi Pineapple can) does this, ' +
-        'as can an access point hosting many networks on one radio; dot11_karma_ignore_bssids leaves those out.';
+        'as can an access point hosting many networks on one radio; dot11.karma.ignore_bssids leaves those out.';
     // dot11.karma.seq_stream_bssids: the BSSIDs sharing the counter when this one was flagged,
     // this one included (the stream may have grown since); 0 when the server didn't say
     const seqBssids = (k) => karmaCount(k, 'seq_stream_bssids');
@@ -359,7 +359,7 @@ export function registerInsights(kismet) {
                     // The flag stays once set; the counts are of the recent names only
                     if (isPool) {
                         // The counts are of the recent names; a pool it stopped beaconing shrinks
-                        // below the server's dot11_karma_min_pool, and the counts of a BSSID
+                        // below the server's dot11.karma.min_pool, and the counts of a BSSID
                         // gone quiet hold only until counts_until
                         const flood = karmaCount(n.karma, 'flood_ssids');
                         const until = karmaCount(n.karma, 'counts_until');
