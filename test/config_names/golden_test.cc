@@ -1,7 +1,8 @@
 /* Golden test of the shipped config files: an older conf/ (old option names) and the current
  * conf/ (namespaced names) load to the same options, with the same values in the same order,
  * on their own and with the wardrive override, except for the values listed in removed_values.
- * The current files use no old names.
+ * The alert rates and the APSPOOF and SSIDCANARY rules, which may be written one-line or as
+ * groups, are compared by what they resolve to instead.  The current files use no old names.
  *
  *   test/config_names/golden.sh [ref]     (prepares both dirs and runs this)
  *   test/config_names/golden_test <old conf dir> <new conf dir>
@@ -10,12 +11,15 @@
 #include "config.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "alert_config.h"
 #include "configfile.h"
 #include "entrytracker.h"
 #include "eventbus.h"
@@ -76,7 +80,72 @@ struct loaded_config {
     bool ok = false;
     option_values values;
     std::vector<std::string> legacy_uses;
+    // What the alert roots resolve to, and the problems found reading them
+    std::vector<std::string> alerts;
+    std::vector<std::string> alert_messages;
 };
+
+// Group roots compared by what they resolve to, not by their keys and values
+inline constexpr std::array<std::string_view, 3> alert_roots{"alerts.apspoof.rule", "alerts.rate", "alerts.ssidcanary.rule"};
+
+static bool under_alert_root(const std::string& in_key) {
+    for (const auto& r : alert_roots) {
+        if (in_key == r || (in_key.size() > r.size() && in_key.compare(0, r.size(), r) == 0 && in_key[r.size()] == '.'))
+            return true;
+    }
+
+    return false;
+}
+
+static std::string rate_text(const alert_rate& in_rate) {
+    return std::to_string(in_rate.count) + "/" + std::to_string(alert_time_unit_conv[in_rate.unit]) + "s";
+}
+
+// The problems fetch_opt_definitions found, added to io_messages (it clears what it's given)
+static std::vector<config_definition> fetch_definitions(config_file& in_cf, const std::string& in_root,
+        std::vector<std::string>& io_messages) {
+    std::vector<std::string> errors;
+    std::vector<std::string> fatal;
+
+    auto r = in_cf.fetch_opt_definitions(in_root, errors, fatal);
+
+    io_messages.insert(io_messages.end(), errors.begin(), errors.end());
+    io_messages.insert(io_messages.end(), fatal.begin(), fatal.end());
+
+    return r;
+}
+
+// The rates sorted by alert name, then each rule root's rules in rule order
+static void resolve_alerts(config_file& in_cf, loaded_config& io_r) {
+    const auto rates = resolve_alert_rates(fetch_definitions(in_cf, "alerts.rate", io_r.alert_messages));
+    std::vector<std::string> rate_lines;
+
+    for (const auto& r : rates.rates)
+        rate_lines.push_back("alerts.rate " + r.rate.name + " limit " + rate_text(r.rate.limit) + " burst " +
+                rate_text(r.rate.burst));
+
+    std::sort(rate_lines.begin(), rate_lines.end());
+    io_r.alerts = rate_lines;
+    io_r.alert_messages.insert(io_r.alert_messages.end(), rates.errors.begin(), rates.errors.end());
+
+    if (!rates.fatal.empty())
+        io_r.alert_messages.push_back(rates.fatal);
+
+    for (const auto& [root, need_macs] : {std::pair{"alerts.apspoof.rule", true}, std::pair{"alerts.ssidcanary.rule", false}}) {
+        const auto rules = resolve_alert_ssid_rules(root, fetch_definitions(in_cf, root, io_r.alert_messages), need_macs);
+
+        for (const auto& r : rules.rules) {
+            auto l = std::string{root} + " " + r.name + " ssid=" + r.ssid + " validmacs=";
+
+            for (const auto& m : r.validmacs)
+                l += m.mac_full_to_string() + ";";
+
+            io_r.alerts.push_back(l);
+        }
+
+        io_r.alert_messages.insert(io_r.alert_messages.end(), rules.errors.begin(), rules.errors.end());
+    }
+}
 
 // Load kismet.conf from a dir the way the server does, with %E pointing at that dir
 static loaded_config load(const std::string& dir, const std::string& flavor) {
@@ -95,6 +164,7 @@ static loaded_config load(const std::string& dir, const std::string& flavor) {
     r.ok = true;
     r.values = cf.dump();
     r.legacy_uses = cf.legacy_name_uses();
+    resolve_alerts(cf, r);
     return r;
 }
 
@@ -178,6 +248,43 @@ static option_values without_removed(option_values in_old, const option_values& 
     return in_old;
 }
 
+static option_values without_alert_roots(option_values in_values) {
+    std::erase_if(in_values, [](const auto& kv) { return under_alert_root(kv.first); });
+    return in_values;
+}
+
+// The old resolved alerts without the removed rates, each there once
+static std::vector<std::string> alerts_without_removed(std::vector<std::string> in_old, const std::string& what) {
+    for (const auto& r : removed_values) {
+        if (std::string_view{r.key} != "alerts.rate")
+            continue;
+
+        alert_rate_line l;
+        CHECK(parse_alert_rate_line(r.value, l) == alert_rate_line_error::none);
+
+        const auto prefix = "alerts.rate " + l.name + " ";
+        const auto before = in_old.size();
+        std::erase_if(in_old, [&prefix](const std::string& a) { return a.compare(0, prefix.size(), prefix) == 0; });
+        const auto n = before - in_old.size();
+
+        if (n != 1)
+            fprintf(stderr, "%s: removed rate %s resolves in the old files %zu times, not once\n", what.c_str(),
+                    l.name.c_str(), static_cast<size_t>(n));
+        CHECK(n == 1);
+    }
+
+    return in_old;
+}
+
+static bool same_alerts(const std::vector<std::string>& a, const std::vector<std::string>& b, const std::string& what) {
+    if (a == b)
+        return true;
+
+    fprintf(stderr, "%s: the alert rates and rules differ\n  old: %s\n  new: %s\n", what.c_str(), joined(a).c_str(),
+            joined(b).c_str());
+    return false;
+}
+
 static void compare(const std::string& old_dir, const std::string& new_dir, const std::string& flavor) {
     const auto what = flavor.empty() ? std::string{"base"} : "--override " + flavor;
 
@@ -191,8 +298,18 @@ static void compare(const std::string& old_dir, const std::string& new_dir, cons
     CHECK(o.values.size() > 100);
     CHECK(first_value(o.values, "httpd.port") == "2501");
 
-    // Only the removed values differ
-    CHECK(same_options(without_removed(o.values, n.values, what), n.values, what));
+    // Only the removed values differ; the alert roots by what they resolve to, which can't be
+    // nothing
+    CHECK(same_options(without_alert_roots(without_removed(o.values, n.values, what)), without_alert_roots(n.values), what));
+    CHECK(same_alerts(alerts_without_removed(o.alerts, what), n.alerts, what));
+    CHECK(n.alerts.size() >= 60);
+
+    for (const auto& m : o.alert_messages)
+        fprintf(stderr, "%s: reading the old alert config: %s\n", what.c_str(), m.c_str());
+    for (const auto& m : n.alert_messages)
+        fprintf(stderr, "%s: reading the new alert config: %s\n", what.c_str(), m.c_str());
+
+    CHECK(o.alert_messages.empty() && n.alert_messages.empty());
 
     // The old files went through the old names, and the new ones through none
     CHECK(!o.legacy_uses.empty());

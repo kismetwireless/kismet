@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <random>
 #include <string>
 #include <utility>
@@ -212,18 +213,78 @@ static const alert_ssid_rule *find(const resolved& in_r, const std::string& in_n
     return nullptr;
 }
 
-static vec shipped_lines(const std::string& in_path, const std::string& in_root) {
+// The active lines of in_root in a conf file, one-line and grouped, as written
+static vec shipped_file_lines(const std::string& in_path, const std::string& in_root) {
     std::ifstream f(in_path);
     vec r;
     std::string l;
-    const auto prefix = in_root + "=";
 
     while (std::getline(f, l)) {
-        if (l.compare(0, prefix.size(), prefix) == 0)
-            r.push_back(l.substr(prefix.size()));
+        if (l.compare(0, in_root.size() + 1, in_root + "=") == 0 || l.compare(0, in_root.size() + 1, in_root + ".") == 0)
+            r.push_back(l);
     }
 
     return r;
+}
+
+// The shipped rules as one-line values: as written, and each group rebuilt in its order, named by
+// its root line's value or else its label, every option value quoted (none holds a '"')
+static vec shipped_lines(const vec& in_file_lines, const std::string& in_root) {
+    vec r;
+    vec labels;
+    std::map<std::string, std::string> names;
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> options;
+
+    for (const auto& l : in_file_lines) {
+        if (l.compare(0, in_root.size() + 1, in_root + "=") == 0) {
+            r.push_back(l.substr(in_root.size() + 1));
+            continue;
+        }
+
+        const auto eq = l.find('=');
+        const auto key = l.substr(in_root.size() + 1, eq == std::string::npos ? std::string::npos : eq - in_root.size() - 1);
+        const auto value = eq == std::string::npos ? std::string{} : l.substr(eq + 1);
+        const auto dot = key.find('.');
+        const auto label = str_lower(key.substr(0, dot));
+
+        if (names.find(label) == names.end() && options.find(label) == options.end())
+            labels.push_back(label);
+
+        CHECK_IN(value.find('"') == std::string::npos, l);
+
+        if (dot == std::string::npos) {
+            names[label] = value;
+            continue;
+        }
+
+        options[label].push_back({str_lower(key.substr(dot + 1)), value});
+
+        // An implicit group is named by its label as written
+        names.try_emplace(label, key.substr(0, dot));
+    }
+
+    for (const auto& label : labels) {
+        std::string l = names[label] + ":";
+
+        for (const auto& [opt, val] : options[label])
+            l += fmt::format("{}{}=\"{}\"", l.back() == ':' ? "" : ",", opt, val);
+
+        r.push_back(l);
+    }
+
+    return r;
+}
+
+// The shipped file's own lines resolve with no message to the rules their one-line forms read as,
+// in the same order
+static void test_shipped_file(const std::string& in_root, const vec& in_file_lines, const vec& in_shipped) {
+    const auto f = resolve(in_root, in_file_lines);
+    const auto o = resolve(in_root, one_line(in_root, in_shipped));
+
+    CHECK_IN(f.messages.empty() && f.fatal.empty(), in_root);
+    CHECK_IN(!f.set.rules.empty(), in_root);
+    CHECK_IN(f.set.rules.size() == in_shipped.size(), in_root);
+    CHECK_IN(same_rules(f.set.rules, o.set.rules), in_root);
 }
 
 // One-line rules with every shape the readers handle; names are unique, so master's readers and
@@ -705,10 +766,15 @@ int main(int argc, char *argv[]) {
 #endif
 
     const std::string path = argc > 1 ? argv[1] : default_conf();
-    const auto shipped_spoof = shipped_lines(path, spoof);
-    const auto shipped_canary = shipped_lines(path, canary);
+    const auto file_spoof = shipped_file_lines(path, spoof);
+    const auto file_canary = shipped_file_lines(path, canary);
+    const auto shipped_spoof = shipped_lines(file_spoof, spoof);
+    const auto shipped_canary = shipped_lines(file_canary, canary);
 
     CHECK(!regex_valid("(") && regex_valid("(?i:foobar)"));
+
+    test_shipped_file(spoof, file_spoof, shipped_spoof);
+    test_shipped_file(canary, file_canary, shipped_canary);
 
     test_old_vs_new(shipped_spoof, shipped_canary);
     test_group_equals_line(shipped_spoof, shipped_canary);

@@ -226,17 +226,71 @@ static void check_line_text(const std::string& in_line) {
         CHECK_IN(same_line(o, n), in_line);
 }
 
-static vec shipped_lines(const std::string& in_path) {
+// The active alerts.rate lines of a conf file, one-line and grouped, as written
+static vec shipped_file_lines(const std::string& in_path) {
     std::ifstream f(in_path);
     vec r;
     std::string l;
 
     while (std::getline(f, l)) {
-        if (l.compare(0, 12, "alerts.rate=") == 0)
-            r.push_back(l.substr(12));
+        if (l.compare(0, root.size() + 1, root + "=") == 0 || l.compare(0, root.size() + 1, root + ".") == 0)
+            r.push_back(l);
     }
 
     return r;
+}
+
+// The shipped rates as NAME,limit,burst: one-line values as written, and each group rebuilt from
+// its limit and burst, named by its root line's value or else its label
+static vec shipped_lines(const vec& in_file_lines) {
+    vec r;
+    vec labels;
+    std::map<std::string, std::map<std::string, std::string>> groups;
+
+    for (const auto& l : in_file_lines) {
+        if (l.compare(0, root.size() + 1, root + "=") == 0) {
+            r.push_back(l.substr(root.size() + 1));
+            continue;
+        }
+
+        const auto eq = l.find('=');
+        const auto key = str_lower(l.substr(root.size() + 1, eq == std::string::npos ? std::string::npos : eq - root.size() - 1));
+        const auto value = eq == std::string::npos ? std::string{} : l.substr(eq + 1);
+        const auto dot = key.find('.');
+        const auto label = key.substr(0, dot);
+        const auto field = dot == std::string::npos ? std::string{"name"} : key.substr(dot + 1);
+
+        if (groups.find(label) == groups.end())
+            labels.push_back(label);
+
+        CHECK_IN(groups[label].find(field) == groups[label].end(), l);
+        groups[label][field] = value;
+    }
+
+    for (const auto& label : labels) {
+        auto& g = groups[label];
+        CHECK_IN(g.find("limit") != g.end() && g.find("burst") != g.end(), label);
+
+        const auto name = g.find("name") != g.end() ? g["name"] : str_upper(label);
+        r.push_back(name + "," + g["limit"] + "," + g["burst"]);
+    }
+
+    return r;
+}
+
+// The shipped file's own lines resolve with no message to one rate per alert, each the rate its
+// rebuilt one-line form reads as
+static void test_shipped_file(const vec& in_file_lines, const vec& in_shipped) {
+    const auto r = resolve(in_file_lines);
+
+    CHECK(r.messages.empty());
+    CHECK(r.set.rates.size() >= 60);
+    CHECK(r.set.rates.size() == in_shipped.size());
+
+    for (const auto& l : in_shipped) {
+        const auto f = str_tokenize(l, ",");
+        CHECK_IN(!f.empty() && resolves_to(r, str_upper(f[0]), l), l);
+    }
 }
 
 static void test_parsers(const vec& in_shipped) {
@@ -820,9 +874,11 @@ static std::string default_conf() {
 }
 
 int main(int argc, char *argv[]) {
-    const auto shipped = shipped_lines(argc > 1 ? argv[1] : default_conf());
+    const auto file_lines = shipped_file_lines(argc > 1 ? argv[1] : default_conf());
+    const auto shipped = shipped_lines(file_lines);
 
     test_parsers(shipped);
+    test_shipped_file(file_lines, shipped);
     test_row();
     test_group_equals_line(shipped);
     test_latest_wins();
