@@ -147,6 +147,9 @@ void kis_datasource::sync_field_copies() {
     source_key_value.store(source_key->get(), std::memory_order_relaxed);
     source_paused_value.store(source_paused->get() != 0, std::memory_order_relaxed);
     source_override_linktype_value.store(source_override_linktype->get(), std::memory_order_relaxed);
+
+    source_interface_raw = source_interface->get();
+    source_cap_interface_raw = source_cap_interface->get();
 }
 
 void kis_datasource::set_source_uuid(const uuid& in) {
@@ -164,6 +167,26 @@ void kis_datasource::set_source_uuid(const uuid& in) {
     }
 
     set_source_key(adler32_checksum(in.uuid_to_string()));
+}
+
+void kis_datasource::set_source_name(const std::string& in) {
+    auto display = config_definition_display(in);
+    kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+    set_tracker_value<std::string>(source_name, display);
+}
+
+void kis_datasource::set_int_source_interface(const std::string& in) {
+    auto display = config_definition_display(in);
+    kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+    source_interface_raw = in;
+    set_tracker_value<std::string>(source_interface, display);
+}
+
+void kis_datasource::set_int_source_cap_interface(const std::string& in) {
+    auto display = config_definition_display(in);
+    kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+    source_cap_interface_raw = in;
+    set_tracker_value<std::string>(source_cap_interface, display);
 }
 
 std::vector<std::string> kis_datasource::get_source_channels_vec_copy() {
@@ -1285,7 +1308,7 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
 
     // If there's no ':' then there are no options
     if (!def.has_options()) {
-        set_source_name(config_definition_display(def.header()));
+        set_source_name(def.header());
     } else {
         // Blow up if we fail parsing
         if (!def.options_split())
@@ -1312,13 +1335,12 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
 
     // Set some basic options
 
-    // The name goes into the API and messages as it is stored
     std::string namestr = get_definition_opt("name");
 
     if (namestr != "") {
-        set_source_name(config_definition_display(namestr));
+        set_source_name(namestr);
     } else {
-        set_source_name(config_definition_display(get_source_interface()));
+        set_source_name(get_source_interface_raw());
     }
 
     std::string uuidstr = get_definition_opt("uuid");
@@ -1400,7 +1422,8 @@ std::string kis_datasource::generate_source_definition() {
 
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource generate_interface");
 
-    ss << get_source_interface();
+    // The definition the source opens with, so the interface as written
+    ss << get_source_interface_raw();
 
     if (source_definition_opts.size()) {
         ss << ":";

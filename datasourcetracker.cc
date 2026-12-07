@@ -2080,10 +2080,12 @@ void datasource_tracker::list_interfaces(const std::function<void (std::vector<s
                 if (sds->get_source_remote() || !sds->get_source_running())
                     continue;
 
-                if (il->get_interface() == sds->get_source_interface() ||
-                        il->get_interface() == sds->get_source_cap_interface() ||
-                        il->get_cap_interface() == sds->get_source_interface() ||
-                        il->get_cap_interface() == sds->get_source_cap_interface() ||
+                // The listing holds what the capture tool reported, so compare the raw names
+                const auto s_if = sds->get_source_interface_raw();
+                const auto s_capif = sds->get_source_cap_interface_raw();
+
+                if (il->get_interface() == s_if || il->get_interface() == s_capif ||
+                        il->get_cap_interface() == s_if || il->get_cap_interface() == s_capif ||
                         (!il_hw_key.empty() && il_hw_key == sds->get_source_hw_key())) {
                     il->set_in_use_uuid(sds->get_source_uuid());
                     break;

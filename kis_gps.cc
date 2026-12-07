@@ -65,6 +65,29 @@ void kis_gps::set_int_gps_definition(const std::string& in_definition) {
     set_tracker_value<std::string>(gps_definition, redacted);
 }
 
+std::optional<uuid> kis_gps::definition_uuid(const std::string& in_definition, const std::string& in_uuid_opt) {
+    if (!in_uuid_opt.empty()) {
+        uuid u(in_uuid_opt);
+
+        if (u.error)
+            return std::nullopt;
+
+        return u;
+    }
+
+    // Combine the server name and the definition, checksum it, and munge it into a UUID like
+    // we do for datasources.  The API serves it, so the checksum never covers a secret;
+    // definitions without one keep their UUID.
+    const auto id = Globalreg::globalreg->servername + config_definition_secrets_redacted(in_definition);
+    char ubuf[40];
+
+    snprintf(ubuf, 40, "%08X-0000-0000-0000-0000%08X",
+            adler32_checksum("kismet_gps", strlen("kismet_gps")) & 0xFFFFFFFF,
+            adler32_checksum(id.c_str(), id.length()) & 0xFFFFFFFF);
+
+    return uuid(ubuf);
+}
+
 bool kis_gps::open_gps(std::string in_definition) {
     kis_lock_guard<kis_mutex> lk(gps_mutex, "kis_gps open_gps");
 
@@ -102,31 +125,15 @@ bool kis_gps::open_gps(std::string in_definition) {
         }
     }
 
-    std::string suuid = fetch_opt("uuid", source_definition_opts);
-    if (suuid != "") {
-        // Use the static UUID from the definition
-        uuid u(suuid);
+    const auto u = definition_uuid(in_definition, fetch_opt("uuid", source_definition_opts));
 
-        if (u.error) {
-            _MSG("Invalid UUID passed in GPS definition as uuid=... for " + 
-                    get_gps_name(), MSGFLAG_FATAL);
-            return false;
-        }
-
-        set_int_gps_uuid(u);
-    } else {
-        // Otherwise combine the server name and the definition, checksum it, and 
-        // munge it into a UUID like we do for datasources
-        std::string id = Globalreg::globalreg->servername + in_definition;
-        char ubuf[40];
-
-        snprintf(ubuf, 40, "%08X-0000-0000-0000-0000%08X",
-                adler32_checksum("kismet_gps", strlen("kismet_gps")) & 0xFFFFFFFF,
-                adler32_checksum(id.c_str(), id.length()) & 0xFFFFFFFF);
-        uuid u(ubuf);
-
-        set_int_gps_uuid(u);
+    if (!u.has_value()) {
+        _MSG("Invalid UUID passed in GPS definition as uuid=... for " +
+                get_gps_name(), MSGFLAG_FATAL);
+        return false;
     }
+
+    set_int_gps_uuid(*u);
 
     std::string sprio = fetch_opt("priority", source_definition_opts);
     if (sprio != "") {

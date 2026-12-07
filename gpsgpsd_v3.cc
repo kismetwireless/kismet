@@ -24,6 +24,7 @@
 #include <cmath>
 #include <future>
 
+#include "config_definition.h"
 #include "gpsgpsd_tpv.h"
 #include "gpsgpsd_v3.h"
 #include "gpstracker.h"
@@ -149,7 +150,7 @@ void kis_gps_gpsd_v3::start_connect(std::shared_ptr<kis_gps_gpsd_v3> ref,
         const tcp::resolver::results_type& endpoints) {
 
     if (error) {
-        _MSG_ERROR("(GPS) Could not resolve gpsd address {}:{} - {}", host, port, error.message());
+        _MSG_ERROR("(GPS) Could not resolve gpsd address {} - {}", where, error.message());
         stopped = true;
         set_int_device_connected(false);
     } else {
@@ -169,7 +170,7 @@ void kis_gps_gpsd_v3::handle_connect(std::shared_ptr<kis_gps_gpsd_v3> ref,
     }
 
     if (error) {
-        _MSG_ERROR("(GPS) Could not connect to gpsd {}:{} - {}", host, port, error.message());
+        _MSG_ERROR("(GPS) Could not connect to gpsd {} - {}", where, error.message());
 
         handle_error();
         return;
@@ -252,11 +253,11 @@ void kis_gps_gpsd_v3::handle_read(const boost::system::error_code& error, std::s
             skip_line_tail = true;
             return start_read();
         } else if (error.value() == boost::asio::error::eof) {
-            _MSG_ERROR("(GPS) Error reading from GPSD connection {}:{} - GPSD closed "
-                    "the connection", host, port);
+            _MSG_ERROR("(GPS) Error reading from GPSD connection {} - GPSD closed "
+                    "the connection", where);
         } else {
-            _MSG_ERROR("(GPS) Error reading from GPSD connection {}:{} - {}",
-                    host, port, error.message());
+            _MSG_ERROR("(GPS) Error reading from GPSD connection {} - {}",
+                    where, error.message());
         }
 
         close_impl();
@@ -265,7 +266,7 @@ void kis_gps_gpsd_v3::handle_read(const boost::system::error_code& error, std::s
     }
 
     if (in_buf.size() == 0 || t == 0) {
-        _MSG_ERROR("(GPS) Error reading from GPSD connection {}:{} - No data available", host, port);
+        _MSG_ERROR("(GPS) Error reading from GPSD connection {} - No data available", where);
         close_impl();
         handle_error();
         return;
@@ -477,7 +478,9 @@ void kis_gps_gpsd_v3::handle_read(const boost::system::error_code& error, std::s
             }
 
         } catch (std::exception& e) {
-            _MSG_ERROR("(GPS) Received an invalid JSON record from GPSD {}:{} - '{}'", host, port, e.what());
+            // The parser's text quotes what gpsd sent
+            _MSG_ERROR("(GPS) Received an invalid JSON record from GPSD {} - '{}'", where,
+                    config_definition_display(e.what()));
             close_impl();
             handle_error();
             return;
@@ -778,6 +781,7 @@ bool kis_gps_gpsd_v3::open_gps(std::string in_opts) {
 
     host = proto_host;
     port = proto_port;
+    where = fmt::format("{}:{}", config_definition_display_value(host), config_definition_display_value(port));
 
     // Reset the time counter
     last_data_time = time(0);
@@ -785,7 +789,7 @@ bool kis_gps_gpsd_v3::open_gps(std::string in_opts) {
     // We're not stopped
     stopped = false;
 
-    _MSG_INFO("(GPS) Connecting to GPSD on {}:{}", host, port);
+    _MSG_INFO("(GPS) Connecting to GPSD on {}", where);
 
     lk.unlock();
 

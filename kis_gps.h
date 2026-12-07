@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include <array>
+#include <optional>
 
 #include "entrytracker.h"
 #include "devicetracker_component.h"
@@ -221,6 +222,11 @@ public:
     virtual bool get_location_valid() { return false; }
 
     virtual bool open_gps(std::string in_definition);
+
+    // The UUID a GPS opened with this definition takes: its uuid= option (in_uuid_opt), or one
+    // derived from the server name and the definition with its secrets out.  Empty when
+    // in_uuid_opt isn't a valid UUID.
+    static std::optional<uuid> definition_uuid(const std::string& in_definition, const std::string& in_uuid_opt);
 
     // Stop the device when the GPS is removed; it won't reconnect
     virtual void close_gps() { }

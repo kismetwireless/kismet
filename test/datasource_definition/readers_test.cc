@@ -20,6 +20,14 @@
  * parses strictly with every string printable, and printable messages, and a metagps name
  * with an escaped byte finds its own meta GPS on every open (T-277).
  *
+ * Then their twins, which fail on 653555f50: names set by the REST handlers, the interface and
+ * capture interface (displayed for the API, raw for the open), the tcp and gpsd drivers' host
+ * messages (printable, userinfo redacted), and the GPS UUID (master's for every definition
+ * without a secret, one UUID for definitions differing only in their secrets), and one GPS
+ * per UUID: create_gps refuses a definition whose UUID is in use (uuid= or derived).  Each
+ * GPS created by the corpus and UUID checks is removed again, so the same definition can be
+ * created more than once.
+ *
  *   make test/datasource_definition/readers_test && test/datasource_definition/readers_test [--dump]
  */
 
@@ -40,6 +48,7 @@
 #include <vector>
 
 #include "alertracker.h"
+#include "config_definition.h"
 #include "configfile.h"
 #include "datasourcetracker.h"
 #include "dlttracker.h"
@@ -66,6 +75,13 @@ static bool dump = false;
 #define CHECK(c) do { \
     if (!(c)) { \
         fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+        failures++; \
+    } \
+} while (0)
+
+#define CHECK_IN(c, in) do { \
+    if (!(c)) { \
+        fprintf(stderr, "%s:%d: CHECK(%s) failed for [%s]\n", __FILE__, __LINE__, #c, esc(in).c_str()); \
         failures++; \
     } \
 } while (0)
@@ -219,6 +235,11 @@ public:
 
     bool parse(const std::string& in_definition) {
         return parse_source_definition(in_definition);
+    }
+
+    // As an open report from a capture tool sets it
+    void set_capif(const std::string& in_capif) {
+        set_int_source_cap_interface(in_capif);
     }
 
     std::map<std::string, std::string> opts() {
@@ -469,6 +490,12 @@ static void test_open(const std::vector<std::string>& corpus, const std::shared_
     }
 }
 
+// Removed again, so the same definition can be created later (one GPS per UUID)
+static void drop_gps(const std::shared_ptr<gps_tracker>& gpstracker, const std::shared_ptr<kis_gps>& in_gps) {
+    if (in_gps != nullptr)
+        CHECK(gpstracker->remove_gps(in_gps->get_gps_uuid()));
+}
+
 static void test_gps(const std::vector<std::string>& corpus, const std::shared_ptr<gps_tracker>& gpstracker) {
     auto create = [&](const std::string& in_def) {
         auto g = gpstracker->create_gps(in_def);
@@ -476,10 +503,15 @@ static void test_gps(const std::vector<std::string>& corpus, const std::shared_p
         if (g == nullptr)
             return std::string{"null"};
 
-        if (g->get_gps_prototype()->get_gps_class() != "rdtest")
-            return fmt::format("class={}", g->get_gps_prototype()->get_gps_class());
+        std::string r;
 
-        return std::static_pointer_cast<rd_gps>(g)->record();
+        if (g->get_gps_prototype()->get_gps_class() != "rdtest")
+            r = fmt::format("class={}", g->get_gps_prototype()->get_gps_class());
+        else
+            r = std::static_pointer_cast<rd_gps>(g)->record();
+
+        drop_gps(gpstracker, g);
+        return r;
     };
 
     for (const auto& l : corpus) {
@@ -654,6 +686,229 @@ static void test_hostile_names(const std::shared_ptr<datasource_tracker>& dst,
     CHECK(plain.ds != nullptr && plain.ds->get_source_name() == "caf\xc3\xa9 \\q\xe2\x82\xac");
 }
 
+// Bytes the API can't serve as they are, or that hide text
+static const std::vector<std::string> hostile_text{
+    "inv\xff\xfe", "ls\xe2\x80\xa8sep", "ctl\x01\x1b[31m", "nul" + std::string(1, '\0') + "x", "ovl\xc0\x80",
+    "big\xf4\x90\x80\x80", "bidi\xe2\x80\xae", "del\x7f", "cut\xe2\x82",
+};
+
+// Names set outside a definition: the scan report and ADSB proxy REST handlers and remote
+// peers call set_source_name with what the client sent
+static void test_name_setters(const std::shared_ptr<datasource_tracker>& dst) {
+    const auto r = open_source(dst, "namesetter:type=rdtest,name=ns");
+    messages.collect();
+    CHECK(r.success && r.ds != nullptr);
+
+    if (r.ds == nullptr)
+        return;
+
+    for (const auto& h : hostile_text) {
+        r.ds->set_source_name(h);
+        CHECK(strict_json(r.ds).has_value());
+        CHECK(r.ds->get_source_name() == munge_to_display(h, h.size()));
+    }
+
+    r.ds->set_source_name("caf\xc3\xa9 \\q\"");
+    CHECK(r.ds->get_source_name() == "caf\xc3\xa9 \\q\"");
+}
+
+// The interface from a definition with no name=, and the one a capture tool reports: the API
+// gets them displayed, the source keeps opening with the raw text
+static void test_hostile_interface(const std::shared_ptr<datasource_tracker>& dst) {
+    unsigned int n = 0;
+
+    for (const auto& h : hostile_text) {
+        const auto iface = fmt::format("if{}{}", n++, h);
+        const auto r = open_source(dst, iface + ":type=rdtest");
+        CHECK(printable_messages(messages.collect()));
+        CHECK(r.success && r.ds != nullptr);
+
+        if (r.ds == nullptr)
+            continue;
+
+        CHECK(strict_json(r.ds).has_value());
+        CHECK(r.ds->get_source_interface() == munge_to_display(iface, iface.size()));
+        CHECK(r.ds->get_source_name() == r.ds->get_source_interface());
+        CHECK(r.ds->get_source_definition().compare(0, iface.size() + 1, iface + ":") == 0);
+        CHECK(r.ds->get_source_interface_raw() == iface); // raw getters
+
+        const auto capif = "cap" + h;
+        std::static_pointer_cast<rd_datasource>(r.ds)->set_capif(capif);
+        CHECK(strict_json(r.ds).has_value());
+        CHECK(r.ds->get_source_cap_interface() == munge_to_display(capif, capif.size()));
+        CHECK(r.ds->get_source_cap_interface_raw() == capif); // raw getters
+    }
+
+    // Printable interfaces are kept as written
+    const auto plain = open_source(dst, "wlan\xc3\xa9\\x:type=rdtest");
+    messages.collect();
+    CHECK(plain.ds != nullptr && plain.ds->get_source_interface() == "wlan\xc3\xa9\\x");
+}
+
+// The tcp and gpsd drivers name their host and port in messages; serial opens on the io
+// threads, which don't run here (the live test covers it)
+static void test_gps_driver_messages(const std::shared_ptr<gps_tracker>& gpstracker) {
+    unsigned int n = 0;
+
+    for (const auto& h : hostile_text) {
+        for (const auto type : {"tcp", "gpsd"}) {
+            auto g = gpstracker->create_gps(fmt::format("{}:name=drv{},host=user:hunter2@{},port=29{}", type, n++, h, h));
+            const auto m = messages.collect();
+            CHECK(g != nullptr);
+            CHECK(printable_messages(m));
+            CHECK(std::any_of(m.begin(), m.end(), [](const std::string& s) {
+                        return s.find("Connecting to") != std::string::npos &&
+                            s.find("<redacted>@") != std::string::npos; }));
+            CHECK(std::none_of(m.begin(), m.end(), [](const std::string& s) {
+                        return s.find("hunter2") != std::string::npos; }));
+
+            if (g != nullptr) {
+                const auto j = strict_json(g);
+                CHECK(j.has_value() && j->dump().find("hunter2") == std::string::npos);
+                g->close_gps();
+            }
+        }
+    }
+}
+
+// The GPS UUID with no uuid= is master's adler32 of the server name and the definition, with
+// secrets taken out: unchanged for every definition without one, and the same for definitions
+// differing only in a secret
+static std::string master_gps_uuid(const std::string& in_definition) {
+    const auto id = Globalreg::globalreg->servername + in_definition;
+    return fmt::format("{:08X}-0000-0000-0000-0000{:08X}",
+            adler32_checksum("kismet_gps", strlen("kismet_gps")) & 0xFFFFFFFF,
+            adler32_checksum(id.c_str(), id.length()) & 0xFFFFFFFF);
+}
+
+static std::string gps_uuid(const std::shared_ptr<gps_tracker>& gpstracker, const std::string& in_definition) {
+    auto g = gpstracker->create_gps(in_definition);
+    messages.collect();
+    const auto r = g == nullptr ? std::string{"null"} : g->get_gps_uuid().uuid_to_string();
+    drop_gps(gpstracker, g);
+    return r;
+}
+
+static void test_gps_uuid(const std::vector<std::string>& corpus, const std::shared_ptr<gps_tracker>& gpstracker) {
+    // Known UUIDs from a build of 653555f50
+    CHECK(gps_uuid(gpstracker, "rdtest:name=u0") == "17180436-0000-0000-0000-00002A470553");
+    CHECK(gps_uuid(gpstracker, "rdtest:name=u1,host=192.0.2.1,port=2947") == "17180436-0000-0000-0000-00000BDC0C38");
+    CHECK(gps_uuid(gpstracker, "rdtest:name=u2,f=\"a,b\",c,uri=tcp://192.0.2.1/p,keyword=k") ==
+            "17180436-0000-0000-0000-000005FD11AF");
+    CHECK(gps_uuid(gpstracker, "rdtest") == "17180436-0000-0000-0000-000008F90296");
+
+    // Every corpus line without a secret, through the real open
+    unsigned int checked = 0;
+
+    for (const auto& l : corpus) {
+        if (str_lower(l).find("uuid") != std::string::npos || config_definition_secrets_redacted(l) != l)
+            continue;
+
+        const auto typed = with_header("rdtest", l);
+        auto g = gpstracker->create_gps(typed);
+        messages.collect();
+
+        if (g == nullptr)
+            continue;
+
+        CHECK(g->get_gps_uuid().uuid_to_string() == master_gps_uuid(typed));
+        drop_gps(gpstracker, g);
+        checked++;
+    }
+
+    CHECK(checked > 20);
+
+    // Only the secret differs: one UUID
+    const auto a = gps_uuid(gpstracker, "rdtest:name=s0,password=one,uri=tcp://u:p@192.0.2.1/");
+    CHECK(a != "null");
+    CHECK(a == gps_uuid(gpstracker, "rdtest:name=s0,password=\"t,w,o\",uri=tcp://v:q@192.0.2.1/"));
+    CHECK(a == gps_uuid(gpstracker, "rdtest:name=s0,password=one,uri=tcp://u:a://b@192.0.2.1/"));
+    CHECK(a != gps_uuid(gpstracker, "rdtest:name=s0,password=one,uri=tcp://u:p@192.0.2.2/"));
+    CHECK(a != master_gps_uuid("rdtest:name=s0,password=one,uri=tcp://u:p@192.0.2.1/"));
+}
+
+// One GPS per UUID: a definition whose UUID (uuid= or derived) is in use is refused with a
+// message naming both GPS as displayed, never a definition, and nothing is added
+static void test_gps_duplicates(const std::shared_ptr<gps_tracker>& gpstracker) {
+    using result = gps_tracker::create_result;
+
+    auto create = [&](const std::string& in_def, result& out_result) {
+        auto g = gpstracker->create_gps(in_def, out_result);
+        return std::make_pair(g, messages.collect());
+    };
+
+    auto refused = [&](const std::string& in_first, const std::string& in_second, const std::string& in_shown) {
+        auto r = result::failed;
+        const auto [a, am] = create(in_first, r);
+        CHECK_IN(a != nullptr && r == result::ok, in_first);
+
+        if (a == nullptr)
+            return;
+
+        const auto [b, bm] = create(in_second, r);
+        const auto u = a->get_gps_uuid().uuid_to_string();
+        const auto expect = fmt::format("GPSTRACKER - Not adding GPS '{}': GPS '{}' already uses its UUID {}.",
+                in_shown, a->get_gps_name(), u);
+
+        CHECK_IN(b == nullptr && r == result::duplicate_uuid, in_second);
+        CHECK_IN(bm.size() == 1 && bm[0].compare(0, expect.size(), expect) == 0, in_second);
+        CHECK_IN(printable_messages(bm), in_second);
+        CHECK_IN(std::none_of(bm.begin(), bm.end(), [](const std::string& s) {
+                    return s.find("hunter2") != std::string::npos || s.find("other22") != std::string::npos ||
+                        s.find("192.0.2") != std::string::npos; }), in_second);
+        CHECK_IN(gpstracker->find_gps(a->get_gps_uuid()) == a, in_second);
+
+        // Once the first is gone the second opens
+        drop_gps(gpstracker, a);
+        CHECK_IN(gpstracker->find_gps(a->get_gps_uuid()) == nullptr, in_second);
+        const auto [c, cm] = create(in_second, r);
+        CHECK_IN(c != nullptr && r == result::ok && c->get_gps_uuid() == a->get_gps_uuid(), in_second);
+        drop_gps(gpstracker, c);
+    };
+
+    // The same definition twice
+    refused("rdtest:name=dup0,host=192.0.2.1", "rdtest:name=dup0,host=192.0.2.1", "dup0");
+    // Differing only in a password, or in user:password@
+    refused("rdtest:name=dup1,password=hunter2", "rdtest:name=dup1,password=other22", "dup1");
+    refused("rdtest:name=dup2,uri=tcp://user:hunter2@192.0.2.1/", "rdtest:name=dup2,uri=tcp://user:other22@192.0.2.1/",
+            "dup2");
+    refused("rdtest:name=dup3,host=user:hunter2@192.0.2.1", "rdtest:name=dup3,host=user:other22@192.0.2.1", "dup3");
+    refused("rdtest://user:p=hunter2@192.0.2.1:2947", "rdtest://user:p=other22@192.0.2.1:2947", "rdgps");
+    refused("rdtest:name=dup7,uri=tcp://user:p,hunter2@192.0.2.1", "rdtest:name=dup7,uri=tcp://user:p,other22@192.0.2.1",
+            "dup7");
+    // An explicit duplicate uuid=, in any case, and a uuid= equal to a derived UUID
+    refused("rdtest:name=dup4,uuid=EEEEEEEE-0000-0000-0000-000000000001",
+            "rdtest:name=dup4b,uuid=eeeeeeee-0000-0000-0000-000000000001", "dup4b");
+    refused("rdtest:name=dup5", "rdtest:name=dup5b,uuid=" + gps_uuid(gpstracker, "rdtest:name=dup5"), "dup5b");
+    // No name: the default; a hostile one shown displayed
+    refused("rdtest:password=hunter2", "rdtest:password=other22", "rdgps");
+    refused("rdtest:name=dup6\x01\xff,password=hunter2", "rdtest:name=dup6\x01\xff,password=other22",
+            "dup6\\u0001\\xFF");
+
+    // Distinct definitions both open, each with its own UUID
+    for (const auto& [first, second] : std::vector<std::pair<std::string, std::string>>{
+            {"rdtest:name=dist0,password=hunter2", "rdtest:name=dist1,password=hunter2"},
+            {"rdtest:name=dist2,host=192.0.2.1", "rdtest:name=dist2,host=192.0.2.2"},
+            {"rdtest:name=dist3,uri=tcp://u:p@192.0.2.1/", "rdtest:name=dist3,uri=tcp://u:p@192.0.2.1/x"},
+            {"rdtest:name=dist4,uuid=EEEEEEEE-0000-0000-0000-000000000002",
+                "rdtest:name=dist4,uuid=EEEEEEEE-0000-0000-0000-000000000003"}}) {
+        auto r1 = result::failed;
+        auto r2 = result::failed;
+        const auto [a, am] = create(first, r1);
+        const auto [b, bm] = create(second, r2);
+
+        CHECK_IN(a != nullptr && r1 == result::ok, first);
+        CHECK_IN(b != nullptr && r2 == result::ok, second);
+        CHECK_IN(a == nullptr || b == nullptr || a->get_gps_uuid() != b->get_gps_uuid(), second);
+        drop_gps(gpstracker, a);
+        drop_gps(gpstracker, b);
+    }
+
+    // Other refusals aren't duplicates
+    auto r = result::ok;
+    CHECK(create("nosuchtype:name=x", r).first == nullptr && r == result::failed);
+}
+
 static std::shared_ptr<kis_gps> passive_gps(const open_result& in_r) {
     auto p = std::dynamic_pointer_cast<rd_passive_datasource>(in_r.ds);
     return p == nullptr ? nullptr : p->gps();
@@ -734,6 +989,11 @@ int main(int argc, char **argv) {
     test_gps_redaction(gpstracker);
     test_hostile_names(dst, gpstracker);
     test_metagps_names(dst, gpstracker);
+    test_name_setters(dst);
+    test_hostile_interface(dst);
+    test_gps_driver_messages(gpstracker);
+    test_gps_uuid(corpus, gpstracker);
+    test_gps_duplicates(gpstracker);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

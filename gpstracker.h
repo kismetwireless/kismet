@@ -82,8 +82,16 @@ public:
     // Register a gps builder prototype
     void register_gps_builder(shared_gps_builder in_builder);
 
+    enum class create_result : uint8_t {
+        ok,
+        // Another GPS already has the UUID this definition gives (uuid= or derived)
+        duplicate_uuid,
+        failed,
+    };
+
     // Create a GPS from a definition string
     std::shared_ptr<kis_gps> create_gps(std::string in_definition);
+    std::shared_ptr<kis_gps> create_gps(const std::string& in_definition, create_result& out_result);
 
     // Find the next available name for a gps, named interface style as 
     // name, name1, name2, etc
@@ -121,6 +129,11 @@ protected:
 
     // Extra field we insert into a location record
     int tracked_uuid_addition_id;
+
+    // create_gps under gpsmanager_mutex; the message to send once it is released goes in
+    // out_error
+    std::shared_ptr<kis_gps> create_gps_locked(const std::string& in_definition, create_result& out_result,
+            std::string& out_error);
 
     // Logging function
     void log_snapshot_gps();

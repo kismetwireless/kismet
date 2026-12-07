@@ -20,6 +20,7 @@
 
 #include <time.h>
 
+#include "config_definition.h"
 #include "gpstcp_v2.h"
 #include "gpstracker.h"
 #include "messagebus.h"
@@ -61,12 +62,12 @@ kis_gps_tcp_v2::kis_gps_tcp_v2(shared_gps_builder in_builder, uint64_t in_id) :
                     close();
 
                     if (get_gps_reconnect()) {
-                        _MSG_ERROR("(GPS) No usable data from the TCP GPS {}:{} in over 30 seconds, reconnecting.",
-								host, port);
+                        _MSG_ERROR("(GPS) No usable data from the TCP GPS {} in over 30 seconds, reconnecting.",
+								where);
                         open_gps(get_gps_definition());
                     } else {
-                        _MSG_ERROR("(GPS) No usable data from the TCP GPS {}:{} in over 30 seconds, disconnecting.",
-								host, port);
+                        _MSG_ERROR("(GPS) No usable data from the TCP GPS {} in over 30 seconds, disconnecting.",
+								where);
                     }
                 }
 
@@ -127,7 +128,7 @@ void kis_gps_tcp_v2::start_connect(std::shared_ptr<kis_gps_tcp_v2> ref,
         const boost::system::error_code& error,
         const tcp::resolver::results_type& endpoints) {
     if (error) {
-        _MSG_ERROR("(GPS) Could not resolve TCP GPS server address {}:{} - {}", host, port, error.message());
+        _MSG_ERROR("(GPS) Could not resolve TCP GPS server address {} - {}", where, error.message());
         stopped = true;
         set_int_device_connected(false);
     } else {
@@ -146,7 +147,7 @@ void kis_gps_tcp_v2::handle_connect(std::shared_ptr<kis_gps_tcp_v2> ref,
     }
 
     if (error) {
-        _MSG_ERROR("(GPS) Could not connect to TCP GPS {}:{} - {}", host, port, error.message());
+        _MSG_ERROR("(GPS) Could not connect to TCP GPS {} - {}", where, error.message());
         close_impl();
         return;
     }
@@ -195,6 +196,7 @@ bool kis_gps_tcp_v2::open_gps(std::string in_opts) {
 
     host = proto_host;
     port = proto_port;
+    where = fmt::format("{}:{}", config_definition_display_value(host), config_definition_display_value(port));
 
     // Reset the time counter
     last_data_time = time(0);
@@ -202,7 +204,7 @@ bool kis_gps_tcp_v2::open_gps(std::string in_opts) {
     // We're not stopped
     stopped = false;
 
-    _MSG_INFO("(GPS) Connecting to TCP GPS on {}:{}", host, port);
+    _MSG_INFO("(GPS) Connecting to TCP GPS on {}", where);
 
     resolver.async_resolve(host, port,
             std::bind(&kis_gps_tcp_v2::start_connect, this,

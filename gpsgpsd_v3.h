@@ -76,6 +76,8 @@ protected:
     bool skip_line_tail = false;
 
     std::string host, port;
+    // host:port for messages, userinfo redacted and printable
+    std::string where;
 
     // Last time we got data, to allow us to reset the connection if we 
     // seem to stall

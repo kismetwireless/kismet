@@ -480,6 +480,10 @@ static void test_store_sources() {
     CHECK(st.record_source(a, "renamed", rt, now + 1, mono + 30000));
     CHECK(s1 != nullptr && s1->get_last_time() == now + 1 && s1->get_source_name() == "renamed");
 
+    // The source name is served by the API: shown printable, as datasource names are
+    CHECK(st.record_source(a, "ren\xff\x01\xe2\x80\xa8", rt, now + 1, mono + 40000));
+    CHECK(s1 != nullptr && s1->get_source_name() == "ren\\xFF\\u0001\\u2028");
+
     // History
     CHECK(s1 != nullptr && s1->get_tracker_rrd() != nullptr);
 
