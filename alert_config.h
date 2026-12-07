@@ -19,15 +19,18 @@
 #ifndef __ALERT_CONFIG_H__
 #define __ALERT_CONFIG_H__
 
-// Alert rates as the config gives them: one-line alerts.rate=NAME,limit,burst values and
-// alerts.rate.<alert>.limit / .burst groups.  No Kismet state and no messages, so the tests and
-// fuzzers build it alone (with config_definition.cc and util.cc).
+// Alert rates and SSID rules as the config gives them: one-line alerts.rate=NAME,limit,burst
+// values and alerts.rate.<alert>.limit / .burst groups, and the APSPOOF and SSIDCANARY rules in
+// both forms.  No Kismet state and no messages, so the tests and fuzzers build it alone (with
+// config_definition.cc and util.cc).
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "macaddr.h"
 
 class config_definition;
 
@@ -104,5 +107,37 @@ struct alert_rate_set {
 //    group's with the values it takes.
 // Only the first is reported.
 alert_rate_set resolve_alert_rates(const std::vector<config_definition>& in_defs);
+
+// An alerts.apspoof.rule or alerts.ssidcanary.rule: name:ssid=<regex>[,validmacs=<macs>], or
+// the group alerts.<x>.rule.<name>.ssid / .validmacs
+struct alert_ssid_rule {
+    std::string name;
+    // A PCRE regex found anywhere in the SSID; it compiles (regex_valid)
+    std::string ssid;
+    // The MACs allowed to advertise it (apspoof); masks allowed; empty for a canary
+    std::vector<mac_addr> validmacs;
+    // Where the definition that set it is (a group's root line, or its first option)
+    std::string file;
+    int line = 0;
+};
+
+struct alert_ssid_rule_set {
+    // One per rule name, in rule order (each where its definition stands, seq())
+    std::vector<alert_ssid_rule> rules;
+    // Definitions left out (a missing or bad value, a repeated name); they name rules, files and
+    // lines, never a value
+    std::vector<std::string> errors;
+};
+
+// Every definition of in_root (alerts.apspoof.rule or alerts.ssidcanary.rule) the assembler kept,
+// in load order; a group line it can't read is fatal there, before this.  A definition, one-line
+// or group, is left out with an error when it has no ':' after the name, no ssid, a regex that
+// doesn't compile, or (in_need_macs, apspoof) no validmacs or a bad MAC in them; a group isn't
+// filled in from a one-line rule.  A one-line rule uses the first ssid and validmacs it gives,
+// unchecked past that; a group that sets one more than once uses the last, every value is
+// checked, and that is reported.  Of the rest, for each name (ASCII case-insensitive) the
+// definition with the latest line (last_seq()) wins, and stands at its own position (seq()).
+alert_ssid_rule_set resolve_alert_ssid_rules(std::string_view in_root, const std::vector<config_definition>& in_defs,
+        bool in_need_macs);
 
 #endif

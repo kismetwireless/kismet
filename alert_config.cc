@@ -18,6 +18,7 @@
 
 #include "config.h"
 
+#include <array>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -71,7 +72,7 @@ config_location location_of(const config_definition& in_def) {
 }
 
 // Definitions that share one message: the first few names and locations, and how many in all
-struct reported_rates {
+struct reported_names {
     size_t count = 0;
     size_t lines = 0;
     std::vector<std::string> names;
@@ -171,7 +172,7 @@ bool is_group(const config_definition& in_def) {
 
 // The last value of each field a group sets; empty when any value doesn't fit, used or not
 // (fatal, in out_fatal)
-std::optional<rate_candidate> group_candidate(const config_definition& in_def, reported_rates& io_twice,
+std::optional<rate_candidate> group_candidate(const config_definition& in_def, reported_names& io_twice,
         std::string& out_fatal) {
     rate_candidate c;
     c.def = &in_def;
@@ -209,6 +210,104 @@ std::optional<rate_candidate> group_candidate(const config_definition& in_def, r
         io_twice.add(in_def.label(), {location_of(in_def)});
 
     return c;
+}
+
+// Why an SSID rule is left out, in the order the one-line readers checked
+enum class rule_problem : uint8_t { none, no_options, no_ssid, no_validmacs, bad_mac, bad_regex, count };
+
+constexpr std::string_view rule_problem_text(rule_problem in_problem) {
+    switch (in_problem) {
+        case rule_problem::no_options:
+            return "no ':' after the rule name";
+        case rule_problem::no_ssid:
+            return "no ssid";
+        case rule_problem::no_validmacs:
+            return "no validmacs";
+        case rule_problem::bad_mac:
+            return "validmacs holds a bad MAC address";
+        case rule_problem::bad_regex:
+            return "the ssid isn't a valid regular expression";
+        default:
+            return "";
+    }
+}
+
+// Every value a group sets for in_opt, in load order (the assembler lowercases option names); a
+// one-line rule's first, as master's readers took it
+std::vector<std::string> rule_values(const config_definition& in_def, const std::string& in_opt) {
+    if (!is_group(in_def))
+        return {in_def.first(in_opt)};
+
+    std::vector<std::string> r;
+
+    for (const auto& e : in_def.elements()) {
+        if (e.opt == in_opt)
+            r.push_back(e.val);
+    }
+
+    return r;
+}
+
+// Every value is checked and the last is used; out_repeated when a group sets ssid or validmacs
+// more than once
+rule_problem check_ssid_rule(const config_definition& in_def, bool in_need_macs, alert_ssid_rule& out_rule,
+        bool& out_repeated) {
+    // A group always has its options; one with none set has no ssid
+    if (!is_group(in_def) && !in_def.has_options())
+        return rule_problem::no_options;
+
+    auto ssids = rule_values(in_def, "ssid");
+
+    if (ssids.empty())
+        return rule_problem::no_ssid;
+
+    for (const auto& s : ssids) {
+        if (s.empty())
+            return rule_problem::no_ssid;
+    }
+
+    std::vector<mac_addr> macs;
+    size_t mac_values = 0;
+
+    if (in_need_macs) {
+        const auto values = rule_values(in_def, "validmacs");
+
+        if (values.empty())
+            return rule_problem::no_validmacs;
+
+        for (const auto& v : values) {
+            macs.clear();
+
+            for (const auto& m : str_tokenize(v, ",", true)) {
+                mac_addr ma(m);
+
+                if (ma.error())
+                    return rule_problem::bad_mac;
+
+                macs.push_back(ma);
+            }
+
+            if (macs.empty())
+                return rule_problem::no_validmacs;
+        }
+
+        mac_values = values.size();
+    }
+
+    for (const auto& s : ssids) {
+        if (!regex_valid(s))
+            return rule_problem::bad_regex;
+    }
+
+    out_repeated = ssids.size() > 1 || mac_values > 1;
+
+    out_rule.name = in_def.header();
+    out_rule.ssid = std::move(ssids.back());
+    out_rule.validmacs = std::move(macs);
+    out_rule.file = in_def.file();
+    out_rule.line = in_def.file_line();
+
+    return rule_problem::none;
 }
 
 }
@@ -278,7 +377,7 @@ alert_rate_set resolve_alert_rates(const std::vector<config_definition>& in_defs
     alert_rate_set ret;
     std::vector<rate_candidate> cands;
 
-    reported_rates twice;
+    reported_names twice;
 
     for (const auto& d : in_defs) {
         if (!is_group(d)) {
@@ -347,7 +446,7 @@ alert_rate_set resolve_alert_rates(const std::vector<config_definition>& in_defs
     }
 
     // One-line rates repeated, or groups repeated (through valued roots): only the last counts
-    reported_rates repeated;
+    reported_names repeated;
 
     for (const auto& [name, s] : names) {
         if (s.lines > 1 || s.groups > 1)
@@ -413,6 +512,107 @@ alert_rate_set resolve_alert_rates(const std::vector<config_definition>& in_defs
     if (repeated.count > 0) {
         ret.errors.push_back(fmt::format("Duplicate alerts.rate for {}, using the last one of each ({})",
                     repeated.names_text("alert"), repeated.where_text()));
+    }
+
+    return ret;
+}
+
+alert_ssid_rule_set resolve_alert_ssid_rules(std::string_view in_root, const std::vector<config_definition>& in_defs,
+        bool in_need_macs) {
+    alert_ssid_rule_set ret;
+
+    struct rule_candidate {
+        const config_definition *def = nullptr;
+        alert_ssid_rule rule;
+        // The rule name, ASCII lowercased
+        std::string key;
+    };
+
+    std::vector<rule_candidate> cands;
+    std::array<reported_names, static_cast<size_t>(rule_problem::count)> problems;
+    reported_names twice;
+
+    for (const auto& d : in_defs) {
+        rule_candidate c;
+        c.def = &d;
+
+        bool repeated_options = false;
+        const auto p = check_ssid_rule(d, in_need_macs, c.rule, repeated_options);
+
+        if (p != rule_problem::none) {
+            // With no ':' the header is the whole line, values and all
+            problems[static_cast<size_t>(p)].add(p == rule_problem::no_options ? std::string{} : d.header(),
+                    {location_of(d)});
+            continue;
+        }
+
+        if (repeated_options)
+            twice.add(d.label(), {location_of(d)});
+
+        c.key = ascii_lower(c.rule.name);
+        cands.push_back(std::move(c));
+    }
+
+    // Per name: the winner (latest line; a later definition wins a tie), and everything that
+    // defined it
+    struct name_state {
+        size_t winner = 0;
+        size_t lines = 0;
+        size_t groups = 0;
+        std::vector<config_location> where;
+    };
+
+    std::map<std::string, name_state> names;
+
+    for (size_t i = 0; i < cands.size(); i++) {
+        const auto& c = cands[i];
+        auto [it, added] = names.try_emplace(c.key);
+        auto& s = it->second;
+
+        if (added || c.def->last_seq() >= cands[s.winner].def->last_seq())
+            s.winner = i;
+
+        if (is_group(*c.def))
+            s.groups++;
+        else
+            s.lines++;
+
+        s.where.push_back(location_of(*c.def));
+    }
+
+    // A group replacing a one-line rule (or the other way) is what groups are for; one-line rules
+    // repeated, or groups repeated through valued roots, are reported
+    reported_names repeated;
+
+    for (const auto& [key, s] : names) {
+        if (s.lines > 1 || s.groups > 1)
+            repeated.add(cands[s.winner].rule.name, s.where);
+    }
+
+    // Definitions are in load order, so each winner stands at its own position
+    for (size_t i = 0; i < cands.size(); i++) {
+        if (names[cands[i].key].winner == i)
+            ret.rules.push_back(std::move(cands[i].rule));
+    }
+
+    for (size_t p = 0; p < problems.size(); p++) {
+        const auto& r = problems[p];
+
+        if (r.count > 0) {
+            ret.errors.push_back(fmt::format("Ignoring {} {}: {} ({})", in_root, r.names_text("rule"),
+                        rule_problem_text(static_cast<rule_problem>(p)), r.where_text()));
+        }
+    }
+
+    if (twice.count > 0) {
+        ret.errors.push_back(fmt::format("{} group{} {} {} more than once, using the last: {} ({})", in_root,
+                    twice.count == 1 ? "" : "s", twice.count == 1 ? "sets" : "set",
+                    in_need_macs ? "ssid or validmacs" : "ssid", twice.names_text("group"), twice.where_text()));
+    }
+
+    if (repeated.count > 0) {
+        ret.errors.push_back(fmt::format("Duplicate {} for {}, using the last one of each ({})", in_root,
+                    repeated.names_text("rule"), repeated.where_text()));
     }
 
     return ret;
