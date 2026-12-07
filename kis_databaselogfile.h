@@ -419,9 +419,14 @@ protected:
     int insert_data(const db_data_row& row);
 
     // Keep track of our commit cycles; to avoid thrashing the filesystem with
-    // commit state we run a 10 second transaction commit loop
+    // commit state we commit on a timer, every logging.kismetdb.commit_interval seconds (10
+    // by default).  A WAL checkpoint, the costly part, runs every checkpoint_commits commits,
+    // at most every 10 s.  The counts are only used by the commit timer.
     kis_mutex transaction_mutex;
     int transaction_timer;
+    unsigned int commit_interval_s;
+    unsigned int checkpoint_commits;
+    unsigned int commits_since_checkpoint;
 
     // logging.kismetdb.journal_mode, and the mode the current file got; WAL falls back to persist
     // when sqlite can't use it
@@ -496,7 +501,8 @@ protected:
     sqlite3 *take_checkpointer();
     void restore_checkpointer(sqlite3 *h);
 
-    // Commits every 10 s; this state is only used by the commit timer
+    // Commits every logging.kismetdb.commit_interval seconds; this state is only used by the
+    // commit timer
     void transaction_tick();
     kismetdb_journal::commit_failures commit_report{std::chrono::seconds(60)};
     std::string commit_fail_path;

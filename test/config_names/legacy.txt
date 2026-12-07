@@ -1,5 +1,6 @@
 # Every config option name master 16e5644f3 reads: whether it holds one value or a list,
-# and its approved namespaced name (T-268)
+# and its approved namespaced name (T-268).  Options added since are listed under the name
+# they had in the patch that proposed them (kis_log_commit_interval, source_retry_max_delay).
 alert multi alerts.rate
 alertbacklog single alerts.backlog
 allowplugins single kismet.plugins.allow
@@ -170,6 +171,7 @@ kis_log_alert_pcap_max_seconds single logging.kismetdb.alert_pcap.max_seconds
 kis_log_alert_pcap_seconds single logging.kismetdb.alert_pcap.seconds
 kis_log_alert_timeout single logging.kismetdb.alert_timeout
 kis_log_alerts single logging.kismetdb.alerts
+kis_log_commit_interval single logging.kismetdb.commit_interval
 kis_log_data_packets single logging.kismetdb.data_packets
 kis_log_datasource_rate single logging.kismetdb.datasources_rate
 kis_log_datasources single logging.kismetdb.datasources
@@ -266,6 +268,7 @@ servername single kismet.server.name
 source multi kismet.source
 source_launch_delay single kismet.sources.launch_delay
 source_launch_group single kismet.sources.launch_group
+source_retry_max_delay single kismet.sources.retry_max_delay
 source_stagger_threshold single kismet.sources.stagger_threshold
 split_source_hopping single kismet.channels.split
 ssidcanary multi alerts.ssidcanary.rule

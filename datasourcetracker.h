@@ -261,6 +261,11 @@ public:
     __Proxy(split_same_sources, uint8_t, bool, bool, split_same_sources);
     __Proxy(random_channel_order, uint8_t, bool, bool, random_channel_order);
     __Proxy(retry_on_error, uint8_t, bool, bool, retry_on_error);
+    __Proxy(retry_max_delay, uint32_t, uint32_t, uint32_t, retry_max_delay);
+
+    // kismet.sources.retry_max_delay: the first re-open wait, and the most it may be set to
+    static constexpr unsigned int retry_min_delay_s = 5;
+    static constexpr unsigned int retry_max_delay_cap_s = 3600;
 
     __Proxy(remote_cap_listen, std::string, std::string, std::string, remote_cap_listen);
     __Proxy(remote_cap_port, uint32_t, uint32_t, uint32_t, remote_cap_port);
@@ -283,6 +288,8 @@ protected:
                 &random_channel_order);
         register_field("kismet.datasourcetracker.default.retry_on_error",
                 "re-open sources if an error occurs", &retry_on_error);
+        register_field("kismet.datasourcetracker.default.retry_max_delay",
+                "longest wait between re-open attempts, in seconds", &retry_max_delay);
 
         register_field("kismet.datasourcetracker.default.remote_cap_listen",
                 "listen address for remote capture",
@@ -310,6 +317,7 @@ protected:
 
     // Boolean, do we retry on errors?
     std::shared_ptr<tracker_element_uint8> retry_on_error;
+    std::shared_ptr<tracker_element_uint32> retry_max_delay;
 
     // Remote listen
     std::shared_ptr<tracker_element_string> remote_cap_listen;

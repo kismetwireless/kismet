@@ -226,10 +226,28 @@ struct commit_result {
 // COMMIT the open transaction, if there is one, waiting up to busy_budget for readers
 commit_result commit(sqlite3 *db, std::chrono::milliseconds busy_budget);
 
+// logging.kismetdb.commit_interval: seconds between commits
+constexpr unsigned int commit_interval_default_s = 10;
+constexpr unsigned int commit_interval_min_s = 1;
+constexpr unsigned int commit_interval_max_s = 60;
+
+// A WAL checkpoint, the costly part of a commit cycle, runs at most this often
+constexpr unsigned int checkpoint_interval_s = 10;
+
+// Commits from one WAL checkpoint to the next.  Counted in commits rather than timed, so
+// jitter in the timer or in how long a commit takes can't skip one: at the default interval
+// every commit checkpoints, as it did before the interval could be set.
+constexpr unsigned int checkpoint_every_commits(unsigned int commit_interval_s) {
+    if (commit_interval_s == 0 || commit_interval_s >= checkpoint_interval_s)
+        return 1;
+
+    return (checkpoint_interval_s + commit_interval_s - 1) / commit_interval_s;
+}
+
 // A held commit keeps its data in memory (a persist log can't spill it to the file while it's
 // read), so it's rolled back once it has been held this long or uses this much cache.  Both
-// are checked only when the commit is tried, every 10 s, so the cache can pass the limit
-// by what's logged in between.
+// are checked only when the commit is tried, every logging.kismetdb.commit_interval seconds,
+// so the cache can pass the limit by what's logged in between.
 constexpr std::chrono::seconds max_hold{120};
 constexpr int64_t max_hold_bytes = 64 * 1024 * 1024;
 

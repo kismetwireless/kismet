@@ -65,6 +65,22 @@ uint64_t log_limit_opt(const std::string& name, uint64_t max) {
     return std::stoull(v);
 }
 
+// logging.kismetdb.commit_interval, clamped to 1-60 s; a value that isn't a number is reported
+// by the config and the default used
+unsigned int commit_interval_opt() {
+    using namespace kismetdb_journal;
+
+    const auto v = Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.commit_interval",
+            commit_interval_default_s);
+    const auto c = std::clamp(v, commit_interval_min_s, commit_interval_max_s);
+
+    if (c != v)
+        _MSG_ERROR("logging.kismetdb.commit_interval={} is outside {} to {} seconds; using {}", v,
+                commit_interval_min_s, commit_interval_max_s, c);
+
+    return c;
+}
+
 // Logs close at shutdown after the console has stopped printing messages, so errors that say
 // data was lost, or that a -wal file is left with the log, go to stderr then as well
 void close_error(const std::string& msg) {
@@ -246,6 +262,9 @@ kis_database_logfile::kis_database_logfile():
     rotate_watch_timer = -1;
     rotate_warned = 0;
     transaction_timer = -1;
+    commit_interval_s = kismetdb_journal::commit_interval_default_s;
+    checkpoint_commits = 1;
+    commits_since_checkpoint = 0;
     in_transaction_sync = false;
 
     journal_cfg = kismetdb_journal::journal_mode::wal;
@@ -325,8 +344,9 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
 
     check_log_dir(in_path);
 
-    // Go into transactional mode where we only commit every 10 seconds.  Each file, rotated
-    // ones too, tries WAL when it's configured, and falls back to persist on its own.
+    // Go into transactional mode where we only commit every logging.kismetdb.commit_interval
+    // seconds.  Each file, rotated ones too, tries WAL when it's configured, and falls back to
+    // persist on its own.
     journal_cfg = journal_opt();
     log_ephemeral =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.ephemeral_dangerous", false);
@@ -363,8 +383,16 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     commit_report.reset();
     begin_report.succeeded();
 
+    // Whatever was logged since the last commit is lost if the server is killed, so a
+    // shorter interval loses less; in WAL mode a commit is cheap, the checkpoint isn't, and
+    // checkpoints stay on their own interval
+    commit_interval_s = commit_interval_opt();
+    checkpoint_commits = kismetdb_journal::checkpoint_every_commits(commit_interval_s);
+    // The first commit checkpoints, as it always has
+    commits_since_checkpoint = checkpoint_commits;
+
     transaction_timer =
-        timetracker->register_timer(SERVER_TIMESLICES_SEC * 10, NULL, 1,
+        timetracker->register_timer(static_cast<int>(SERVER_TIMESLICES_SEC * commit_interval_s), nullptr, 1,
             [this](int) -> int {
             transaction_tick();
             return 1;
@@ -1209,9 +1237,10 @@ int64_t kis_database_logfile::page_size() {
     return p;
 }
 
-// Every 10 s: commit and begin the next transaction.  In WAL mode the second connection copies
-// the bulk of the WAL while writers carry on, then the writer copies the rest between two
-// transactions, the only point the WAL can start over.
+// Every logging.kismetdb.commit_interval seconds: commit and begin the next transaction.  In
+// WAL mode, every checkpoint_commits commits, the second connection copies the bulk of the WAL
+// while writers carry on, then the writer copies the rest between two transactions, the only
+// point the WAL can start over.
 void kis_database_logfile::transaction_tick() {
     using namespace kismetdb_journal;
 
@@ -1289,7 +1318,13 @@ void kis_database_logfile::transaction_tick() {
     if (watch != nullptr && watch->check(false))
         report_moved(*watch);
 
-    if (journal == journal_mode::wal && first.commit.state != commit_state::held) {
+    // Held commits count too, so once one is due the next commit that goes through checkpoints
+    if (commits_since_checkpoint < checkpoint_commits)
+        commits_since_checkpoint++;
+
+    if (journal == journal_mode::wal && first.commit.state != commit_state::held &&
+            commits_since_checkpoint >= checkpoint_commits) {
+        commits_since_checkpoint = 0;
         bool taken;
         {
             std::lock_guard<std::mutex> lk(checkpoint_mutex);
@@ -1333,7 +1368,7 @@ void kis_database_logfile::transaction_tick() {
             case commit_state::held: {
                 commit_fail_path = path;
                 auto n = commit_report.held(now);
-                const auto unsaved = std::chrono::duration_cast<std::chrono::seconds>(r.held).count() + 10;
+                const auto unsaved = std::chrono::duration_cast<std::chrono::seconds>(r.held).count() + commit_interval_s;
 
                 if (r.dropped) {
                     _MSG_ERROR("The kismetdb log '{}' couldn't be saved for {} seconds ({}), and "
@@ -1358,7 +1393,8 @@ void kis_database_logfile::transaction_tick() {
                         "stops saving in persist mode; Kismet keeps the data in memory until "
                         "that program finishes, for up to " + std::to_string(max_hold.count()) +
                         " seconds." :
-                        "Kismet keeps the data and tries again every 10 seconds.");
+                        fmt::format("Kismet keeps the data and tries again every {} "
+                            "seconds.", commit_interval_s));
                 break;
             }
             case commit_state::lost: {
@@ -1366,8 +1402,8 @@ void kis_database_logfile::transaction_tick() {
                 auto n = commit_report.lost(now);
                 if (n > 0)
                     _MSG_ERROR("The kismetdb log '{}' couldn't save, and lost, what was logged "
-                            "in the last 10 seconds ({} time{} since the last message): {}", path,
-                            n, n == 1 ? "" : "s", r.commit.err);
+                            "in the last {} seconds ({} time{} since the last message): {}", path,
+                            commit_interval_s, n, n == 1 ? "" : "s", r.commit.err);
                 break;
             }
         }

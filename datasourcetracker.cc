@@ -539,6 +539,18 @@ void datasource_tracker::trigger_deferred_startup() {
         config_defaults->set_retry_on_error(true);
     }
 
+    // Read once here; sources copy it, so a bad value is reported once and not on every retry
+    auto retry_max_delay = Globalreg::globalreg->kismet_config->fetch_opt_uint("kismet.sources.retry_max_delay",
+            datasource_tracker_defaults::retry_min_delay_s);
+
+    if (retry_max_delay > datasource_tracker_defaults::retry_max_delay_cap_s) {
+        _MSG_ERROR("kismet.sources.retry_max_delay={} is over {} seconds; using {}", retry_max_delay,
+                datasource_tracker_defaults::retry_max_delay_cap_s, datasource_tracker_defaults::retry_max_delay_cap_s);
+        retry_max_delay = datasource_tracker_defaults::retry_max_delay_cap_s;
+    }
+
+    config_defaults->set_retry_max_delay(retry_max_delay);
+
     auto remotecap_enable = Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.remote_capture.enabled", true);
 
     if (remotecap_enable) {
