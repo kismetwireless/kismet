@@ -24,6 +24,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <iomanip>
 #include <ctime>
@@ -842,7 +843,7 @@ int main(int argc, char *argv[]) {
             dlt = static_cast<int>(u);
         } else if (r == OPT_FILTER_TAG) {
             auto str = std::string(optarg);
-            std::transform(str.begin(), str.end(), str.begin(), ::toupper);
+            std::transform(str.begin(), str.end(), str.begin(), [](unsigned char c) { return std::toupper(c); });
             tag_filter_map[str] = true;
         } else if (r == OPT_SKIP_GPS) {
             fmt::print(stderr, "Skipping all GPS data\n");
