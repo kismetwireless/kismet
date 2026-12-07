@@ -6,7 +6,8 @@
  *  - the header is everything before the first ':', and the options text everything after;
  *  - elements() is what string_to_opts gives for the options text, name, value and quoted;
  *  - first(), all(), last_wins_map() and last_wins() give what the util.h lookups and the
- *    datasource's lowercased map give, for every element name and other cases of it.
+ *    datasource's lowercased map give, for every element name and other cases of it;
+ *  - config_definition_redacted() is printable UTF-8.
  *
  * The same input as a set of config lines under kismet.source (one per '\n'; the first byte of
  * each picks a one-line value, a bare line or key=value, and its load position), assembled with
@@ -105,6 +106,9 @@ void run(const uint8_t *data, size_t size) {
         if (d.last_wins(k, "\x01") != (mi == m.end() ? std::string{"\x01"} : mi->second))
             fail("last_wins", k);
     }
+
+    if (!is_printable_utf8(config_definition_redacted(in)))
+        fail("redacted not printable", in);
 }
 
 constexpr char value_mark = '\x01';

@@ -416,9 +416,9 @@ static void check_readers(const std::string& in) {
     CHECK_IN(master::open_gps(in) == moved::open_gps(in), in);
     CHECK_IN(master::redact_source_definition(in) == moved::redact_source_definition(in), in);
 
-    // The shared redaction (T-273) is master's, plus URI userinfo
+    // The shared redaction (T-273) is master's made printable, plus URI userinfo
     if (in.find("://") == std::string::npos)
-        CHECK_IN(config_definition_redacted(in) == master::redact_source_definition(in), in);
+        CHECK_IN(config_definition_redacted(in) == config_definition_display(master::redact_source_definition(in)), in);
     CHECK_IN(master::create_gps_type(in) == moved::create_gps_type(in), in);
     CHECK_IN(master::alerts_startup(in) == moved::alerts_startup(in), in);
 }

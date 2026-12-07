@@ -196,7 +196,8 @@ void datasource_tracker_source_probe::probe_sources(std::function<void (unsigned
     if (comma_pos != std::string::npos) {
         _MSG_ERROR("Found a ',' in the source definition '{}'.  Sources should be defined as "
                 "interface:option1,option2,... this is likely a typo in your 'kismet.source=' config "
-                "or in your '-c' option on the command line.", header.substr(0, comma_pos) + ",...");
+                "or in your '-c' option on the command line.",
+                config_definition_display(header.substr(0, comma_pos)) + ",...");
         cancel();
         return;
     }
@@ -1696,7 +1697,8 @@ void datasource_tracker::open_datasource(const std::string& in_source,
 
                 if (existing != nullptr) {
                     auto ss = fmt::format("Datasource {} already uses UUID {}; UUIDs must be unique, so "
-                            "'{}' was not opened", existing->get_source_name(), u, interface);
+                            "'{}' was not opened", existing->get_source_name(), u,
+                            config_definition_display(interface));
                     _MSG_ERROR("{}", ss);
 
                     if (in_cb != NULL)
@@ -1732,7 +1734,7 @@ void datasource_tracker::open_datasource(const std::string& in_source,
         if (!proto_found) {
             auto ss = fmt::format("Unable to find datasource for '{}'.  Make sure that any "
                     "required plugins are installed, that the capture interface is available, "
-                    "and that you installed all the Kismet helper packages.", type);
+                    "and that you installed all the Kismet helper packages.", config_definition_display(type));
 
             if (in_cb != NULL) {
                 lock.unlock();
@@ -1752,7 +1754,7 @@ void datasource_tracker::open_datasource(const std::string& in_source,
     // tell it to call our CB when it completes.  The probe will find if there
     // is a driver that can claim the source string we were given, and
     // we'll initiate opening it if there is
-    _MSG_INFO("Probing interface '{}' to find datasource type", interface);
+    _MSG_INFO("Probing interface '{}' to find datasource type", config_definition_display(interface));
 
     // Create a DSTProber to handle the probing
     std::shared_ptr<tracker_element_vector> filtered_proto_vec =

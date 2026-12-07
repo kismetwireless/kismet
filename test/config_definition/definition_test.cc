@@ -126,6 +126,9 @@ static void check_equivalent(const std::string& in) {
     }
 
     CHECK_IN(d.last_wins_map() == ref_map(opts), in);
+
+    // Redacted text is always printable
+    CHECK_IN(is_printable_utf8(config_definition_redacted(in)), in);
 }
 
 // Each row of the tokenizer behavior table in the plan, plus edges
@@ -378,6 +381,17 @@ static void test_redaction() {
     CHECK(r("x:a=://") == "x:a=://");
     CHECK(r("x:a=:///") == "x:a=:///");
     CHECK(r("x:a=u:p@h") == "x:a=u:p@h");
+
+    // Printable output for any input; valid printable text, quotes and backslashes are kept
+    CHECK(r("w\xc3\xa9:n=\xe2\x82\xac\\\"") == "w\xc3\xa9:n=\xe2\x82\xac\\");
+    CHECK(r("bad\xff:n=ls\xe2\x80\xa8") == "bad\\xFF:n=ls\\u2028");
+    CHECK(r("ctl\x01") == "ctl\\u0001");
+    CHECK(r(std::string("n\0:a=b", 6)) == "n\\u0000:a=b");
+
+    CHECK(config_definition_display("") == "");
+    CHECK(config_definition_display("caf\xc3\xa9 \"q\" \\") == "caf\xc3\xa9 \"q\" \\");
+    CHECK(config_definition_display("a\xe2\x80\xa8" "b\xc0\x80") == "a\\u2028b\\xC0\\x80");
+    CHECK(config_definition_display("\xf4\x90\x80\x80") == "\\xF4\\x90\\x80\\x80");
 
     // A long value is neither cut nor slow
     const auto longuri = repeated("x:uri=tcp://", 1 << 16, 'u') + "@h";

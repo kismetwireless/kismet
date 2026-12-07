@@ -16,7 +16,9 @@
  *
  * Then the follow-ups to T-271, which fail on 254d4d737: the tracker's uuid check reads the
  * uuid the source uses (the last one, any case) and the type in any case (T-272); the GPS
- * definition the API serves is redacted (T-273).
+ * definition the API serves is redacted (T-273); hostile source and GPS names give JSON that
+ * parses strictly with every string printable, and printable messages, and a metagps name
+ * with an escaped byte finds its own meta GPS on every open (T-277).
  *
  *   make test/datasource_definition/readers_test && test/datasource_definition/readers_test [--dump]
  */
@@ -192,6 +194,10 @@ static std::optional<nlohmann::json> strict_json(const shared_tracker_element& i
     }
 }
 
+static bool printable_messages(const std::vector<std::string>& in_msgs) {
+    return std::all_of(in_msgs.begin(), in_msgs.end(), [](const std::string& m) { return is_printable_utf8(m); });
+}
+
 // A source type that opens without a helper: it reads the definition as every source does
 class rd_datasource : public kis_datasource {
 public:
@@ -257,6 +263,47 @@ public:
         set_local_capable(true);
         set_remote_capable(false);
         set_passive_capable(false);
+        set_tune_capable(false);
+    }
+};
+
+// A passive source type: kis_datasource::open_interface opens it without a helper, metagps included
+class rd_passive_datasource : public kis_datasource {
+public:
+    rd_passive_datasource(shared_datasource_builder in_builder) :
+        kis_datasource(in_builder) { }
+
+    virtual ~rd_passive_datasource() { }
+
+    std::shared_ptr<kis_gps> gps() {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "readers_test passive gps");
+        return device_gps;
+    }
+};
+
+class rd_passive_builder : public kis_datasource_builder {
+public:
+    rd_passive_builder() :
+        kis_datasource_builder() {
+        register_fields();
+        reserve_fields(nullptr);
+        initialize();
+    }
+
+    virtual ~rd_passive_builder() { }
+
+    virtual shared_datasource build_datasource(shared_datasource_builder in_sh_this) override {
+        return std::make_shared<rd_passive_datasource>(in_sh_this);
+    }
+
+    virtual void initialize() override {
+        set_source_type("rdpassive");
+        set_source_description("Definition reader test passive source");
+        set_probe_capable(false);
+        set_list_capable(false);
+        set_local_capable(true);
+        set_remote_capable(false);
+        set_passive_capable(true);
         set_tune_capable(false);
     }
 };
@@ -551,6 +598,90 @@ static void test_gps_redaction(const std::shared_ptr<gps_tracker>& gpstracker) {
     CHECK(g->get_gps_definition() == def);
 }
 
+// T-277: hostile names from definitions
+static void test_hostile_names(const std::shared_ptr<datasource_tracker>& dst,
+        const std::shared_ptr<gps_tracker>& gpstracker) {
+    const std::vector<std::string> hostile{
+        "inv\xff\xfe", "ls\xe2\x80\xa8sep", "ps\xe2\x80\xa9", "ctl\x01\x1b[31m", "nul" + std::string(1, '\0') + "x",
+        "ovl\xc0\x80", "e0\xe0\x80\xaf", "big\xf4\x90\x80\x80", "f5\xf5\x80\x80\x80", "bidi\xe2\x80\xae", "del\x7f",
+        "c1\xc2\x85", "cut\xe2\x82",
+    };
+
+    unsigned int n = 0;
+
+    for (const auto& h : hostile) {
+        const auto r = open_source(dst, fmt::format("hostile{}:type=rdtest,name={}", n, h));
+        CHECK(printable_messages(messages.collect()));
+        CHECK(r.success && r.ds != nullptr);
+
+        if (r.ds != nullptr) {
+            CHECK(strict_json(r.ds).has_value());
+            CHECK(is_printable_utf8(r.ds->get_source_name()));
+        }
+
+        // A hostile type and a hostile interface that has to be probed: the reasons and
+        // messages stay printable
+        const auto t = open_source(dst, fmt::format("hostiletype{}:type={}", n, h));
+        CHECK(!t.success && is_printable_utf8(t.reason));
+        CHECK(printable_messages(messages.collect()));
+
+        const auto p = open_source(dst, h + ",x");
+        CHECK(!p.success);
+        CHECK(printable_messages(messages.collect()));
+
+        const auto q = open_source(dst, h);
+        CHECK(!q.success && is_printable_utf8(q.reason));
+        CHECK(printable_messages(messages.collect()));
+
+        auto g = gpstracker->create_gps(fmt::format("rdtest:name={},password={}", h, h));
+        CHECK(printable_messages(messages.collect()));
+        CHECK(g != nullptr);
+
+        if (g != nullptr) {
+            CHECK(strict_json(g).has_value());
+            CHECK(is_printable_utf8(g->get_gps_name()));
+        }
+
+        CHECK(gpstracker->create_gps(h + ":name=x") == nullptr);
+        CHECK(printable_messages(messages.collect()));
+
+        n++;
+    }
+
+    // Printable names, quotes and backslashes included, are kept as written
+    const auto plain = open_source(dst, "plain0:type=rdtest,name=caf\xc3\xa9 \\q\xe2\x82\xac");
+    messages.collect();
+    CHECK(plain.ds != nullptr && plain.ds->get_source_name() == "caf\xc3\xa9 \\q\xe2\x82\xac");
+}
+
+static std::shared_ptr<kis_gps> passive_gps(const open_result& in_r) {
+    auto p = std::dynamic_pointer_cast<rd_passive_datasource>(in_r.ds);
+    return p == nullptr ? nullptr : p->gps();
+}
+
+// T-277: GPS names are stored as displayed; a metagps name written with a byte that is
+// escaped still finds its own meta GPS instead of making '<name>1' on every open
+static void test_metagps_names(const std::shared_ptr<datasource_tracker>& dst,
+        const std::shared_ptr<gps_tracker>& gpstracker) {
+    const std::vector<std::string> names{"mctl\x01", "minv\xff", "mls\xe2\x80\xa8", "mplain"};
+
+    unsigned int n = 0;
+
+    for (const auto& m : names) {
+        const auto a = open_source(dst, fmt::format("metaa{}:type=rdpassive,metagps={}", n, m));
+        const auto b = open_source(dst, fmt::format("metab{}:type=rdpassive,metagps={}", n, m));
+        CHECK(printable_messages(messages.collect()));
+        CHECK(a.success && b.success);
+
+        const auto ga = passive_gps(a);
+        CHECK(ga != nullptr && ga == passive_gps(b));
+        CHECK(ga != nullptr && ga == gpstracker->find_gps_by_name(m));
+        CHECK(gpstracker->find_gps_by_name(munge_to_display(m, m.size()) + "1") == nullptr);
+
+        n++;
+    }
+}
+
 int main(int argc, char **argv) {
     dump = argc > 1 && strcmp(argv[1], "--dump") == 0;
 
@@ -584,6 +715,7 @@ int main(int argc, char **argv) {
     auto dst = datasource_tracker::create_dst();
     auto builder = std::make_shared<rd_datasource_builder>();
     dst->register_datasource(builder);
+    dst->register_datasource(std::make_shared<rd_passive_builder>());
 
     auto gpstracker = gps_tracker::create_gpsmanager();
     gpstracker->register_gps_builder(std::make_shared<rd_gps_builder>());
@@ -600,6 +732,8 @@ int main(int argc, char **argv) {
 
     test_uuid_check(dst);
     test_gps_redaction(gpstracker);
+    test_hostile_names(dst, gpstracker);
+    test_metagps_names(dst, gpstracker);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

@@ -149,15 +149,19 @@ bool config_definition_secret_option(const std::string& in_name) {
     return false;
 }
 
+std::string config_definition_display(const std::string& in_text) {
+    return munge_to_display(in_text, in_text.size());
+}
+
 std::string config_definition_redacted(const std::string& in_line) {
     const auto def = config_definition::from_line(in_line);
 
     if (!def.has_options())
-        return in_line;
+        return config_definition_display(in_line);
 
     // Never echo options we can't split; they might hold a secret
     if (!def.options_split())
-        return def.header() + ":<redacted>";
+        return config_definition_display(def.header() + ":<redacted>");
 
     std::string r{def.header()};
     r += ':';
@@ -184,7 +188,7 @@ std::string config_definition_redacted(const std::string& in_line) {
             r.append(v);
     }
 
-    return r;
+    return config_definition_display(r);
 }
 
 std::string config_locations_text(const std::vector<config_location>& in_where, size_t in_total) {

@@ -383,7 +383,7 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
 
     // Didn't find a builder... 
     if (builder == NULL) {
-        _MSG("GPSTRACKER - Failed to find driver for gps type '" + types + "'",
+        _MSG("GPSTRACKER - Failed to find driver for gps type '" + config_definition_display(types) + "'",
                 MSGFLAG_ERROR);
         return NULL;
     }
@@ -535,6 +535,10 @@ std::shared_ptr<kis_gps> gps_tracker::find_gps(uuid in_uuid) {
 }
 
 std::shared_ptr<kis_gps> gps_tracker::find_gps_by_name(const std::string& in_name) {
+    // Names are stored as displayed (open_gps); callers pass the name as written in a
+    // definition.  Escaping an already displayed name leaves it unchanged.
+    const auto name = config_definition_display(in_name);
+
     kis_lock_guard<kis_mutex> lk(gpsmanager_mutex, "find_gps_by_name");
 
     if (gps_instances_vec == nullptr)
@@ -543,7 +547,7 @@ std::shared_ptr<kis_gps> gps_tracker::find_gps_by_name(const std::string& in_nam
     for (const auto& g : *gps_instances_vec) {
         auto gps = std::static_pointer_cast<kis_gps>(g);
 
-        if (gps->get_gps_name() == in_name)
+        if (gps->get_gps_name() == name)
             return gps;
     }
 

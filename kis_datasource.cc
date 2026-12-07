@@ -1285,7 +1285,7 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
 
     // If there's no ':' then there are no options
     if (!def.has_options()) {
-        set_source_name(def.header());
+        set_source_name(config_definition_display(def.header()));
     } else {
         // Blow up if we fail parsing
         if (!def.options_split())
@@ -1312,12 +1312,13 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
 
     // Set some basic options
 
+    // The name goes into the API and messages as it is stored
     std::string namestr = get_definition_opt("name");
 
     if (namestr != "") {
-        set_source_name(namestr);
+        set_source_name(config_definition_display(namestr));
     } else {
-        set_source_name(get_source_interface());
+        set_source_name(config_definition_display(get_source_interface()));
     }
 
     std::string uuidstr = get_definition_opt("uuid");

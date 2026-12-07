@@ -93,7 +93,8 @@ bool kis_gps::open_gps(std::string in_definition) {
     // A reconnect reopens with the same definition; keep the name instead of finding
     // our own name in use and picking a new one
     if (get_gps_name().empty()) {
-        std::string sname = fetch_opt("name", source_definition_opts);
+        // As the API and messages show it, so the name in use is the one found free
+        std::string sname = config_definition_display(fetch_opt("name", source_definition_opts));
         if (sname != "") {
             set_int_gps_name(gpstracker->find_next_name(sname));
         } else {

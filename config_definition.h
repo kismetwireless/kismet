@@ -170,9 +170,13 @@ bool config_definition_secret_option(const std::string& in_name);
 
 // A definition for logs, messages and API output: secret options become <redacted>, as does
 // the userinfo of any scheme://user:pass@host in a value (everything from the :// up to the
-// last '@' before the next ://), and options keep the order written.  Options that don't
-// split show as <redacted>.
+// last '@' before the next ://), options keep the order written, and the text is made
+// printable with munge_to_display.  Options that don't split show as <redacted>.
 std::string config_definition_redacted(const std::string& in_line);
+
+// A name from a definition (a source or GPS name, a type) for the API and messages: valid
+// printable UTF-8 is kept as it is, anything else escaped (munge_to_display)
+std::string config_definition_display(const std::string& in_text);
 
 // Messages name at most this many lines, then "and N more"
 inline constexpr size_t max_reported_config_locations = 10;
