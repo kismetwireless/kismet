@@ -269,6 +269,7 @@ protected:
 
     // Strand only; completions from an earlier open are ignored
     uint64_t generation = 0;
+    // For messages; printable
     std::string active_device;
     unsigned int active_baud = 0;
 

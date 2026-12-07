@@ -226,10 +226,11 @@ void gps_tracker::trigger_deferred_startup() {
 
                     const auto definition = kis_net_web_request_string(con->json(), "definition");
 
-                    new_gps = create_gps(definition);
+                    auto result = create_result::ok;
+                    new_gps = create_gps(definition, result);
 
                     if (new_gps == nullptr) {
-                        con->set_status(500);
+                        con->set_status(result == create_result::duplicate_uuid ? 409 : 500);
                         return std::make_shared<tracker_element_map>();
                     }
 
@@ -363,13 +364,32 @@ void gps_tracker::register_gps_builder(shared_gps_builder in_builder) {
 }
 
 std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
+    auto result = create_result::ok;
+    return create_gps(in_definition, result);
+}
+
+std::shared_ptr<kis_gps> gps_tracker::create_gps(const std::string& in_definition, create_result& out_result) {
+    std::string error;
+    auto gps = create_gps_locked(in_definition, out_result, error);
+
+    if (!error.empty())
+        _MSG(error, MSGFLAG_ERROR);
+
+    return gps;
+}
+
+std::shared_ptr<kis_gps> gps_tracker::create_gps_locked(const std::string& in_definition, create_result& out_result,
+        std::string& out_error) {
     kis_lock_guard<kis_mutex> lk(gpsmanager_mutex, "create_gps");
 
     shared_gps gps;
     shared_gps_builder builder;
 
+    out_result = create_result::failed;
+
     // The type is the header, matched exactly
-    const auto types = config_definition::from_line(in_definition).header();
+    const auto def = config_definition::from_line(in_definition);
+    const auto& types = def.header();
 
     // Find a driver
     for (auto p : *gps_prototypes_vec) {
@@ -383,8 +403,7 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
 
     // Didn't find a builder... 
     if (builder == NULL) {
-        _MSG("GPSTRACKER - Failed to find driver for gps type '" + config_definition_display(types) + "'",
-                MSGFLAG_ERROR);
+        out_error = "GPSTRACKER - Failed to find driver for gps type '" + config_definition_display(types) + "'";
         return NULL;
     }
 
@@ -394,10 +413,31 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
             shared_gps igps = std::static_pointer_cast<kis_gps>(d);
 
             if (igps->get_gps_prototype()->get_gps_class() == types) {
-                _MSG("GPSTRACKER - Already defined a GPS of type '" + types + "', this "
-                        "GPS driver cannot be defined multiple times.", MSGFLAG_ERROR);
+                out_error = "GPSTRACKER - Already defined a GPS of type '" + config_definition_display(types) +
+                    "', this GPS driver cannot be defined multiple times.";
                 return NULL;
             }
+        }
+    }
+
+    // One GPS per UUID, checked before the driver opens anything.  Definitions differing only
+    // in a secret get the same UUID.  open_gps reports a definition that doesn't split or has
+    // an invalid uuid=.
+    if (!def.has_options() || def.options_split()) {
+        const auto u = kis_gps::definition_uuid(in_definition, def.last_wins("uuid"));
+        const auto existing = u.has_value() ? find_gps(*u) : nullptr;
+
+        if (existing != nullptr) {
+            auto name = config_definition_display(def.last_wins("name"));
+
+            if (name.empty())
+                name = builder->get_default_name();
+
+            out_error = fmt::format("GPSTRACKER - Not adding GPS '{}': GPS '{}' already uses its UUID {}.  "
+                    "Definitions that differ only in a password or user:password@ get the same UUID; "
+                    "give one of them its own uuid=...", name, existing->get_gps_name(), u->uuid_to_string());
+            out_result = create_result::duplicate_uuid;
+            return NULL;
         }
     }
 
@@ -407,7 +447,7 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
 
     // Open it
     if (!gps->open_gps(in_definition)) {
-        _MSG("GPSTRACKER - Failed to open GPS '" + gps->get_gps_name() + "'", MSGFLAG_ERROR);
+        out_error = "GPSTRACKER - Failed to open GPS '" + gps->get_gps_name() + "'";
         return NULL;
     }
 
@@ -423,6 +463,7 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
                 return ga->get_gps_priority() < gb->get_gps_priority();
             });
 
+    out_result = create_result::ok;
     return gps;
 }
 

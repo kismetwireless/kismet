@@ -7,7 +7,11 @@
  *  - elements() is what string_to_opts gives for the options text, name, value and quoted;
  *  - first(), all(), last_wins_map() and last_wins() give what the util.h lookups and the
  *    datasource's lowercased map give, for every element name and other cases of it;
- *  - config_definition_redacted() is printable UTF-8.
+ *  - config_definition_redacted() and config_definition_display_value() are printable UTF-8;
+ *  - config_definition_secrets_redacted() is the input byte for byte when it has no '@' and no
+ *    secret option with a value, and redacts something when it has such an option;
+ *  - neither config_definition_secrets_redacted() nor config_definition_redacted() changes
+ *    when a secret option's value is replaced (the round-1 audit's secrets_diff_fuzz).
  *
  * The same input as a set of config lines under kismet.source (one per '\n'; the first byte of
  * each picks a one-line value, a bare line or key=value, and its load position), assembled with
@@ -49,6 +53,88 @@ namespace {
 void fail(const char *what, std::string_view s) {
     fprintf(stderr, "definition_fuzz: %s (%zu bytes)\n", what, s.size());
     abort();
+}
+
+// An element of string_to_opts with where its raw value (quotes included) lies in the options
+// text; written separately from config_definition.cc's split
+struct value_span {
+    std::string opt;
+    std::string val;
+    size_t begin = 0;
+    size_t end = 0;
+};
+
+std::vector<value_span> split_spans(const std::string& in) {
+    std::vector<value_span> r;
+    value_span o;
+    bool in_tag = true;
+    bool in_quote = false;
+
+    for (size_t x = 0; x < in.size(); x++) {
+        if (in_tag) {
+            if (in[x] == '=') {
+                in_tag = false;
+                o.begin = x + 1;
+            } else {
+                o.opt += in[x];
+            }
+            continue;
+        }
+
+        if (in[x] == '"') {
+            in_quote = !in_quote;
+            continue;
+        }
+
+        if (!in_quote && in[x] == ',') {
+            o.end = x;
+            r.push_back(o);
+            o = value_span{};
+            in_tag = true;
+            continue;
+        }
+
+        o.val += in[x];
+    }
+
+    if (!in_tag && !o.opt.empty() && !o.val.empty()) {
+        o.end = in.size();
+        r.push_back(o);
+    }
+
+    return r;
+}
+
+// Neither redaction may depend on a secret value: replacing one (its raw span, so the split
+// doesn't move) gives the same text
+void check_secret_independence(const std::string& in, size_t cpos, const std::vector<opt_pair>& opts) {
+    const auto text = in.substr(cpos + 1);
+    const auto spans = split_spans(text);
+
+    if (spans.size() != opts.size())
+        fail("span split disagrees with string_to_opts", in);
+
+    for (size_t i = 0; i < spans.size(); i++) {
+        if (spans[i].opt != opts[i].opt || spans[i].val != opts[i].val)
+            fail("span split disagrees with string_to_opts", in);
+    }
+
+    const auto secrets = config_definition_secrets_redacted(in);
+    const auto redacted = config_definition_redacted(in);
+
+    for (const auto& s : spans) {
+        if (s.val.empty() || !config_definition_secret_option(s.opt))
+            continue;
+
+        for (const char *alt : {"Q", "zz9", "x@y:z", "a://b", "@"}) {
+            const auto in2 = in.substr(0, cpos + 1) + text.substr(0, s.begin) + alt + text.substr(s.end);
+
+            if (config_definition_secrets_redacted(in2) != secrets)
+                fail("secrets_redacted depends on a secret value", in);
+            if (config_definition_redacted(in2) != redacted)
+                fail("redacted depends on a secret value", in);
+        }
+    }
 }
 
 void run(const uint8_t *data, size_t size) {
@@ -109,6 +195,25 @@ void run(const uint8_t *data, size_t size) {
 
     if (!is_printable_utf8(config_definition_redacted(in)))
         fail("redacted not printable", in);
+
+    if (!is_printable_utf8(config_definition_display_value(in)))
+        fail("display value not printable", in);
+
+    // Without a secret the UUID text is the input byte for byte
+    const auto secrets = config_definition_secrets_redacted(in);
+    const bool secret = in.find('@') != std::string::npos ||
+        std::any_of(opts.begin(), opts.end(), [](const opt_pair& o) {
+                return !o.val.empty() && config_definition_secret_option(o.opt);
+            });
+
+    if (!secret && secrets != in)
+        fail("secrets_redacted changed a definition with no secret", in);
+
+    if (secret && secrets.find("<redacted>") == std::string::npos && in.find('@') == std::string::npos)
+        fail("secrets_redacted kept a secret option value", in);
+
+    if (cpos != std::string::npos)
+        check_secret_independence(in, cpos, opts);
 }
 
 constexpr char value_mark = '\x01';
@@ -305,7 +410,7 @@ int main(int argc, char **argv) {
 
     // Bytes weighted toward the ones the split reacts to, and case and encoding edges
     static const uint8_t pool[] = {':', ':', ',', ',', '=', '=', '"', '"', 'a', 'A', 'b', 'T', 't',
-        ' ', '\t', 0x00, 0x7f, 0x80, 0xc3, 0xa9, 0xff};
+        ' ', '\t', 0x00, 0x7f, 0x80, 0xc3, 0xa9, 0xff, '@', '/', '/'};
 
     for (unsigned i = 0; i < runs; i++) {
         buf.resize(rng() % 96);
@@ -338,7 +443,20 @@ int main(int argc, char **argv) {
         run_groups(reinterpret_cast<const uint8_t *>(text.data()), text.size());
     }
 
-    printf("definition_fuzz: %u inputs, %u group sets\n", runs, runs / 4);
+    // Lines built from tokens, so secret options, URIs and userinfo meet in one definition
+    static const char *tokens[] = {"x:", "tcp://", "uri=", "password=", "Key=", "name=", "host=", "u:p", "@", "@h",
+        ",", "=", "\"", "://", "h/", "a"};
+
+    for (unsigned i = 0; i < runs / 4; i++) {
+        text.clear();
+
+        for (unsigned n = 1 + rng() % 10; n > 0; n--)
+            text += tokens[rng() % std::size(tokens)];
+
+        run(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+    }
+
+    printf("definition_fuzz: %u inputs, %u group sets, %u token lines\n", runs, runs / 4, runs / 4);
     return 0;
 }
 #endif

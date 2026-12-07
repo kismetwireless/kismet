@@ -59,6 +59,8 @@ protected:
     virtual void close_impl() override;
 
     std::string host, port;
+    // host:port for messages, userinfo redacted and printable
+    std::string where;
 
     // Decaying reconnection algorithm
     int error_reconnect_timer;

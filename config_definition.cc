@@ -23,6 +23,7 @@
 #include <optional>
 #include <set>
 #include <utility>
+#include <vector>
 
 #include "config_definition.h"
 #include "config_names.h"
@@ -92,39 +93,70 @@ std::string ascii_lowered(const std::string& in) {
     return r;
 }
 
-std::string redact_uri_userinfo(const std::string& in_value) {
+constexpr std::string_view redacted_text{"<redacted>"};
+
+// What counts as userinfo when there is no :// before the last '@'
+enum class userinfo_rule : uint8_t {
+    uri_only,
+    // user:pass@host: everything before the '@' when that holds a ':'
+    value,
+    // everything before the '@'
+    before_at,
+};
+
+struct text_span {
+    size_t begin = 0;
+    size_t end = 0;
+};
+
+// URI userinfo: from the first :// to the last '@' in the text, so a password holding '/', '@'
+// or :// is covered (a later URI in the same text is redacted with it); otherwise as in_rule says
+std::optional<text_span> userinfo_span(std::string_view in_text, userinfo_rule in_rule) {
     constexpr std::string_view sep{"://"};
-    constexpr std::string_view redacted{"<redacted>"};
 
-    std::string r;
-    size_t pos = 0;
+    const auto at = in_text.rfind('@');
 
-    while (pos < in_value.size()) {
-        const auto s = in_value.find(sep, pos);
+    if (at == std::string_view::npos)
+        return std::nullopt;
 
-        if (s == std::string::npos)
-            break;
+    const auto s = in_text.find(sep);
 
-        // Up to the next URI in the value; the last '@' in that span ends the userinfo, so a
-        // password holding '/' or '@' is still covered
-        const auto start = s + sep.size();
-        const auto next = in_value.find(sep, start);
-        const auto span = std::string_view{in_value}.substr(start,
-                next == std::string::npos ? std::string::npos : next - start);
-        const auto at = span.rfind('@');
+    if (s != std::string_view::npos && s + sep.size() <= at)
+        return text_span{s + sep.size(), at};
 
-        r.append(in_value, pos, start - pos);
+    if (in_rule == userinfo_rule::uri_only ||
+            (in_rule == userinfo_rule::value && in_text.substr(0, at).find(':') == std::string_view::npos))
+        return std::nullopt;
 
-        if (at != std::string_view::npos) {
-            r.append(redacted);
-            pos = start + at;
-        } else {
-            pos = start;
-        }
-    }
+    return text_span{0, at};
+}
 
-    r.append(in_value, pos, std::string::npos);
+std::string redact_userinfo(std::string_view in_text, userinfo_rule in_rule) {
+    const auto u = userinfo_span(in_text, in_rule);
+
+    if (!u.has_value())
+        return std::string{in_text};
+
+    std::string r{in_text.substr(0, u->begin)};
+    r.append(redacted_text);
+    r.append(in_text.substr(u->end));
     return r;
+}
+
+// Option names never hold an '@' legitimately; one that does may be a URI split at its ':'
+// (tcp://user:pass@host gives the header tcp and the name //user:pass@host)
+std::string redact_option_name(std::string_view in_name) {
+    return redact_userinfo(in_name, userinfo_rule::before_at);
+}
+
+// Marks a span of in_text (at in_offset in the mask) for redaction
+void mark_userinfo(std::vector<bool>& io_mask, size_t in_offset, std::string_view in_text, userinfo_rule in_rule) {
+    const auto u = userinfo_span(in_text, in_rule);
+
+    if (!u.has_value())
+        return;
+
+    std::fill(io_mask.begin() + in_offset + u->begin, io_mask.begin() + in_offset + u->end, true);
 }
 
 }
@@ -153,13 +185,103 @@ std::string config_definition_display(const std::string& in_text) {
     return munge_to_display(in_text, in_text.size());
 }
 
-std::string config_definition_redacted(const std::string& in_line) {
-    const auto def = config_definition::from_line(in_line);
+std::string config_definition_display_value(const std::string& in_value) {
+    return config_definition_display(redact_userinfo(in_value, userinfo_rule::before_at));
+}
 
-    if (!def.has_options())
+std::string config_definition_secrets_redacted(const std::string& in_line) {
+    const auto colon = in_line.find(':');
+
+    if (colon == std::string::npos)
+        return in_line;
+
+    const auto base = colon + 1;
+    const std::string_view opts = std::string_view{in_line}.substr(base);
+    std::vector<bool> mask(in_line.size(), false);
+    // The line with secret values blanked, for the userinfo search across options below
+    std::string unsecret{in_line};
+    size_t pos = 0;
+
+    // Split as string_to_opts splits: the name runs to the first '=', commas included, and the
+    // value to the next ',' outside quotes
+    while (true) {
+        const auto eq = opts.find('=', pos);
+
+        if (eq == std::string_view::npos) {
+            mark_userinfo(mask, base + pos, opts.substr(pos), userinfo_rule::before_at);
+            break;
+        }
+
+        auto end = eq + 1;
+        bool quoted = false;
+
+        for (; end < opts.size(); end++) {
+            if (opts[end] == '"')
+                quoted = !quoted;
+            else if (!quoted && opts[end] == ',')
+                break;
+        }
+
+        const auto name = opts.substr(pos, eq - pos);
+        const auto value = opts.substr(eq + 1, end - eq - 1);
+        const auto value_at = base + eq + 1;
+
+        mark_userinfo(mask, base + pos, name, userinfo_rule::before_at);
+
+        // Quotes aren't part of the value; one that is only quotes is empty, as in elements()
+        if (value.find_first_not_of('"') != std::string_view::npos &&
+                config_definition_secret_option(std::string{name})) {
+            std::fill(mask.begin() + value_at, mask.begin() + value_at + value.size(), true);
+            std::fill(unsecret.begin() + value_at, unsecret.begin() + value_at + value.size(), '\0');
+        } else {
+            mark_userinfo(mask, value_at, value, userinfo_rule::value);
+        }
+
+        if (end >= opts.size())
+            break;
+
+        pos = end + 1;
+    }
+
+    // A password holding ',' or '=' splits its URI across options, so userinfo also runs from
+    // the first :// in the line to the last '@'.  Secret values are blanked for the search, so
+    // an '@' in one never leaves its tail behind and they never move the span.  The header
+    // holds no ':', so the span starts at or after the first option.
+    mark_userinfo(mask, 0, unsecret, userinfo_rule::uri_only);
+
+    // Every byte not marked is copied; each marked run becomes one <redacted>
+    std::string r;
+    r.reserve(in_line.size());
+
+    for (size_t i = 0; i < in_line.size(); ) {
+        if (!mask[i]) {
+            r += in_line[i++];
+            continue;
+        }
+
+        r.append(redacted_text);
+
+        while (i < in_line.size() && mask[i])
+            i++;
+    }
+
+    return r;
+}
+
+std::string config_definition_redacted(const std::string& in_line) {
+    const auto as_written = config_definition::from_line(in_line);
+
+    if (!as_written.has_options())
         return config_definition_display(in_line);
 
     // Never echo options we can't split; they might hold a secret
+    if (!as_written.options_split())
+        return config_definition_display(as_written.header() + ":<redacted>");
+
+    // Secrets and userinfo come out of the text as written first, so a password holding ',' or
+    // '=' can't split its URI across options; the header is never changed
+    const auto def = config_definition::from_line(config_definition_secrets_redacted(in_line));
+
     if (!def.options_split())
         return config_definition_display(def.header() + ":<redacted>");
 
@@ -173,14 +295,14 @@ std::string config_definition_redacted(const std::string& in_line) {
         if (i > 0)
             r += ',';
 
-        r.append(o.opt).append("=");
+        r.append(redact_option_name(o.opt)).append("=");
 
         if (config_definition_secret_option(o.opt)) {
-            r.append("<redacted>");
+            r.append(redacted_text);
             continue;
         }
 
-        const auto v = redact_uri_userinfo(o.val);
+        const auto v = redact_userinfo(o.val, userinfo_rule::value);
 
         if (v.find(',') != std::string::npos)
             r.append("\"").append(v).append("\"");

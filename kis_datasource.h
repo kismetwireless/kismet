@@ -579,7 +579,10 @@ public:
 
     // Kismet-only variables can be set realtime, they have no capture-binary
     // equivalents and are only used for tracking purposes in the Kismet server
-    __ProxyM(source_name, std::string, std::string, std::string, source_name, data_mutex);
+    // Names come from definitions, REST clients and remote peers; stored as the API and
+    // messages show them (config_definition_display).  Never a lookup key.
+    __ProxyGetM(source_name, std::string, std::string, source_name, data_mutex);
+    void set_source_name(const std::string& in);
 
     // The packet path reads the uuid for every packet (logs, phys), so it reads a copy under
     // its own lock, which is never held while the source is serialized.  Setting it also
@@ -624,8 +627,21 @@ public:
 
     static bool is_secret_definition_opt(const std::string& in_key);
     static std::string redact_source_definition(const std::string& in_definition);
+    // The interface from the definition and the one the capture tool reports, as the API, logs
+    // and messages show them (config_definition_display)
     __ProxyGetM(source_interface, std::string, std::string, source_interface, data_mutex);
     __ProxyGetM(source_cap_interface, std::string, std::string, source_cap_interface, data_mutex);
+
+    // As written and as reported, for opening the source and matching listed interfaces
+    std::string get_source_interface_raw() {
+        kis_shared_lock<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+        return source_interface_raw;
+    }
+    std::string get_source_cap_interface_raw() {
+        kis_shared_lock<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+        return source_cap_interface_raw;
+    }
+
     __ProxyGetM(source_hardware, std::string, std::string, source_hardware, data_mutex);
 
     // The hardware key of a running local source, as on its listed interfaces; empty when the
@@ -1141,8 +1157,9 @@ protected:
         source_definition_raw = in;
         set_tracker_value<std::string>(source_definition, redacted);
     }
-    __ProxySetM(int_source_interface, std::string, std::string, source_interface, data_mutex);
-    __ProxySetM(int_source_cap_interface, std::string, std::string, source_cap_interface, data_mutex);
+    // Keep the raw text and track the displayed one
+    void set_int_source_interface(const std::string& in);
+    void set_int_source_cap_interface(const std::string& in);
     __ProxySetM(int_source_hardware, std::string, std::string, source_hardware, data_mutex);
     __ProxySetM(int_source_hop_group, std::string, std::string, source_hop_group, data_mutex);
     __ProxySetM(int_source_dlt, uint32_t, uint32_t, source_dlt, data_mutex);
@@ -1189,10 +1206,12 @@ protected:
     std::shared_ptr<tracker_element_string> source_definition;
     std::string source_definition_raw;
 
-    // Network interface / filename
+    // Network interface / filename, displayed, and as written
     std::shared_ptr<tracker_element_string> source_interface;
+    std::string source_interface_raw;
     // Optional interface we actually capture from - ie, linux wifi VIFs or resolved USB device paths
     std::shared_ptr<tracker_element_string> source_cap_interface;
+    std::string source_cap_interface_raw;
     // Optional hardware
     std::shared_ptr<tracker_element_string> source_hardware;
 

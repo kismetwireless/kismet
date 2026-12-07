@@ -483,7 +483,8 @@ bool environment_store::record_source(const uuid& in_uuid, const std::string& in
         }
 
         sensor->set_label(r.label.length() ? r.label : r.id);
-        sensor->set_source_name(in_name);
+        // As config_definition_display shows names; datasource names already are
+        sensor->set_source_name(munge_to_display(in_name, in_name.size()));
 
         update_sensor(sensor, r.value, last_time, in_now);
 

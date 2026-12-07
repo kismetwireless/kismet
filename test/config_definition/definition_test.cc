@@ -7,6 +7,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -129,6 +130,16 @@ static void check_equivalent(const std::string& in) {
 
     // Redacted text is always printable
     CHECK_IN(is_printable_utf8(config_definition_redacted(in)), in);
+    CHECK_IN(is_printable_utf8(config_definition_display_value(in)), in);
+
+    // Only a secret changes the text identifiers are computed from (the GPS UUID)
+    const bool secret = in.find('@') != std::string::npos ||
+        std::any_of(opts.begin(), opts.end(), [](const opt_pair& o) {
+                return !o.val.empty() && config_definition_secret_option(o.opt);
+            });
+
+    if (!secret)
+        CHECK_IN(config_definition_secrets_redacted(in) == in, in);
 }
 
 // Each row of the tokenizer behavior table in the plan, plus edges
@@ -375,12 +386,49 @@ static void test_redaction() {
     CHECK(r("x:uri=tcp://192.0.2.1:2947/p") == "x:uri=tcp://192.0.2.1:2947/p");
     CHECK(r("x:uri=http://u:p/w@192.0.2.1/") == "x:uri=http://<redacted>@192.0.2.1/");
     CHECK(r("x:uri=http://u:p@w@192.0.2.1/") == "x:uri=http://<redacted>@192.0.2.1/");
-    CHECK(r("x:a=\"tcp://u:p@h1,ws://v:q@h2/\"") == "x:a=\"tcp://<redacted>@h1,ws://<redacted>@h2/\"");
-    CHECK(r("x:a=\"tcp://h1,ws://v:q@h2\"") == "x:a=\"tcp://h1,ws://<redacted>@h2\"");
+    // From the first :// to the last '@': a later URI in the value goes with it
+    CHECK(r("x:a=\"tcp://u:p@h1,ws://v:q@h2/\"") == "x:a=tcp://<redacted>@h2/");
+    CHECK(r("x:a=\"tcp://h1,ws://v:q@h2\"") == "x:a=tcp://<redacted>@h2");
+    CHECK(r("x:a=\"tcp://h1,h2\"") == "x:a=\"tcp://h1,h2\"");
     CHECK(r("x:a=://@") == "x:a=://<redacted>@");
     CHECK(r("x:a=://") == "x:a=://");
     CHECK(r("x:a=:///") == "x:a=:///");
-    CHECK(r("x:a=u:p@h") == "x:a=u:p@h");
+    CHECK(r("x:a=u@h://x") == "x:a=u@h://x");
+
+    // user:pass@ without a scheme (host=user:pw@192.0.2.1 for a GPS); a bare user@ stays
+    CHECK(r("x:host=u:p@h") == "x:host=<redacted>@h");
+    CHECK(r("x:host=u:p@w@h,port=1") == "x:host=<redacted>@h,port=1");
+    CHECK(r("x:name=me@h,metagps=a@b") == "x:name=me@h,metagps=a@b");
+    CHECK(r("x:a=@:") == "x:a=@:");
+
+    // A password holding :// (audit Low)
+    CHECK(r("x:uri=tcp://user:a://b@host") == "x:uri=tcp://<redacted>@host");
+    CHECK(r("x:uri=tcp://user:a://b://c@host/p") == "x:uri=tcp://<redacted>@host/p");
+    CHECK(r("x:uri=\"tcp://user:a,b://c@host\"") == "x:uri=tcp://<redacted>@host");
+
+    // Userinfo in an option name: a URI written as the whole definition splits at its first
+    // ':', so the userinfo lands in the first option name, which runs to the first '=' (audit
+    // Low).  Alone it has no value and isn't an option at all.
+    CHECK(r("tcp://user:pw@192.0.2.1:2947") == "tcp:");
+    CHECK(r("tcp://user:pw@192.0.2.1:2947,name=x") == "tcp:<redacted>@192.0.2.1:2947,name=x");
+    CHECK(r("x:ws://u:p@h=1,b=2") == "x:ws://<redacted>@h=1,b=2");
+    CHECK(r("x:u:a://b@h=1") == "x:u:a://<redacted>@h=1");
+    CHECK(r("x:a@b=1") == "x:<redacted>@b=1");
+
+    // A password holding '=' or ',' splits its URI across options; the userinfo still runs from
+    // the first :// to the last '@' (round-1 audit Lows 1 and 2)
+    CHECK(r("tcp://user:p=w@192.0.2.1:2947") == "tcp:");
+    CHECK(r("tcp://user:p=w@192.0.2.1:2947,name=x") == "tcp:<redacted>@192.0.2.1:2947,name=x");
+    CHECK(r("x:uri=tcp://user:p,w@host") == "x:uri=tcp://<redacted>@host");
+    CHECK(r("x:uri=tcp://user:p,w=v@host,name=n") == "x:uri=tcp://<redacted>@host,name=n");
+    CHECK(r("x:uri=tcp://user:p=w@host") == "x:uri=tcp://<redacted>@host");
+
+    // That search skips secret values: an '@' in a password leaves none of it behind
+    CHECK(r("x:uri=tcp://h:2947/,password=hun@ter2") == "x:uri=tcp://h:2947/,password=<redacted>");
+    CHECK(r("x:password=a://b,uri=tcp://h/") == "x:password=<redacted>,uri=tcp://h/");
+
+    // Fail closed: an '@' anywhere after a :// is taken as the end of userinfo
+    CHECK(r("x:uri=http://h/p,email=a@b") == "x:uri=http://<redacted>@b");
 
     // Printable output for any input; valid printable text, quotes and backslashes are kept
     CHECK(r("w\xc3\xa9:n=\xe2\x82\xac\\\"") == "w\xc3\xa9:n=\xe2\x82\xac\\");
@@ -400,6 +448,68 @@ static void test_redaction() {
     CHECK(r(manyseps) == manyseps);
 }
 
+// The text the GPS UUID is computed from: only secrets change, everything else byte for byte
+static void test_secrets_redacted() {
+    const auto s = config_definition_secrets_redacted;
+
+    // No secret: unchanged, including what config_definition_redacted() reformats or escapes
+    for (const auto& l : {"", "gpsd", "gpsd:", "gpsd:host=localhost,port=2947", "serial:device=/dev/ttyACM0,name=g",
+            "tcp:host=192.0.2.1,port=4352,reconnect=false", "virtual:name=v,lat=-40.0,lon=-140.0,alt=0",
+            "x:f=\"a,b\",c", "x:a,b=1", "x:a=1,b", "x:=v,b=", "x:name=me@h", "x:uri=tcp://192.0.2.1/p",
+            "x:password=,pw=\"\"", "x:passive=1,keyword=k,monkey=m", "bad\xff:n=ls\xe2\x80\xa8,c=\x01", "x:a=1,"})
+        CHECK_IN(s(l) == l, std::string{l});
+
+    // Secret values, in place, with the rest kept as written (quotes, case, empty options)
+    CHECK(s("gpsd:host=h,password=hunter2,port=1") == "gpsd:host=h,password=<redacted>,port=1");
+    CHECK(s("gpsd:PassWord=\"a,b\",x,=v") == "gpsd:PassWord=<redacted>,x,=v");
+    CHECK(s("gpsd:password=\"a,b") == "gpsd:password=<redacted>");
+    CHECK(s("x:tls_keyfile_pw=k,api_key=v,key=w,keys=z") == "x:tls_keyfile_pw=<redacted>,api_key=<redacted>,key=<redacted>,keys=z");
+    CHECK(s("x:uri=tcp://user:pw@192.0.2.1:2947/p,n=1") == "x:uri=tcp://<redacted>@192.0.2.1:2947/p,n=1");
+    CHECK(s("x:uri=tcp://user:a://b@host") == "x:uri=tcp://<redacted>@host");
+    CHECK(s("x:uri=\"tcp://u:a,b@h\"") == "x:uri=\"tcp://<redacted>@h\"");
+    CHECK(s("tcp://user:pw@192.0.2.1:2947") == "tcp:<redacted>@192.0.2.1:2947");
+    CHECK(s("tcp://user:pw@192.0.2.1:2947,name=x") == "tcp:<redacted>@192.0.2.1:2947,name=x");
+    CHECK(s("x:a@b=1,c@d") == "x:<redacted>@b=1,<redacted>@d");
+    CHECK(s("gpsd:host=user:pw@192.0.2.1,port=2947") == "gpsd:host=<redacted>@192.0.2.1,port=2947");
+
+    // A password holding '=' or ',' in a URI (round-1 audit Lows 1 and 2)
+    CHECK(s("tcp://user:p=w@192.0.2.1:2947") == "tcp://<redacted>@192.0.2.1:2947");
+    CHECK(s("tcp://user:p=w@192.0.2.1:2947,name=x") == "tcp://<redacted>@192.0.2.1:2947,name=x");
+    CHECK(s("x:uri=tcp://user:p,w@host") == "x:uri=tcp://<redacted>@host");
+    CHECK(s("x:uri=tcp://user:p,w=v@host,name=n") == "x:uri=tcp://<redacted>@host,name=n");
+    CHECK(s("tcp://a:1=2@h") == s("tcp://b:3=4@h"));
+    CHECK(s("x:uri=tcp://a:1,2@h") == s("x:uri=tcp://b:3,4@h"));
+
+    // Secret values never decide where that userinfo starts or ends
+    CHECK(s("x:uri=tcp://h/,password=hun@ter2") == "x:uri=tcp://h/,password=<redacted>");
+    CHECK(s("x:uri=tcp://h/,password=hun@ter2") == s("x:uri=tcp://h/,password=Q"));
+    CHECK(s("x:uri=tcp://h/,password=a://b,host=c@d") == s("x:uri=tcp://h/,password=Q,host=c@d"));
+    CHECK(s("x:password=a://b,host=c@d") == "x:password=<redacted>,host=c@d");
+
+    // Definitions differing only in their secrets give the same text
+    CHECK(s("gpsd:host=h,password=one") == s("gpsd:host=h,password=two"));
+    CHECK(s("gpsd:host=h,password=one") == s("gpsd:host=h,password=\"t,w,o\""));
+    CHECK(s("x:uri=tcp://a:1@h") == s("x:uri=tcp://b:2@h"));
+    CHECK(s("gpsd:host=h,password=one") != s("gpsd:host=i,password=one"));
+
+    const auto longval = repeated("x:password=", 1 << 16, 'p');
+    CHECK(s(longval) == "x:password=<redacted>");
+}
+
+// Hosts and devices in messages
+static void test_display_value() {
+    const auto d = config_definition_display_value;
+
+    CHECK(d("192.0.2.1") == "192.0.2.1");
+    CHECK(d("/dev/ttyACM0") == "/dev/ttyACM0");
+    CHECK(d("") == "");
+    CHECK(d("user:hunter2@192.0.2.1") == "<redacted>@192.0.2.1");
+    CHECK(d("tcp://user:a://b@192.0.2.1") == "tcp://<redacted>@192.0.2.1");
+    CHECK(d("a@b@c") == "<redacted>@c");
+    CHECK(d("h\xff\x01\xe2\x80\xa8") == "h\\xFF\\u0001\\u2028");
+    CHECK(d("u:p\xff@h\x01") == "<redacted>@h\\u0001");
+}
+
 int main() {
     test_corpus();
     test_known_values();
@@ -408,6 +518,8 @@ int main() {
     test_util_overloads();
     test_secret_options();
     test_redaction();
+    test_secrets_redacted();
+    test_display_value();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
