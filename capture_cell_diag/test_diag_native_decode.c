@@ -129,6 +129,16 @@ static const char *kHex_b0c0_ident_rm520ngl =
 static const expect_t kExp_b0c0_ident_rm520ngl[] = {
         {"LTE", 0xB0C0, 20, 5200, false, false, 0.0, false, 0.0, true, "001", "001", 9029, 1193046},
 };
+/* LTE SIB1 identity -- wire version 0x06 (MDM9x15, e.g. Sierra EM7305), which
+ * shares v7's 17-byte header: pci u16@4, earfcn u16@6, sfn u16@8, channel @10
+ * (0x02 = BCCH-DL-SCH), SIB bitmap u32@11, length u16@15. Fully synthetic:
+ * a hand-encoded SIB1 for PLMN 001/01, TAC 0x1234, cell 0xABCDE1, band 1,
+ * PCI 1, EARFCN 100. kismetwireless/kismet#792. */
+static const char *kHex_b0c0_ident_v6_synthetic =
+        "0609b10001006400450102020000000f004040040312340abcde181800103000";
+static const expect_t kExp_b0c0_ident_v6_synthetic[] = {
+        {"LTE", 0xB0C0, 1, 100, false, false, 0.0, false, 0.0, true, "001", "01", 4660, 11259361},
+};
 /* NR SIB1 identity -- 0xB821 v12, BCCH-DL-SCH (pdu_id 2), 23-byte header.
  * SYNTHETIC, built for this test: PLMN 001/01, TAC 0x1234, NCI 0xABCDE1,
  * PCI 7, NR-ARFCN 100; the PDU is a UPER BCCH-DL-SCH-Message carrying only
@@ -2662,6 +2672,9 @@ int main(void) {
                 sizeof(kExp_b0c0_ident_eg25g_v20) / sizeof(kExp_b0c0_ident_eg25g_v20[0]));
     ok &= check("b0c0_ident_rm520ngl", 0xB0C0, kHex_b0c0_ident_rm520ngl, kExp_b0c0_ident_rm520ngl,
                 sizeof(kExp_b0c0_ident_rm520ngl) / sizeof(kExp_b0c0_ident_rm520ngl[0]));
+    ok &= check("b0c0_ident_v6_synthetic", 0xB0C0, kHex_b0c0_ident_v6_synthetic,
+                kExp_b0c0_ident_v6_synthetic,
+                sizeof(kExp_b0c0_ident_v6_synthetic) / sizeof(kExp_b0c0_ident_v6_synthetic[0]));
     /* An NR SIB1 makes an identity row of its own, as an LTE SIB1 does: a mask
      * with no NR measurement code (a rayhunter recording, say) still yields the
      * NR cell. */

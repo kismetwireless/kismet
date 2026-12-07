@@ -82,8 +82,9 @@ std::vector<CellObservation> observations(const std::string& payload,
     // abort the stream — so a parse failure yields zero observations.
     // The parse's first gate: an empty payload or a version byte outside the
     // allowlist below is refused, before any header is read.
-    static const uint8_t kVersions[] = {0x02, 0x07, 0x09, 0x0C, 0x0D, 0x0E,
-                                        0x0F, 0x14, 0x18, 0x1A, 0x1B, 0x1E};
+    static const uint8_t kVersions[] = {0x02, 0x06, 0x07, 0x09, 0x0C, 0x0D,
+                                        0x0E, 0x0F, 0x14, 0x18, 0x1A, 0x1B,
+                                        0x1E};
     bool known = false;
     if (!payload.empty())
         for (uint8_t v : kVersions)
