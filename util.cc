@@ -1610,3 +1610,120 @@ bool regex_valid(const std::string& restr) {
     return true;
 #endif
 }
+
+struct compiled_regex::pattern {
+#if defined(HAVE_LIBPCRE1)
+    pcre *re = nullptr;
+    pcre_extra *study = nullptr;
+#elif defined(HAVE_LIBPCRE2)
+    pcre2_code *re = nullptr;
+#endif
+
+    pattern() = default;
+    pattern(const pattern&) = delete;
+    pattern& operator=(const pattern&) = delete;
+
+    ~pattern() {
+#if defined(HAVE_LIBPCRE1)
+        if (study != nullptr)
+            pcre_free_study(study);
+        if (re != nullptr)
+            pcre_free(re);
+#elif defined(HAVE_LIBPCRE2)
+        if (re != nullptr)
+            pcre2_code_free(re);
+#endif
+    }
+};
+
+#if defined(HAVE_LIBPCRE2) && !defined(HAVE_LIBPCRE1)
+struct pcre2_match_data_free_fn {
+    void operator()(pcre2_match_data *md) const { pcre2_match_data_free(md); }
+};
+
+// One match data block per thread, kept for the thread's life; one offset pair is enough to
+// tell whether there was a match
+static pcre2_match_data *compiled_regex_match_data() {
+    thread_local std::unique_ptr<pcre2_match_data, pcre2_match_data_free_fn> md;
+
+    if (md == nullptr)
+        md.reset(pcre2_match_data_create(1, nullptr));
+
+    return md.get();
+}
+#endif
+
+compiled_regex::compiled_regex(const std::string& restr) :
+    re{std::make_unique<pattern>()} {
+#if defined(HAVE_LIBPCRE1)
+    const char *compile_error = nullptr;
+    const char *study_error = nullptr;
+    int erroroffset = 0;
+
+    re->re = pcre_compile(restr.c_str(), 0, &compile_error, &erroroffset, nullptr);
+
+    if (re->re == nullptr)
+        throw std::runtime_error(fmt::format("could not parse PCRE regex: {} at {}",
+                    compile_error, erroroffset));
+
+    re->study = pcre_study(re->re, 0, &study_error);
+
+    if (study_error != nullptr)
+        throw std::runtime_error(fmt::format("could not parse PCRE regex, optimization failure: {}",
+                    study_error));
+#elif defined(HAVE_LIBPCRE2)
+    PCRE2_SIZE erroroffset = 0;
+    int errornumber = 0;
+
+    re->re = pcre2_compile(reinterpret_cast<PCRE2_SPTR8>(restr.c_str()),
+            PCRE2_ZERO_TERMINATED, 0, &errornumber, &erroroffset, nullptr);
+
+    if (re->re == nullptr) {
+        PCRE2_UCHAR buffer[256];
+        pcre2_get_error_message(errornumber, buffer, sizeof(buffer));
+        throw std::runtime_error(fmt::format("could not parse PCRE regex: {} at {}",
+                    reinterpret_cast<const char *>(buffer), erroroffset));
+    }
+#else
+    (void) restr;
+#endif
+}
+
+compiled_regex::~compiled_regex() = default;
+compiled_regex::compiled_regex(compiled_regex&&) noexcept = default;
+compiled_regex& compiled_regex::operator=(compiled_regex&&) noexcept = default;
+
+bool compiled_regex::match(std::string_view content) const {
+    if (re == nullptr)
+        return false;
+
+#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
+    // An empty view may have no data pointer, which PCRE refuses even with a length of 0
+    const char *subject = content.data() != nullptr ? content.data() : "";
+#endif
+
+#if defined(HAVE_LIBPCRE1)
+    // A multiple of 3, as pcre_exec wants; a pattern with more groups than fit still matches,
+    // with a return of 0
+    constexpr int ovector_len = 129;
+    int ovector[ovector_len];
+
+    if (content.length() > static_cast<size_t>(std::numeric_limits<int>::max()))
+        return false;
+
+    return pcre_exec(re->re, re->study, subject, static_cast<int>(content.length()),
+            0, 0, ovector, ovector_len) >= 0;
+#elif defined(HAVE_LIBPCRE2)
+    auto md = compiled_regex_match_data();
+
+    if (md == nullptr)
+        return false;
+
+    // 0 is a match whose groups didn't fit the match data
+    return pcre2_match(re->re, reinterpret_cast<PCRE2_SPTR8>(subject), content.length(),
+            0, 0, md, nullptr) >= 0;
+#else
+    (void) content;
+    return false;
+#endif
+}

@@ -59,6 +59,7 @@
 #include <optional>
 #include <string_view>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -698,6 +699,27 @@ bool regex_string_compare(const std::string& restr, const std::string& content);
 // The regex compiles (and, with PCRE1, studies) as regex_string_compare compiles it; always
 // true in a build without PCRE, where nothing is compiled or matched
 bool regex_valid(const std::string& restr);
+
+// A regex compiled once, as regex_string_compare compiles it, then matched from any thread
+// without locking: the compiled pattern is only read and the match data is per thread.
+// Throws std::runtime_error if the regex doesn't compile.  Without PCRE nothing is compiled
+// and nothing matches, as in regex_string_compare.
+class compiled_regex {
+public:
+    explicit compiled_regex(const std::string& restr);
+    ~compiled_regex();
+
+    compiled_regex(const compiled_regex&) = delete;
+    compiled_regex& operator=(const compiled_regex&) = delete;
+    compiled_regex(compiled_regex&&) noexcept;
+    compiled_regex& operator=(compiled_regex&&) noexcept;
+
+    bool match(std::string_view content) const;
+
+private:
+    struct pattern;
+    std::unique_ptr<pattern> re;
+};
 
 template <typename E>
 constexpr auto to_underlying(E e) noexcept {

@@ -904,10 +904,18 @@ protected:
     std::shared_ptr<tracker_element_vector> ssid_regex_vec;
     int ssid_regex_vec_element_id;
 
-    // AP canary filter; this is only called on a new ssid event so we can afford
-    // to compile the SSID each time and only map it as a raw string
+    // AP canary rules by name, as configured
     std::shared_ptr<tracker_element_string_map> ssidcanary_map;
     int ssidcanary_map_element_id;
+
+    // The same canary rules with each regex compiled once; filled at startup in rule order and
+    // read without locking by packet threads
+    struct ssid_canary {
+        std::string name;
+        std::string regex;
+        compiled_regex re;
+    };
+    std::vector<ssid_canary> ssid_canaries;
 
     // Dissector alert references
     int alert_msfbcomssid_ref, alert_msfdlinkrate_ref, alert_msfnetgearbeacon_ref,

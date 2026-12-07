@@ -786,8 +786,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         ssid_regex_vec->push_back(ssida);
     }
 
-    // SSID canary rules, as above.  Each regex is checked here, so a bad one never reaches the
-    // packet path, where regex_string_compare would throw for every SSID frame.
+    // SSID canary rules, as above.  Each regex is compiled once here; the packet path only
+    // matches against the compiled patterns.
     auto canary_rules = resolve_alert_ssid_rules("alerts.ssidcanary.rule",
             Globalreg::globalreg->kismet_config->fetch_opt_definitions("alerts.ssidcanary.rule"), false);
 
@@ -796,6 +796,16 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
     // One rule per name, so nothing here is replaced
     for (auto& r : canary_rules.rules) {
+        try {
+            compiled_regex re{r.ssid};
+            ssid_canaries.push_back(ssid_canary{r.name, r.ssid, std::move(re)});
+        } catch (const std::runtime_error&) {
+            // The regex compiled when the rules were read, so this isn't expected
+            _MSG_ERROR("Ignoring alerts.ssidcanary.rule ({}): the ssid isn't a valid regular expression",
+                    config_locations_text({{r.file, r.line}}, 1));
+            continue;
+        }
+
         auto ssida =
             std::make_shared<tracker_element_string>(ssidcanary_map_element_id, std::move(r.ssid));
 
@@ -2850,12 +2860,12 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
             }
 
             if (ssid_str.length() != 0 && d11phy->alertracker->potential_alert(d11phy->alert_ssidcanary_ref)) {
-                for (const auto& i : *d11phy->ssidcanary_map) {
-                    auto si = std::static_pointer_cast<tracker_element_string>(i.second)->get();
+                const auto ssid_s = ssid->get_ssid();
 
-                    if (regex_string_compare(si, ssid->get_ssid())) {
+                for (const auto& c : d11phy->ssid_canaries) {
+                    if (c.re.match(ssid_s)) {
                         const auto al = censor::format("IEEE80211 Access Point {} advertising canary "
-                                "SSID {} ({})", in_pack->common_info.source, i.first, si);
+                                "SSID {} ({})", in_pack->common_info.source, c.name, c.regex);
                         d11phy->alertracker->raise_alert(d11phy->alert_ssidcanary_ref, in_pack,
                                 in_pack->common_info.network, in_pack->common_info.source,
                                 in_pack->common_info.dest, in_pack->common_info.transmitter,
@@ -3803,12 +3813,12 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
             auto ntype =
                 dot11info->subtype == packet_sub_s1g_beacon ? std::string("advertising") :
                 std::string("responding for");
-            for (const auto& i : *ssidcanary_map) {
-                auto si = std::static_pointer_cast<tracker_element_string>(i.second)->get();
+            const auto ssid_s = ssid->get_ssid();
 
-                if (regex_string_compare(si, ssid->get_ssid())) {
+            for (const auto& c : ssid_canaries) {
+                if (c.re.match(ssid_s)) {
                     const auto al = censor::format("IEEE80211 Access Point {} {} canary "
-                            "SSID {} ({})", basedev->get_macaddr(), ntype, i.first, si);
+                            "SSID {} ({})", basedev->get_macaddr(), ntype, c.name, c.regex);
                     alertracker->raise_alert(alert_ssidcanary_ref, in_pack,
                             dot11info->bssid_mac, dot11info->source_mac,
                             dot11info->dest_mac, dot11info->other_mac,
@@ -4607,12 +4617,12 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
             auto ntype =
                 dot11info->subtype == packet_sub_beacon ? std::string("advertising") :
                 std::string("responding for");
-            for (const auto& i : *ssidcanary_map) {
-                auto si = std::static_pointer_cast<tracker_element_string>(i.second)->get();
+            const auto ssid_s = ssid->get_ssid();
 
-                if (regex_string_compare(si, ssid->get_ssid())) {
+            for (const auto& c : ssid_canaries) {
+                if (c.re.match(ssid_s)) {
                     const auto al = censor::format("IEEE80211 Access Point {} {} canary "
-                            "SSID {} ({})", basedev->get_macaddr(), ntype, i.first, si);
+                            "SSID {} ({})", basedev->get_macaddr(), ntype, c.name, c.regex);
                     alertracker->raise_alert(alert_ssidcanary_ref, in_pack,
                             dot11info->bssid_mac, dot11info->source_mac,
                             dot11info->dest_mac, dot11info->other_mac,
@@ -5966,12 +5976,12 @@ void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_
                     auto ntype =
                         dot11info->subtype == packet_sub_beacon ? std::string("advertising") :
                         std::string("responding for");
-                    for (const auto& i : *ssidcanary_map) {
-                        auto si = std::static_pointer_cast<tracker_element_string>(i.second)->get();
+                    const auto ssid_s = probessid->get_ssid();
 
-                        if (regex_string_compare(si, probessid->get_ssid())) {
+                    for (const auto& c : ssid_canaries) {
+                        if (c.re.match(ssid_s)) {
                             const auto al = censor::format("IEEE80211 Access Point {} probing for canary "
-                                    "SSID {} ({})", basedev->get_macaddr(), i.first, si);
+                                    "SSID {} ({})", basedev->get_macaddr(), c.name, c.regex);
                             alertracker->raise_alert(alert_ssidcanary_ref, in_pack,
                                     dot11info->bssid_mac, dot11info->source_mac,
                                     dot11info->dest_mac, dot11info->other_mac,
