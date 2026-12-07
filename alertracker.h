@@ -600,9 +600,6 @@ protected:
     // Check and age times
     int check_times(shared_alert_def arec);
 
-    // Parse an N/unit rate (parse_alert_rate); 1, or -1 when it doesn't parse.  Sends no messages.
-    int parse_rate_unit(std::string in_ru, alert_time_unit *ret_unit, int *ret_rate);
-
     int pack_comp_alert;
     int pack_comp_alert_suppress;
     int alert_ref_kismet;

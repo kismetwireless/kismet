@@ -1,8 +1,8 @@
-/* The define_alert REST body (alert_api.h): a valid body reads as given, and every missing or
- * wrong-typed field, out of range severity, bad name or class, long or control-character
- * description and bad rate is refused, with a message that names the field and never echoes a
- * value, and the body is never changed.  Built with KIS_UNIT_FUZZ it's a libFuzzer harness:
- * any JSON body, and what's accepted keeps every rule.
+/* The define_alert, raise_alerts and alerts_view REST bodies (alert_api.h): a valid body reads as
+ * given, and every missing or wrong-typed field, severity other than the five levels, bad name or
+ * class, long or control-character text, bad MAC and bad rate is refused, with a message that
+ * names the field and never echoes a value, and the body is never changed.  Built with
+ * KIS_UNIT_FUZZ it's a libFuzzer harness: any JSON body, and what's accepted keeps every rule.
  *
  *   tools/unit.sh <tree> test/alert_config/api_test.cc alert_config.cc config_definition.cc util.cc
  *   make test/alert_config/api_test && test/alert_config/api_test
@@ -48,13 +48,15 @@ static bool contains(const std::string& s, const std::string& what) {
     return s.find(what) != std::string::npos;
 }
 
-// in_body is refused with a message naming in_field (when given) and holding no value; the body
-// is left as it was
-static void refused(const json& in_body, const char *in_field, int in_line) {
+// in_body is refused by in_reader with a message naming in_field (when given) and holding no
+// value; the body is left as it was
+template <typename T>
+static void refused_by(std::string (*in_reader)(const json&, T&), const json& in_body, const char *in_field,
+        int in_line) {
     const auto before = in_body.dump();
 
-    alert_api_definition def;
-    const auto e = read_alert_api_definition(in_body, def);
+    T out;
+    const auto e = in_reader(in_body, out);
 
     if (e.empty()) {
         fprintf(stderr, "line %d: accepted %.160s\n", in_line, before.c_str());
@@ -90,7 +92,9 @@ static json without(const char *in_field) {
     return b;
 }
 
-#define REFUSED(body, field) refused(body, field, __LINE__)
+#define REFUSED(body, field) refused_by(read_alert_api_definition, body, field, __LINE__)
+#define REFUSED_RAISE(body, field) refused_by(read_alert_api_raise, body, field, __LINE__)
+#define REFUSED_FIELDS(body, field) refused_by(read_alert_api_fields, body, field, __LINE__)
 
 static bool accepted(const json& in_body, alert_api_definition& out_def) {
     return read_alert_api_definition(in_body, out_def).empty();
@@ -131,8 +135,16 @@ static void test_valid() {
     CHECK(accepted(b, d));
     b["severity"] = static_cast<int64_t>(20);
     CHECK(accepted(b, d) && d.severity == 20);
-    b["severity"] = max_alert_api_severity;
-    CHECK(accepted(b, d) && d.severity == max_alert_api_severity);
+    for (const auto s : {0, 5, 10, 15, 20}) {
+        b["severity"] = s;
+        CHECK(accepted(b, d) && d.severity == static_cast<unsigned int>(s));
+    }
+
+    b = valid_body();
+    b["phyname"] = std::string(max_alert_phyname_len, 'P');
+    CHECK(accepted(b, d) && d.phyname.size() == max_alert_phyname_len);
+    b["phyname"] = "IEEE802.11";
+    CHECK(accepted(b, d) && d.phyname == "IEEE802.11");
 
     // Fields it doesn't know are ignored
     b = valid_body();
@@ -163,8 +175,8 @@ static void test_wrong_types() {
     const json severities[] = {
         json(), json("10"), json(marker), json(true), json::array({10}), json{{"k", 10}},
         json(-1), json(INT64_MIN), json(10.0), json(1e306), json(-1e306), json(0.5),
-        json(max_alert_api_severity + 1), json(UINT32_MAX), json(static_cast<uint64_t>(UINT32_MAX) + 10),
-        json(UINT64_MAX),
+        json(1), json(4), json(6), json(19), json(21), json(25), json(255),
+        json(UINT32_MAX), json(static_cast<uint64_t>(UINT32_MAX) + 10), json(UINT64_MAX),
     };
 
     for (const auto& v : severities)
@@ -202,6 +214,16 @@ static void test_descriptions() {
         REFUSED(with("description", v), "description");
 }
 
+static void test_phynames() {
+    const std::string bad[] = {
+        std::string(max_alert_phyname_len + 1, 'P'), std::string(1000000, 'P'),
+        "phy\n" + marker, "esc\x1b[31m", "del\x7f", std::string("nul\0x", 5),
+    };
+
+    for (const auto& v : bad)
+        REFUSED(with("phyname", v), "phyname");
+}
+
 static void test_rates() {
     const std::string bad[] = {
         "", "x", "10/fortnight", "10/min/x", "-1", "-1/sec", "99999999999", "/min", marker,
@@ -224,16 +246,187 @@ static void test_rates() {
     CHECK(accepted(b, d));
 }
 
+static json raise_body() {
+    return json{
+        {"name", "TESTALERT"},
+        {"text", "Something happened"},
+    };
+}
+
+static json raise_with(const char *in_field, const json& in_value) {
+    auto b = raise_body();
+    b[in_field] = in_value;
+    return b;
+}
+
+static bool raise_accepted(const json& in_body, alert_api_raise& out_raise) {
+    return read_alert_api_raise(in_body, out_raise).empty();
+}
+
+static void test_raise_valid() {
+    alert_api_raise r;
+    CHECK(raise_accepted(raise_body(), r));
+    CHECK(r.name == "TESTALERT");
+    CHECK(r.text == "Something happened");
+    CHECK(r.channel.empty());
+    for (const auto& m : {r.bssid, r.source, r.dest, r.other})
+        CHECK(m.longmac == 0 && !m.error());
+
+    auto b = raise_body();
+    b["name"] = "a" + std::string(max_alert_name_len - 1, 'Z');
+    b["text"] = std::string(max_alert_description_len, 't');
+    b["channel"] = std::string(max_alert_channel_len, 'c');
+    b["bssid"] = "02:00:00:00:00:01";
+    b["source"] = "0a:bB:Cc:dD:eE:fF";
+    b["dest"] = "FF:FF:FF:FF:FF:FF";
+    b["other"] = "";
+    b["extra"] = json::object();
+    CHECK(raise_accepted(b, r));
+    CHECK(r.name.size() == max_alert_name_len);
+    CHECK(r.text.size() == max_alert_description_len);
+    CHECK(r.channel.size() == max_alert_channel_len);
+    const uint8_t bssid_bytes[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    const uint8_t source_bytes[] = {0x0a, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    const uint8_t dest_bytes[] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    CHECK(r.bssid == mac_addr(bssid_bytes, 6) && !r.bssid.error());
+    CHECK(r.source == mac_addr(source_bytes, 6) && !r.source.error());
+    CHECK(r.dest == mac_addr(dest_bytes, 6) && !r.dest.error());
+    CHECK(r.other.longmac == 0);
+
+    b = raise_body();
+    b["text"] = "";
+    b["channel"] = "6HT40+";
+    CHECK(raise_accepted(b, r) && r.text.empty() && r.channel == "6HT40+");
+    b["text"] = "caf\xc3\xa9 \xe2\x9a\xa0";
+    CHECK(raise_accepted(b, r));
+}
+
+static void test_raise_refused() {
+    for (const auto& j : {json(), json::array(), json(marker), json(5), json::array({raise_body()})})
+        REFUSED_RAISE(j, nullptr);
+
+    for (const auto f : {"name", "text"}) {
+        auto b = raise_body();
+        b.erase(f);
+        REFUSED_RAISE(b, f);
+    }
+
+    const json others[] = {
+        json(), json(5), json(-1), json(1.5), json(true), json::array({marker}), json{{"k", marker}},
+    };
+
+    for (const auto f : {"name", "text", "channel", "bssid", "source", "dest", "other"}) {
+        for (const auto& v : others)
+            REFUSED_RAISE(raise_with(f, v), f);
+    }
+
+    for (const auto& v : {std::string(max_alert_name_len + 1, 'A'), std::string{}, std::string{"A B"},
+            "../" + marker, std::string{"A\nB"}, std::string{"\xc3\x84LERT"}, marker})
+        REFUSED_RAISE(raise_with("name", v), "name");
+
+    const std::string bad_text[] = {
+        "line\n" + marker, "cr\r", "tab\t", "esc\x1b[31m", "del\x7f", std::string("nul\0x", 5), "\x01",
+    };
+
+    for (const auto& v : bad_text) {
+        REFUSED_RAISE(raise_with("text", v), "text");
+        REFUSED_RAISE(raise_with("channel", v), "channel");
+    }
+
+    REFUSED_RAISE(raise_with("text", std::string(max_alert_description_len + 1, 't')), "text");
+    REFUSED_RAISE(raise_with("text", std::string(1000000, 't')), "text");
+    REFUSED_RAISE(raise_with("channel", std::string(max_alert_channel_len + 1, 'c')), "channel");
+
+    // mac_addr's own parser takes every one of these
+    const std::string bad_macs[] = {
+        "02:00:00:00:00", "02:00:00:00:00:01:02", "02:00:00:00:00:0", "02-00-00-00-00-01", "020000000001",
+        "02:00:00:00:00:01/FF:FF:FF:00:00:00", "02:00:00:00:00:*", "02:00:00:00:00:0g", " 2:00:00:00:00:01",
+        "+2:00:00:00:00:01", "02:00:00:00:00:01 ", "02::00:00:00:00:01", "0x:00:00:00:00:01", "AA", marker,
+        std::string("02:00:00:00:00:0\0", 17), std::string(100000, 'A'),
+    };
+
+    for (const auto f : {"bssid", "source", "dest", "other"}) {
+        for (const auto& v : bad_macs)
+            REFUSED_RAISE(raise_with(f, v), f);
+    }
+}
+
+static void test_fields() {
+    alert_api_fields f;
+
+    CHECK(read_alert_api_fields(json(), f).empty() && f.empty());
+    CHECK(read_alert_api_fields(json::object(), f).empty() && f.empty());
+    CHECK(read_alert_api_fields(json{{"colmap", json::object()}}, f).empty() && f.empty());
+    CHECK(read_alert_api_fields(json{{"fields", json::array()}}, f).empty() && f.empty());
+
+    const json b = {
+        {"fields", json::array({"kismet.alert.text", json::array({"kismet.alert.header", "hdr"}),
+                json{{"field", json::array({"a", "b"})}}, 5, nullptr})},
+    };
+    const auto before = b.dump();
+    CHECK(read_alert_api_fields(b, f).empty());
+    CHECK(f.size() == 2);
+    CHECK(f.size() == 2 && f[0].first == "kismet.alert.text" && f[0].second.empty());
+    CHECK(f.size() == 2 && f[1].first == "kismet.alert.header" && f[1].second == "hdr");
+    CHECK(b.dump() == before);
+
+    for (const auto& j : {json::array(), json(marker), json(5), json(true)})
+        REFUSED_FIELDS(j, nullptr);
+
+    for (const auto& v : {json(marker), json(5), json::object(), json{{"k", marker}}, json(nullptr)})
+        REFUSED_FIELDS(json({{"fields", v}}), "fields");
+
+    for (const auto& v : {json::array(), json::array({marker}), json::array({marker, marker, marker}),
+            json::array({marker, 5}), json::array({5, marker}), json::array({json::array({marker}), marker})})
+        REFUSED_FIELDS(json({{"fields", json::array({v})}}), "fields");
+}
+
 // Any JSON: never throws, and what it accepts keeps every rule
+static void check_any_raise(const json& in_body) {
+    alert_api_raise r;
+
+    if (!read_alert_api_raise(in_body, r).empty())
+        return;
+
+    if (!alert_name_valid(r.name) || r.text.size() > max_alert_description_len ||
+            r.channel.size() > max_alert_channel_len)
+        abort();
+
+    for (const auto& s : {r.text, r.channel}) {
+        for (const auto c : s) {
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+                abort();
+        }
+    }
+
+    for (const auto& m : {r.bssid, r.source, r.dest, r.other}) {
+        if (m.error() || m.length() != 6 || m.maskbits != 64)
+            abort();
+    }
+}
+
+static void check_any_fields(const json& in_body) {
+    alert_api_fields f;
+
+    if (!read_alert_api_fields(in_body, f).empty())
+        return;
+
+    if (!in_body.is_null() && !in_body.is_object())
+        abort();
+}
+
 static void check_any(const json& in_body) {
+    check_any_raise(in_body);
+    check_any_fields(in_body);
+
     alert_api_definition d;
 
     if (!read_alert_api_definition(in_body, d).empty())
         return;
 
     if (!alert_name_valid(d.name) || !alert_name_valid(d.alertclass) ||
-            d.description.size() > max_alert_description_len || d.severity > max_alert_api_severity ||
-            !alert_rate_units_valid(d.limit, d.burst))
+            d.description.size() > max_alert_description_len || d.severity > 20 || d.severity % 5 != 0 ||
+            d.phyname.size() > max_alert_phyname_len || !alert_rate_units_valid(d.limit, d.burst))
         abort();
 
     for (const auto c : d.description) {
@@ -261,7 +454,12 @@ int main() {
     test_wrong_types();
     test_names();
     test_descriptions();
+    test_phynames();
     test_rates();
+    test_raise_valid();
+    test_raise_refused();
+    test_fields();
+    check_any(raise_body());
 
     if (failures != 0) {
         fprintf(stderr, "api_test: %d failures\n", failures);
