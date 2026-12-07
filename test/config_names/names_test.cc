@@ -157,7 +157,7 @@ static void test_shape() {
 // Group roots are lists and the documented exceptions to "a leaf or a namespace": the keys under
 // them, and under their old names, are definition data, so no name in the table may sit there
 static void test_group_roots() {
-    CHECK(config_group_roots.size() == 3);
+    CHECK(config_group_roots.size() == 5);
 
     // Alert rates: no root line needed, the label is the alert name (no name=), limit and burst only
     {
@@ -171,6 +171,21 @@ static void test_group_roots() {
             CHECK(r.allows_option("burst") && r.allows_option("limit"));
             CHECK(!r.allows_option("name") && !r.allows_option("throttle") && !r.allows_option(""));
         }
+    }
+
+    // SSID rules: as rates, the label is the rule name; ssid, and validmacs for APSPOOF
+    for (const auto root : {"alerts.apspoof.rule", "alerts.ssidcanary.rule"}) {
+        const auto i = config_group_root_index(root);
+        CHECK_NAME(i.has_value(), root);
+
+        if (!i)
+            continue;
+
+        const auto& r = config_group_roots[*i];
+        const bool apspoof = std::string_view{root} == "alerts.apspoof.rule";
+        CHECK_NAME(!r.label_names && r.implicit_root && !r.any_option() && r.reject_fatal, root);
+        CHECK_NAME(r.allows_option("ssid") && r.allows_option("validmacs") == apspoof, root);
+        CHECK_NAME(!r.allows_option("name") && !r.allows_option("limit") && !r.allows_option(""), root);
     }
 
     // The rows' rules: sources and GPS read groups as T-271 did

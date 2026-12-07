@@ -494,7 +494,9 @@ struct config_group_root {
 //
 // Sorted by name; columns are name, label_names, implicit_root, options, reject_fatal
 inline constexpr auto config_group_roots = std::to_array<config_group_root>({
-    {"alerts.rate", false, true, {"burst", "limit"}, true},   // the label is the alert name
+    {"alerts.apspoof.rule", false, true, {"ssid", "validmacs"}, true},  // the label is the rule name
+    {"alerts.rate", false, true, {"burst", "limit"}, true},             // the label is the alert name
+    {"alerts.ssidcanary.rule", false, true, {"ssid"}, true},            // the label is the rule name
     {"kismet.gps", true, false, {}},
     {"kismet.source", true, false, {}},
 });

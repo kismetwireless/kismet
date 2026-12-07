@@ -1571,3 +1571,40 @@ bool regex_string_compare(const std::string& restr, const std::string& content) 
     return false;
 
 }
+
+bool regex_valid(const std::string& restr) {
+#if defined(HAVE_LIBPCRE1)
+    const char *compile_error = nullptr;
+    const char *study_error = nullptr;
+    int erroroffset = 0;
+
+    pcre *re = pcre_compile(restr.c_str(), 0, &compile_error, &erroroffset, nullptr);
+
+    if (re == nullptr)
+        return false;
+
+    pcre_extra *study = pcre_study(re, 0, &study_error);
+
+    if (study != nullptr)
+        pcre_free_study(study);
+    pcre_free(re);
+
+    return study_error == nullptr;
+#elif defined(HAVE_LIBPCRE2)
+    PCRE2_SIZE erroroffset;
+    int errornumber;
+
+    pcre2_code *re = pcre2_compile((PCRE2_SPTR8) restr.c_str(),
+       PCRE2_ZERO_TERMINATED, 0, &errornumber, &erroroffset, nullptr);
+
+    if (re == nullptr)
+        return false;
+
+    pcre2_code_free(re);
+
+    return true;
+#else
+    (void) restr;
+    return true;
+#endif
+}

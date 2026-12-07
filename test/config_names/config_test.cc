@@ -1,7 +1,8 @@
 /* Tests for config option names in config_file: every old name and its namespaced name read,
  * set, override, include and save alike; the old-name warning and the conflict message never
  * hold a value.  Source and GPS definitions, one-line and tree groups, read from real files.
- * Alert rates of the shipped config read as the old reader read them, and with site overrides.
+ * Alert rates and SSID rules of the shipped config read as the old readers read them, and with
+ * site overrides.
  *
  *   make test/config_names/config_test && test/config_names/config_test [legacy.txt]
  */
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #include "../alert_config/rate_oracle.h"
+#include "../alert_config/rule_oracle.h"
 #include "alert_config.h"
 #include "configfile.h"
 #include "entrytracker.h"
@@ -1412,6 +1414,221 @@ static void test_alert_rates(const std::string& confdir) {
     Globalreg::globalreg->etc_dir = saved_etc;
 }
 
+// SSID rules as the 802.11 phy reads them, with the messages it would send
+struct read_rules {
+    std::vector<alert_ssid_rule> rules;
+    std::string messages;
+    std::string fatal;
+};
+
+static read_rules resolve_rules(config_file& cf, const std::string& in_root) {
+    std::vector<std::string> errors;
+    std::vector<std::string> fatal;
+    const auto defs = cf.fetch_opt_definitions(in_root, errors, fatal);
+    read_rules r;
+
+    for (const auto& e : errors)
+        r.messages += e + "\n";
+
+    for (const auto& e : fatal)
+        r.fatal += e + "\n";
+
+    auto set = resolve_alert_ssid_rules(in_root, defs, in_root == "alerts.apspoof.rule");
+    r.rules = std::move(set.rules);
+
+    for (const auto& e : set.errors)
+        r.messages += e + "\n";
+
+    return r;
+}
+
+static std::vector<std::string> rule_names(const read_rules& in_r) {
+    std::vector<std::string> r;
+
+    for (const auto& x : in_r.rules)
+        r.push_back(x.name);
+
+    return r;
+}
+
+static std::string rule_ssid(const read_rules& in_r, const std::string& in_name) {
+    for (const auto& x : in_r.rules) {
+        if (x.name == in_name)
+            return x.ssid;
+    }
+
+    return "(none)";
+}
+
+static read_rules shipped_rules_with(const std::string& confdir, const std::string& in_root, const std::string& in_site) {
+    config_file cf;
+
+    if (!in_site.empty())
+        cf.set_final_override(conf(in_site));
+
+    CHECK(cf.parse_config(confdir + "/kismet.conf") >= 0);
+    return resolve_rules(cf, in_root);
+}
+
+// The shipped APSPOOF and SSIDCANARY rules read as master's readers read them, and site files
+// replace one rule, all of them, or one value of a group
+static void test_alert_rules(const std::string& confdir) {
+    const auto saved_etc = Globalreg::globalreg->etc_dir;
+    Globalreg::globalreg->etc_dir = confdir;
+
+    const std::string spoof{"alerts.apspoof.rule"};
+    const std::string canary{"alerts.ssidcanary.rule"};
+
+    config_file shipped;
+    CHECK(shipped.parse_config(confdir + "/kismet.conf") >= 0);
+
+    // As master read them
+    {
+        const auto old_spoof = rule_oracle::read_apspoof(shipped.fetch_opt_vec(spoof));
+        const auto now = resolve_rules(shipped, spoof);
+        CHECK(now.messages.empty() && now.fatal.empty());
+        CHECK(old_spoof.size() == 2 && now.rules.size() == 2);
+
+        for (size_t i = 0; i < old_spoof.size() && i < now.rules.size(); i++) {
+            CHECK(old_spoof[i].name == now.rules[i].name && old_spoof[i].ssid == now.rules[i].ssid);
+            CHECK(old_spoof[i].macs.size() == now.rules[i].validmacs.size());
+        }
+
+        const auto old_canary = rule_oracle::read_canary(shipped.fetch_opt_vec(canary));
+        const auto c = resolve_rules(shipped, canary);
+        CHECK(c.messages.empty() && c.fatal.empty());
+        CHECK(old_canary.size() == 2 && c.rules.size() == 2);
+
+        for (size_t i = 0; i < old_canary.size() && i < c.rules.size(); i++)
+            CHECK(old_canary[i].name == c.rules[i].name && old_canary[i].ssid == c.rules[i].ssid);
+    }
+
+    // Every shipped rule restated as a group in a site file replaces it, quietly, in the same order
+    {
+        std::string site;
+
+        for (const auto& l : shipped.fetch_opt_vec(spoof)) {
+            const auto d = config_definition::from_line(l);
+            const auto label = str_lower(d.header());
+            site += fmt::format("{}.{}.ssid={}\n{}.{}.validmacs={}\n", spoof, label, d.first("ssid"), spoof, label,
+                    d.first("validmacs"));
+        }
+
+        const auto r = shipped_rules_with(confdir, spoof, site);
+        const auto was = resolve_rules(shipped, spoof);
+        CHECK(r.messages.empty() && r.fatal.empty());
+        CHECK((rule_names(r) == std::vector<std::string>{"foo1", "foo2"}));
+        CHECK(r.rules.size() == 2 && was.rules.size() == 2);
+
+        for (size_t i = 0; i < r.rules.size() && i < was.rules.size(); i++) {
+            CHECK(r.rules[i].ssid == was.rules[i].ssid && r.rules[i].validmacs.size() == was.rules[i].validmacs.size());
+
+            for (size_t m = 0; m < r.rules[i].validmacs.size() && m < was.rules[i].validmacs.size(); m++)
+                CHECK(r.rules[i].validmacs[m] == was.rules[i].validmacs[m]);
+        }
+    }
+
+    // A site group replaces the shipped rule of its name, and comes after the other one (Q11)
+    {
+        const auto r = shipped_rules_with(confdir, spoof,
+                "alerts.apspoof.rule.Foo1.ssid=^Corp WiFi$\nalerts.apspoof.rule.Foo1.validmacs=02:00:00:00:00:01\n");
+        CHECK(r.messages.empty() && r.fatal.empty());
+        CHECK((rule_names(r) == std::vector<std::string>{"Foo2", "Foo1"}));
+        CHECK(rule_ssid(r, "Foo1") == "^Corp WiFi$");
+
+        const auto c = shipped_rules_with(confdir, canary, "alerts.ssidcanary.rule.foocanary.ssid=^Mine$\n");
+        CHECK(c.messages.empty() && (rule_names(c) == std::vector<std::string>{"FooCanart2", "foocanary"}));
+    }
+
+    // A site alerts.apspoof.rule= line replaces every shipped rule; += adds, and a repeated name
+    // now replaces the shipped one, with a message
+    {
+        const auto all = shipped_rules_with(confdir, spoof, "alerts.apspoof.rule=Mine:ssid=x,validmacs=02:00:00:00:00:01\n");
+        CHECK((rule_names(all) == std::vector<std::string>{"Mine"}) && all.messages.empty());
+
+        const auto add = shipped_rules_with(confdir, spoof, "alerts.apspoof.rule+=FOO1:ssid=x,validmacs=02:00:00:00:00:01\n");
+        CHECK((rule_names(add) == std::vector<std::string>{"Foo2", "FOO1"}));
+        CHECK(contains(add.messages, "Duplicate alerts.apspoof.rule for FOO1, using the last one of each (") &&
+                contains(add.messages, "kismet_alerts.conf:"));
+    }
+
+    // A site rule that's left out replaces nothing
+    {
+        const auto r = shipped_rules_with(confdir, spoof, "alerts.apspoof.rule.foo1.ssid=only\n");
+        CHECK((rule_names(r) == std::vector<std::string>{"Foo1", "Foo2"}) && r.fatal.empty());
+        CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule foo1: no validmacs (") && !contains(r.messages, "only"));
+
+        const auto c = shipped_rules_with(confdir, canary, "alerts.ssidcanary.rule.FooCanary.ssid=(bad\n");
+        CHECK((rule_names(c) == std::vector<std::string>{"FooCanary", "FooCanart2"}));
+        CHECK(contains(c.messages, "the ssid isn't a valid regular expression (") && !contains(c.messages, "(bad"));
+    }
+
+    // One option of a group in an override replaces just that value, and the group keeps its place
+    {
+        const std::string base = "alerts.apspoof.rule.corp.ssid=base\nalerts.apspoof.rule.corp.validmacs=02:00:00:00:00:01\n"
+            "alerts.apspoof.rule=Next:ssid=n,validmacs=02:00:00:00:00:01\n";
+
+        for (auto via : {override_via::opt_override, override_via::opt_override_dir, override_via::final_override}) {
+            config_file cf;
+            parse_with_override(cf, base, "alerts.apspoof.rule.corp.ssid=site\n", via);
+            const auto r = resolve_rules(cf, spoof);
+            CHECK(r.messages.empty() && r.fatal.empty());
+            CHECK((rule_names(r) == std::vector<std::string>{"corp", "Next"}) && rule_ssid(r, "corp") == "site");
+            CHECK(r.rules.size() == 2 && r.rules[0].validmacs.size() == 1);
+        }
+
+        // A root line in the override replaces the group: with no options it has no ssid, and is
+        // left out
+        config_file root_line;
+        parse_with_override(root_line, base, "alerts.apspoof.rule.corp\n", override_via::final_override);
+        const auto r = resolve_rules(root_line, spoof);
+        CHECK((rule_names(r) == std::vector<std::string>{"Next"}) && contains(r.messages, "corp: no ssid ("));
+    }
+
+    // Group lines that can't be read stop Kismet, naming the line and never the value; old-name
+    // trees are reported, not read
+    {
+        const std::vector<std::pair<std::string, std::string>> cases{
+            {"alerts.apspoof.rule.foo1.validmac=v@lue\n", "Invalid config group alerts.apspoof.rule.foo1: an option name "
+                "isn't one of ssid, validmacs ("},
+            {"alerts.apspoof.rule.foo1.ssid=\n", "Invalid config group alerts.apspoof.rule.foo1: an option value is empty ("},
+            {"alerts.ssidcanary.rule.c.validmacs=v@lue\n", "Invalid config group alerts.ssidcanary.rule.c: an option name "
+                "isn't one of ssid ("},
+            {"alerts.apspoof.rule.foo1\n", ""},
+        };
+
+        for (const auto& [site, msg] : cases) {
+            const auto root = site.compare(0, spoof.size(), spoof) == 0 ? spoof : canary;
+            const auto r = shipped_rules_with(confdir, root, site);
+
+            if (msg.empty()) {
+                // A bare root line is a group with no options, not a line with no value
+                CHECK_NAME(r.fatal.empty() && contains(r.messages, "foo1: no ssid ("), site + " -> " + r.messages);
+                continue;
+            }
+
+            CHECK_NAME(contains(r.fatal, msg) && contains(r.fatal, ":1)"), site + " -> " + r.fatal);
+            CHECK_NAME(!contains(r.fatal, "v@lue") && !contains(r.messages, "v@lue"), r.fatal + r.messages);
+        }
+
+        config_file bare;
+        const auto p = conf("alerts.apspoof.rule.foo1.ssid\n");
+        bare.parse_config(p);
+        CHECK(contains(resolve_rules(bare, spoof).fatal, "Invalid config lines under alerts.apspoof.rule. with no value"));
+
+        config_file old;
+        old.parse_config(conf("apspoof.foo.ssid=v@lue\nssidcanary.foo.ssid=v@lue\n"));
+        const auto o = resolve_rules(old, spoof);
+        CHECK(o.rules.empty() && o.fatal.empty());
+        CHECK(contains(o.messages, "Ignoring config lines under apspoof.; groups are only read under alerts.apspoof.rule."));
+        CHECK(contains(resolve_rules(old, canary).messages, "Ignoring config lines under ssidcanary.; groups are only "
+                    "read under alerts.ssidcanary.rule."));
+        CHECK(!contains(o.messages, "v@lue"));
+    }
+
+    Globalreg::globalreg->etc_dir = saved_etc;
+}
+
 static std::string default_fixture() {
     std::string f{__FILE__};
     auto slash = f.rfind('/');
@@ -1447,6 +1664,7 @@ int main(int argc, char *argv[]) {
     test_tree_groups();
     test_saved_files();
     test_alert_rates(tree_conf_dir(argv[0]));
+    test_alert_rules(tree_conf_dir(argv[0]));
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed; files left in %s\n", failures, tmpdir.c_str());

@@ -40,8 +40,10 @@
 #include "packet.h"
 #include "uuid.h"
 #include "alertracker.h"
+#include "alert_config.h"
 #include "manuf.h"
 #include "configfile.h"
+#include "config_definition.h"
 
 #include "base64.h"
 
@@ -758,96 +760,46 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
     ssidtracker = phy_80211_ssid_tracker::create_dot11_ssidtracker();
 
-    // Parse the ssid regex options
-    auto apspoof_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.apspoof.rule");
+    // APSPOOF rules, one-line and grouped.  A group line that can't be read is fatal (reported by
+    // fetch_opt_definitions); a rule with a missing or bad value is left out with an error.
+    auto apspoof_rules = resolve_alert_ssid_rules("alerts.apspoof.rule",
+            Globalreg::globalreg->kismet_config->fetch_opt_definitions("alerts.apspoof.rule"), true);
 
-    for (const auto& l : apspoof_lines) {
-        size_t cpos = l.find(':');
+    for (const auto& e : apspoof_rules.errors)
+        _MSG_ERROR("{}", e);
 
-        if (cpos == std::string::npos) {
-            _MSG("Invalid 'alerts.apspoof.rule' configuration line, expected 'name:ssid=\"...\","
-                    "validmacs=\"...\" but got '" + l + "'", MSGFLAG_ERROR);
-            continue;
-        }
-
-        std::string name = l.substr(0, cpos);
-
-        std::vector<opt_pair> optvec;
-        string_to_opts(l.substr(cpos + 1, l.length()), ",", &optvec);
-
-        std::string ssid = fetch_opt("ssid", &optvec);
-
-        if (ssid.length() == 0) {
-            _MSG("Invalid 'alerts.apspoof.rule' configuration line, expected 'name:ssid=\"...\","
-                    "validmacs=\"...\" but got '" + l + "'", MSGFLAG_ERROR);
-            continue;
-        }
-
-        std::vector<mac_addr> macvec;
-        for (const auto& m : str_tokenize(fetch_opt("validmacs", &optvec), ",", true)) {
-            mac_addr ma(m);
-
-            if (ma.state.error) {
-                macvec.clear();
-                break;
-            }
-
-            macvec.push_back(ma);
-        }
-
-        if (macvec.size() == 0) {
-            _MSG("Invalid 'alerts.apspoof.rule' configuration line, expected 'name:ssid=\"...\","
-                    "validmacs=\"...\" but got '" + l + "'", MSGFLAG_ERROR);
-            continue;
-        }
-
+    for (auto& r : apspoof_rules.rules) {
         auto ssida =
             entrytracker->get_shared_instance_as<dot11_tracked_ssid_alert>(ssid_regex_vec_element_id);
 
         try {
-            ssida->set_group_name(name);
-            ssida->set_regex(ssid);
-            ssida->set_allowed_macs(macvec);
-        } catch (std::runtime_error &e) {
-            _MSG("Invalid 'alerts.apspoof.rule' configuration line '" + l + "': " + e.what(),
-                    MSGFLAG_ERROR);
+            ssida->set_group_name(r.name);
+            ssida->set_regex(r.ssid);
+            ssida->set_allowed_macs(std::move(r.validmacs));
+        } catch (const std::runtime_error&) {
+            // The regex compiled when the rules were read, so this isn't expected
+            _MSG_ERROR("Ignoring alerts.apspoof.rule ({}): the ssid isn't a valid regular expression",
+                    config_locations_text({{r.file, r.line}}, 1));
             continue;
         }
 
         ssid_regex_vec->push_back(ssida);
     }
 
-    // Parse the wifi canary options
-    auto apcanary_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.ssidcanary.rule");
+    // SSID canary rules, as above.  Each regex is checked here, so a bad one never reaches the
+    // packet path, where regex_string_compare would throw for every SSID frame.
+    auto canary_rules = resolve_alert_ssid_rules("alerts.ssidcanary.rule",
+            Globalreg::globalreg->kismet_config->fetch_opt_definitions("alerts.ssidcanary.rule"), false);
 
-    for (const auto& l : apcanary_lines) {
-        _MSG_DEBUG("ssid canary {}", l);
+    for (const auto& e : canary_rules.errors)
+        _MSG_ERROR("{}", e);
 
-        size_t cpos = l.find(':');
-
-        if (cpos == std::string::npos) {
-            _MSG("Invalid 'alerts.ssidcanary.rule' configuration line, expected 'name:ssid=\"...\" "
-                    "but got '" + l + "'", MSGFLAG_ERROR);
-            continue;
-        }
-
-        std::string name = l.substr(0, cpos);
-
-        std::vector<opt_pair> optvec;
-        string_to_opts(l.substr(cpos + 1, l.length()), ",", &optvec);
-
-        std::string ssid = fetch_opt("ssid", &optvec);
-
-        if (ssid.length() == 0) {
-            _MSG("Invalid 'alerts.ssidcanary.rule' configuration line, expected 'name:ssid=\"...\" "
-                    "but got '" + l + "'", MSGFLAG_ERROR);
-            continue;
-        }
-
+    // One rule per name, so nothing here is replaced
+    for (auto& r : canary_rules.rules) {
         auto ssida =
-            std::make_shared<tracker_element_string>(ssidcanary_map_element_id, ssid);
+            std::make_shared<tracker_element_string>(ssidcanary_map_element_id, std::move(r.ssid));
 
-        ssidcanary_map->insert(name, ssida);
+        ssidcanary_map->insert(r.name, ssida);
     }
 
 
