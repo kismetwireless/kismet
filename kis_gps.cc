@@ -58,6 +58,13 @@ kis_gps::~kis_gps() {
 
 }
 
+void kis_gps::set_int_gps_definition(const std::string& in_definition) {
+    auto redacted = config_definition_redacted(in_definition);
+    kis_lock_guard<kis_mutex> lk(data_mutex, __func__);
+    gps_definition_raw = in_definition;
+    set_tracker_value<std::string>(gps_definition, redacted);
+}
+
 bool kis_gps::open_gps(std::string in_definition) {
     kis_lock_guard<kis_mutex> lk(gps_mutex, "kis_gps open_gps");
 

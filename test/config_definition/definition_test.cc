@@ -342,12 +342,58 @@ static void test_util_overloads() {
     CHECK(fetch_opt_vec(keys[0], none).empty());
 }
 
+// The secret names kis_datasource redacted before they moved here, and pw/pass names
+// (the MQTT source's tls_keyfile_pw)
+static void test_secret_options() {
+    for (const auto& s : {"password", "PASSWORD", "ws_password", "passwd", "secret", "client_secret", "token",
+            "api_token", "psk", "apikey", "api_key", "API_KEY", "key", "Key", "wpa_key", "x_key", "tls_keyfile_pw",
+            "TLS_KEYFILE_PW", "pw", "pass", "Pass", "ws_pass", "x_pw"})
+        CHECK_IN(config_definition_secret_option(s), std::string{s});
+
+    for (const auto& s : {"", "name", "uuid", "keys", "keyword", "monkey", "_key", "type", "channels", "uri", "_pw", "_pass",
+            "passive", "bypass", "pwr", "tls_keyfile", "tls_certfile", "tls_ca_file"})
+        CHECK_IN(!config_definition_secret_option(s), std::string{s});
+}
+
+static void test_redaction() {
+    const auto r = config_definition_redacted;
+
+    // As kis_datasource::redact_source_definition wrote them before (T-273 moved it here)
+    CHECK(r("wlan0") == "wlan0");
+    CHECK(r("wlan0:") == "wlan0:");
+    CHECK(r("wlan0:password=hunter2,channels=\"1,6\",password=two") ==
+            "wlan0:password=<redacted>,channels=\"1,6\",password=<redacted>");
+    CHECK(r("wlan0:Name=a,KEY=b,name=c") == "wlan0:Name=a,KEY=<redacted>,name=c");
+    CHECK(r("gpsd:host=localhost,port=2947") == "gpsd:host=localhost,port=2947");
+
+    // URI userinfo
+    CHECK(r("x:uri=tcp://user:pw@192.0.2.1:2947/p") == "x:uri=tcp://<redacted>@192.0.2.1:2947/p");
+    CHECK(r("x:uri=ws://tok@192.0.2.1") == "x:uri=ws://<redacted>@192.0.2.1");
+    CHECK(r("x:uri=tcp://192.0.2.1:2947/p") == "x:uri=tcp://192.0.2.1:2947/p");
+    CHECK(r("x:uri=http://u:p/w@192.0.2.1/") == "x:uri=http://<redacted>@192.0.2.1/");
+    CHECK(r("x:uri=http://u:p@w@192.0.2.1/") == "x:uri=http://<redacted>@192.0.2.1/");
+    CHECK(r("x:a=\"tcp://u:p@h1,ws://v:q@h2/\"") == "x:a=\"tcp://<redacted>@h1,ws://<redacted>@h2/\"");
+    CHECK(r("x:a=\"tcp://h1,ws://v:q@h2\"") == "x:a=\"tcp://h1,ws://<redacted>@h2\"");
+    CHECK(r("x:a=://@") == "x:a=://<redacted>@");
+    CHECK(r("x:a=://") == "x:a=://");
+    CHECK(r("x:a=:///") == "x:a=:///");
+    CHECK(r("x:a=u:p@h") == "x:a=u:p@h");
+
+    // A long value is neither cut nor slow
+    const auto longuri = repeated("x:uri=tcp://", 1 << 16, 'u') + "@h";
+    CHECK(r(longuri) == "x:uri=tcp://<redacted>@h");
+    const auto manyseps = repeated("x:a=", 1 << 16, '@') + "://";
+    CHECK(r(manyseps) == manyseps);
+}
+
 int main() {
     test_corpus();
     test_known_values();
     test_sizes();
     test_source_fields();
     test_util_overloads();
+    test_secret_options();
+    test_redaction();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

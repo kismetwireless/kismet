@@ -164,6 +164,16 @@ struct config_definition_set {
     std::vector<std::string> fatal;
 };
 
+// An option name that may hold a secret: password, passwd, secret, token, psk, apikey or
+// api_key anywhere in it, or key and *_key, in any case
+bool config_definition_secret_option(const std::string& in_name);
+
+// A definition for logs, messages and API output: secret options become <redacted>, as does
+// the userinfo of any scheme://user:pass@host in a value (everything from the :// up to the
+// last '@' before the next ://), and options keep the order written.  Options that don't
+// split show as <redacted>.
+std::string config_definition_redacted(const std::string& in_line);
+
 // Messages name at most this many lines, then "and N more"
 inline constexpr size_t max_reported_config_locations = 10;
 

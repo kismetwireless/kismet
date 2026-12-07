@@ -769,7 +769,7 @@ void datasource_tracker::trigger_deferred_startup() {
 
                     // Becomes a 500 with the reason, instead of an empty map
                     throw std::runtime_error(fmt::format("unable to open '{}': {}",
-                                definition, error_reason.empty() ?
+                                kis_datasource::redact_source_definition(definition), error_reason.empty() ?
                                 "the open failed and gave no reason" : error_reason));
                 }));
 
@@ -1802,7 +1802,7 @@ void datasource_tracker::open_datasource(const std::string& in_source,
                 // We couldn't find a type, return an error to our initial open CB
                 auto ss = fmt::format("Unable to find driver for '{}'.  Make sure that any required plugins "
                         "are loaded, the interface is available, and any required Kismet helper packages are "
-                        "installed.", i->second->get_definition());
+                        "installed.", kis_datasource::redact_source_definition(i->second->get_definition()));
 
                 auto reason = i->second->get_decline_reason();
                 if (reason.empty())

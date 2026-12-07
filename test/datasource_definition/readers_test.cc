@@ -15,7 +15,8 @@
  * values either way.  Only API both have is used.
  *
  * Then the follow-ups to T-271, which fail on 254d4d737: the tracker's uuid check reads the
- * uuid the source uses (the last one, any case) and the type in any case (T-272).
+ * uuid the source uses (the last one, any case) and the type in any case (T-272); the GPS
+ * definition the API serves is redacted (T-273).
  *
  *   make test/datasource_definition/readers_test && test/datasource_definition/readers_test [--dump]
  */
@@ -30,6 +31,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,6 +46,7 @@
 #include "globalregistry.h"
 #include "gpstracker.h"
 #include "ipctracker_v2.h"
+#include "json_adapter.h"
 #include "kis_datasource.h"
 #include "kis_gps.h"
 #include "kis_httpd_registry.h"
@@ -144,6 +148,48 @@ static message_capture messages;
 static void out_messages() {
     for (const auto& m : messages.collect())
         out("  msg {}", esc(m));
+}
+
+static bool printable_strings(const nlohmann::json& in_j) {
+    if (in_j.is_string())
+        return is_printable_utf8(in_j.get_ref<const std::string&>());
+
+    if (in_j.is_object()) {
+        for (const auto& [k, v] : in_j.items()) {
+            if (!is_printable_utf8(k) || !printable_strings(v))
+                return false;
+        }
+    }
+
+    if (in_j.is_array()) {
+        for (const auto& v : in_j) {
+            if (!printable_strings(v))
+                return false;
+        }
+    }
+
+    return true;
+}
+
+// The element as the REST API serves it, parsed strictly (invalid UTF-8 throws) and with
+// every key and string printable (no controls, U+2028 or other hidden code points); null when
+// either fails
+static std::optional<nlohmann::json> strict_json(const shared_tracker_element& in_elem) {
+    std::stringstream ss;
+
+    if (Globalreg::globalreg->entrytracker->serialize("json", ss, in_elem) < 0)
+        return std::nullopt;
+
+    try {
+        auto j = nlohmann::json::parse(ss.str());
+
+        if (!printable_strings(j))
+            return std::nullopt;
+
+        return j;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
 }
 
 // A source type that opens without a helper: it reads the definition as every source does
@@ -476,6 +522,35 @@ static void test_uuid_check(const std::shared_ptr<datasource_tracker>& dst) {
     CHECK(ltype.success);
 }
 
+// T-273: the GPS definition the API serves is redacted; the GPS keeps the full one to reopen
+static void test_gps_redaction(const std::shared_ptr<gps_tracker>& gpstracker) {
+    const std::string def{"rdtest:name=gsec,password=hunter2,api_key=k3y,uri=tcp://user:pw@192.0.2.1:2947/x"};
+    auto g = gpstracker->create_gps(def);
+    messages.collect();
+    CHECK(g != nullptr);
+
+    if (g == nullptr)
+        return;
+
+    const auto j = strict_json(g);
+    CHECK(j.has_value());
+
+    if (!j.has_value())
+        return;
+
+    const auto f = j->find("kismet.gps.definition");
+    CHECK(f != j->end() && f->is_string());
+
+    if (f == j->end() || !f->is_string())
+        return;
+
+    const auto& served = f->get_ref<const std::string&>();
+    CHECK(served == "rdtest:name=gsec,password=<redacted>,api_key=<redacted>,uri=tcp://<redacted>@192.0.2.1:2947/x");
+    CHECK(served.find("hunter2") == std::string::npos && served.find("k3y") == std::string::npos &&
+            served.find("pw") == std::string::npos);
+    CHECK(g->get_gps_definition() == def);
+}
+
 int main(int argc, char **argv) {
     dump = argc > 1 && strcmp(argv[1], "--dump") == 0;
 
@@ -504,6 +579,7 @@ int main(int argc, char **argv) {
     }
 
     messages.attach(eventbus);
+    entrytracker->register_serializer("json", std::make_shared<json_adapter::serializer>());
 
     auto dst = datasource_tracker::create_dst();
     auto builder = std::make_shared<rd_datasource_builder>();
@@ -523,6 +599,7 @@ int main(int argc, char **argv) {
     test_gps(corpus, gpstracker);
 
     test_uuid_check(dst);
+    test_gps_redaction(gpstracker);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

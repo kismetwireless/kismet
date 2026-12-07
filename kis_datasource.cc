@@ -1424,46 +1424,11 @@ std::string kis_datasource::generate_source_definition() {
 
 
 bool kis_datasource::is_secret_definition_opt(const std::string& in_key) {
-    auto k = str_lower(in_key);
-
-    for (const auto& s : {"password", "passwd", "secret", "token", "psk", "apikey", "api_key"}) {
-        if (k.find(s) != std::string::npos)
-            return true;
-    }
-
-    return k == "key" || (k.size() > 4 && k.compare(k.size() - 4, 4, "_key") == 0);
+    return config_definition_secret_option(in_key);
 }
 
 std::string kis_datasource::redact_source_definition(const std::string& in_definition) {
-    const auto def = config_definition::from_line(in_definition);
-
-    if (!def.has_options())
-        return in_definition;
-
-    // Never echo a definition we can't split into options; it might hold a secret
-    if (!def.options_split())
-        return def.header() + ":<redacted>";
-
-    std::stringstream ss;
-    ss << def.header() << ":";
-
-    bool comma = false;
-
-    // In the order written, duplicates kept
-    for (const auto& o : def.elements()) {
-        if (comma)
-            ss << ",";
-        comma = true;
-
-        if (is_secret_definition_opt(o.opt))
-            ss << o.opt << "=<redacted>";
-        else if (o.val.find(',') != std::string::npos)
-            ss << o.opt << "=\"" << o.val << "\"";
-        else
-            ss << o.opt << "=" << o.val;
-    }
-
-    return ss.str();
+    return config_definition_redacted(in_definition);
 }
 
 std::map<std::string, std::string> kis_datasource::get_config_overrides(const std::string& in_key) {
