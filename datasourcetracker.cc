@@ -196,7 +196,8 @@ void datasource_tracker_source_probe::probe_sources(std::function<void (unsigned
     if (comma_pos != std::string::npos) {
         _MSG_ERROR("Found a ',' in the source definition '{}'.  Sources should be defined as "
                 "interface:option1,option2,... this is likely a typo in your 'kismet.source=' config "
-                "or in your '-c' option on the command line.", header.substr(0, comma_pos) + ",...");
+                "or in your '-c' option on the command line.",
+                config_definition_display(header.substr(0, comma_pos)) + ",...");
         cancel();
         return;
     }
@@ -748,7 +749,7 @@ void datasource_tracker::trigger_deferred_startup() {
                     std::string error_reason;
                     bool success;
 
-                    auto definition = con->json()["definition"].get<std::string>();
+                    const auto definition = kis_net_web_request_string(con->json(), "definition");
 
                     auto create_promise = std::promise<void>();
                     auto create_ft = create_promise.get_future();
@@ -769,7 +770,7 @@ void datasource_tracker::trigger_deferred_startup() {
 
                     // Becomes a 500 with the reason, instead of an empty map
                     throw std::runtime_error(fmt::format("unable to open '{}': {}",
-                                definition, error_reason.empty() ?
+                                kis_datasource::redact_source_definition(definition), error_reason.empty() ?
                                 "the open failed and gave no reason" : error_reason));
                 }));
 
@@ -1676,16 +1677,17 @@ void datasource_tracker::open_datasource(const std::string& in_source,
     const auto& interface = def.header();
     std::string type = "auto";
 
-    // Extract the type; type and uuid are the first match, with the name exactly as written
+    // Type and uuid are read as the source reads its options: names in any case, the last of a
+    // repeated option wins
     if (def.has_options()) {
-        type = str_lower(def.first("type"));
+        type = str_lower(def.last_wins("type"));
 
         if (type == "")
             type = "auto";
 
         // A source that names its UUID can't be opened next to one that already has it;
         // say so before a helper touches the hardware of the running source
-        auto uuidstr = def.first("uuid");
+        auto uuidstr = def.last_wins("uuid");
 
         if (uuidstr != "") {
             uuid u(uuidstr);
@@ -1695,7 +1697,8 @@ void datasource_tracker::open_datasource(const std::string& in_source,
 
                 if (existing != nullptr) {
                     auto ss = fmt::format("Datasource {} already uses UUID {}; UUIDs must be unique, so "
-                            "'{}' was not opened", existing->get_source_name(), u, interface);
+                            "'{}' was not opened", existing->get_source_name(), u,
+                            config_definition_display(interface));
                     _MSG_ERROR("{}", ss);
 
                     if (in_cb != NULL)
@@ -1731,7 +1734,7 @@ void datasource_tracker::open_datasource(const std::string& in_source,
         if (!proto_found) {
             auto ss = fmt::format("Unable to find datasource for '{}'.  Make sure that any "
                     "required plugins are installed, that the capture interface is available, "
-                    "and that you installed all the Kismet helper packages.", type);
+                    "and that you installed all the Kismet helper packages.", config_definition_display(type));
 
             if (in_cb != NULL) {
                 lock.unlock();
@@ -1751,7 +1754,7 @@ void datasource_tracker::open_datasource(const std::string& in_source,
     // tell it to call our CB when it completes.  The probe will find if there
     // is a driver that can claim the source string we were given, and
     // we'll initiate opening it if there is
-    _MSG_INFO("Probing interface '{}' to find datasource type", interface);
+    _MSG_INFO("Probing interface '{}' to find datasource type", config_definition_display(interface));
 
     // Create a DSTProber to handle the probing
     std::shared_ptr<tracker_element_vector> filtered_proto_vec =
@@ -1801,7 +1804,7 @@ void datasource_tracker::open_datasource(const std::string& in_source,
                 // We couldn't find a type, return an error to our initial open CB
                 auto ss = fmt::format("Unable to find driver for '{}'.  Make sure that any required plugins "
                         "are loaded, the interface is available, and any required Kismet helper packages are "
-                        "installed.", i->second->get_definition());
+                        "installed.", kis_datasource::redact_source_definition(i->second->get_definition()));
 
                 auto reason = i->second->get_decline_reason();
                 if (reason.empty())

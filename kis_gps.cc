@@ -58,6 +58,13 @@ kis_gps::~kis_gps() {
 
 }
 
+void kis_gps::set_int_gps_definition(const std::string& in_definition) {
+    auto redacted = config_definition_redacted(in_definition);
+    kis_lock_guard<kis_mutex> lk(data_mutex, __func__);
+    gps_definition_raw = in_definition;
+    set_tracker_value<std::string>(gps_definition, redacted);
+}
+
 bool kis_gps::open_gps(std::string in_definition) {
     kis_lock_guard<kis_mutex> lk(gps_mutex, "kis_gps open_gps");
 
@@ -86,7 +93,8 @@ bool kis_gps::open_gps(std::string in_definition) {
     // A reconnect reopens with the same definition; keep the name instead of finding
     // our own name in use and picking a new one
     if (get_gps_name().empty()) {
-        std::string sname = fetch_opt("name", source_definition_opts);
+        // As the API and messages show it, so the name in use is the one found free
+        std::string sname = config_definition_display(fetch_opt("name", source_definition_opts));
         if (sname != "") {
             set_int_gps_name(gpstracker->find_next_name(sname));
         } else {

@@ -180,8 +180,12 @@ public:
     __ProxyPrivSplitM(gps_description, std::string, std::string, std::string, 
             gps_description, data_mutex);
     __ProxyPrivSplitM(gps_uuid, uuid, uuid, uuid, gps_uuid, data_mutex);
-    __ProxyPrivSplitM(gps_definition, std::string, std::string, std::string, 
-            gps_definition, data_mutex);
+    // The full definition, secrets included, for reopening; the tracked (exported) definition
+    // is redacted and printable
+    std::string get_gps_definition() {
+        kis_lock_guard<kis_mutex> lk(data_mutex, __func__);
+        return gps_definition_raw;
+    }
     __ProxyPrivSplitM(gps_priority, int32_t, int32_t, int32_t, gps_priority, data_mutex);
     __ProxyPrivSplitM(gps_data_only, uint8_t, bool, bool, gps_data_only, data_mutex);
     __ProxyPrivSplitM(gps_reconnect, uint8_t, bool, bool, gps_reconnect, data_mutex);
@@ -238,6 +242,9 @@ protected:
     void calc_heading_from(const std::shared_ptr<kis_gps_packinfo>& loc,
             const std::shared_ptr<kis_gps_packinfo>& prev, time_t& last_calc);
 
+    // Keeps the definition for reopening and exports it redacted
+    void set_int_gps_definition(const std::string& in_definition);
+
     // We share mutexes down to the driver engines so we use a shared
     kis_mutex gps_mutex, data_mutex;
 
@@ -261,7 +268,7 @@ protected:
         register_field("kismet.gps.last_location", "previous location", &tracked_last_location);
 
         register_field("kismet.gps.uuid", "UUID", &gps_uuid);
-        register_field("kismet.gps.definition", "GPS definition", &gps_definition);
+        register_field("kismet.gps.definition", "GPS definition (secrets redacted)", &gps_definition);
 
         register_field("kismet.gps.priority", "Multi-gps priority", &gps_priority);
 
@@ -420,6 +427,7 @@ protected:
 
     std::shared_ptr<tracker_element_uuid> gps_uuid;
     std::shared_ptr<tracker_element_string> gps_definition;
+    std::string gps_definition_raw;
 
     std::shared_ptr<tracker_element_uint8> gps_data_only;
 

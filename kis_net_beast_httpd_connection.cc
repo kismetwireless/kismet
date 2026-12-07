@@ -406,12 +406,24 @@ namespace {
         bool client = false;
     };
 
+    // A request an endpoint refused (kis_net_web_request_error) is a 400 with its text.
     // A malformed request is the client's error, 400; any other json error (such as 316,
     // invalid UTF-8 on dump) is a server fault, 500.  Neither sends the exception text.
     // Other exceptions are a 500 with their text, as before.  Returns the detail of a json
     // error for the log, written once the caller holds no lock.
     endpoint_error write_endpoint_error(kis_net_beast_httpd_connection& con, std::ostream& os,
             const std::exception& e) {
+        if (dynamic_cast<const kis_net_web_request_error *>(&e) != nullptr) {
+            try {
+                con.set_status(400);
+            } catch (const std::exception&) {
+                ;
+            }
+
+            os << "ERROR: " << e.what() << "\n";
+            return {};
+        }
+
         const auto je = dynamic_cast<const nlohmann::json::exception *>(&e);
         const bool bad_request = je != nullptr && json_request_error(je->id);
 

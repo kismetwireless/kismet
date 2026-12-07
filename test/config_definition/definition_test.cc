@@ -118,9 +118,17 @@ static void check_equivalent(const std::string& in) {
         CHECK_IN(d.first(k, "dfl") == fetch_opt(k, &opts, "dfl"), k);
         CHECK_IN(d.all(k) == ref_all(k, &opts), k);
         CHECK_IN(d.all(k) == fetch_opt_vec(k, &opts), k);
+
+        // last_wins is the map's value for the key in any case
+        const auto m = ref_map(opts);
+        const auto mi = m.find(str_lower(k));
+        CHECK_IN(d.last_wins(k, "dfl") == (mi == m.end() ? "dfl" : mi->second), k);
     }
 
     CHECK_IN(d.last_wins_map() == ref_map(opts), in);
+
+    // Redacted text is always printable
+    CHECK_IN(is_printable_utf8(config_definition_redacted(in)), in);
 }
 
 // Each row of the tokenizer behavior table in the plan, plus edges
@@ -227,13 +235,14 @@ static void test_known_values() {
     }
 
     {
-        // Names keep their case: the tracker's exact-case type lookup misses TYPE, the
-        // datasource's lowercased map sees it
+        // Names keep their case: an exact-case lookup misses TYPE, the lowercased map and
+        // last_wins see it
         const auto d = config_definition::from_line("wlan0:TYPE=x, b = 2 ");
         CHECK(d.first("type").empty());
         CHECK(d.first("TYPE") == "x");
         CHECK(d.all("TYPE").empty());
         CHECK(d.last_wins_map().at("type") == "x");
+        CHECK(d.last_wins("type") == "x" && d.last_wins("Type") == "x");
         CHECK(d.first(" b ") == " 2 ");
     }
 
@@ -336,12 +345,69 @@ static void test_util_overloads() {
     CHECK(fetch_opt_vec(keys[0], none).empty());
 }
 
+// The secret names kis_datasource redacted before they moved here, and pw/pass names
+// (the MQTT source's tls_keyfile_pw)
+static void test_secret_options() {
+    for (const auto& s : {"password", "PASSWORD", "ws_password", "passwd", "secret", "client_secret", "token",
+            "api_token", "psk", "apikey", "api_key", "API_KEY", "key", "Key", "wpa_key", "x_key", "tls_keyfile_pw",
+            "TLS_KEYFILE_PW", "pw", "pass", "Pass", "ws_pass", "x_pw"})
+        CHECK_IN(config_definition_secret_option(s), std::string{s});
+
+    for (const auto& s : {"", "name", "uuid", "keys", "keyword", "monkey", "_key", "type", "channels", "uri", "_pw", "_pass",
+            "passive", "bypass", "pwr", "tls_keyfile", "tls_certfile", "tls_ca_file"})
+        CHECK_IN(!config_definition_secret_option(s), std::string{s});
+}
+
+static void test_redaction() {
+    const auto r = config_definition_redacted;
+
+    // As kis_datasource::redact_source_definition wrote them before (T-273 moved it here)
+    CHECK(r("wlan0") == "wlan0");
+    CHECK(r("wlan0:") == "wlan0:");
+    CHECK(r("wlan0:password=hunter2,channels=\"1,6\",password=two") ==
+            "wlan0:password=<redacted>,channels=\"1,6\",password=<redacted>");
+    CHECK(r("wlan0:Name=a,KEY=b,name=c") == "wlan0:Name=a,KEY=<redacted>,name=c");
+    CHECK(r("gpsd:host=localhost,port=2947") == "gpsd:host=localhost,port=2947");
+
+    // URI userinfo
+    CHECK(r("x:uri=tcp://user:pw@192.0.2.1:2947/p") == "x:uri=tcp://<redacted>@192.0.2.1:2947/p");
+    CHECK(r("x:uri=ws://tok@192.0.2.1") == "x:uri=ws://<redacted>@192.0.2.1");
+    CHECK(r("x:uri=tcp://192.0.2.1:2947/p") == "x:uri=tcp://192.0.2.1:2947/p");
+    CHECK(r("x:uri=http://u:p/w@192.0.2.1/") == "x:uri=http://<redacted>@192.0.2.1/");
+    CHECK(r("x:uri=http://u:p@w@192.0.2.1/") == "x:uri=http://<redacted>@192.0.2.1/");
+    CHECK(r("x:a=\"tcp://u:p@h1,ws://v:q@h2/\"") == "x:a=\"tcp://<redacted>@h1,ws://<redacted>@h2/\"");
+    CHECK(r("x:a=\"tcp://h1,ws://v:q@h2\"") == "x:a=\"tcp://h1,ws://<redacted>@h2\"");
+    CHECK(r("x:a=://@") == "x:a=://<redacted>@");
+    CHECK(r("x:a=://") == "x:a=://");
+    CHECK(r("x:a=:///") == "x:a=:///");
+    CHECK(r("x:a=u:p@h") == "x:a=u:p@h");
+
+    // Printable output for any input; valid printable text, quotes and backslashes are kept
+    CHECK(r("w\xc3\xa9:n=\xe2\x82\xac\\\"") == "w\xc3\xa9:n=\xe2\x82\xac\\");
+    CHECK(r("bad\xff:n=ls\xe2\x80\xa8") == "bad\\xFF:n=ls\\u2028");
+    CHECK(r("ctl\x01") == "ctl\\u0001");
+    CHECK(r(std::string("n\0:a=b", 6)) == "n\\u0000:a=b");
+
+    CHECK(config_definition_display("") == "");
+    CHECK(config_definition_display("caf\xc3\xa9 \"q\" \\") == "caf\xc3\xa9 \"q\" \\");
+    CHECK(config_definition_display("a\xe2\x80\xa8" "b\xc0\x80") == "a\\u2028b\\xC0\\x80");
+    CHECK(config_definition_display("\xf4\x90\x80\x80") == "\\xF4\\x90\\x80\\x80");
+
+    // A long value is neither cut nor slow
+    const auto longuri = repeated("x:uri=tcp://", 1 << 16, 'u') + "@h";
+    CHECK(r(longuri) == "x:uri=tcp://<redacted>@h");
+    const auto manyseps = repeated("x:a=", 1 << 16, '@') + "://";
+    CHECK(r(manyseps) == manyseps);
+}
+
 int main() {
     test_corpus();
     test_known_values();
     test_sizes();
     test_source_fields();
     test_util_overloads();
+    test_secret_options();
+    test_redaction();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

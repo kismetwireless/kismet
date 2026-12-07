@@ -67,6 +67,130 @@ std::map<std::string, std::string> config_definition::last_wins_map() const {
     return r;
 }
 
+std::string config_definition::last_wins(const std::string& in_key, const std::string& in_dfl) const {
+    const auto key = str_lower(in_key);
+
+    for (auto e = option_elements.rbegin(); e != option_elements.rend(); ++e) {
+        if (str_lower(e->opt) == key)
+            return e->val;
+    }
+
+    return in_dfl;
+}
+
+namespace {
+
+// Bytes over 0x7f are left as they are
+std::string ascii_lowered(const std::string& in) {
+    std::string r{in};
+
+    for (auto& c : r) {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+
+    return r;
+}
+
+std::string redact_uri_userinfo(const std::string& in_value) {
+    constexpr std::string_view sep{"://"};
+    constexpr std::string_view redacted{"<redacted>"};
+
+    std::string r;
+    size_t pos = 0;
+
+    while (pos < in_value.size()) {
+        const auto s = in_value.find(sep, pos);
+
+        if (s == std::string::npos)
+            break;
+
+        // Up to the next URI in the value; the last '@' in that span ends the userinfo, so a
+        // password holding '/' or '@' is still covered
+        const auto start = s + sep.size();
+        const auto next = in_value.find(sep, start);
+        const auto span = std::string_view{in_value}.substr(start,
+                next == std::string::npos ? std::string::npos : next - start);
+        const auto at = span.rfind('@');
+
+        r.append(in_value, pos, start - pos);
+
+        if (at != std::string_view::npos) {
+            r.append(redacted);
+            pos = start + at;
+        } else {
+            pos = start;
+        }
+    }
+
+    r.append(in_value, pos, std::string::npos);
+    return r;
+}
+
+}
+
+bool config_definition_secret_option(const std::string& in_name) {
+    const auto k = ascii_lowered(in_name);
+
+    for (const auto s : {"password", "passwd", "secret", "token", "psk", "apikey", "api_key"}) {
+        if (k.find(s) != std::string::npos)
+            return true;
+    }
+
+    if (k == "key" || k == "pass" || k == "pw")
+        return true;
+
+    // Suffixes, so "passive" or "keyword" don't match (tls_keyfile_pw, ws_pass)
+    for (const std::string_view s : {"_key", "_pass", "_pw"}) {
+        if (k.size() > s.size() && k.compare(k.size() - s.size(), s.size(), s) == 0)
+            return true;
+    }
+
+    return false;
+}
+
+std::string config_definition_display(const std::string& in_text) {
+    return munge_to_display(in_text, in_text.size());
+}
+
+std::string config_definition_redacted(const std::string& in_line) {
+    const auto def = config_definition::from_line(in_line);
+
+    if (!def.has_options())
+        return config_definition_display(in_line);
+
+    // Never echo options we can't split; they might hold a secret
+    if (!def.options_split())
+        return config_definition_display(def.header() + ":<redacted>");
+
+    std::string r{def.header()};
+    r += ':';
+
+    // In the order written, duplicates kept
+    for (size_t i = 0; i < def.elements().size(); i++) {
+        const auto& o = def.elements()[i];
+
+        if (i > 0)
+            r += ',';
+
+        r.append(o.opt).append("=");
+
+        if (config_definition_secret_option(o.opt)) {
+            r.append("<redacted>");
+            continue;
+        }
+
+        const auto v = redact_uri_userinfo(o.val);
+
+        if (v.find(',') != std::string::npos)
+            r.append("\"").append(v).append("\"");
+        else
+            r.append(v);
+    }
+
+    return config_definition_display(r);
+}
+
 std::string config_locations_text(const std::vector<config_location>& in_where, size_t in_total) {
     const auto shown = std::min({in_where.size(), in_total, max_reported_config_locations});
 

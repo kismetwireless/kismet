@@ -111,6 +111,10 @@ public:
     std::vector<std::string> all(const std::string& in_key) const;
     std::map<std::string, std::string> last_wins_map() const;
 
+    // One option as last_wins_map() holds it, so a check made before the open (a UUID already
+    // in use) reads the value the source itself will use
+    std::string last_wins(const std::string& in_key, const std::string& in_dfl = "") const;
+
     origin get_origin() const { return def_origin; }
 
     // The group label as written; empty for a one-line definition
@@ -159,6 +163,20 @@ struct config_definition_set {
     // Under a root with reject_fatal, the groups left out, in the same form; they stop Kismet
     std::vector<std::string> fatal;
 };
+
+// An option name that may hold a secret: password, passwd, secret, token, psk, apikey or
+// api_key anywhere in it, or key and *_key, in any case
+bool config_definition_secret_option(const std::string& in_name);
+
+// A definition for logs, messages and API output: secret options become <redacted>, as does
+// the userinfo of any scheme://user:pass@host in a value (everything from the :// up to the
+// last '@' before the next ://), options keep the order written, and the text is made
+// printable with munge_to_display.  Options that don't split show as <redacted>.
+std::string config_definition_redacted(const std::string& in_line);
+
+// A name from a definition (a source or GPS name, a type) for the API and messages: valid
+// printable UTF-8 is kept as it is, anything else escaped (munge_to_display)
+std::string config_definition_display(const std::string& in_text);
 
 // Messages name at most this many lines, then "and N more"
 inline constexpr size_t max_reported_config_locations = 10;
