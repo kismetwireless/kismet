@@ -805,8 +805,6 @@ std::vector<std::string_view> base_sv_tokenize(const std::string_view& in_str,
 
             end += in_quote.length();
 
-            printf("quoted block between %lu:%lu\n", begin, end);
-
             if (end >= in_str.length()) {
                 ret.push_back(in_str.substr(begin, end - begin - 1));
                 return ret;
