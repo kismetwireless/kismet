@@ -3216,7 +3216,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         else
             snprintf(hw_desc, sizeof(hw_desc), "%s %s",
                      local->modem_model, src_name);
-        local->name = strdup(hw_desc);
+        {
+            char log_name[512];
+            snprintf(log_name, sizeof(log_name), "%s %s", local->modem_model,
+                     src_name);
+            local->name = strdup(log_name);
+        }
         (*ret_interface)->capif = strdup("");
         (*ret_interface)->hardware = strdup(hw_desc);
 
@@ -3290,10 +3295,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         }
         if (name_kind == CELL_NAME_IMEI && strcmp(imei_buf, imei_def) != 0) {
             snprintf(msg, STATUS_MAX,
-                     "atport=%s is a modem with IMEI %s, but this source asked "
-                     "for IMEI %s — refusing to survey the wrong modem. Drop "
+                     "atport=%s is a different modem than IMEI %s, which this "
+                     "source names — refusing to survey the wrong modem. Drop "
                      "atport= to auto-detect by IMEI",
-                     atport_override, imei_buf, imei_def);
+                     atport_override, imei_def);
             free(interface);
             return -1;
         }
@@ -3318,7 +3323,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         snprintf(imei_def, sizeof(imei_def), "%s", imei_buf);
         snprintf(device_path, sizeof(device_path), "%s", atport_override);
         snprintf(buf, STATUS_MAX, "cellat using explicit atport=%s (IMEI %s "
-                 "verified); auto-detect skipped", device_path, imei_buf);
+                 "verified); auto-detect skipped", device_path,
+                 name_kind == CELL_NAME_IMEI ? imei_buf : "of this source");
         cf_send_message(caph, buf, MSGFLAG_INFO);
     } else if (name_kind != CELL_NAME_IMEI) {
         /* A simple name: the one modem it can mean. Every candidate is
@@ -3358,8 +3364,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         snprintf(fw_buf, sizeof(fw_buf), "%s", pick.m[0].fw);
         snprintf(imei_buf, sizeof(imei_buf), "%s", pick.m[0].imei);
         snprintf(imei_def, sizeof(imei_def), "%s", pick.m[0].imei);
-        snprintf(buf, STATUS_MAX, "%s is the modem with IMEI %s on %s", src_name,
-                 imei_def, device_path);
+        snprintf(buf, STATUS_MAX, "%s is the modem on %s", src_name,
+                 device_path);
         cf_send_message(caph, buf, MSGFLAG_INFO);
     } else {
         /* Resolve IMEI to serial port — also retrieves fw/imei in one pass */
@@ -3888,7 +3894,14 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     char hw_desc[512];
     snprintf(hw_desc, sizeof(hw_desc), "%s IMEI:%s", local->modem_model, imei_buf);
 
-    local->name = strdup(hw_desc);
+    /* The message-bus label is the model and the source name, never an IMEI
+     * the scan resolved for a bare name: these lines get pasted into reports.
+     * hw_desc keeps the IMEI for the hardware fallback below. */
+    {
+        char log_name[512];
+        snprintf(log_name, sizeof(log_name), "%s %s", local->modem_model, src_name);
+        local->name = strdup(log_name);
+    }
 
     /* Parse clock_anchor_sec= -- periodic cadence for the host<->modem-RTC
      * ClockAnchor. Default 30s (shared with celldiag);
@@ -3919,8 +3932,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     (*ret_interface)->capif = strdup(device_path);
     /* The hardware Kismet records for this source is the modem's own
-     * make / model / firmware / IMEI. local->name keeps its "<model> IMEI:"
-     * shape for the message bus. */
+     * make / model / firmware / IMEI. local->name is "<model> <source name>"
+     * for the message bus. */
     {
         char ident_label[512];
         modemident_label(&local->ident, NULL, ident_label, sizeof(ident_label));
