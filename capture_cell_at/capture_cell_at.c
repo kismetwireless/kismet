@@ -1492,234 +1492,32 @@ static int parse_csurvc(const char *response, char json_out[][JSON_BUF_MAX],
     return obs_count;
 }
 
-/*
- * Parse Sierra Wireless AT!GSTATUS? response.
- *
- * Sierra EM9190/EM919x:
- *   "EM9 Series AT Command Reference" Rev.14, 2026-01-01
- *
- * The response is a multi-line key-value format with tab/space delimiters.
- * Fields vary by RAT (LTE vs NR5G). Key fields are extracted by searching
- * for known labels in the full response text.
- *
- * Also fetches PCI from AT!NRPCI? or AT!LTEINFO? as !GSTATUS lacks PCI.
- *
- * Example NR5G SA response:
- *   !GSTATUS:
- *   Current Time:  423212         Temperature: 36
- *   System mode:   NR5G           PS state:    Not attached
- *   NR5G TAC:        1a2b00       NR5G Cell ID:    1A2B9D138 (7025054008)
- *   NR5G MCC-MNC:    001-001
- *   NR5G band:       n41          NR5G Carrier ID: 0
- *   NR5G dl bw:      20 MHz
- *   NR5G Rx chan:    499200
- *   NR5G RSRP (dBm): -104        NR5G RSRQ (dB):  -15
- *   NR5G SINR (dB):   0.5
- */
-/*
- * Extract a whitespace-delimited token after a label in a multiline response.
- * Copies the token to a NUL-terminated buffer for safe parsing.
- * Returns pointer to static buffer, or NULL if label not found.
- */
-static const char *extract_gstatus_field(const char *response, const char *label) {
-    static char field_buf[64];
-    const char *p = strstr(response, label);
-    if (!p) return NULL;
-    p += strlen(label);
-    while (*p == ' ' || *p == '\t') p++;
-    int i = 0;
-    while (p[i] && p[i] != ' ' && p[i] != '\t' && p[i] != '\r' && p[i] != '\n'
-           && i < (int)sizeof(field_buf) - 1)
-        field_buf[i] = p[i], i++;
-    field_buf[i] = '\0';
-    return field_buf;
-}
+/* Sierra AT!GSTATUS? serving-cell decode core. Must follow cellat_qeng.inc:
+ * it reuses parse_int/parse_hex/plmn_split_dash/plmn_field/build_cell_json.
+ * Exercised by test_cellat_gstatus. */
+#include "cellat_gstatus.inc"
 
+/*
+ * Poll wrapper: !GSTATUS lacks the PCI, so ask AT!NRPCI? (NR) or
+ * AT!LTEINFO? (LTE) for it and hand both replies to the decode core.
+ */
 static int parse_gstatus(const char *response, int serial_fd,
                          char json_out[][JSON_BUF_MAX], int max_obs) {
-    if (max_obs < 1) return 0;
+    const char *rat = gstatus_rat(response);
+    if (rat == NULL)
+        return 0;
 
-    /* Detect RAT from "System mode:" */
-    const char *rat = "LTE";
-    const char *f = extract_gstatus_field(response, "System mode:");
-    if (f) {
-        if (strstr(f, "NR5G") || strcmp(f, "NR5G") == 0)
-            rat = "NR";
-        else if (strstr(f, "LTE") || strcmp(f, "LTE") == 0)
-            rat = "LTE";
-    }
-
-    const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
-    char mcc_buf[8] = "", mnc_buf[8] = "";
-    long rsrp = 0, rsrq = 0, band = 0, bandwidth = 0;
-    unsigned long tac = 0, cell_id = 0;
-    long earfcn = 0, pci = -1;
-    int h_rsrp = 0, h_rsrq = 0, h_band = 0;
-    int h_tac = 0, h_cell_id = 0, h_earfcn = 0, h_pci = 0;
-    int h_bandwidth = 0, h_sinr = 0;
-    long sinr = 0;
-    const char *p;
-
-    /* Parse MCC-MNC (format: "001-001") — same label prefix for both RATs */
-    const char *mcc_mnc_label = (strcmp(rat, "NR") == 0) ? "NR5G MCC-MNC:" : "MCC-MNC:";
-    f = extract_gstatus_field(response, mcc_mnc_label);
-    if (f) {
-        char mcc_mnc_buf[16];
-        strncpy(mcc_mnc_buf, f, sizeof(mcc_mnc_buf) - 1);
-        mcc_mnc_buf[sizeof(mcc_mnc_buf) - 1] = '\0';
-        /* "001-001" split, preserving the broadcast digit count */
-        if (plmn_split_dash(mcc_mnc_buf, mcc_buf, sizeof mcc_buf,
-                            mnc_buf, sizeof mnc_buf)) {
-            mcc = mcc_buf;
-            mnc = mnc_buf;
-        }
-    }
-
-    /* Cell ID: "... Cell ID:    1A2B9D138 (7025054008)" — use decimal in parens */
-    if ((p = strstr(response, "Cell ID:")) != NULL) {
-        const char *paren = strchr(p, '(');
-        if (paren) {
-            paren++;
-            char cid_buf[32];
-            int bi = 0;
-            while (paren[bi] && paren[bi] != ')' && bi < (int)sizeof(cid_buf) - 1)
-                cid_buf[bi] = paren[bi], bi++;
-            cid_buf[bi] = '\0';
-            long v;
-            if (parse_int(cid_buf, &v)) {
-                cell_id = (unsigned long)v;
-                h_cell_id = 1;
-            }
-        }
-    }
-
-    /* TAC (hex) */
-    const char *tac_label = (strcmp(rat, "NR") == 0) ? "NR5G TAC:" : "TAC:";
-    f = extract_gstatus_field(response, tac_label);
-    if (f) h_tac = parse_hex(f, &tac);
-
-    /* Band: "n41" or "B66" */
-    const char *band_label = (strcmp(rat, "NR") == 0) ? "NR5G band:" : "LTE band:";
-    f = extract_gstatus_field(response, band_label);
-    if (f) {
-        const char *bp = f;
-        if (*bp == 'n' || *bp == 'N' || *bp == 'B' || *bp == 'b') bp++;
-        h_band = parse_int(bp, &band);
-    }
-
-    /* DL bandwidth */
-    const char *bw_label = (strcmp(rat, "NR") == 0) ? "NR5G dl bw:" : "LTE dl bw:";
-    f = extract_gstatus_field(response, bw_label);
-    if (f) h_bandwidth = parse_int(f, &bandwidth);
-
-    /* Rx channel (EARFCN / NR-ARFCN) */
-    const char *chan_label = (strcmp(rat, "NR") == 0) ? "NR5G Rx chan:" : "LTE Rx chan:";
-    f = extract_gstatus_field(response, chan_label);
-    if (f) h_earfcn = parse_int(f, &earfcn);
-
-    /* RSRP — NR uses "NR5G RSRP (dBm):", LTE uses "PCC Rx0 RSRP:" */
-    const char *rsrp_label = (strcmp(rat, "NR") == 0) ? "NR5G RSRP (dBm):" : "PCC Rx0 RSRP:";
-    f = extract_gstatus_field(response, rsrp_label);
-    if (f) h_rsrp = parse_int(f, &rsrp);
-
-    /* RSRQ */
-    const char *rsrq_label = (strcmp(rat, "NR") == 0) ? "NR5G RSRQ (dB):" : "RSRQ (dB):";
-    f = extract_gstatus_field(response, rsrq_label);
-    if (f) h_rsrq = parse_int(f, &rsrq);
-
-    /* SINR — may be fractional (e.g. "0.5"), truncate to integer */
-    const char *sinr_label = (strcmp(rat, "NR") == 0) ? "NR5G SINR (dB):" : "SINR (dB):";
-    f = extract_gstatus_field(response, sinr_label);
-    if (f) {
-        h_sinr = parse_int(f, &sinr);
-        if (!h_sinr) {
-            char *end;
-            double v = strtod(f, &end);
-            if (end != f) { sinr = (long)v; h_sinr = 1; }
-        }
-    }
-
-    /* PCI — from AT!NRPCI? (NR) or AT!LTEINFO? serving line (LTE) */
+    char follow_resp[4096];
+    const char *follow = NULL;
     if (serial_fd >= 0) {
-        if (strcmp(rat, "NR") == 0) {
-            char pci_resp[256];
-            int n = at_command(serial_fd, "AT!NRPCI?", pci_resp, sizeof(pci_resp), 2000);
-            if (n > 0) {
-                f = extract_gstatus_field(pci_resp, "!NRPCI:");
-                if (f) h_pci = parse_int(f, &pci);
-            }
-        } else {
-            /* LTE — parse AT!LTEINFO? serving line for PCI and MCC/MNC.
-             *
-             * EM9 Series AT Command Reference Rev.14, 2026-01-01:
-             * Serving line format (space-delimited, after header):
-             *   EARFCN MCC MNC TAC CID(hex) Bd D U SNR PCI RSRQ RSRP RSSI RXLV
-             *
-             * Example:
-             *   66436 001 001 6699 01A2B302 66 5 5 -1 1 -14.9 -103.3 -66.6 20
-             */
-            char lte_resp[4096];
-            int n = at_command(serial_fd, "AT!LTEINFO?", lte_resp, sizeof(lte_resp), 5000);
-            if (n > 0 && strstr(lte_resp, "Serving:")) {
-                /* Find the data line after "Serving:" header line */
-                char *serving = strstr(lte_resp, "Serving:");
-                char *data_line = NULL;
-                if (serving) {
-                    /* Skip to next line */
-                    char *nl = strchr(serving, '\n');
-                    if (nl) {
-                        data_line = nl + 1;
-                        while (*data_line == ' ') data_line++;
-                    }
-                }
-                if (data_line && *data_line && strncmp(data_line, "IntraFreq", 9) != 0) {
-                    /* Parse space-delimited serving line */
-                    char srv_copy[512];
-                    strncpy(srv_copy, data_line, sizeof(srv_copy) - 1);
-                    srv_copy[sizeof(srv_copy) - 1] = '\0';
-                    /* Truncate at newline */
-                    char *nl2 = strchr(srv_copy, '\n');
-                    if (nl2) *nl2 = '\0';
-
-                    /* Split on whitespace */
-                    char *fields[20];
-                    int nf = 0;
-                    char *tok = strtok(srv_copy, " \t");
-                    while (tok && nf < 20) {
-                        fields[nf++] = tok;
-                        tok = strtok(NULL, " \t");
-                    }
-                    /* EARFCN MCC MNC TAC CID Bd D U SNR PCI RSRQ RSRP RSSI RXLV */
-                    /*   0     1   2   3   4  5  6 7  8   9   10   11   12   13  */
-                    if (nf >= 10) {
-                        /* fall back to the QSCAN-style columns, copying into
-                         * the function-scope buffers so the pointer outlives
-                         * this local field split */
-                        if (!mcc && plmn_field(fields[1])) {
-                            snprintf(mcc_buf, sizeof mcc_buf, "%s", fields[1]);
-                            mcc = mcc_buf;
-                        }
-                        if (!mnc && plmn_field(fields[2])) {
-                            snprintf(mnc_buf, sizeof mnc_buf, "%s", fields[2]);
-                            mnc = mnc_buf;
-                        }
-                        h_pci = parse_int(fields[9], &pci);
-                    }
-                }
-            }
-        }
+        int is_nr = (strcmp(rat, "NR") == 0);
+        int n = at_command(serial_fd, is_nr ? "AT!NRPCI?" : "AT!LTEINFO?",
+                           follow_resp, sizeof(follow_resp), is_nr ? 2000 : 5000);
+        if (n > 0)
+            follow = follow_resp;
     }
 
-    build_cell_json(json_out[0], JSON_BUF_MAX,
-                    rat, NULL,
-                    mcc, mnc,
-                    cell_id, h_cell_id, pci, h_pci,
-                    tac, h_tac, earfcn, h_earfcn,
-                    band, h_band, bandwidth, h_bandwidth,
-                    rsrp, h_rsrp, rsrq, h_rsrq,
-                    sinr, h_sinr, 0, 0,
-                    "serving", 1, NULL);
-    return 1;
+    return parse_gstatus_reply(response, follow, json_out, max_obs);
 }
 
 /*
