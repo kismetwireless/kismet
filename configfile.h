@@ -73,6 +73,10 @@ public:
     // Longest line the parser reads, newline included
     static constexpr size_t max_line_len = 8192;
 
+    // Most config files open at once through include and opt_include, the top file included;
+    // a deeper chain is refused like an include loop
+    static constexpr size_t max_include_depth = 16;
+
     // Whether key=value can be saved as one line that reads back as the same key and value
     static bool line_safe(const std::string& key, const std::string& value);
 
@@ -362,6 +366,13 @@ protected:
 
     // Next config_entity::seq
     uint64_t next_seq = 1;
+
+    // Device and inode of each file parse_config has open, outermost first; config_locker held
+    struct open_file_id {
+        dev_t dev{0};
+        ino_t ino{0};
+    };
+    std::vector<open_file_id> include_chain;
 
     // By group root (config_group_roots) and kind
     std::array<std::array<stray_group_lines, stray_group_line_kinds>, config_group_roots.size()> stray_lines;

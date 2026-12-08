@@ -111,6 +111,38 @@ int config_file::parse_config(const char *in_fname,
         return -1;
     }
 
+    // Refuse a file already open further up the include chain, or one too deep, by inode so a
+    // symlink or another spelling of the path is caught too
+    struct stat st;
+
+    if (fstat(fileno(configf), &st) != 0) {
+        _MSG_ERROR("Error reading config file '{}': {}", in_fname, kis_strerror_r(errno));
+        fclose(configf);
+        return -1;
+    }
+
+    if (std::any_of(include_chain.begin(), include_chain.end(),
+                [&st](const open_file_id& f) { return f.dev == st.st_dev && f.ino == st.st_ino; })) {
+        _MSG_ERROR("Config file '{}' includes itself, directly or through other included files; "
+                "not loading it again", in_fname);
+        fclose(configf);
+        return -1;
+    }
+
+    if (include_chain.size() >= max_include_depth) {
+        _MSG_ERROR("Not loading config file '{}': includes are nested more than {} files deep",
+                in_fname, max_include_depth);
+        fclose(configf);
+        return -1;
+    }
+
+    include_chain.push_back({st.st_dev, st.st_ino});
+
+    struct chain_pop {
+        std::vector<open_file_id>& chain;
+        ~chain_pop() { chain.pop_back(); }
+    } pop_on_return{include_chain};
+
     filename = in_fname;
 
     int lineno = 0;
