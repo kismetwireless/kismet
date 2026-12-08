@@ -183,6 +183,12 @@ kis_meshtastic_phy::kis_meshtastic_phy(int in_phyid) :
             continue;
         }
 
+        // An empty PSK means no encryption; require AA== for that, not a missing key
+        if (sv_trim(toks[1]).length() == 0) {
+            _MSG_ERROR("Invalid meshtastic.key for channel '{}', missing key", name);
+            continue;
+        }
+
         auto b64 = normalize_b64(sv_trim(toks[1]));
         if (!b64) {
             _MSG_ERROR("Invalid meshtastic.key for channel '{}', key is not valid base64", name);

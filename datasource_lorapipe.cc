@@ -101,7 +101,8 @@ kis_datasource_lorapipe::rx_content kis_datasource_lorapipe::handle_rx_data_cont
 
     const auto toks = base_sv_tokenize({(const char *) content, content_sz}, ",", "");
 
-    if (toks.size() != 10 || toks[6] != "RXLOG") {
+    // lorapipe only logs frames with a payload
+    if (toks.size() != 10 || toks[6] != "RXLOG" || toks[9].empty()) {
         return fail();
     }
 
