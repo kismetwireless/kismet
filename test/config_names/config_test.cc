@@ -1004,6 +1004,47 @@ static void test_tree_groups() {
         CHECK(contains(f.errors, ":10, and 40 more)") && !contains(f.errors, ":11,"));
     }
 
+    // Stray lines in groups an override replaces aren't reported; the override's own are.  Base strays
+    // are on lines 2 and 3, the override's on 4 and 5.
+    {
+        const std::string base = "kismet.source.wlan0\nkismet.source.wlan0.channel\nsource.wlan1.name=hunter2\n";
+        const std::string bare = "Ignoring config lines under kismet.source. with no value";
+        const std::string old_root = "Ignoring config lines under source.;";
+
+        for (auto via : {override_via::opt_override, override_via::opt_override_dir, override_via::final_override}) {
+            const auto v = std::to_string(static_cast<int>(via));
+
+            config_file all;
+            parse_with_override(all, base, "kismet.source=over\n", via);
+            const auto a = fetch_defs(all, "kismet.source");
+            CHECK_NAME(a.lines == vec{"over"}, v);
+            CHECK_NAME(!contains(a.errors, bare) && !contains(a.errors, old_root), v);
+
+            config_file add;
+            parse_with_override(add, base, "kismet.source+=over\n", via);
+            const auto b = fetch_defs(add, "kismet.source");
+            CHECK_NAME(contains(b.errors, bare) && contains(b.errors, ".conf:2)"), v);
+            CHECK_NAME(contains(b.errors, old_root) && contains(b.errors, ".conf:3)"), v);
+
+            config_file own;
+            parse_with_override(own, base, "kismet.source=over\n\n\nkismet.source.wlan3.hop\nsource.wlan3.name=c\n",
+                    via);
+            const auto c = fetch_defs(own, "kismet.source");
+            CHECK_NAME(contains(c.errors, bare) && contains(c.errors, ".conf:4)"), v);
+            CHECK_NAME(contains(c.errors, old_root) && contains(c.errors, ".conf:5)"), v);
+            CHECK_NAME(!contains(c.errors, ".conf:2") && !contains(c.errors, ".conf:3"), v);
+
+            // A root line replaces only its own group's strays
+            config_file one;
+            parse_with_override(one, base, "kismet.source.wlan0=wlan5\n", via);
+            const auto d = fetch_defs(one, "kismet.source");
+            CHECK_NAME(!contains(d.errors, bare), v);
+            CHECK_NAME(contains(d.errors, old_root) && contains(d.errors, ".conf:3)"), v);
+
+            CHECK_NAME(!contains(a.errors + b.errors + c.errors + d.errors, "hunter2"), v);
+        }
+    }
+
     // No groups in saved files or plugin manifests
     {
         config_file plain;

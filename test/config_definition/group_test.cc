@@ -1,5 +1,5 @@
-/* Tests for tree groups of source and GPS definitions (assemble_config_definitions and
- * group_override_drops): a group gives the same header and options as its one-line form, its
+/* Tests for tree groups of source and GPS definitions (assemble_config_definitions,
+ * group_override_drops and drop_overridden_stray_lines): a group gives the same header and options as its one-line form, its
  * line() reads back to the same options and doesn't change when lines are reordered or
  * overridden, bad groups are left out whole with one error that never holds a value, and the
  * caps hold.
@@ -727,6 +727,48 @@ static void test_override_drops() {
     CHECK(drops({{"kismet.sources.retry", true}, {"kismet.source_x", true}}, base).empty());
 }
 
+static vec stray_keys_after(const std::vector<config_override_key>& in_over) {
+    // Loaded before the override (seq < 10): a bare option in wlan0, a bare root with no label,
+    // a renamed old-root line in wlan1; then the override file's own stray line
+    std::vector<config_stray_line> lines{
+        {"kismet.source.wlan0.channel", {"base", 1}, 1},
+        {"kismet.source.", {"base", 2}, 2},
+        {"kismet.source.wlan1.name", {"base", 3}, 3},
+        {"kismet.source.wlan0.hop", {"over", 1}, 11},
+    };
+
+    drop_overridden_stray_lines(src_root, in_over, 10, lines);
+
+    vec ret;
+    for (const auto& l : lines)
+        ret.push_back(l.key + "@" + l.where.file);
+    return ret;
+}
+
+// T-278: an override drops the earlier stray lines in the groups it replaces, not its own or
+// those in groups it keeps
+static void test_override_stray_lines() {
+    const vec all{"kismet.source.wlan0.channel@base", "kismet.source.@base", "kismet.source.wlan1.name@base",
+        "kismet.source.wlan0.hop@over"};
+
+    CHECK(stray_keys_after({{"kismet.source", true}}) == vec{"kismet.source.wlan0.hop@over"});
+    CHECK(stray_keys_after({{"kismet.source", false}}) == all);
+    CHECK(stray_keys_after({}) == all);
+
+    CHECK(stray_keys_after({{"kismet.source.wlan0", true}}) ==
+            (vec{"kismet.source.@base", "kismet.source.wlan1.name@base", "kismet.source.wlan0.hop@over"}));
+    CHECK(stray_keys_after({{"kismet.source.wlan1", false}}) ==
+            (vec{"kismet.source.wlan0.channel@base", "kismet.source.@base", "kismet.source.wlan0.hop@over"}));
+
+    // Options alone don't replace a group
+    CHECK(stray_keys_after({{"kismet.source.wlan0.channel", true}}) == all);
+
+    // Every line is earlier than a later override
+    std::vector<config_stray_line> lines{{"kismet.source.a.b", {"f", 1}, 1}, {"kismet.source.c.d", {"f", 2}, 2}};
+    drop_overridden_stray_lines(src_root, {{"kismet.source", true}}, 100, lines);
+    CHECK(lines.empty());
+}
+
 // Test-only per-root rules: an alert-like root (no root line needed, no name=, two options), and
 // the other combinations
 static const std::string alert_root{"t.alert"};
@@ -1077,6 +1119,7 @@ int main() {
     test_ordering();
     test_generated();
     test_override_drops();
+    test_override_stray_lines();
     test_real_rows();
     test_implicit_root();
     test_reject_fatal();

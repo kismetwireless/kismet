@@ -236,4 +236,19 @@ struct config_override_key {
 std::vector<std::string> group_override_drops(std::string_view in_root,
         const std::vector<config_override_key>& in_override, const std::vector<std::string>& in_base_keys);
 
+// A line under a group root that can't be part of a group, kept for the message when the root
+// is fetched
+struct config_stray_line {
+    // Lowercased, under the root's current name (a line under its old name is renamed)
+    std::string key;
+    config_location where;
+    // Load order, as config_definition_entry::seq
+    uint64_t seq = 0;
+};
+
+// Remove the stray lines an override file makes irrelevant: those loaded before it
+// (seq < in_override_seq) in the groups it replaces, by the rule of group_override_drops
+void drop_overridden_stray_lines(std::string_view in_root, const std::vector<config_override_key>& in_override,
+        uint64_t in_override_seq, std::vector<config_stray_line>& io_lines);
+
 #endif
