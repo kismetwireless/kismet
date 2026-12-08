@@ -249,6 +249,26 @@ static const char *GSTATUS_CID_NEGATIVE =
     "RSRQ (dB):     -10\t\tCell ID:     01a2b302 (-5)\r\n"
     "\r\nOK\r\n";
 
+/* --- Cell id widths: one past the 36-bit NCI, one past the 28-bit ECI, and a
+ *     20-digit decimal that overflows 64 bits. Synthetic ids. --- */
+static const char *GSTATUS_NR_CID_OVER =
+    "!GSTATUS: \r\n"
+    "System mode:   NR5G           PS state:    Not attached\r\n"
+    "NR5G TAC:        1a2b00       NR5G Cell ID:    1000000000 (68719476736)\r\n"
+    "NR5G MCC-MNC:    001-001\r\n"
+    "\r\nOK\r\n";
+static const char *GSTATUS_NR_CID_20DIGIT =
+    "!GSTATUS: \r\n"
+    "System mode:   NR5G           PS state:    Not attached\r\n"
+    "NR5G TAC:        1a2b00       NR5G Cell ID:    FFFFFFFFF (99999999999999999999)\r\n"
+    "NR5G MCC-MNC:    001-001\r\n"
+    "\r\nOK\r\n";
+static const char *GSTATUS_LTE_CID_OVER =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "RSRQ (dB):     -10\t\tCell ID:     10000000 (268435456)\r\n"
+    "\r\nOK\r\n";
+
 /* --- Garbled or hostile signal values: out of range, not finite. --- */
 static const char *GSTATUS_BAD_SIGNAL =
     "!GSTATUS: \r\n"
@@ -398,6 +418,22 @@ int main(void) {
     check(n == 1, "one observation parsed");
     if (n == 1)
         check_lacks(obs[0], "\"cell_id\"", "negative decimal: no cell id");
+    n = parse_gstatus_reply(GSTATUS_NR5G_SA, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"cell_id\":7025054008", "36-bit NR decimal kept whole");
+    n = parse_gstatus_reply(GSTATUS_NR_CID_OVER, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "NR decimal 2^36: no cell id");
+    n = parse_gstatus_reply(GSTATUS_NR_CID_20DIGIT, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "20-digit decimal: no cell id");
+    n = parse_gstatus_reply(GSTATUS_LTE_CID_OVER, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "LTE decimal 2^28: no cell id");
 
     printf("\n[9] out-of-range and non-finite signal values are dropped\n");
     n = parse_gstatus_reply(GSTATUS_BAD_SIGNAL, NULL, obs, MAX_OBS);

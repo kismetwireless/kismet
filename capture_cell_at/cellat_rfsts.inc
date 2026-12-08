@@ -107,7 +107,8 @@ static int parse_rfsts(const char *response, char json_out[][JSON_BUF_MAX],
         int nf = split_fields(body_copy, fields, 32);
 
         long earfcn = 0, rsrp = 0, rssi = 0, rsrq = 0, band = 0;
-        unsigned long tac = 0, cell_id = 0;
+        unsigned long tac = 0;
+        uint64_t cell_id = 0;
         int h_earfcn = 0, h_rsrp = 0, h_rssi = 0, h_rsrq = 0, h_band = 0;
         int h_tac = 0, h_cell_id = 0;
         char *operator_name = NULL;
@@ -119,7 +120,7 @@ static int parse_rfsts(const char *response, char json_out[][JSON_BUF_MAX],
         if (nf > 4) h_tac = parse_hex(fields[4], &tac);
         /* fields[5] = RAC, fields[6] = TXPWR (traffic only), fields[7] = DRX,
          * fields[8] = MM, fields[9] = RRC */
-        if (nf > 10) h_cell_id = parse_hex(fields[10], &cell_id);
+        if (nf > 10) h_cell_id = parse_u64(fields[10], 16, &cell_id);
         /* fields[11] = IMSI: never read */
         if (nf > 12 && fields[12][0] != '\0')
             operator_name = fields[12];

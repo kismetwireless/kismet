@@ -134,6 +134,17 @@ static const char *CPSI_NR_SA =
     "+CPSI: NR5G,Online,001-01,0x1234,11259361,2,100,-92,-11,15\n"
     "OK\n";
 
+/* --- The NR SA layout with a decimal SCellID past 32 bits, one past the
+ *     36-bit NCI, a 20-digit overflow and a negative; synthetic ids. --- */
+static const char *CPSI_NR_CID_36BIT =
+    "+CPSI: NR5G,Online,001-01,0x1234,7025054008,2,100,-92,-11,15\nOK\n";
+static const char *CPSI_NR_CID_OVER =
+    "+CPSI: NR5G,Online,001-01,0x1234,68719476736,2,100,-92,-11,15\nOK\n";
+static const char *CPSI_NR_CID_20DIGIT =
+    "+CPSI: NR5G,Online,001-01,0x1234,99999999999999999999,2,100,-92,-11,15\nOK\n";
+static const char *CPSI_NR_CID_NEGATIVE =
+    "+CPSI: NR5G,Online,001-01,0x1234,-5,2,100,-92,-11,15\nOK\n";
+
 /* --- MEASURED. A SIM8202G-M2's (LE13B04SIM8202M44A-M2) actual reply,
  *     verbatim from an AT survey. A valid answer with nothing to report. --- */
 static const char *CPSI_NO_SERVICE =
@@ -328,6 +339,26 @@ int main(void) {
         check_lacks(obs[0], "\"snr\"", "no snr key -- absent, not 0");
         check_lacks(obs[0], "\"sinr\"", "and no sinr key");
     }
+
+    printf("\n[13] NR cell ids are 36 bits, decimal, range-checked\n");
+    n = parse_cpsi(CPSI_NR_CID_36BIT, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"cell_id\":7025054008", "36-bit NR cell id kept whole");
+    n = parse_cpsi(CPSI_NR_CID_OVER, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"cell_id\"", "2^36: no cell id");
+        check_has(obs[0], "\"pci\":2", "rest of the row still decoded");
+    }
+    n = parse_cpsi(CPSI_NR_CID_20DIGIT, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "20-digit overflow: no cell id");
+    n = parse_cpsi(CPSI_NR_CID_NEGATIVE, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "negative: no cell id");
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;

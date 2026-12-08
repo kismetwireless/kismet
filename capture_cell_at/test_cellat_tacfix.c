@@ -26,6 +26,7 @@
 
 #ifdef CELL_SELFTEST
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -82,6 +83,23 @@ int main(void) {
     cellat_apply_survey_tac(obs5, sizeof(obs5), 5, 4294967295UL);
     check(strcmp(obs5, "{\"cell_id\":5,\"tac\":4294967295,\"pci\":10}") == 0,
           "large tac substituted cleanly");
+
+    /* 6. a 36-bit NR cell id matches whole on every host (synthetic id). */
+    char obs6[JSON_BUF_MAX];
+    strcpy(obs6, "{\"cell_id\":7025054008,\"tac\":0}");
+    int r6 = cellat_apply_survey_tac(obs6, sizeof(obs6), UINT64_C(7025054008), 42);
+    check(r6 == 1 && strcmp(obs6, "{\"cell_id\":7025054008,\"tac\":42}") == 0,
+          "36-bit cached cell id matches");
+    char obs7[JSON_BUF_MAX];
+    strcpy(obs7, "{\"cell_id\":2730086712,\"tac\":0}");
+    int r7 = cellat_apply_survey_tac(obs7, sizeof(obs7), UINT64_C(7025054008), 42);
+    check(r7 == 0, "36-bit cached cell id does not match its low 32 bits");
+
+    /* 7. the whole-value matcher the PCI cache uses */
+    check(cellat_obs_has_cell_id("{\"cell_id\":123,\"pci\":1}", 123), "has_cell_id: exact");
+    check(!cellat_obs_has_cell_id("{\"cell_id\":123,\"pci\":1}", 12), "has_cell_id: 12 is not 123");
+    check(cellat_obs_has_cell_id("{\"pci\":1,\"cell_id\":68719476735}", UINT64_C(68719476735)),
+          "has_cell_id: 2^36-1, last key");
 
     if (failures) {
         printf("FAILED %d check(s)\n", failures);
