@@ -381,6 +381,13 @@ TEST_CONFIG_NAMES_GOLDEN_O = \
 	globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
 	timetracker.cc.o
+# Include loops and include depth refused by config_file
+TEST_CONFIG_NAMES_INCLUDE = test/config_names/include_test
+TEST_CONFIG_NAMES_INCLUDE_O = \
+	test/config_names/include_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o util.cc.o censor.cc.o \
+	globalregistry.cc.o \
+	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
+	timetracker.cc.o
 # Every option name the source passes to config_file is a namespaced name; run from the tree
 TEST_CONFIG_NAMES_LINT = test/config_names/lint_test
 TEST_CONFIG_NAMES_LINT_O = \
@@ -950,6 +957,9 @@ $(TEST_CONFIG_NAMES_FILE):	$(TEST_CONFIG_NAMES_FILE_O)
 
 $(TEST_CONFIG_NAMES_GOLDEN):	$(TEST_CONFIG_NAMES_GOLDEN_O)
 	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_GOLDEN) $(TEST_CONFIG_NAMES_GOLDEN_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_NAMES_INCLUDE):	$(TEST_CONFIG_NAMES_INCLUDE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_INCLUDE) $(TEST_CONFIG_NAMES_INCLUDE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_CONFIG_NAMES_LINT):	$(TEST_CONFIG_NAMES_LINT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_LINT_O) $(CXXLIBS)
@@ -1814,7 +1824,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_decode/*.o $(TEST_HTTPD_DECODE) $(TEST_HTTPD_DECODE_FUZZ)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
-		$(TEST_CONFIG_NAMES_LINT)
+		$(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_INCLUDE)
 	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ) \
 		$(TEST_CONFIG_DEFINITION_GROUP) $(TEST_CONFIG_DEFINITION_READER)
 	@-rm -f test/alert_config/*.o $(TEST_ALERT_CONFIG_RATE) $(TEST_ALERT_CONFIG_RATE_FUZZ) \

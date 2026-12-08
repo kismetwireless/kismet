@@ -56,6 +56,7 @@ test/httpd_endpoint/endpoint_init_test
 test/config_names/names_test
 test/config_names/config_test
 test/config_names/golden_test
+test/config_names/include_test
 test/config_names/lint_test
 test/config_definition/definition_test
 test/config_definition/definition_fuzz
