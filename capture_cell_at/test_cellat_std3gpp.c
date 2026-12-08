@@ -155,14 +155,63 @@ int main(void) {
     n = parse_reg(C5GREG_RM520N, "+C5GREG:", "NR", obs, MAX_OBS);
     check(n == 1, "C5GREG registered -> 1 record");
     if (n == 1) {
-        /* TAC 0x1A2B00 = 1714944; CI computed here to avoid a hand-calc error */
-        char frag[64];
-        unsigned long ci = strtoul("1A2B4B017", NULL, 16);
+        /* TAC 0x1A2B00 = 1714944; CI 0x1A2B4B017 = 7024717847, past 32 bits.
+         * A literal, not strtoul(): on a 32-bit host strtoul saturates the
+         * same way the parser under test did. */
         check_has(obs[0], "\"tac\":1714944", "C5GREG TAC hex 1A2B00 -> 1714944");
-        snprintf(frag, sizeof(frag), "\"cell_id\":%lu", ci);
-        check_has(obs[0], frag, "C5GREG CI hex 1A2B4B017 decoded");
+        check_has(obs[0], "\"cell_id\":7024717847", "C5GREG CI hex 1A2B4B017 decoded");
         check_has(obs[0], "\"rat\":\"NR\"", "C5GREG AcT 11 -> NR");
         check_has(obs[0], "\"observation_type\":\"reg\"", "reg observation_type");
+    }
+
+    printf("== registration cell id widths (GSM 16, UTRAN 28, LTE 28, NR 36 bits) ==\n");
+    {
+        static const struct {
+            const char *resp;
+            const char *prefix;
+            const char *frag;   /* NULL: the cell id must be absent */
+            const char *what;
+        } cases[] = {
+            { "+CREG: 2,1,\"1A2B\",\"FFFF\",0\r\n\r\nOK", "+CREG:",
+              "\"cell_id\":65535", "GSM CI 0xFFFF kept" },
+            { "+CREG: 2,1,\"1A2B\",\"10000\",0\r\n\r\nOK", "+CREG:",
+              NULL, "GSM CI 0x10000 is no cell id" },
+            { "+CREG: 2,1,\"1A2B\",\"FFFFFFF\",2\r\n\r\nOK", "+CREG:",
+              "\"cell_id\":268435455", "UTRAN UC-Id 0xFFFFFFF kept" },
+            { "+CREG: 2,1,\"1A2B\",\"10000000\",2\r\n\r\nOK", "+CREG:",
+              NULL, "UTRAN UC-Id 0x10000000 is no cell id" },
+            { "+CEREG: 2,1,\"1A2B\",\"10000000\",7\r\n\r\nOK", "+CEREG:",
+              NULL, "LTE ECI 0x10000000 is no cell id" },
+            { "+C5GREG: 2,1,\"1A2B00\",\"FFFFFFFFF\",11\r\n\r\nOK", "+C5GREG:",
+              "\"cell_id\":68719476735", "NR NCI 2^36-1 kept" },
+            { "+C5GREG: 2,1,\"1A2B00\",\"1000000000\",11\r\n\r\nOK", "+C5GREG:",
+              NULL, "NR NCI 2^36 is no cell id" },
+            { "+C5GREG: 2,1,\"1A2B00\",\"FFFFFFFFFFFFFFFFFFFF\",11\r\n\r\nOK", "+C5GREG:",
+              NULL, "20-digit hex CI overflowing 64 bits is no cell id" },
+            /* CREG without <AcT>: RAT unknown, so the widest width applies */
+            { "+CREG: 2,1,\"1A2B\",\"1A2B9D138\"\r\n\r\nOK", "+CREG:",
+              "\"cell_id\":7025054008", "no AcT: 36-bit CI kept" },
+            { "+CREG: 2,1,\"1A2B\",\"1000000000\"\r\n\r\nOK", "+CREG:",
+              NULL, "no AcT: CI 2^36 is no cell id" },
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            n = parse_reg(cases[i].resp, cases[i].prefix, NULL, obs, MAX_OBS);
+            check(n == 1, cases[i].what);
+            if (n != 1)
+                continue;
+            if (cases[i].frag)
+                check_has(obs[0], cases[i].frag, cases[i].what);
+            else
+                check_lacks(obs[0], "\"cell_id\"", cases[i].what);
+            check_has(obs[0], "\"tac\":", "TAC still decoded");
+        }
+        /* an out-of-range CI with no TAC carries no identity at all */
+        check(parse_reg("+CREG: 2,1,\"\",\"10000\",0\r\n\r\nOK", "+CREG:", NULL,
+                        obs, MAX_OBS) == 0,
+              "GSM CI 0x10000 and no TAC -> 0 records");
+        check(parse_generic_serving("", "", "+CREG: 2,1,\"\",\"10000\",0\r\n\r\nOK",
+                                    "", "", "", obs, MAX_OBS) == 0,
+              "generic: GSM CI 0x10000 and no TAC -> 0 records");
     }
 
     printf("== COPS? (current operator) ==\n");

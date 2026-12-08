@@ -13,15 +13,35 @@
 #ifndef CELLAT_TACFIX_INC
 #define CELLAT_TACFIX_INC
 
+#include <inttypes.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+
+/* 1 if observation `obs` carries "cell_id":<cell_id> as the whole value, so
+ * 12 does not match 123. */
+static int cellat_obs_has_cell_id(const char *obs, uint64_t cell_id) {
+    char cid_needle[40];
+    int cid_len = snprintf(cid_needle, sizeof(cid_needle), "\"cell_id\":%" PRIu64, cell_id);
+    if (cid_len < 0 || (size_t) cid_len >= sizeof(cid_needle))
+        return 0;
+    const char *cid_p = obs;
+    for (;;) {
+        cid_p = strstr(cid_p, cid_needle);
+        if (cid_p == NULL)
+            return 0;
+        if (cid_p[cid_len] == ',' || cid_p[cid_len] == '}')
+            return 1;
+        cid_p += cid_len;
+    }
+}
 
 /* Substitute cached_tac for a "tac":0 whose observation matches cached_cell_id.
  * `obs` is a serialized observation JSON string, modified in place, bounded by
  * obssz. Returns 1 if a substitution was made, 0 otherwise (no "tac":0, or the
  * cell_id did not match). */
 static int cellat_apply_survey_tac(char *obs, size_t obssz,
-                                   unsigned long cached_cell_id,
+                                   uint64_t cached_cell_id,
                                    unsigned long cached_tac) {
     /* "tac":0 only ever appears followed by ',' (more fields) or '}' (last). */
     char *tac_p = strstr(obs, "\"tac\":0,");
@@ -30,18 +50,8 @@ static int cellat_apply_survey_tac(char *obs, size_t obssz,
     if (!tac_p)
         return 0;
 
-    /* The whole cell_id value, so 12 does not match 123 */
-    char cid_needle[32];
-    int cid_len = snprintf(cid_needle, sizeof(cid_needle), "\"cell_id\":%lu", cached_cell_id);
-    const char *cid_p = obs;
-    for (;;) {
-        cid_p = strstr(cid_p, cid_needle);
-        if (cid_p == NULL)
-            return 0;
-        if (cid_p[cid_len] == ',' || cid_p[cid_len] == '}')
-            break;
-        cid_p += cid_len;
-    }
+    if (!cellat_obs_has_cell_id(obs, cached_cell_id))
+        return 0;
 
     char new_tac[32];
     int new_tac_len = snprintf(new_tac, sizeof(new_tac), "\"tac\":%lu", cached_tac);

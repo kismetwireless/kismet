@@ -128,14 +128,15 @@ static int parse_xmci(const char *response, char json_out[][JSON_BUF_MAX],
 
         long mcc_n = 0, mnc_n = 0, rsrp_idx = 0, rsrq_idx = 0, snr_v = 0;
         long rsrp = 0, rsrq = 0, snr = 0;
-        unsigned long tac = 0, cell_id = 0, pci_u = 0, earfcn_u = 0;
+        unsigned long tac = 0, pci_u = 0, earfcn_u = 0;
+        uint64_t cell_id = 0;
 
         int h_mcc = parse_int(fields[1], &mcc_n) && mcc_n > 0 && mcc_n <= 999;
         size_t mnc_len = strlen(fields[2]);
         int h_mnc = h_mcc && parse_int(fields[2], &mnc_n) && mnc_n >= 0 &&
                     mnc_n <= 999 && mnc_len <= XMCI_MNC_MAX;
         int h_tac = parse_hex(fields[3], &tac) && tac <= 0xFFFF && tac != 0xFFFE;
-        int h_cell_id = parse_hex(fields[4], &cell_id) && cell_id <= 0x0FFFFFFF;
+        int h_cell_id = parse_u64(fields[4], 16, &cell_id) && cell_id <= 0x0FFFFFFF;
         int h_pci = parse_hex(fields[5], &pci_u) && pci_u <= 503;
         int h_earfcn = parse_hex(fields[6], &earfcn_u) && earfcn_u <= 262143 && earfcn_u != 0xFFFF;
         int h_ri = parse_int(fields[9], &rsrp_idx);

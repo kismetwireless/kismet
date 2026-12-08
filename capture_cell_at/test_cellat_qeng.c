@@ -219,6 +219,23 @@ static const char *SERVING_NR5G_NSA =
     "+QENG:\"NR5G-NSA\",460,01,747,-71,13,-11,627264,78,12,1\n"
     "OK\n";
 
+/* Cell id width (synthetic ids). An NR NCI is 36 bits and passes 32 on any
+ * host; an LTE ECI is 28 bits. One past the width, a 20-digit value that
+ * overflows 64 bits, and a negative are no cell id at all. */
+#define QENG_NR_CID(cid) \
+    "+QENG: \"servingcell\",\"NOCONN\",\"NR5G-SA\",\"TDD\",001,002," cid ",5," \
+    "BBB,620000,78,12,-88,-11,15,1,31\nOK\n"
+#define QENG_LTE_CID(cid) \
+    "+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",001,002," cid ",9,66436," \
+    "66,5,5,BBB,-96,-11,-56,14,0,-,29\nOK\n"
+static const char *SERVING_NR_CID_36BIT = QENG_NR_CID("1A2B9D138");
+static const char *SERVING_NR_CID_MAX = QENG_NR_CID("FFFFFFFFF");
+static const char *SERVING_NR_CID_OVER = QENG_NR_CID("1000000000");
+static const char *SERVING_NR_CID_20DIGIT = QENG_NR_CID("FFFFFFFFFFFFFFFFFFFF");
+static const char *SERVING_NR_CID_NEGATIVE = QENG_NR_CID("-1A");
+static const char *SERVING_LTE_CID_MAX = QENG_LTE_CID("FFFFFFF");
+static const char *SERVING_LTE_CID_OVER = QENG_LTE_CID("10000000");
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
@@ -680,6 +697,40 @@ int main(void) {
               "add_long into an empty object");
         char x[8] = "nope";
         check(cell_json_add_long(x, sizeof x, "c", 2) == -1, "add_long refuses a non-object");
+    }
+
+    printf("\n[cell id] 64-bit cell ids, range-checked per RAT\n");
+    n = parse_qeng_serving(SERVING_NR_CID_36BIT, obs, MAX_OBS);
+    check(n == 1, "36-bit NR row parsed");
+    if (n == 1)
+        check_has(obs[0], "\"cell_id\":7025054008", "36-bit NR cell id kept whole");
+    n = parse_qeng_serving(SERVING_NR_CID_MAX, obs, MAX_OBS);
+    check(n == 1, "2^36-1 NR row parsed");
+    if (n == 1)
+        check_has(obs[0], "\"cell_id\":68719476735", "NR cell id 2^36-1 kept");
+    n = parse_qeng_serving(SERVING_NR_CID_OVER, obs, MAX_OBS);
+    check(n == 1, "2^36 NR row parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"cell_id\"", "NR cell id 2^36 is no cell id");
+        check_has(obs[0], "\"pci\":5", "rest of the 2^36 row still decoded");
+    }
+    n = parse_qeng_serving(SERVING_NR_CID_20DIGIT, obs, MAX_OBS);
+    check(n == 1, "20-digit NR row parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "20-digit cell id overflowing 64 bits is no cell id");
+    n = parse_qeng_serving(SERVING_NR_CID_NEGATIVE, obs, MAX_OBS);
+    check(n == 1, "negative NR row parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "negative cell id is no cell id");
+    n = parse_qeng_serving(SERVING_LTE_CID_MAX, obs, MAX_OBS);
+    check(n == 1, "2^28-1 LTE row parsed");
+    if (n == 1)
+        check_has(obs[0], "\"cell_id\":268435455", "LTE cell id 2^28-1 kept");
+    n = parse_qeng_serving(SERVING_LTE_CID_OVER, obs, MAX_OBS);
+    check(n == 1, "2^28 LTE row parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"cell_id\"", "LTE cell id 2^28 is no cell id");
+        check_has(obs[0], "\"pci\":9", "rest of the 2^28 row still decoded");
     }
 
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);

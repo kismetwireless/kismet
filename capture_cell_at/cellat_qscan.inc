@@ -105,7 +105,8 @@ static int parse_qscan(const char *response, char json_out[][JSON_BUF_MAX],
         const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
         long earfcn = 0, pci = 0, rsrp = 0, rsrq = 0, band = 0;
         long bw = 0;
-        unsigned long cell_id = 0, tac = 0;
+        uint64_t cell_id = 0;
+        unsigned long tac = 0;
         int h_earfcn = 0, h_pci = 0;
         int h_rsrp = 0, h_rsrq = 0, h_band = 0, h_cell_id = 0, h_tac = 0;
         int h_bw = 0;
@@ -117,7 +118,7 @@ static int parse_qscan(const char *response, char json_out[][JSON_BUF_MAX],
         if (nf > 5) h_rsrp = parse_int(fields[5], &rsrp);
         if (nf > 6) h_rsrq = parse_int(fields[6], &rsrq);
         /* fields[7] = srxlev, fields[8] = squal (LTE) / scs (NR5G) */
-        if (nf > 9) h_cell_id = parse_hex(fields[9], &cell_id);
+        if (nf > 9) h_cell_id = parse_u64(fields[9], 16, &cell_id);
         if (nf > 10) h_tac = parse_hex(fields[10], &tac);
         /* LTE <bandwidth> is a RESOURCE-BLOCK count (25/50/100), not MHz
          * (see the cross-check in cellat_qeng.inc). The NR5G row's value

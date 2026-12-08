@@ -219,13 +219,14 @@ static int parse_reg(const char *response, const char *prefix,
     /* fields after split_fields: [0]=<n> [1]=<stat> [2]=<tac> [3]=<ci> [4]=<AcT> ... */
 
     long stat = -1;
-    unsigned long tac = 0, ci = 0;
+    unsigned long tac = 0;
+    uint64_t ci = 0;
     long act = -1;
     int have_tac = 0, have_ci = 0, have_act = 0;
 
     if (nf >= 2) parse_int(fields[1], &stat);
     if (nf >= 3) have_tac = parse_hex(fields[2], &tac);
-    if (nf >= 4) have_ci  = parse_hex(fields[3], &ci);
+    if (nf >= 4) have_ci  = parse_u64(fields[3], 16, &ci);
     if (nf >= 5) have_act = parse_int(fields[4], &act);
 
     const char *rat = rat_hint;
@@ -233,6 +234,9 @@ static int parse_reg(const char *response, const char *prefix,
         const char *m = stdat_act_to_rat(act);
         if (m) rat = m;
     }
+    /* Range-checked here too, so an out-of-range CI alone is no identity */
+    if (have_ci && ci > cell_id_max(rat))
+        have_ci = 0;
 
     /* registered == stat 1 (home) or 5 (roaming); but the load-bearing gate is
      * the presence of a cell identity, which the modem only fills when camped. */
@@ -601,7 +605,8 @@ static int parse_generic_serving(const char *c5greg, const char *cereg,
 
     /* 1. identity + rat from the first registration command that camped. */
     const char *rat = NULL;
-    unsigned long tac = 0, ci = 0;
+    unsigned long tac = 0;
+    uint64_t ci = 0;
     int have_tac = 0, have_ci = 0;
 
     struct { const char *resp; const char *prefix; const char *rat_hint; } regs[3] = {
@@ -618,16 +623,20 @@ static int parse_generic_serving(const char *c5greg, const char *cereg,
         int nf = split_fields(body, f, 10);
         long stat = -1, act = -1;
         int hact = 0, ht = 0, hc = 0;
-        unsigned long t = 0, c = 0;
+        unsigned long t = 0;
+        uint64_t c = 0;
         if (nf >= 2) parse_int(f[1], &stat);
         if (nf >= 3) ht = parse_hex(f[2], &t);
-        if (nf >= 4) hc = parse_hex(f[3], &c);
+        if (nf >= 4) hc = parse_u64(f[3], 16, &c);
         if (nf >= 5) hact = parse_int(f[4], &act);
+        const char *r = regs[i].rat_hint;
+        if (hact) { const char *m = stdat_act_to_rat(act); if (m) r = m; }
+        if (hc && c > cell_id_max(r))
+            hc = 0;
         if ((stat == 1 || stat == 5) && (ht || hc)) {
             have_tac = ht; tac = t;
             have_ci = hc; ci = c;
-            rat = regs[i].rat_hint;
-            if (hact) { const char *m = stdat_act_to_rat(act); if (m) rat = m; }
+            rat = r;
         }
         free(heap);
     }

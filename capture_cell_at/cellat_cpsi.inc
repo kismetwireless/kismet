@@ -213,8 +213,8 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
         char mcc_buf[8] = "", mnc_buf[8] = "";
         long pci = 0, earfcn = 0, band = 0, bw = 0;
         long rsrp = 0, rsrq = 0, snr = 0, rssi = 0;
-        unsigned long cell_id = 0, tac = 0;
-        long cell_dec = 0;
+        uint64_t cell_id = 0;
+        unsigned long tac = 0;
         int h_pci = 0, h_earfcn = 0, h_band = 0, h_bw = 0;
         int h_rsrp = 0, h_rsrq = 0, h_snr = 0, h_cell_id = 0, h_tac = 0;
         int h_rssi = 0;
@@ -234,8 +234,7 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
                 mnc = mnc_buf;
             }
             h_tac = parse_hex(fields[3], &tac);
-            h_cell_id = parse_int(fields[4], &cell_dec);
-            cell_id = (unsigned long)cell_dec;
+            h_cell_id = parse_u64(fields[4], 10, &cell_id);
             h_pci = parse_int(fields[5], &pci);
             h_band = parse_band_label(fields[6], &band);
             h_earfcn = parse_int(fields[7], &earfcn);
@@ -269,8 +268,7 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
                 mnc = mnc_buf;
             }
             h_tac = parse_hex(fields[3], &tac);
-            h_cell_id = parse_int(fields[4], &cell_dec);
-            cell_id = (unsigned long)cell_dec;
+            h_cell_id = parse_u64(fields[4], 10, &cell_id);
             h_pci = parse_int(fields[5], &pci);
             h_earfcn = parse_int(fields[6], &earfcn);
             h_rsrp = parse_int(fields[7], &rsrp);

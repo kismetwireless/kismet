@@ -214,7 +214,7 @@ typedef struct {
      *  - Supplement AT#RFSTS with PCI from AT#SERVINFO
      *  - Fix AT#CSURVC TAC=0 by substituting real TAC */
     unsigned long cached_tac;
-    unsigned long cached_cell_id;
+    uint64_t cached_cell_id;
     long cached_pci;
     int cached_valid;
 
@@ -1174,7 +1174,8 @@ static int parse_servinfo(const char *response, char json_out[][JSON_BUF_MAX],
         int nf = split_fields(body_copy, fields, 32);
 
         long earfcn = 0, rssi = 0, rsrp = 0;
-        unsigned long cell_id = 0, tac = 0;
+        uint64_t cell_id = 0;
+        unsigned long tac = 0;
         const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
         char mcc_buf[8] = "", mnc_buf[8] = "";
         int h_earfcn = 0, h_rssi = 0, h_rsrp = 0;
@@ -1191,7 +1192,7 @@ static int parse_servinfo(const char *response, char json_out[][JSON_BUF_MAX],
             mcc = mcc_buf;
             mnc = mnc_buf;
         }
-        if (nf > 4) h_cell_id = parse_hex(fields[4], &cell_id);
+        if (nf > 4) h_cell_id = parse_u64(fields[4], 16, &cell_id);
         if (nf > 5) h_tac = parse_hex(fields[5], &tac);
         /* fields[6] = DRX (NOT PCI — confirmed against Rev.8 §5.6.1.27) */
         /* fields[7] = SD (Service Domain) */
@@ -1266,6 +1267,14 @@ static int extract_kv_str(const char *str, const char *key, char *out, size_t ou
     return 1;
 }
 
+/* The hex value after `key` as a 64-bit integer; see parse_u64. */
+static int extract_kv_hex64(const char *str, const char *key, uint64_t *out) {
+    char val[32];
+    if (!extract_kv_str(str, key, val, sizeof(val)))
+        return 0;
+    return parse_u64(val, 16, out);
+}
+
 /*
  * Parse Telit AT#MONI response.
  *
@@ -1304,7 +1313,8 @@ static int parse_moni(const char *response, char json_out[][JSON_BUF_MAX],
         long rsrp = 0, rsrq = 0, rssi = 0, earfcn = 0;
         const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
         char mcc_buf[8] = "", mnc_buf[8] = "";
-        unsigned long tac = 0, cell_id = 0;
+        unsigned long tac = 0;
+        uint64_t cell_id = 0;
         long pci = 0;
         int h_rsrp = 0, h_rsrq = 0, h_rssi = 0, h_earfcn = 0;
         int h_tac = 0, h_cell_id = 0, h_pci = 0;
@@ -1323,12 +1333,12 @@ static int parse_moni(const char *response, char json_out[][JSON_BUF_MAX],
         h_rssi = extract_kv_int(body, "PWR:", &rssi);
 
         /* Id field: cell ID (hex) for serving, PCI (hex) for neighbors */
-        unsigned long id_val = 0;
-        if (extract_kv_hex(body, "Id:", &id_val)) {
+        uint64_t id_val = 0;
+        if (extract_kv_hex64(body, "Id:", &id_val)) {
             if (is_serving) {
                 cell_id = id_val;
                 h_cell_id = 1;
-            } else {
+            } else if (id_val <= LONG_MAX) {
                 pci = (long)id_val;
                 h_pci = 1;
             }
@@ -1421,8 +1431,9 @@ static int parse_csurvc(const char *response, char json_out[][JSON_BUF_MAX],
             /* Serving/carrier cell: earfcn,rxLev,mcc,mnc,cellId,tac,pci,cellStatus,rsrp,rsrq,bandwidth */
             long earfcn = 0, rssi = 0, rsrp = 0, rsrq = 0, pci = 0, bandwidth = 0;
             const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
-            long cell_id_l = 0;
-            unsigned long cell_id = 0, tac = 0;
+            long tac_l = 0;
+            uint64_t cell_id = 0;
+            unsigned long tac = 0;
             int h_earfcn = 0, h_rssi = 0, h_rsrp = 0, h_rsrq = 0;
             int h_cell_id = 0, h_tac = 0;
             int h_pci = 0, h_bandwidth = 0;
@@ -1433,12 +1444,9 @@ static int parse_csurvc(const char *response, char json_out[][JSON_BUF_MAX],
              * Keep the broadcast digit count. */
             mcc = plmn_field(fields[2]);
             mnc = plmn_field(fields[3]);
-            if (parse_int(fields[4], &cell_id_l)) {
-                cell_id = (unsigned long)cell_id_l;
-                h_cell_id = 1;
-            }
-            if (parse_int(fields[5], &cell_id_l)) {
-                tac = (unsigned long)cell_id_l;
+            h_cell_id = parse_u64(fields[4], 10, &cell_id);
+            if (parse_int(fields[5], &tac_l)) {
+                tac = (unsigned long)tac_l;
                 h_tac = 1;
             }
             h_pci = parse_int(fields[6], &pci);
@@ -1800,7 +1808,8 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
     if (!resp_copy) return 0;
 
     long pci = 0, earfcn = 0, band = 0, rsrp = 0, rsrq = 0, sinr = 0;
-    unsigned long cell_id = 0, tac = 0;
+    uint64_t cell_id = 0;
+    unsigned long tac = 0;
     const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
     char mcc_buf[8] = "", mnc_buf[8] = "";
     int h_pci = 0, h_earfcn = 0, h_band = 0, h_rsrp = 0, h_rsrq = 0, h_sinr = 0;
@@ -1842,7 +1851,9 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
             if (dot) *dot = '\0';
             h_sinr = parse_int(val, &sinr);
         } else if (strcmp(key, "CELL_ID") == 0) {
-            h_cell_id = parse_int(val, (long *)&cell_id);
+            const char *v = val;
+            while (*v == ' ' || *v == '\t') v++;
+            h_cell_id = parse_u64(v, 10, &cell_id);
         } else if (strcmp(key, "LAC_ID") == 0) {
             h_tac = parse_int(val, (long *)&tac);
         } else if (strcmp(key, "CGI") == 0) {
@@ -4601,7 +4612,7 @@ void capture_thread(kis_capture_handler_t *caph) {
                         char *cid_p = strstr(json_obs[i], "\"cell_id\":");
                         if (tac_p && cid_p) {
                             unsigned long t = strtoul(tac_p + 6, NULL, 10);
-                            unsigned long c = strtoul(cid_p + 10, NULL, 10);
+                            uint64_t c = strtoull(cid_p + 10, NULL, 10);
                             if (t > 0 && c > 0) {
                                 local->cached_tac = t;
                                 local->cached_cell_id = c;
@@ -4949,11 +4960,8 @@ void capture_thread(kis_capture_handler_t *caph) {
              * CSURVC 11-field lines have PCI -- extract from first observation
              * that matches the cached serving cell_id. */
             if (obs_count > 0 && local->cached_valid) {
-                char cid_needle[32];
-                snprintf(cid_needle, sizeof(cid_needle),
-                         "\"cell_id\":%lu", local->cached_cell_id);
                 for (int i = 0; i < obs_count; i++) {
-                    if (strstr(json_obs[i], cid_needle)) {
+                    if (cellat_obs_has_cell_id(json_obs[i], local->cached_cell_id)) {
                         char *pci_p = strstr(json_obs[i], "\"pci\":");
                         if (pci_p) {
                             long pv = strtol(pci_p + 6, NULL, 10);

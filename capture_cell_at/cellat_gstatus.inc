@@ -151,7 +151,7 @@ static int gstatus_lte_branch_rsrp(const char *response, long *out) {
  * (27439874)"), on the label's own line. In LTE mode "Cell ID:" occurrences
  * that are the tail of "NR5G Cell ID:" are skipped. Returns 1 if found.
  */
-static int gstatus_cell_id(const char *response, int is_nr, unsigned long *out) {
+static int gstatus_cell_id(const char *response, int is_nr, uint64_t *out) {
     const char *label = is_nr ? "NR5G Cell ID:" : "Cell ID:";
     size_t label_len = strlen(label);
     const char *p = response;
@@ -171,16 +171,14 @@ static int gstatus_cell_id(const char *response, int is_nr, unsigned long *out) 
         return 0;
     paren++;
     const char *eol = p + line_len;
+    while (paren < eol && (*paren == ' ' || *paren == '\t'))
+        paren++;
     char cid_buf[32];
     int bi = 0;
     while (paren + bi < eol && paren[bi] != ')' && bi < (int)sizeof(cid_buf) - 1)
         cid_buf[bi] = paren[bi], bi++;
     cid_buf[bi] = '\0';
-    long v;
-    if (!parse_int(cid_buf, &v) || v < 0)
-        return 0;
-    *out = (unsigned long)v;
-    return 1;
+    return parse_u64(cid_buf, 10, out);
 }
 
 /*
@@ -217,7 +215,8 @@ static int parse_gstatus_reply(const char *response, const char *follow,
     const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
     char mcc_buf[8] = "", mnc_buf[8] = "";
     long rsrp = 0, rsrq = 0, band = 0, bandwidth = 0;
-    unsigned long tac = 0, cell_id = 0;
+    unsigned long tac = 0;
+    uint64_t cell_id = 0;
     long earfcn = 0, pci = -1;
     int h_rsrp = 0, h_rsrq = 0, h_band = 0;
     int h_tac = 0, h_cell_id = 0, h_earfcn = 0, h_pci = 0;

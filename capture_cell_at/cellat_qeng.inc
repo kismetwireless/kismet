@@ -30,8 +30,12 @@
  * Requires JSON_BUF_MAX to be defined by the includer.
  */
 
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <stdarg.h>
-#include <stdint.h>   /* inject_prov_x's exchange stamps */
+#include <stdint.h>   /* inject_prov_x's exchange stamps, 64-bit cell ids */
+#include <stdlib.h>
 
 /* Extract the VALUE a single AT response line carries, or NULL if the line
  * carries no value (blank, "OK", an error, or a bare status word).
@@ -200,6 +204,35 @@ static int parse_hex(const char *s, unsigned long *out) {
         return 0;
     *out = val;
     return 1;
+}
+
+/* A cell id as an unsigned 64-bit integer in `base` (10 or 16). `long` is 32
+ * bits on armhf, too narrow for a 36-bit NR cell id. Strict: digits only (no
+ * sign, which strtoull would negate, and no space), and a value past 64 bits
+ * is refused rather than saturated. Returns 1 on success. */
+static int parse_u64(const char *s, int base, uint64_t *out) {
+    if (!s || !(base == 16 ? isxdigit((unsigned char) s[0]) : isdigit((unsigned char) s[0])))
+        return 0;
+    char *end;
+    errno = 0;
+    unsigned long long val = strtoull(s, &end, base);
+    if (errno == ERANGE || *end != '\0')
+        return 0;
+    *out = (uint64_t) val;
+    return 1;
+}
+
+/* Widest cell identity per RAT: NR NCI 36 bits (TS 38.413), LTE ECI 28 bits
+ * (TS 36.413), UTRAN UC-Id 28 bits (TS 25.401), GSM CI 16 bits (TS 24.008).
+ * An unknown RAT gets the widest. */
+static uint64_t cell_id_max(const char *rat) {
+    if (rat != NULL) {
+        if (strcmp(rat, "LTE") == 0 || strcmp(rat, "WCDMA") == 0)
+            return (UINT64_C(1) << 28) - 1;
+        if (strcmp(rat, "GSM") == 0)
+            return 0xFFFF;
+    }
+    return (UINT64_C(1) << 36) - 1;
 }
 
 /* BANDWIDTH ARRIVES IN THREE ENCODINGS, AND NONE OF THEM IS "MHz".
@@ -562,7 +595,7 @@ static int build_cell_json(char *buf, size_t buf_sz,
                            const char *rat, const char *duplex,
                            const char *mcc,
                            const char *mnc,
-                           unsigned long cell_id, int have_cell_id,
+                           uint64_t cell_id, int have_cell_id,
                            long pci, int have_pci,
                            unsigned long tac, int have_tac,
                            long earfcn, int have_earfcn,
@@ -581,6 +614,10 @@ static int build_cell_json(char *buf, size_t buf_sz,
 
     if (buf_sz == 0)
         return -1;
+
+    /* A cell id wider than its RAT allows is garbage, not a cell */
+    if (have_cell_id && cell_id > cell_id_max(rat))
+        have_cell_id = 0;
 
 #define JSON_START() cell_json_append(buf, buf_sz, &pos, "{")
 #define JSON_STR(key, val) do { \
@@ -605,6 +642,13 @@ static int build_cell_json(char *buf, size_t buf_sz,
         first = 0; \
     } \
 } while (0)
+#define JSON_U64(key, val, have) do { \
+    if (have) { \
+        cell_json_append(buf, buf_sz, &pos, "%s\"%s\":%" PRIu64, \
+                         first ? "" : ",", key, val); \
+        first = 0; \
+    } \
+} while (0)
 #define JSON_BOOL(key, val) do { \
     cell_json_append(buf, buf_sz, &pos, "%s\"%s\":%s", \
                      first ? "" : ",", key, val ? "true" : "false"); \
@@ -617,7 +661,7 @@ static int build_cell_json(char *buf, size_t buf_sz,
     JSON_STR("duplex", duplex);
     JSON_STR("mcc", mcc);
     JSON_STR("mnc", mnc);
-    JSON_ULONG("cell_id", cell_id, have_cell_id);
+    JSON_U64("cell_id", cell_id, have_cell_id);
     JSON_LONG("pci", pci, have_pci);
     JSON_ULONG("tac", tac, have_tac);
     JSON_LONG("earfcn", earfcn, have_earfcn);
@@ -636,6 +680,7 @@ static int build_cell_json(char *buf, size_t buf_sz,
 #undef JSON_STR
 #undef JSON_LONG
 #undef JSON_ULONG
+#undef JSON_U64
 #undef JSON_BOOL
 #undef JSON_END
 
@@ -796,7 +841,8 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
              * emitted. Setting it at the shared call site instead would make
              * NR5G-SA report a value lifted from an unrelated column. */
             long rsrp = 0, rsrq = 0, sinr = 0, rssi = 0, cqi = 0;
-            unsigned long cell_id = 0, tac = 0;
+            uint64_t cell_id = 0;
+            unsigned long tac = 0;
             int h_pci = 0, h_earfcn = 0, h_band = 0, h_bw = 0;
             int h_rsrp = 0, h_rsrq = 0, h_sinr = 0, h_cell_id = 0, h_tac = 0;
             int h_rssi = 0, h_cqi = 0;
@@ -808,7 +854,7 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
                  *   TAC,RSRP,RSRQ,RSSI,SINR,CQI */
                 if (nf > 4)  mcc = plmn_field(fields[4]);
                 if (nf > 5)  mnc = plmn_field(fields[5]);
-                if (nf > 6)  h_cell_id = parse_hex(fields[6], &cell_id);
+                if (nf > 6)  h_cell_id = parse_u64(fields[6], 16, &cell_id);
                 if (nf > 7)  h_pci = parse_int(fields[7], &pci);
                 if (nf > 8)  h_earfcn = parse_int(fields[8], &earfcn);
                 if (nf > 9)  h_band = parse_int(fields[9], &band);
@@ -832,7 +878,7 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
                  *   RSRP,RSRQ,SINR,scs,srxlev */
                 if (nf > 4)  mcc = plmn_field(fields[4]);
                 if (nf > 5)  mnc = plmn_field(fields[5]);
-                if (nf > 6)  h_cell_id = parse_hex(fields[6], &cell_id);
+                if (nf > 6)  h_cell_id = parse_u64(fields[6], 16, &cell_id);
                 if (nf > 7)  h_pci = parse_int(fields[7], &pci);
                 if (nf > 8)  h_tac = parse_hex(fields[8], &tac);
                 if (nf > 9)  h_earfcn = parse_int(fields[9], &earfcn);

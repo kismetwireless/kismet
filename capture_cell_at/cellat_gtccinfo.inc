@@ -242,12 +242,13 @@ static int parse_gtccinfo(const char *response, char json_out[][JSON_BUF_MAX],
         long mcc_n = 0, mnc_n = 0, pci = 0, earfcn = 0, band_code = 0;
         long band = 0, rb = 0, bw = 0, rsrp_idx = 0, rsrq_idx = 0;
         long rsrp = 0, rsrq = 0, snr_v = 0, snr = 0;
-        unsigned long tac = 0, cell_id = 0;
+        unsigned long tac = 0;
+        uint64_t cell_id = 0;
 
         int h_mcc = parse_int(fields[2], &mcc_n) && mcc_n >= 0 && mcc_n <= 999;
         int h_mnc = parse_int(fields[3], &mnc_n) && mnc_n >= 0 && mnc_n <= 999;
         int h_tac = parse_hex(fields[4], &tac);
-        int h_cell_id = parse_hex(fields[5], &cell_id);
+        int h_cell_id = parse_u64(fields[5], 16, &cell_id);
         int h_earfcn = parse_int(fields[6], &earfcn);
         int h_pci = parse_int(fields[7], &pci);
         int h_band;
