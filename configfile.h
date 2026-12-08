@@ -251,11 +251,8 @@ protected:
     enum class stray_group_line : uint8_t { bare_option, old_root };
     static constexpr size_t stray_group_line_kinds = 2;
 
-    struct stray_group_lines {
-        // The first max_reported_config_locations
-        std::vector<config_location> where;
-        size_t count = 0;
-    };
+    // Every one is kept, so an override file can drop those in the groups it replaces
+    using stray_group_lines = std::vector<config_stray_line>;
 
     // An old option name seen while parsing, with where it was first seen; the names are views
     // into the option name table
@@ -301,12 +298,14 @@ protected:
     // Note a key under an old group root name (source.wlan0.name); config_locker held
     void note_old_root_line(const std::string& in_key, const char *in_fname, int in_lineno);
 
-    void note_stray_group_line(size_t in_root, stray_group_line in_kind, const char *in_fname,
-            int in_lineno);
+    // in_key is lowercased and under the root's current name
+    void note_stray_group_line(size_t in_root, stray_group_line in_kind, const std::string& in_key,
+            const char *in_fname, int in_lineno);
 
-    // Remove the earlier groups an override file replaces (group_override_drops), before its
-    // keys are merged; config_locker held
-    void drop_overridden_groups(const std::map<std::string, std::vector<config_entity> >& in_override);
+    // Remove the earlier groups an override file replaces (group_override_drops), and the stray
+    // lines in them loaded before in_override_seq, before its keys are merged; config_locker held
+    void drop_overridden_groups(const std::map<std::string, std::vector<config_entity> >& in_override,
+            uint64_t in_override_seq);
 
 	void calculate_file_checksum();
 

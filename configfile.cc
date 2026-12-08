@@ -313,7 +313,7 @@ void config_file::store_bare_line(const std::string& in_line, const char *in_fna
         // Only <root>.<label> is a root line; an option needs a value.  The label is checked
         // when the definitions are fetched.
         if (key.size() == root.size() + 1 || key.find('.', root.size() + 1) != std::string::npos) {
-            note_stray_group_line(i, stray_group_line::bare_option, in_fname, in_lineno);
+            note_stray_group_line(i, stray_group_line::bare_option, key, in_fname, in_lineno);
             return;
         }
 
@@ -379,25 +379,23 @@ void config_file::note_old_root_line(const std::string& in_key, const char *in_f
         const auto legacy = legacy_config_name(config_group_roots[i].name);
 
         if (legacy && key_under(in_key, *legacy)) {
-            note_stray_group_line(i, stray_group_line::old_root, in_fname, in_lineno);
+            // Renamed, so an override of the group under its current name covers it
+            const auto renamed = std::string{config_group_roots[i].name} + in_key.substr(legacy->size());
+            note_stray_group_line(i, stray_group_line::old_root, renamed, in_fname, in_lineno);
             return;
         }
     }
 }
 
-void config_file::note_stray_group_line(size_t in_root, stray_group_line in_kind, const char *in_fname,
-        int in_lineno) {
-    auto& s = stray_lines[in_root][static_cast<size_t>(in_kind)];
-
-    if (s.where.size() < max_reported_config_locations)
-        s.where.push_back({in_fname, in_lineno});
-
-    s.count++;
+void config_file::note_stray_group_line(size_t in_root, stray_group_line in_kind, const std::string& in_key,
+        const char *in_fname, int in_lineno) {
+    stray_lines[in_root][static_cast<size_t>(in_kind)].push_back({in_key, {in_fname, in_lineno}, next_seq++});
 }
 
-void config_file::drop_overridden_groups(const std::map<std::string, std::vector<config_entity> >& in_override) {
-    for (const auto& r : config_group_roots) {
-        const std::string root{r.name};
+void config_file::drop_overridden_groups(const std::map<std::string, std::vector<config_entity> >& in_override,
+        uint64_t in_override_seq) {
+    for (size_t ri = 0; ri < config_group_roots.size(); ri++) {
+        const std::string root{config_group_roots[ri].name};
         const std::string first = root + ".";
         const std::string last = root + "/";
 
@@ -423,6 +421,9 @@ void config_file::drop_overridden_groups(const std::map<std::string, std::vector
 
         for (const auto& k : group_override_drops(root, over, base))
             config_map.erase(k);
+
+        for (auto& s : stray_lines[ri])
+            drop_overridden_stray_lines(root, over, in_override_seq, s);
     }
 }
 
@@ -635,8 +636,14 @@ int config_file::parse_opt_override(const std::string path, bool glob_path) {
     std::map<std::string, std::vector<config_entity> > override_config_map;
     std::map<std::string, int> override_config_map_dirty;
     int r;
+    uint64_t override_seq = 0;
 
     _MSG("Loading config override file '" + path + "'", MSGFLAG_INFO);
+
+    {
+        kis_lock_guard<kis_mutex> lk(config_locker, "config_file parse_opt_override seq");
+        override_seq = next_seq;
+    }
 
     // Parse into our submaps
     if (glob_path)
@@ -652,7 +659,7 @@ int config_file::parse_opt_override(const std::string path, bool glob_path) {
 
     // A tree group is one unit: an override replaces it, or every group, before the per-key merge
     if (use_names)
-        drop_overridden_groups(override_config_map);
+        drop_overridden_groups(override_config_map, override_seq);
 
     // Clobber or append existing values
     for (auto v : override_config_map) {
@@ -870,7 +877,14 @@ std::vector<config_definition> config_file::fetch_opt_definitions(const std::str
     const auto& rules = group_root ? config_group_roots[*ri] : default_config_group_rules;
 
     std::vector<config_definition_entry> entries;
-    std::array<stray_group_lines, stray_group_line_kinds> strays;
+
+    // The first max_reported_config_locations of each kind, and how many there are
+    struct stray_report {
+        std::vector<config_location> where;
+        size_t count = 0;
+    };
+
+    std::array<stray_report, stray_group_line_kinds> strays;
 
     {
         kis_lock_guard<kis_mutex> lk(config_locker, "config_file fetch_opt_definitions");
@@ -890,7 +904,14 @@ std::vector<config_definition> config_file::fetch_opt_definitions(const std::str
             for (auto i = config_map.lower_bound(key + "."); i != config_map.end() && i->first < last; ++i)
                 add(i->first, i->second);
 
-            strays = stray_lines[*ri];
+            for (size_t k = 0; k < stray_group_line_kinds; k++) {
+                const auto& lines = stray_lines[*ri][k];
+
+                for (size_t i = 0; i < lines.size() && i < max_reported_config_locations; i++)
+                    strays[k].where.push_back(lines[i].where);
+
+                strays[k].count = lines.size();
+            }
         }
     }
 

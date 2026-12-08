@@ -810,3 +810,20 @@ std::vector<std::string> group_override_drops(std::string_view in_root,
 
     return drops;
 }
+
+void drop_overridden_stray_lines(std::string_view in_root, const std::vector<config_override_key>& in_override,
+        uint64_t in_override_seq, std::vector<config_stray_line>& io_lines) {
+    const auto earlier = [in_override_seq](const config_stray_line& l) { return l.seq < in_override_seq; };
+
+    std::vector<std::string> base;
+
+    for (const auto& l : io_lines) {
+        if (earlier(l))
+            base.push_back(l.key);
+    }
+
+    const auto drop_list = group_override_drops(in_root, in_override, base);
+    const std::set<std::string> drops(drop_list.begin(), drop_list.end());
+
+    std::erase_if(io_lines, [&](const config_stray_line& l) { return earlier(l) && drops.count(l.key) > 0; });
+}
