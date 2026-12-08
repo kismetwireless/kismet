@@ -788,51 +788,50 @@ std::vector<std::string_view> base_sv_tokenize(const std::string_view& in_str,
 
     std::vector<std::string_view> ret;
 
-    size_t begin = 0;
-    size_t end = 0;
-    size_t next = 0;
-
     if (in_str.length() == 0)
         return ret;
 
-    while (begin < in_str.length() && begin != std::string_view::npos) {
-        if (in_quote.length() != 0 && in_str.find(in_quote, begin) == begin) {
+    if (in_split.length() == 0) {
+        ret.push_back(in_str);
+        return ret;
+    }
+
+    // Every pass returns, throws, or moves begin past a separator, so begin stays
+    // <= in_str.length(); a separator at the very end yields a final empty field
+    size_t begin = 0;
+
+    while (true) {
+        if (in_quote.length() != 0 && in_str.compare(begin, in_quote.length(), in_quote) == 0) {
             begin += in_quote.length();
 
-            if ((end = in_str.find(in_quote, begin)) == std::string_view::npos) {
+            const auto close = in_str.find(in_quote, begin);
+            if (close == std::string_view::npos) {
                 throw std::runtime_error("invalid string missing end delimiter");
             }
 
-            end += in_quote.length();
+            ret.push_back(in_str.substr(begin, close - begin));
 
-            printf("quoted block between %lu:%lu\n", begin, end);
-
-            if (end >= in_str.length()) {
-                ret.push_back(in_str.substr(begin, end - begin - 1));
+            const auto after = close + in_quote.length();
+            if (after == in_str.length())
                 return ret;
-            }
 
-            if ((next = in_str.find(in_split, end)) != end) {
+            if (in_str.compare(after, in_split.length(), in_split) != 0) {
                 throw std::runtime_error("invalid string, separated block not delimited");
             }
 
-            ret.push_back(in_str.substr(begin, end - begin - 1));
-
-            begin = next + in_split.length();
+            begin = after + in_split.length();
             continue;
         }
 
-        if ((end = in_str.find(in_split, end)) == std::string_view::npos) {
-            ret.push_back(in_str.substr(begin, end));
+        const auto end = in_str.find(in_split, begin);
+        if (end == std::string_view::npos) {
+            ret.push_back(in_str.substr(begin));
             return ret;
         }
 
-        end += in_split.length();
-        ret.push_back(in_str.substr(begin, end - begin - 1));
-        begin = end;
+        ret.push_back(in_str.substr(begin, end - begin));
+        begin = end + in_split.length();
     }
-
-    return ret;
 }
 
 std::vector<std::string_view> quote_sv_tokenize(const std::string_view& in_str,

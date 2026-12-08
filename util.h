@@ -316,7 +316,10 @@ std::vector<smart_word_token> base_str_tokenize(const std::string& in_str,
 // of the token, no abc"def ghi"
 std::vector<std::string> quote_str_tokenize(const std::string& in_str, const std::string& in_split);
 
-// Smart tokenizer that uses zero-copy string views
+// Smart tokenizer that uses zero-copy string views.  Empty fields are kept, including
+// a trailing one ("a," gives "a" and ""); an empty input gives no fields, and an empty
+// in_split returns the whole input as one field.  A field may be wrapped in in_quote;
+// a missing closing quote or text after it other than in_split throws runtime_error.
 std::vector<std::string_view> base_sv_tokenize(const std::string_view& in_str,
         const std::string& in_split, const std::string& in_quote);
 
