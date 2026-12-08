@@ -2198,6 +2198,40 @@ static bool check_gsmtap_frame(void) {
         printf("FAIL gsmtap_frame: a 3-byte 0xB0C0 was not declined\n");
         ok = false;
     }
+    /* 0xB0C0 wire version 0x06 (MDM9x15) in connected mode: channel types
+     * 5..8 are DL-CCCH, DL-DCCH, UL-CCCH and UL-DCCH, as on v7, and each
+     * frames under its own GSMTAP LTE-RRC sub-type with the PDU unchanged.
+     * Channel 3 was never seen on v6, so it stays unnamed and is declined.
+     * Synthetic record: PCI 1, EARFCN 100, SFN 0x145, SIB mask 0, a 6-byte
+     * PDU. kismetwireless/kismet#792. */
+    static const struct { uint8_t ct; int sub; } v6ch[] = {
+        { 0x05, 0 }, { 0x06, 1 }, { 0x07, 2 }, { 0x08, 3 }, { 0x03, -1 },
+    };
+    for (size_t i = 0; i < sizeof(v6ch) / sizeof(v6ch[0]); i++) {
+        static const uint8_t pdu[6] = { 0x50, 0x12, 0x34, 0x56, 0x78, 0x96 };
+        uint8_t rec[23] = { 0x06, 0x09, 0xB1, 0x00, 0x01, 0x00, 0x64, 0x00,
+                            0x45, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
+                            0x00 };
+        rec[10] = v6ch[i].ct;
+        memcpy(rec + 17, pdu, sizeof(pdu));
+        int m = diag_native_gsmtap_frame(0xB0C0, rec, sizeof(rec), frame,
+                                         sizeof(frame));
+        if (v6ch[i].sub < 0) {
+            if (m != 0) {
+                printf("FAIL gsmtap_frame: v6 ct 0x%02X framed (%d), want declined\n",
+                       v6ch[i].ct, m);
+                ok = false;
+            }
+            continue;
+        }
+        if (m != 16 + (int)sizeof(pdu) || frame[12] != (uint8_t)v6ch[i].sub ||
+                memcmp(frame + 16, pdu, sizeof(pdu)) != 0) {
+            printf("FAIL gsmtap_frame: v6 ct 0x%02X -> %d bytes, sub-type %d,"
+                   " want %zu bytes, sub-type %d\n", v6ch[i].ct, m,
+                   m > 12 ? frame[12] : -1, 16 + sizeof(pdu), v6ch[i].sub);
+            ok = false;
+        }
+    }
     /* LTE NAS, synthetic, with pinned frames: an EMM INFORMATION (07 61)
      * behind the NAS-OTA wrapper
      * frames on 0xB0E2 (downlink) and 0xB0ED (uplink flag set); 0xB0E1 frames

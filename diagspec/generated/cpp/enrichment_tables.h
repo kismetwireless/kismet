@@ -64,7 +64,7 @@ inline const std::map<int, std::string>& v20_channel_names() {
 inline const std::map<int, std::map<int, std::string>>& nonv20_channel_names() {
     static const std::map<int, std::map<int, std::string>> kTable = {
         {2, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}}},
-        {6, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}}},
+        {6, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}, {5, "DL-CCCH"}, {6, "DL-DCCH"}, {7, "UL-CCCH"}, {8, "UL-DCCH"}}},
         {7, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}, {5, "DL-CCCH"}, {6, "DL-DCCH"}, {7, "UL-CCCH"}, {8, "UL-DCCH"}}},
         {9, {{9, "BCCH-DL-SCH"}, {11, "PCCH"}}},
         {12, {{9, "BCCH-DL-SCH"}, {11, "PCCH"}}},
