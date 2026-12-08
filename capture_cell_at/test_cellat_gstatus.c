@@ -220,6 +220,60 @@ static const char *LTEINFO_9X30 =
     "CDMA HRPD: Chan BC Offset Phase Str\r\n"
     "\r\n\r\nOK\r\n";
 
+/* --- An EN-DC reply with the NR5G Cell ID ahead of the LTE one: the LTE
+ *     cell is the anchor's, not the NR leg's. --- */
+static const char *GSTATUS_ENDC_NR_CID_FIRST =
+    "!GSTATUS: \r\n"
+    "System mode:   ENDC       \tPS state:    Attached\r\n"
+    "NR5G TAC:        2b3c00     NR5G Cell ID:    1A2B9D138 (7025054008)\r\n"
+    "NR5G RSRP (dBm): -110       \tNR5G RSRQ (dB):  -14\r\n"
+    "LTE band:      B3     \t\tLTE bw:      20 MHz  \r\n"
+    "LTE Rx chan:   1300\r\n"
+    "PCC RxM RSSI:  -65\t\tRSRP (dBm):  -95\r\n"
+    "Tx Power:      0\t\tTAC:         1a2b (6699)\r\n"
+    "RSRQ (dB):     -10\t\tCell ID:     01a2b302 (27439874)\r\n"
+    "\r\nOK\r\n";
+
+/* --- Cell ID without its decimal: no "(...)" taken from a later line. --- */
+static const char *GSTATUS_CID_NO_DECIMAL =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "RSRQ (dB):     -10\t\tCell ID:     01a2b302\r\n"
+    "Tx Power:      0\t\tTAC:         1a2b (6699)\r\n"
+    "\r\nOK\r\n";
+
+/* --- A negative decimal Cell ID is not a cell. --- */
+static const char *GSTATUS_CID_NEGATIVE =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "RSRQ (dB):     -10\t\tCell ID:     01a2b302 (-5)\r\n"
+    "\r\nOK\r\n";
+
+/* --- Garbled or hostile signal values: out of range, not finite. --- */
+static const char *GSTATUS_BAD_SIGNAL =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "PCC Rx0 RSRP:  1e300\r\n"
+    "RSRQ (dB):     nan\t\tCell ID:     01a2b302 (27439874)\r\n"
+    "SINR (dB):     -inf\r\n"
+    "\r\nOK\r\n";
+
+static const char *GSTATUS_BAD_SIGNAL_INT =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "PCC Rx0 RSRP:  99999999999999999999\r\n"
+    "RSRQ (dB):     -1e300\r\n"
+    "SINR (dB):     infinity\r\n"
+    "\r\nOK\r\n";
+
+/* --- A garbled branch does not outrank the real one. --- */
+static const char *GSTATUS_BAD_BRANCH =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "PCC RxM RSSI:  -65\t\tRSRP (dBm):  1e300\r\n"
+    "PCC RxD RSSI:  -66\t\tRSRP (dBm):  -97\r\n"
+    "\r\nOK\r\n";
+
 /* --- No "System mode:" line: keep reading it as LTE. --- */
 static const char *GSTATUS_NO_MODE =
     "!GSTATUS: \r\n"
@@ -307,6 +361,7 @@ int main(void) {
         check_has(obs[0], "\"rsrq\":-15", "rsrq");
         check_has(obs[0], "\"pci\":123", "pci from AT!NRPCI?");
         check_has(obs[0], "\"tac\":1714944", "tac");
+        check_has(obs[0], "\"cell_id\":7025054008", "NR cell id");
     }
 
     printf("\n[6] LTE with its AT!LTEINFO? reply: pci and plmn\n");
@@ -326,6 +381,44 @@ int main(void) {
         check_has(obs[0], "\"bandwidth\":10", "bandwidth");
         check_has(obs[0], "\"rsrp\":-95", "rsrp");
     }
+
+    printf("\n[8] LTE cell id is not read out of the NR5G one\n");
+    n = parse_gstatus_reply(GSTATUS_ENDC_NR_CID_FIRST, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "rat LTE");
+        check_has(obs[0], "\"cell_id\":27439874", "LTE cell id");
+        check_lacks(obs[0], "7025054008", "not the NR5G cell id");
+    }
+    n = parse_gstatus_reply(GSTATUS_CID_NO_DECIMAL, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "no decimal on the line: no cell id");
+    n = parse_gstatus_reply(GSTATUS_CID_NEGATIVE, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"cell_id\"", "negative decimal: no cell id");
+
+    printf("\n[9] out-of-range and non-finite signal values are dropped\n");
+    n = parse_gstatus_reply(GSTATUS_BAD_SIGNAL, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"rsrp\"", "rsrp 1e300 dropped");
+        check_lacks(obs[0], "\"rsrq\"", "rsrq nan dropped");
+        check_lacks(obs[0], "\"sinr\"", "sinr -inf dropped");
+        check_has(obs[0], "\"cell_id\":27439874", "cell id still read");
+    }
+    n = parse_gstatus_reply(GSTATUS_BAD_SIGNAL_INT, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"rsrp\"", "rsrp past LONG_MAX dropped");
+        check_lacks(obs[0], "\"rsrq\"", "rsrq -1e300 dropped");
+        check_lacks(obs[0], "\"sinr\"", "sinr infinity dropped");
+    }
+    n = parse_gstatus_reply(GSTATUS_BAD_BRANCH, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"rsrp\":-97", "garbled branch skipped");
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;

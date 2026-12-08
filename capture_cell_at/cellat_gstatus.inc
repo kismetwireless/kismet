@@ -96,14 +96,25 @@ static const char *extract_gstatus_lte_field(const char *response, const char *l
 
 /*
  * A signal value: an integer, or a decimal truncated toward zero ("-8.0",
- * "18.2"). Returns 1 if `s` starts with a number.
+ * "18.2"). Returns 1 if `s` starts with a number within +/-GSTATUS_DB_MAX;
+ * anything else (out of range, nan, inf) is taken as not present.
  */
+#define GSTATUS_DB_MAX 200
+
 static int gstatus_parse_num(const char *s, long *out) {
-    if (parse_int(s, out))
+    long l;
+    if (parse_int(s, &l)) {
+        if (l < -GSTATUS_DB_MAX || l > GSTATUS_DB_MAX)
+            return 0;
+        *out = l;
         return 1;
+    }
     char *end;
     double v = strtod(s, &end);
     if (end == s)
+        return 0;
+    /* also false for nan */
+    if (!(v >= -GSTATUS_DB_MAX && v <= GSTATUS_DB_MAX))
         return 0;
     *out = (long) v;
     return 1;
@@ -133,6 +144,43 @@ static int gstatus_lte_branch_rsrp(const char *response, long *out) {
         p += label_len;
     }
     return have;
+}
+
+/*
+ * The decimal in parentheses after a Cell ID label ("Cell ID:    01a2b302
+ * (27439874)"), on the label's own line. In LTE mode "Cell ID:" occurrences
+ * that are the tail of "NR5G Cell ID:" are skipped. Returns 1 if found.
+ */
+static int gstatus_cell_id(const char *response, int is_nr, unsigned long *out) {
+    const char *label = is_nr ? "NR5G Cell ID:" : "Cell ID:";
+    size_t label_len = strlen(label);
+    const char *p = response;
+    while ((p = strstr(p, label)) != NULL) {
+        if (!is_nr && p - response >= 5 && strncmp(p - 5, "NR5G ", 5) == 0) {
+            p += label_len;
+            continue;
+        }
+        break;
+    }
+    if (p == NULL)
+        return 0;
+    p += label_len;
+    size_t line_len = strcspn(p, "\r\n");
+    const char *paren = memchr(p, '(', line_len);
+    if (paren == NULL)
+        return 0;
+    paren++;
+    const char *eol = p + line_len;
+    char cid_buf[32];
+    int bi = 0;
+    while (paren + bi < eol && paren[bi] != ')' && bi < (int)sizeof(cid_buf) - 1)
+        cid_buf[bi] = paren[bi], bi++;
+    cid_buf[bi] = '\0';
+    long v;
+    if (!parse_int(cid_buf, &v) || v < 0)
+        return 0;
+    *out = (unsigned long)v;
+    return 1;
 }
 
 /*
@@ -176,7 +224,6 @@ static int parse_gstatus_reply(const char *response, const char *follow,
     int h_bandwidth = 0, h_sinr = 0;
     long sinr = 0;
     const char *f;
-    const char *p;
 
     /* Parse MCC-MNC (format: "001-001") */
     f = is_nr ? extract_gstatus_field(response, "NR5G MCC-MNC:")
@@ -194,22 +241,7 @@ static int parse_gstatus_reply(const char *response, const char *follow,
     }
 
     /* Cell ID: "... Cell ID:    1A2B9D138 (7025054008)" — use decimal in parens */
-    if ((p = strstr(response, "Cell ID:")) != NULL) {
-        const char *paren = strchr(p, '(');
-        if (paren) {
-            paren++;
-            char cid_buf[32];
-            int bi = 0;
-            while (paren[bi] && paren[bi] != ')' && bi < (int)sizeof(cid_buf) - 1)
-                cid_buf[bi] = paren[bi], bi++;
-            cid_buf[bi] = '\0';
-            long v;
-            if (parse_int(cid_buf, &v)) {
-                cell_id = (unsigned long)v;
-                h_cell_id = 1;
-            }
-        }
-    }
+    h_cell_id = gstatus_cell_id(response, is_nr, &cell_id);
 
     /* TAC (hex) */
     f = is_nr ? extract_gstatus_field(response, "NR5G TAC:")
