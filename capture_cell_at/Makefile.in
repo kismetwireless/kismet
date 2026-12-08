@@ -327,6 +327,16 @@ $(TEST_STD3GPP_BIN):	test_cellat_std3gpp.c cellat_std3gpp.inc cellat_generic.h c
 		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_STD3GPP_BIN) test_cellat_std3gpp.c
 endif
 
+# AT!GSTATUS? decode-core fuzz harness, built only on request, never by all.
+# Plain, it runs seeded random inputs; for libFuzzer:
+#   make test_cellat_gstatus_fuzz CC=clang \
+#       FUZZ_CFLAGS="-DKIS_UNIT_FUZZ -fsanitize=fuzzer,address,undefined"
+TEST_GSTATUS_FUZZ_BIN = test_cellat_gstatus_fuzz
+FUZZ_CFLAGS =
+
+$(TEST_GSTATUS_FUZZ_BIN):	test_cellat_gstatus_fuzz.c cellat_gstatus.inc cellat_qeng.inc
+		$(CC) $(CFLAGS) $(CPPFLAGS) $(FUZZ_CFLAGS) -o $(TEST_GSTATUS_FUZZ_BIN) test_cellat_gstatus_fuzz.c
+
 clean:
 	@-rm -f $(MONITOR_BIN)
 	@-rm -f $(PROBE_BIN)
@@ -336,6 +346,7 @@ clean:
 	@-rm -f $(TEST_XMCI_BIN)
 	@-rm -f $(TEST_RFSTS_BIN)
 	@-rm -f $(TEST_GSTATUS_BIN)
+	@-rm -f $(TEST_GSTATUS_FUZZ_BIN)
 	@-rm -f $(TEST_SERIAL_PORT_BIN)
 	@-rm -f $(TEST_STD3GPP_BIN)
 	@-rm -f $(TEST_SERIAL_BIN)
