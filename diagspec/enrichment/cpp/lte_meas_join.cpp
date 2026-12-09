@@ -22,12 +22,15 @@ namespace lte_meas_join {
 namespace {
 
 // The (channel NAME, RRC PDU) pair every rule keys on. Returns false for a
-// payload the Kaitai parse rejects, which both entry points ignore.
+// payload the Kaitai parse rejects, or one whose PDU it can't place, which
+// both entry points ignore.
 bool channel_and_pdu(const std::string& payload, std::string& chan,
                      std::string& pdu) {
     try {
         kaitai::kstream ks(payload);
         diag_0xb0c0_t rec(&ks);
+        if (!diag_0xb0c0_enrich::pdu_layout_trusted(rec.version(), rec.nonv20_has_mask()))
+            return false;
         chan = diag_0xb0c0_enrich::channel_name(rec.version(), rec.channel_type());
         pdu = rec.msg_data();
         return true;

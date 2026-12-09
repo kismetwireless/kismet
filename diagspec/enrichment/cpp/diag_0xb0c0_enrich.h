@@ -33,6 +33,11 @@ bool version_names_channel(uint8_t version, const std::string& name);
 // Derived logic: sib_mask bit N (1..31) set <=> SIB N present. bit0 unused.
 std::vector<int> sibs_present(uint32_t sib_mask);
 
+// False when msg_data() can't be the record's PDU: a v6/v7 record (versions
+// whose header always carries the u32 SIB bitmap) that the parse laid out
+// without it. Pass the parse's version() and nonv20_has_mask().
+bool pdu_layout_trusted(uint8_t version, bool nonv20_has_mask);
+
 }  // namespace diag_0xb0c0_enrich
 
 #endif  // DIAGSPEC_DIAG_0XB0C0_ENRICH_H

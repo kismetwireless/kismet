@@ -75,6 +75,21 @@ std::vector<int> sibs_present(uint32_t sib_mask) {
     return out;
 }
 
+// Versions whose header always carries the u32 SIB bitmap (17 bytes before the
+// PDU): v6 over a 504-record census (#792), v7 on every fixture. The parse
+// falls back to the bitmap-less 13-byte v2 shape for a record too short for
+// the bitmap, or one whose bitmap low half equals len - 13; for these versions
+// that fallback reads the bitmap's high half (or a header 4 bytes short) as
+// the PDU.
+static constexpr bool always_has_sib_mask(uint8_t version) {
+    return version == 0x06 || version == 0x07;
+}
+
+bool pdu_layout_trusted(uint8_t version, bool nonv20_has_mask) {
+    const bool mask_layout = version == 20 || nonv20_has_mask;
+    return mask_layout || !always_has_sib_mask(version);
+}
+
 // ---------------------------------------------------------------------------
 // The ASN.1/UPER PER decode of the msg_data blob is not done in this TU: it is
 // the uper + asn1_helpers + lte_rrc_sib* + lte_rrc_reconfig + lte_rrc_meas_report

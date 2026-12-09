@@ -75,6 +75,8 @@ void rrc_record(State& state, const std::string& payload, std::vector<Event>& ou
         const size_t hdr = static_cast<size_t>(rec.header_size());
         if (hdr > payload.size() || hdr + rec.msg_length() > payload.size())
             return;
+        if (!diag_0xb0c0_enrich::pdu_layout_trusted(rec.version(), rec.nonv20_has_mask()))
+            return;
         chan = diag_0xb0c0_enrich::channel_name(rec.version(), rec.channel_type());
         pdu = rec.msg_data();
         pci = static_cast<int32_t>(rec.pci());
