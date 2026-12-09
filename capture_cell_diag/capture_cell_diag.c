@@ -267,7 +267,11 @@ typedef struct {
     char src_name[64];      /* the source name, for messages */
     char *modem_firmware;
     char *modem_model;
-    char *name;             /* human label for message-bus lines */
+    char *name;             /* human label for message-bus lines: model +
+                             * source name, never an IMEI the bring-up
+                             * resolved (these lines get pasted into reports) */
+    char *hw_name;          /* the source's hardware label for OPENREPORT,
+                             * "<model> IMEI:<imei> DIAG" (shown in the UI) */
 
     /* The modem's own identity as this open read it: make / model /
      * firmware / IMEI over AT, or -- when no AT identity was possible -- the
@@ -608,6 +612,13 @@ typedef struct {
     } rawpkt;
 
 } local_diag_t;
+
+/* The IMEI as a status message may show it: only when the operator named the
+ * source by it (celldiag-<IMEI>). For a bare or USB name the bring-up
+ * resolves the IMEI itself, and these lines get pasted into bug reports. */
+static const char *shown_imei(const local_diag_t *local, const char *imei) {
+    return local->name_kind == CELL_NAME_IMEI ? imei : "of this source";
+}
 
 /* -----------------------------------------------------------------------
  * f3= preset table
@@ -2104,9 +2115,9 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
 
         if (upick < 0) {
             if (diag && diagsz)
-                snprintf(diag, diagsz, "IMEI %s answered on %s, but none of the "
-                         "%d serial interface(s) of that modem is %s%s",
-                         imei ? imei : "?", sibling_port, n_uc,
+                snprintf(diag, diagsz, "The modem answered on %s, but none of "
+                         "the %d serial interface(s) of that modem is %s%s",
+                         sibling_port, n_uc,
                          pin_if >= 0 ? "the profile's DIAG interface" :
                          "a DIAG interface", pin_if >= 0 ? "" :
                          "; pass diagport=usb:BUS-ADDR:IF");
@@ -3631,7 +3642,7 @@ static void anchor_complete(kis_capture_handler_t *caph, local_diag_t *local,
     if (diag_clockanchor_format_record(
             rec, sizeof(rec),
             local->source_uuid ? local->source_uuid :
-                (local->name ? local->name : ""),
+                (local->hw_name ? local->hw_name : ""),
             local->anchor.seq, local->anchor.edge, host_utc, mid_mono, ts64,
             rtt) != 0)
         return;
@@ -4100,7 +4111,7 @@ static int diag_at_rescan(kis_capture_handler_t *caph, local_diag_t *local,
     scan_report_ports(caph, who, "AT identify");
     snprintf(buf, sizeof(buf), "%s AT identify: IMEI %s not found while %d "
              "port(s) were held by another process; rescanning once in %ld ms",
-             who, imei_def, skipped, pause_ms);
+             who, shown_imei(local, imei_def), skipped, pause_ms);
     cf_send_message(caph, buf, MSGFLAG_INFO);
 
     usleep((useconds_t)pause_ms * 1000);
@@ -4141,14 +4152,14 @@ static int diag_scan_usb_for_imei(kis_capture_handler_t *caph,
         snprintf(buf, sizeof(buf),
                  "%s IMEI %s: the source names USB device %s; the AT identify "
                  "scan probes only that device's ports",
-                 local->name ? local->name : "celldiag", imei_def, scope);
+                 local->name ? local->name : "celldiag", shown_imei(local, imei_def), scope);
         cf_send_message(caph, buf, MSGFLAG_INFO);
     } else if (how == CELL_SCAN_SCOPE_DIAGPORT) {
         char buf[STATUS_MAX];
         snprintf(buf, sizeof(buf),
                  "%s IMEI %s: explicit diagport=%s is on USB device %s; the AT "
                  "identify scan probes only that device's ports",
-                 local->name ? local->name : "celldiag", imei_def, diagport,
+                 local->name ? local->name : "celldiag", shown_imei(local, imei_def), diagport,
                  scope);
         cf_send_message(caph, buf, MSGFLAG_INFO);
     }
@@ -4271,8 +4282,7 @@ static int diag_resolve_name(kis_capture_handler_t *caph, local_diag_t *local,
     free(local->modem_imei);
     local->modem_imei = dup;
 
-    snprintf(buf, sizeof(buf), "%s is the modem with IMEI %s", local->src_name,
-             imei);
+    snprintf(buf, sizeof(buf), "%s found its modem", local->src_name);
     cf_send_message(caph, buf, MSGFLAG_INFO);
     return 1;
 }
@@ -4330,7 +4340,7 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
             snprintf(msg, msg_sz, mismatch ?
                      "atport=%s answered AT but reported a different IMEI than %s" :
                      "atport=%s did not AT-identify as IMEI %s",
-                     atport_override, imei_def);
+                     atport_override, shown_imei(local, imei_def));
             goto fail;
         }
         snprintf(at_port, sizeof(at_port), "%s", atport_override);
@@ -4358,7 +4368,7 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
             snprintf(buf, sizeof(buf),
                      "%s IMEI %s on explicit MHI/wwan diagport=%s: AT identity "
                      "from %s",
-                     local->name ? local->name : "celldiag", imei_def,
+                     local->name ? local->name : "celldiag", shown_imei(local, imei_def),
                      diagport_override, at_port);
         } else {
             /* No answer: the node is held for a cellat session, absent, or
@@ -4374,7 +4384,7 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
                      "source, absent, or not named as an AT node), so proceeding "
                      "without AT identity (no firmware string; pass atport= for "
                      "verification)",
-                     local->name ? local->name : "celldiag", imei_def,
+                     local->name ? local->name : "celldiag", shown_imei(local, imei_def),
                      diagport_override);
         }
         cf_send_message(caph, buf, MSGFLAG_INFO);
@@ -4391,7 +4401,7 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
             snprintf(buf, sizeof(buf),
                      "%s IMEI %s not on any scanned AT port; proceeding on "
                      "explicit diagport=%s without AT identity",
-                     local->name ? local->name : "celldiag", imei_def,
+                     local->name ? local->name : "celldiag", shown_imei(local, imei_def),
                      diagport_override);
             cf_send_message(caph, buf, MSGFLAG_INFO);
         } else if (find_port_by_imei(imei_def, at_port, sizeof(at_port),
@@ -4414,11 +4424,11 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
                      "%s IMEI %s is not on any USB port; found on the non-USB AT "
                      "node %s (a PCIe/MHI modem), so its DIAG node is chosen by "
                      "name",
-                     local->name ? local->name : "celldiag", imei_def, at_port);
+                     local->name ? local->name : "celldiag", shown_imei(local, imei_def), at_port);
             cf_send_message(caph, buf, MSGFLAG_INFO);
         } else {
             snprintf(msg, msg_sz, "Modem IMEI %s not found on any serial port "
-                     "or non-USB (MHI/wwan) AT node", imei_def);
+                     "or non-USB (MHI/wwan) AT node", shown_imei(local, imei_def));
             goto fail;
         }
     }
@@ -4456,7 +4466,7 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
                      "%s IMEI %s: %s is held by pid %ld (its paired source), "
                      "which read this modem over AT and vouched for it; the "
                      "DIAG port is %s",
-                     local->name ? local->name : "celldiag", imei_def,
+                     local->name ? local->name : "celldiag", shown_imei(local, imei_def),
                      at_port, (long) g_scan_vouch_pid,
                      diagport_override[0] ? "the explicit diagport=" :
                      by_name ? "chosen by wwan/MHI node name" :
@@ -4488,7 +4498,7 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
                  "%s IMEI %s: model/firmware unresolved (opened without AT "
                  "identity); prov.model will read 'unknown', "
                  "not a silent 'modem'",
-                 local->name ? local->name : "celldiag", imei_def);
+                 local->name ? local->name : "celldiag", shown_imei(local, imei_def));
         cf_send_message(caph, buf, MSGFLAG_INFO);
     }
 
@@ -4811,6 +4821,10 @@ f3_default_done:
         char hw_desc[512];
         snprintf(hw_desc, sizeof(hw_desc), "%s IMEI:%s DIAG",
                  local->modem_model, imei_def);
+        free(local->hw_name);
+        local->hw_name = strdup(hw_desc);
+        snprintf(hw_desc, sizeof(hw_desc), "%s %s",
+                 local->modem_model, local->src_name);
         free(local->name);
         local->name = strdup(hw_desc);
     }
@@ -5368,14 +5382,20 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     else
         snprintf(hw_desc, sizeof(hw_desc), "%s %s", local->modem_model,
                  local->src_name);
-    local->name = strdup(hw_desc);
+    local->hw_name = strdup(hw_desc);
+    {
+        char log_name[512];
+        snprintf(log_name, sizeof(log_name), "%s %s", local->modem_model,
+                 local->src_name);
+        local->name = strdup(log_name);
+    }
 
     /* --- run the bring-up inline when the operator opted out of deferral --- */
     if (local->bringup.pending && !defer) {
         if (diag_bringup_run(caph, local, msg, STATUS_MAX) != 0)
             return -1;
-        /* diag_bringup_run replaced local->name with the real model. */
-        snprintf(hw_desc, sizeof(hw_desc), "%s", local->name);
+        /* diag_bringup_run replaced local->hw_name with the real model. */
+        snprintf(hw_desc, sizeof(hw_desc), "%s", local->hw_name);
     }
 
     /* --- decoder for the non-live paths (the live path arms it
@@ -6518,6 +6538,7 @@ int main(int argc, char *argv[]) {
         .modem_firmware = NULL,
         .modem_model = NULL,
         .name = NULL,
+        .hw_name = NULL,
         .diag_fd = -1,
         .no_mask = 0,
         .disabled = 0,
