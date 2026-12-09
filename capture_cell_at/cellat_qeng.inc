@@ -182,25 +182,35 @@ static int split_fields(char *line, char **fields, int max_fields) {
     return count;
 }
 
-/* Try to parse a decimal integer from a string. Returns 1 on success. */
+/* Try to parse a decimal integer from a string. A value outside `long` is
+ * refused rather than saturated. Returns 1 on success. */
 static int parse_int(const char *s, long *out) {
     if (!s || !*s || strcmp(s, "-") == 0)
         return 0;
     char *end;
+    errno = 0;
     long val = strtol(s, &end, 10);
-    if (end == s || *end != '\0')
+    if (end == s || *end != '\0' || errno == ERANGE)
         return 0;
     *out = val;
     return 1;
 }
 
-/* Try to parse a hex integer from a string. Returns 1 on success. */
+/* Try to parse a hex integer from a string. A sign, which strtoul would
+ * negate into a huge value, and a value outside `unsigned long` are refused.
+ * Returns 1 on success. */
 static int parse_hex(const char *s, unsigned long *out) {
-    if (!s || !*s || strcmp(s, "-") == 0)
+    if (!s || !*s)
+        return 0;
+    const char *p = s;
+    while (isspace((unsigned char) *p))
+        p++;
+    if (*p == '-' || *p == '+')
         return 0;
     char *end;
+    errno = 0;
     unsigned long val = strtoul(s, &end, 16);
-    if (end == s || *end != '\0')
+    if (end == s || *end != '\0' || errno == ERANGE)
         return 0;
     *out = val;
     return 1;
