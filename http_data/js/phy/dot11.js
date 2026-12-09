@@ -5,6 +5,7 @@ import { registerInsights } from './dot11_insights.js';
 import { registerAirspace } from './dot11_airspace.js';
 import { rateText, summaryText, linkParts } from './dot11_rates.js';
 import { rateHistoryView } from './dot11_ratehistory.js';
+import { elementName, subtagName, ouiText, sortedTags, hexBytes, hexdump } from './dot11_ietags.js';
 
 const phy = 'IEEE802.11';
 const base = 'kismet.device.base';
@@ -341,23 +342,6 @@ export function cryptToText(set) {
             out.push('WPA3-TRANSITION');
     }
     return out.join(' ');
-}
-
-// A hex string as hex-and-ASCII dump lines, 16 bytes to a line
-function hexdumpLines(hex) {
-    const bytes = [];
-    for (let i = 0; i + 1 < (hex ?? '').length; i += 2)
-        bytes.push(parseInt(hex.substr(i, 2), 16));
-
-    const lines = [];
-    for (let i = 0; i < bytes.length; i += 16) {
-        const chunk = bytes.slice(i, i + 16);
-        const hexPart = chunk.map((b) => b.toString(16).padStart(2, '0'))
-            .map((h, j) => (j === 8 ? ` ${h}` : h)).join(' ');
-        const ascii = chunk.map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
-        lines.push(`${hexPart.padEnd(48)}  ${ascii}`);
-    }
-    return lines;
 }
 
 // Which EAPOL handshake messages (1-4) were seen, as a bit set
@@ -861,30 +845,70 @@ function registerDetails(kismet) {
                     if (state.sig === sig)
                         return undefined;
                     state.sig = sig;
-                    return ieTags(tags);
+                    return el('div', {}, el('div', { class: 'df-group-title' }, 'IE tags'), ieTagTable(tags));
                 },
             },
         ];
         return all.filter(Boolean);
     }
 
-    // The information elements (IE tags) in the beacon, as a table with a hex dump
-    function ieTags(tags) {
-        const rows = Object.values(tags).map((tag) => {
-            const label = [el('b', {}, String(tag['dot11.ietag.number']))];
-            if (tag['dot11.ietag.oui']) {
-                const oui = tag['dot11.ietag.oui'].toString(16).padStart(6, '0').replace(/(..)(?!$)/g, '$1:');
-                label.push(el('div', {}, tag['dot11.ietag.oui_manuf'] ? `${oui} (${tag['dot11.ietag.oui_manuf']})` : oui));
+    // The IE tags as the old UI drew them: the tag number and name, OUI and
+    // subtag, beside a hex and ASCII dump.  Tags can hold names, addresses and
+    // locations, so censor mode hides the dumps.
+    function ieTagTable(content) {
+        const it = 'dot11.ietag';
+        const rows = sortedTags(content).map((tag) => {
+            const n = tag[`${it}.number`];
+            const name = elementName(n);
+            const label = [el('div', {}, el('b', {}, String(n)), name ? ` ${name}` : null)];
+            const oui = ouiText(tag[`${it}.oui`]);
+            if (oui) {
+                const manuf = tag[`${it}.oui_manuf`];
+                label.push(el('div', {}, typeof manuf === 'string' && manuf ? `${oui} (${manuf})` : oui));
             }
-            if (tag['dot11.ietag.subtag'] >= 0)
-                label.push(el('div', {}, `Subtag ${tag['dot11.ietag.subtag']}`));
-            return el('tr', {},
-                el('td', { style: { verticalAlign: 'top', whiteSpace: 'nowrap' } }, label),
-                el('td', {}, el('pre', { class: 'mono', style: { margin: 0 } }, hexdumpLines(tag['dot11.ietag.data']).join('\n'))));
+            const sub = tag[`${it}.subtag`];
+            if (Number.isInteger(sub) && sub >= 0) {
+                const subName = subtagName(n, sub, tag[`${it}.oui`]);
+                label.push(el('div', {}, subName ? `Subtag ${sub}: ${subName}` : `Subtag ${sub}`));
+            }
+            const lines = hexdump(hexBytes(tag[`${it}.data`]))
+                .map((l) => el('div', { class: 'ietag-line' }, el('code', {}, l.hex), el('code', {}, l.ascii)));
+            const dump = kismet.censor.active ? muted('Hidden in censor mode') :
+                (lines.length ? el('div', { class: 'ietag-scroll' }, lines) : muted('Empty'));
+            return el('tr', {}, el('td', { class: 'ietag-label' }, label), el('td', { class: 'ietag-dump' }, dump));
         });
-        return el('div', {},
-            el('div', { class: 'df-group-title' }, 'IE tags'),
-            el('table', { class: 'mini-table' }, el('tbody', {}, rows)));
+        return el('table', { class: 'ietag-table' }, el('tbody', {}, rows));
+    }
+
+    // Whether the server keeps IE tags (dot11.keep_ietags): true, false, or
+    // null when it doesn't say (older servers).  Asked when a panel needs it,
+    // at most once a minute, so a restart with the option changed shows up.
+    let keepIeTags;
+    let keepAskedAt = 0;
+    function keepsIeTags() {
+        if (Date.now() - keepAskedAt > 60000) {
+            keepAskedAt = Date.now();
+            api.post('system/memory.json', { fields: ['kismet.system.memory.settings'] })
+                .then((r) => {
+                    const set = r?.['kismet.system.memory.settings'];
+                    const v = set && typeof set === 'object' ? set.dot11_keep_ietags ?? set['dot11.keep_ietags'] : undefined;
+                    keepIeTags = v === undefined ? null : !!v;
+                })
+                .catch(() => { keepIeTags = null; });
+        }
+        return keepIeTags;
+    }
+
+    // What to say when an access point has no IE tags
+    function ieTagsMissing(keep) {
+        const option = el('code', { class: 'ietag-option' }, 'dot11.keep_ietags=true');
+        if (keep === false)
+            return el('p', { class: 'muted ietag-note' }, 'This server doesn\'t keep IE tags.  To see them, set ', option,
+                ' in kismet_site.conf and restart Kismet.  Each SSID then keeps the tags from its last beacon or probe response, which uses more memory.');
+        if (keep === true)
+            return el('p', { class: 'muted ietag-note' }, 'No IE tags from this access point yet.');
+        return el('p', { class: 'muted ietag-note' }, 'No IE tags from this access point.  The server keeps them only when ',
+            option, ' is set in kismet_site.conf (dot11_keep_ietags on older servers).');
     }
 
     const probedFields = [
@@ -1462,6 +1486,38 @@ function registerDetails(kismet) {
                         },
                     },
                 ],
+            },
+        ],
+    });
+
+    // The IE tags of an access point's last beacon or probe response, or how
+    // to have the server keep them
+    ui.deviceDetails.add({
+        id: 'dot11_ietags', title: 'IE tags', priority: 6,
+        match: (dev) => dev[`${base}.phyname`] === phy && hasKeys(api.field(dev, beaconRec)),
+        fields: [
+            {
+                id: 'ie_tags_last', wide: true, field: `${beaconRec}/${as}.ie_tag_content`,
+                draw: (cell, tags, dev, state) => {
+                    const has = hasKeys(tags);
+                    const keep = has ? true : keepsIeTags();
+                    const ssids = Object.keys(api.field(dev, `${d}/${d}.advertised_ssid_map`) ?? {}).length +
+                        Object.keys(api.field(dev, `${d}/${d}.responded_ssid_map`) ?? {}).length;
+                    // String(): JSON makes undefined (not asked yet) and null (the server doesn't say) alike
+                    const sig = JSON.stringify([has ? tags : null, String(keep), ssids > 1]);
+                    if (state.sig === sig)
+                        return undefined;
+                    state.sig = sig;
+                    // Nothing until the server says whether it keeps them
+                    if (keep === undefined)
+                        return '';
+                    if (!has)
+                        return ieTagsMissing(keep);
+                    return el('div', {},
+                        el('p', { class: 'muted ietag-note' }, 'The information elements in the access point\'s last beacon or probe response.' +
+                            (ssids > 1 ? '  Each SSID\'s own tags show when you pick it under Advertised or Responded SSIDs.' : '')),
+                        ieTagTable(tags));
+                },
             },
         ],
     });
