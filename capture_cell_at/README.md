@@ -465,8 +465,8 @@ Two shorter names need no IMEI:
 | `cellat-usb<bus-port>` | the modem on that physical USB port, the `USB:` value `--list` shows (`cellat-usb1-5.1`). The scan opens only that USB device's ports, so no other modem is written to. The name follows the socket, not the modem: a different modem plugged in there is used instead |
 
 Both are resolved to the modem's IMEI when the source opens, and the open says
-which (`cellat-usb1-5.1 is the modem with IMEI … on /dev/ttyUSB3`). The source's
-UUID comes from the name, so it stays the same across restarts.
+which port it is on (`cellat-usb1-5.1 is the modem on /dev/ttyUSB3`). The
+source's UUID comes from the name, so it stays the same across restarts.
 
 **Manual method — check `dmesg` after plugging in the modem:**
 

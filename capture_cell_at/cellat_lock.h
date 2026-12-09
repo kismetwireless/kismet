@@ -191,7 +191,9 @@ void cellat_lock_note_write(cellat_lock_settings_t *cur,
  * one command family's values through another's. (A file with no backend line
  * predates the RAT-only backends and is QNWPREF.)
  * write: 0 ok, -1 errno. read: 1 found (orig filled), 0 absent,
- * -1 unreadable/malformed/another modem's (`err` says which). */
+ * -1 unreadable/malformed/another modem's (`err` says which, as a predicate
+ * of the file with no path or IMEI: the caller puts the file's name, as it
+ * may show it, in front). */
 int cellat_lock_state_write(const char *path, const char *imei,
                             const cellat_lock_settings_t *orig);
 int cellat_lock_state_read(const char *path, const char *imei, int backend,
@@ -202,6 +204,10 @@ int cellat_lock_state_read(const char *path, const char *imei, int backend,
  * entry when $HOME is unset), or "" with no home directory -- a lock then
  * cannot be saved, so it is refused. */
 void cellat_lock_default_state_path(const char *imei, char *out, size_t out_sz);
+
+/* The state-file path as messages show it: the default path, with "<imei>" in
+ * place of the IMEI unless `show_imei` (a source named by its IMEI). */
+void cellat_lock_shown_state_path(const char *imei, int show_imei, char *out, size_t out_sz);
 
 #ifdef __cplusplus
 }
