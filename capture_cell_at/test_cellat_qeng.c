@@ -36,6 +36,7 @@
 
 #ifdef CELL_SELFTEST
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -731,6 +732,47 @@ int main(void) {
     if (n == 1) {
         check_lacks(obs[0], "\"cell_id\"", "LTE cell id 2^28 is no cell id");
         check_has(obs[0], "\"pci\":9", "rest of the 2^28 row still decoded");
+    }
+
+    /* Expected values are literals: a strtol-computed expectation would
+     * saturate the same way on a 32-bit host and pass falsely. */
+    printf("\n[parse_int / parse_hex] out of range and signed hex refused\n");
+    {
+        long l = 7;
+        unsigned long u = 7;
+        check(parse_int("2147483647", &l) && l == 2147483647L, "parse_int 2^31-1");
+        check(parse_int("-2147483648", &l) && l == -2147483647L - 1, "parse_int -2^31");
+        check(parse_int("-102", &l) && l == -102, "parse_int negative");
+        l = 7;
+        check(!parse_int("99999999999999999999", &l) && l == 7,
+              "parse_int refuses a value past 64 bits, out untouched");
+        check(!parse_int("-99999999999999999999", &l) && l == 7,
+              "parse_int refuses a negative value past 64 bits");
+#if LONG_MAX == 2147483647L
+        check(!parse_int("2147483648", &l), "parse_int refuses 2^31 with a 32-bit long");
+        check(!parse_int("-2147483649", &l), "parse_int refuses -2^31-1 with a 32-bit long");
+#else
+        check(!parse_int("9223372036854775808", &l), "parse_int refuses 2^63 with a 64-bit long");
+        check(!parse_int("-9223372036854775809", &l), "parse_int refuses -2^63-1 with a 64-bit long");
+#endif
+        check(!parse_int("-", &l) && !parse_int("", &l) && !parse_int("12x", &l),
+              "parse_int refuses '-', empty and trailing junk");
+
+        check(parse_hex("1A2B", &u) && u == 0x1A2BUL, "parse_hex 1A2B");
+        check(parse_hex("FFFFFFFF", &u) && u == 0xFFFFFFFFUL, "parse_hex 2^32-1");
+        u = 7;
+        check(!parse_hex("-1", &u) && u == 7, "parse_hex refuses -1, out untouched");
+        check(!parse_hex(" -1A", &u) && u == 7, "parse_hex refuses a sign after spaces");
+        check(!parse_hex("+1A", &u) && u == 7, "parse_hex refuses '+'");
+        check(!parse_hex("-", &u) && !parse_hex("", &u) && !parse_hex("1G", &u),
+              "parse_hex refuses '-', empty and non-hex");
+        check(!parse_hex("FFFFFFFFFFFFFFFFF", &u) && u == 7,
+              "parse_hex refuses a value past 64 bits");
+#if ULONG_MAX == 4294967295UL
+        check(!parse_hex("100000000", &u), "parse_hex refuses 2^32 with a 32-bit long");
+#else
+        check(!parse_hex("10000000000000000", &u), "parse_hex refuses 2^64 with a 64-bit long");
+#endif
     }
 
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
