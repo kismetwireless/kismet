@@ -4279,12 +4279,22 @@ static int diag_resolve_name(kis_capture_handler_t *caph, local_diag_t *local,
         snprintf(msg, msg_sz, "%s: out of memory", local->src_name);
         return 0;
     }
-    free(local->modem_imei);
+    char *old_imei = local->modem_imei;
     local->modem_imei = dup;
+    free(old_imei);
 
     snprintf(buf, sizeof(buf), "%s found its modem", local->src_name);
     cf_send_message(caph, buf, MSGFLAG_INFO);
     return 1;
+}
+
+/* Replace an owned string with a copy of val. The slot never holds a freed
+ * pointer, even briefly: the capture thread is cancelled asynchronously, and
+ * main() frees these at exit. */
+static void diag_replace_str(char **slot, const char *val) {
+    char *old = *slot;
+    *slot = strdup(val);
+    free(old);
 }
 
 static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
@@ -4292,8 +4302,9 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
     char buf[STATUS_MAX];
     if (local->name_kind != CELL_NAME_IMEI && local->modem_imei == NULL &&
         !diag_resolve_name(caph, local, msg, msg_sz)) {
-        free(local->bringup.profiles_dir);
+        char *old_dir = local->bringup.profiles_dir;
         local->bringup.profiles_dir = NULL;
+        free(old_dir);
         local->bringup.pending = 0;
         return -1;
     }
@@ -4444,10 +4455,8 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
      * reported its first pass itself, before overwriting it. */
     scan_report_ports(caph, local->name ? local->name : "celldiag",
                       rescanned ? "AT identify rescan" : "AT identify");
-    free(local->modem_firmware);
-    free(local->modem_model);
-    local->modem_firmware = strdup(fw_buf);
-    local->modem_model = strdup(fw_buf);
+    diag_replace_str(&local->modem_firmware, fw_buf);
+    diag_replace_str(&local->modem_model, fw_buf);
 
     /* What this open will report as the modem's identity. A found AT
      * port means the modem answered for itself; anything else (an MHI node
@@ -4499,8 +4508,7 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
      * is the intended path for a fused cellat+celldiag MHI capture (the AT node
      * is held by the cellat source), so escalating here would cry wolf. */
     if (!local->modem_model || !local->modem_model[0]) {
-        free(local->modem_model);
-        local->modem_model = strdup("unknown");
+        diag_replace_str(&local->modem_model, "unknown");
         snprintf(buf, sizeof(buf),
                  "%s IMEI %s: model/firmware unresolved (opened without AT "
                  "identity); prov.model will read 'unknown', "
@@ -4669,8 +4677,7 @@ f3_default_done:
                      diag_port, strerror(errno));
         goto fail;
     }
-    free(local->diag_path);
-    local->diag_path = strdup(diag_port);
+    diag_replace_str(&local->diag_path, diag_port);
     bringup_phase_lap(&phases, "port_open");
 
     memset(&local->reader, 0, sizeof(local->reader));
@@ -4829,12 +4836,10 @@ f3_default_done:
         char hw_desc[512];
         snprintf(hw_desc, sizeof(hw_desc), "%s IMEI:%s DIAG",
                  local->modem_model, imei_def);
-        free(local->hw_name);
-        local->hw_name = strdup(hw_desc);
+        diag_replace_str(&local->hw_name, hw_desc);
         snprintf(hw_desc, sizeof(hw_desc), "%s %s",
                  local->modem_model, local->src_name);
-        free(local->name);
-        local->name = strdup(hw_desc);
+        diag_replace_str(&local->name, hw_desc);
     }
 
     free(profiles_dir);
@@ -4850,6 +4855,29 @@ fail:
     local->bringup.pending = 0;
     local->bringup.elapsed_ms = bringup_elapsed_ms(&t_start);
     return -1;
+}
+
+/* Free what an earlier open in this process left (a server can open again on
+ * the same connection after a failed open), so nothing leaks or carries over,
+ * like an old replay= file. The capture thread is their only other user, and
+ * the framework refuses an open while one is running or still leaving. */
+static void diag_open_release(local_diag_t *local) {
+    free(local->diag_path);
+    local->diag_path = NULL;
+    free(local->replay_path);
+    local->replay_path = NULL;
+    free(local->modem_imei);
+    local->modem_imei = NULL;
+    free(local->modem_firmware);
+    local->modem_firmware = NULL;
+    free(local->modem_model);
+    local->modem_model = NULL;
+    free(local->name);
+    local->name = NULL;
+    free(local->hw_name);
+    local->hw_name = NULL;
+    free(local->bringup.profiles_dir);
+    local->bringup.profiles_dir = NULL;
 }
 
 int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
@@ -4872,6 +4900,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     local->replay_holding = 0;
     local->security_dropped = 0;
     local->teardown_lost = 0;
+    diag_open_release(local);
 
     if ((placeholder_len = cf_parse_interface(&placeholder, definition)) <= 0) {
         snprintf(msg, STATUS_MAX, "Unable to find interface in definition");
