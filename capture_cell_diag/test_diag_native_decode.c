@@ -2232,6 +2232,46 @@ static bool check_gsmtap_frame(void) {
             ok = false;
         }
     }
+    /* v6 and v7 always carry the SIB bitmap. A record the parse lays out
+     * without it is either cut short of the bitmap (the "PDU" is then the
+     * bitmap's high half) or one whose bitmap low half equals len - 13 (the
+     * header is then read 4 bytes short): both are declined, not framed. */
+    {
+        uint8_t sib[64];
+        size_t sl = unhex(kHex_b0c0_ident_v6_synthetic, sib, sizeof(sib));
+        for (size_t cut = 15; cut <= 16 && cut <= sl; cut++) {
+            for (uint8_t ver = 0x06; ver <= 0x07; ver++) {
+                sib[0] = ver;
+                int m = diag_native_gsmtap_frame(0xB0C0, sib, cut, frame, sizeof(frame));
+                if (m != 0) {
+                    printf("FAIL gsmtap_frame: v%u record cut to %zu bytes framed (%d),"
+                           " want declined\n", (unsigned)ver, cut, m);
+                    ok = false;
+                }
+            }
+        }
+        uint8_t rec[23] = { 0x07, 0x09, 0xB1, 0x00, 0x01, 0x00, 0x64, 0x00,
+                            0x45, 0x01, 0x05, 23 - 13, 0x00, 0x00, 0x00, 0x06,
+                            0x00, 0x50, 0x12, 0x34, 0x56, 0x78, 0x96 };
+        for (uint8_t ver = 0x06; ver <= 0x07; ver++) {
+            rec[0] = ver;
+            int m = diag_native_gsmtap_frame(0xB0C0, rec, sizeof(rec), frame, sizeof(frame));
+            if (m != 0) {
+                printf("FAIL gsmtap_frame: v%u bitmap low half == len - 13 framed (%d),"
+                       " want declined\n", (unsigned)ver, m);
+                ok = false;
+            }
+        }
+        /* v2 has no bitmap: its 13-byte header still frames. */
+        static const uint8_t v2[19] = { 0x02, 0x09, 0xB1, 0x00, 0x01, 0x00, 0x64,
+                                        0x00, 0x45, 0x01, 0x04, 0x06, 0x00, 0x40,
+                                        0x00, 0x00, 0x00, 0x00, 0x00 };
+        int m = diag_native_gsmtap_frame(0xB0C0, v2, sizeof(v2), frame, sizeof(frame));
+        if (m != 16 + 6 || memcmp(frame + 16, v2 + 13, 6) != 0) {
+            printf("FAIL gsmtap_frame: v2 PCCH -> %d bytes, want %d\n", m, 16 + 6);
+            ok = false;
+        }
+    }
     /* LTE NAS, synthetic, with pinned frames: an EMM INFORMATION (07 61)
      * behind the NAS-OTA wrapper
      * frames on 0xB0E2 (downlink) and 0xB0ED (uplink flag set); 0xB0E1 frames

@@ -307,6 +307,7 @@ typedef struct {
     char          lock_error[384];                      /* last failure; "" = none */
     char          pending_lock[CELLAT_LOCK_SET_MAX];    /* "" = nothing queued */
     char          lock_state_path[1024];
+    char          lock_state_shown[1024];  /* the path as messages show it */
     int           lock_state_written;   /* the state file holds lock_orig */
     int           lock_enabled;         /* bandlock=true: lock channels offered */
 
@@ -2661,7 +2662,7 @@ static int cellat_flag_true(char *definition, const char *name) {
 }
 
 static void cellat_lock_open(local_cell_t *local, kis_capture_handler_t *caph,
-                             const char *imei, char *definition,
+                             const char *imei, int show_imei, char *definition,
                              cf_params_interface_t *iface) {
     char resp[2048], buf[STATUS_MAX], err[512];
     cellat_lock_settings_t now;
@@ -2679,6 +2680,10 @@ static void cellat_lock_open(local_cell_t *local, kis_capture_handler_t *caph,
 
     cellat_lock_default_state_path(imei, local->lock_state_path,
                                    sizeof(local->lock_state_path));
+    /* The file is named by the IMEI, which a source not named by it keeps
+     * out of its messages */
+    cellat_lock_shown_state_path(imei, show_imei, local->lock_state_shown,
+                                 sizeof(local->lock_state_shown));
 
     /* Probed, never asserted from the vendor: only a modem that answers
      * the reads with usable values gets channels. The vendor picks which
@@ -2754,8 +2759,8 @@ static void cellat_lock_open(local_cell_t *local, kis_capture_handler_t *caph,
         /* Unreadable, malformed, or another modem's: never write over it, and
          * so never lock this session -- the next lock would replace it. */
         local->lock_orig = now;
-        snprintf(buf, sizeof(buf), "%s: band/RAT lock DISABLED for this session: %s",
-                 local->name, err);
+        snprintf(buf, sizeof(buf), "%s: band/RAT lock DISABLED for this session: %s %s",
+                 local->name, local->lock_state_shown, err);
         cf_send_message(caph, buf, MSGFLAG_ERROR);
         return;
     }
@@ -2768,11 +2773,11 @@ static void cellat_lock_open(local_cell_t *local, kis_capture_handler_t *caph,
             local->lock_state_written = 0;
             snprintf(buf, sizeof(buf), "%s: restored the band/RAT settings a previous "
                      "session left locked (%zu write(s)) from %s", local->name, n,
-                     local->lock_state_path);
+                     local->lock_state_shown);
             cf_send_message(caph, buf, MSGFLAG_INFO);
         } else {
             snprintf(local->lock_error, sizeof(local->lock_error),
-                     "restoring the settings from %s failed: %s", local->lock_state_path, err);
+                     "restoring the settings from %s failed: %s", local->lock_state_shown, err);
             snprintf(buf, sizeof(buf), "%s: %s -- the modem may still be locked; the "
                      "state file is kept, and AUTO or a close will try again",
                      local->name, local->lock_error);
@@ -2821,7 +2826,7 @@ static void cellat_lock_apply(local_cell_t *local, kis_capture_handler_t *caph,
                                     &local->lock_orig) != 0) {
             snprintf(local->lock_error, sizeof(local->lock_error),
                      "not locking to %s: cannot save the settings as found to %s (%s)",
-                     channel, local->lock_state_path, strerror(errno));
+                     channel, local->lock_state_shown, strerror(errno));
             snprintf(buf, sizeof(buf), "%s: %s", local->name, local->lock_error);
             cf_send_message(caph, buf, MSGFLAG_ERROR);
             return;
@@ -3131,9 +3136,17 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         }
         snprintf(imei_def, sizeof(imei_def), "%s", imei_buf);
         snprintf(device_path, sizeof(device_path), "%s", atport_override);
-        snprintf(buf, STATUS_MAX, "cellat using explicit atport=%s (IMEI %s "
-                 "verified); auto-detect skipped", device_path,
-                 name_kind == CELL_NAME_IMEI ? imei_buf : "of this source");
+        if (name_kind == CELL_NAME_IMEI)
+            snprintf(buf, STATUS_MAX, "cellat using explicit atport=%s (IMEI %s "
+                     "verified); auto-detect skipped", device_path, imei_buf);
+        else if (name_kind == CELL_NAME_USB)
+            snprintf(buf, STATUS_MAX, "cellat using explicit atport=%s (on USB "
+                     "port %s, and it reported an IMEI); auto-detect skipped",
+                     device_path, name_val);
+        else
+            snprintf(buf, STATUS_MAX, "cellat using explicit atport=%s (it "
+                     "answered AT and reported an IMEI); auto-detect skipped",
+                     device_path);
         cf_send_message(caph, buf, MSGFLAG_INFO);
     } else if (name_kind != CELL_NAME_IMEI) {
         /* A simple name: the one modem it can mean. Every candidate is
@@ -3737,7 +3750,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     }
 
     /* Band/RAT lock presets as this source's channels. */
-    cellat_lock_open(local, caph, imei_def, definition, *ret_interface);
+    cellat_lock_open(local, caph, imei_def, name_kind == CELL_NAME_IMEI, definition,
+                     *ret_interface);
 
     (*ret_interface)->capif = strdup(device_path);
     /* The hardware Kismet records for this source is the modem's own

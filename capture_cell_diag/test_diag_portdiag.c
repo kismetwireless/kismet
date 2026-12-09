@@ -155,7 +155,29 @@ static void test_min_buffer_nul_terminates(void) {
     CHECK(one[0] == '\0', "transport: 1-byte buffer NUL-terminated");
 }
 
+/* A NULL IMEI (a source not named by IMEI) leaves the IMEI out of every
+ * message, rather than printing a placeholder after "IMEI". */
+static void test_imei_withheld(void) {
+    const int ifs[] = {0, 2};
+    char out[1024];
+
+    diag_portdiag_format(NULL, "/dev/ttyUSB2", NULL, NULL, 0, out, sizeof(out));
+    CHECK(strstr(out, "IMEI") == NULL && strstr(out, "this source's modem") != NULL,
+          "format, no usb dev: %s", out);
+    diag_portdiag_format(NULL, "/dev/ttyUSB2", "usb3-1.4", ifs, 2, out, sizeof(out));
+    CHECK(strstr(out, "IMEI") == NULL && strstr(out, "this source's modem") != NULL &&
+          strstr(out, "{0,2}") != NULL, "format, ifaces: %s", out);
+    diag_portdiag_format_iface_missing(NULL, "/dev/ttyUSB2", "usb3-1.4", 4,
+                                       ifs, 2, out, sizeof(out));
+    CHECK(strstr(out, "IMEI") == NULL && strstr(out, "this source's modem") != NULL,
+          "iface_missing: %s", out);
+    diag_portdiag_format_transport(NULL, "wwan_mhi", out, sizeof(out));
+    CHECK(strstr(out, "IMEI") == NULL && strstr(out, "this source's modem") != NULL,
+          "transport: %s", out);
+}
+
 int main(void) {
+    test_imei_withheld();
     test_no_usb_device();
     test_ifaces_present();
     test_no_ttyusb_on_device();

@@ -208,10 +208,13 @@ static void test_state_file(void) {
     memset(&r, 0, sizeof(r));
     CHECK(cellat_lock_state_read(path, "351234567890123", CELLAT_LOCK_QNWPREF, &r, err, sizeof(err)) == 1 &&
           memcmp(&r, &o, sizeof(r)) == 0, "round trip: %s", err);
-    /* another modem's file is refused, loudly */
+    /* another modem's file is refused, loudly, without naming either IMEI or
+     * the path (which carries one): the caller adds the path it may show */
     err[0] = '\0';
     CHECK(cellat_lock_state_read(path, "999999999999999", CELLAT_LOCK_QNWPREF, &r, err, sizeof(err)) == -1 &&
-          strstr(err, "351234567890123") != NULL, "foreign IMEI: %s", err);
+          strstr(err, "another modem") != NULL && strstr(err, "351234567890123") == NULL &&
+          strstr(err, "999999999999999") == NULL && strstr(err, path) == NULL,
+          "foreign IMEI: %s", err);
     /* a malformed file is refused, never half-read */
     FILE *f = fopen(path, "w");
     fputs("imei=351234567890123\nmode_pref=AUTO\n", f);   /* no band keys */
@@ -223,6 +226,12 @@ static void test_state_file(void) {
     char p[512];
     cellat_lock_default_state_path("351234567890123", p, sizeof(p));
     CHECK(strstr(p, "cellat-lock-351234567890123.state") != NULL, "default path %s", p);
+    /* the path as messages show it: the IMEI only for a source named by it */
+    cellat_lock_shown_state_path("351234567890123", 1, p, sizeof(p));
+    CHECK(strstr(p, "cellat-lock-351234567890123.state") != NULL, "shown path %s", p);
+    cellat_lock_shown_state_path("351234567890123", 0, p, sizeof(p));
+    CHECK(strstr(p, "cellat-lock-<imei>.state") != NULL && strstr(p, "351234567890123") == NULL,
+          "hidden path %s", p);
 }
 
 /* The state file's home when the helper's environment has no $HOME, as under a

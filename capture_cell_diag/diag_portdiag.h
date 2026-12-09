@@ -20,7 +20,7 @@
 
 /* Compose an actionable DIAG-port-not-found message into `out`.
  *
- *   imei      - the modem IMEI being resolved (never NULL)
+ *   imei      - the modem IMEI being resolved, or NULL to withhold it
  *   at_port   - the AT port the IMEI was matched on (never NULL)
  *   usb_dev   - the USB device id the AT port resolved to, or NULL/"" if the
  *               USB device itself could not be resolved
@@ -29,6 +29,10 @@
  *
  * Always NUL-terminates `out` (truncating to fit). Returns the strlen it would
  * have written (like snprintf), so a caller can detect truncation.
+ *
+ * In all three formatters a NULL `imei` withholds it: the message names "this
+ * source's modem" instead. The caller passes NULL for a source not named by
+ * IMEI, since these lines end up in bug reports.
  */
 int diag_portdiag_format(const char *imei, const char *at_port,
                          const char *usb_dev, const int *ifaces, int n_ifaces,
@@ -40,7 +44,7 @@ int diag_portdiag_format(const char *imei, const char *at_port,
  * profile pins a non-ttyUSB DIAG transport fails with an explanation rather than
  * a bare "not found". Always NUL-terminates `out`; returns the snprintf length.
  *
- *   imei      - the modem IMEI being resolved (NULL -> "?")
+ *   imei      - the modem IMEI being resolved, or NULL to withhold it
  *   transport - the profile's port_detect.transport value (NULL/"" -> "?")
  */
 int diag_portdiag_format_transport(const char *imei, const char *transport,
@@ -54,7 +58,7 @@ int diag_portdiag_format_transport(const char *imei, const char *transport,
  * message must name THAT interface and list what was actually enumerated.
  * Always NUL-terminates `out`; returns the snprintf length (truncation-detectable).
  *
- *   imei      - the modem IMEI being resolved (never NULL)
+ *   imei      - the modem IMEI being resolved, or NULL to withhold it
  *   at_port   - the AT port the IMEI was matched on (never NULL)
  *   usb_dev   - the USB device id the AT port resolved to (never NULL/"")
  *   want_if   - the bInterfaceNumber the profile pinned but that is absent

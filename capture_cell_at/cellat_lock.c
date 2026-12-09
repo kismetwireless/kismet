@@ -659,7 +659,7 @@ int cellat_lock_state_read(const char *path, const char *imei, int backend,
     if (f == NULL) {
         if (errno == ENOENT)
             return 0;
-        snprintf(err, err_sz, "cannot read %s: %s", path, strerror(errno));
+        snprintf(err, err_sz, "cannot be read: %s", strerror(errno));
         return -1;
     }
     cellat_lock_settings_t s;
@@ -685,8 +685,8 @@ int cellat_lock_state_read(const char *path, const char *imei, int backend,
             /* Written into AT commands as a mode: never anything but one */
             char *dst = line[4] == 'l' ? s.rat_lte : s.rat_nr;
             if (v[0] != '\0' && (!is_mode(v) || strlen(v) >= sizeof(s.rat_lte))) {
-                snprintf(err, err_sz, "%s has an unusable %s '%.16s' -- not "
-                         "restoring from it", path, line, v);
+                snprintf(err, err_sz, "has an unusable %s '%.16s' -- not "
+                         "restoring from it", line, v);
                 fclose(f);
                 return -1;
             }
@@ -706,15 +706,14 @@ int cellat_lock_state_read(const char *path, const char *imei, int backend,
     }
     fclose(f);
     if (imei != NULL && strcmp(file_imei, imei) != 0) {
-        snprintf(err, err_sz, "%s holds settings for IMEI %s, not %s -- not "
-                 "restoring another modem's settings", path,
-                 file_imei[0] ? file_imei : "(none)", imei);
+        snprintf(err, err_sz, "holds settings for another modem -- not "
+                 "restoring them");
         return -1;
     }
     if (strcmp(file_backend, backend_name(backend)) != 0) {
-        snprintf(err, err_sz, "%s holds %s settings, and this modem locks with %s "
+        snprintf(err, err_sz, "holds %s settings, and this modem locks with %s "
                  "-- not restoring one command family's values through another",
-                 path, file_backend, backend_name(backend));
+                 file_backend, backend_name(backend));
         return -1;
     }
     int lte_ok = s.lte_band[0] == '\0' || (backend == CELLAT_LOCK_QCFG ?
@@ -722,14 +721,14 @@ int cellat_lock_state_read(const char *path, const char *imei, int backend,
                   strlen(s.lte_band) <= 16 && strtoull(s.lte_band, NULL, 16) != 0) :
                  is_band_list(s.lte_band));
     if (!lte_ok) {
-        snprintf(err, err_sz, "%s has an unusable lte_band '%s' -- not restoring from it",
-                 path, s.lte_band);
+        snprintf(err, err_sz, "has an unusable lte_band '%s' -- not restoring from it",
+                 s.lte_band);
         return -1;
     }
     if (!have_mode || (backend == CELLAT_LOCK_QNWPREF && (!have_lte || !have_nr)) ||
         (backend == CELLAT_LOCK_QCFG && (!have_lte || s.lte_band[0] == '\0'))) {
-        snprintf(err, err_sz, "%s is incomplete (mode_pref%s required) -- not "
-                 "restoring from it", path,
+        snprintf(err, err_sz, "is incomplete (mode_pref%s required) -- not "
+                 "restoring from it",
                  backend == CELLAT_LOCK_QNWPREF ? ", lte_band and nr5g_band are" : " is");
         return -1;
     }
@@ -746,4 +745,8 @@ void cellat_lock_default_state_path(const char *imei, char *out, size_t out_sz) 
         snprintf(out, out_sz, "%s/.kismet/cellat-lock-%s.state", home, imei ? imei : "");
     else if (out_sz > 0)
         out[0] = '\0';
+}
+
+void cellat_lock_shown_state_path(const char *imei, int show_imei, char *out, size_t out_sz) {
+    cellat_lock_default_state_path(show_imei ? imei : "<imei>", out, out_sz);
 }

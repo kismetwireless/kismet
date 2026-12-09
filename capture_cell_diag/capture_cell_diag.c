@@ -4337,10 +4337,17 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
         if (!identify_modem(atport_override, fw_buf, sizeof(fw_buf),
                             imei_buf, sizeof(imei_buf), imei_def, &mismatch,
                             &ident)) {
-            snprintf(msg, msg_sz, mismatch ?
-                     "atport=%s answered AT but reported a different IMEI than %s" :
-                     "atport=%s did not AT-identify as IMEI %s",
-                     atport_override, shown_imei(local, imei_def));
+            if (local->name_kind == CELL_NAME_IMEI)
+                snprintf(msg, msg_sz, mismatch ?
+                         "atport=%s answered AT but reported a different IMEI than %s" :
+                         "atport=%s did not AT-identify as IMEI %s",
+                         atport_override, imei_def);
+            else
+                snprintf(msg, msg_sz, mismatch ?
+                         "atport=%s answered AT but reported a different IMEI than "
+                         "this source's modem" :
+                         "atport=%s did not AT-identify as this source's modem",
+                         atport_override);
             goto fail;
         }
         snprintf(at_port, sizeof(at_port), "%s", atport_override);
@@ -4610,7 +4617,8 @@ f3_default_done:
         char portdiag[STATUS_MAX];
         portdiag[0] = '\0';
         if (!find_diag_port(at_port, diag_port, sizeof(diag_port),
-                            imei_def, portdiag, sizeof(portdiag),
+                            local->name_kind == CELL_NAME_IMEI ? imei_def : NULL,
+                            portdiag, sizeof(portdiag),
                             have_pd ? &pd_desc : NULL)) {
             /* Actionable failure: which USB device matched, which
              * ttyUSB interfaces were seen, and what to do. */
@@ -6601,6 +6609,7 @@ int main(int argc, char *argv[]) {
     free(local.modem_firmware);
     free(local.modem_model);
     free(local.name);
+    free(local.hw_name);
     free(local.source_uuid);
 
     return 0;
