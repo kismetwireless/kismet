@@ -129,6 +129,16 @@ static const char *kHex_b0c0_ident_rm520ngl =
 static const expect_t kExp_b0c0_ident_rm520ngl[] = {
         {"LTE", 0xB0C0, 20, 5200, false, false, 0.0, false, 0.0, true, "001", "001", 9029, 1193046},
 };
+/* LTE SIB1 identity -- wire version 0x06 (MDM9x15, e.g. Sierra EM7305), which
+ * shares v7's 17-byte header: pci u16@4, earfcn u16@6, sfn u16@8, channel @10
+ * (0x02 = BCCH-DL-SCH), SIB bitmap u32@11, length u16@15. Fully synthetic:
+ * a hand-encoded SIB1 for PLMN 001/01, TAC 0x1234, cell 0xABCDE1, band 1,
+ * PCI 1, EARFCN 100. kismetwireless/kismet#792. */
+static const char *kHex_b0c0_ident_v6_synthetic =
+        "0609b10001006400450102020000000f004040040312340abcde181800103000";
+static const expect_t kExp_b0c0_ident_v6_synthetic[] = {
+        {"LTE", 0xB0C0, 1, 100, false, false, 0.0, false, 0.0, true, "001", "01", 4660, 11259361},
+};
 /* NR SIB1 identity -- 0xB821 v12, BCCH-DL-SCH (pdu_id 2), 23-byte header.
  * SYNTHETIC, built for this test: PLMN 001/01, TAC 0x1234, NCI 0xABCDE1,
  * PCI 7, NR-ARFCN 100; the PDU is a UPER BCCH-DL-SCH-Message carrying only
@@ -2188,6 +2198,40 @@ static bool check_gsmtap_frame(void) {
         printf("FAIL gsmtap_frame: a 3-byte 0xB0C0 was not declined\n");
         ok = false;
     }
+    /* 0xB0C0 wire version 0x06 (MDM9x15) in connected mode: channel types
+     * 5..8 are DL-CCCH, DL-DCCH, UL-CCCH and UL-DCCH, as on v7, and each
+     * frames under its own GSMTAP LTE-RRC sub-type with the PDU unchanged.
+     * Channel 3 was never seen on v6, so it stays unnamed and is declined.
+     * Synthetic record: PCI 1, EARFCN 100, SFN 0x145, SIB mask 0, a 6-byte
+     * PDU. kismetwireless/kismet#792. */
+    static const struct { uint8_t ct; int sub; } v6ch[] = {
+        { 0x05, 0 }, { 0x06, 1 }, { 0x07, 2 }, { 0x08, 3 }, { 0x03, -1 },
+    };
+    for (size_t i = 0; i < sizeof(v6ch) / sizeof(v6ch[0]); i++) {
+        static const uint8_t pdu[6] = { 0x50, 0x12, 0x34, 0x56, 0x78, 0x96 };
+        uint8_t rec[23] = { 0x06, 0x09, 0xB1, 0x00, 0x01, 0x00, 0x64, 0x00,
+                            0x45, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
+                            0x00 };
+        rec[10] = v6ch[i].ct;
+        memcpy(rec + 17, pdu, sizeof(pdu));
+        int m = diag_native_gsmtap_frame(0xB0C0, rec, sizeof(rec), frame,
+                                         sizeof(frame));
+        if (v6ch[i].sub < 0) {
+            if (m != 0) {
+                printf("FAIL gsmtap_frame: v6 ct 0x%02X framed (%d), want declined\n",
+                       v6ch[i].ct, m);
+                ok = false;
+            }
+            continue;
+        }
+        if (m != 16 + (int)sizeof(pdu) || frame[12] != (uint8_t)v6ch[i].sub ||
+                memcmp(frame + 16, pdu, sizeof(pdu)) != 0) {
+            printf("FAIL gsmtap_frame: v6 ct 0x%02X -> %d bytes, sub-type %d,"
+                   " want %zu bytes, sub-type %d\n", v6ch[i].ct, m,
+                   m > 12 ? frame[12] : -1, 16 + sizeof(pdu), v6ch[i].sub);
+            ok = false;
+        }
+    }
     /* LTE NAS, synthetic, with pinned frames: an EMM INFORMATION (07 61)
      * behind the NAS-OTA wrapper
      * frames on 0xB0E2 (downlink) and 0xB0ED (uplink flag set); 0xB0E1 frames
@@ -2662,6 +2706,9 @@ int main(void) {
                 sizeof(kExp_b0c0_ident_eg25g_v20) / sizeof(kExp_b0c0_ident_eg25g_v20[0]));
     ok &= check("b0c0_ident_rm520ngl", 0xB0C0, kHex_b0c0_ident_rm520ngl, kExp_b0c0_ident_rm520ngl,
                 sizeof(kExp_b0c0_ident_rm520ngl) / sizeof(kExp_b0c0_ident_rm520ngl[0]));
+    ok &= check("b0c0_ident_v6_synthetic", 0xB0C0, kHex_b0c0_ident_v6_synthetic,
+                kExp_b0c0_ident_v6_synthetic,
+                sizeof(kExp_b0c0_ident_v6_synthetic) / sizeof(kExp_b0c0_ident_v6_synthetic[0]));
     /* An NR SIB1 makes an identity row of its own, as an LTE SIB1 does: a mask
      * with no NR measurement code (a rayhunter recording, say) still yields the
      * NR cell. */
