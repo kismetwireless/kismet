@@ -797,6 +797,27 @@ tr.highlighted .bar-graph { fill: currentColor; }
 .mini-table th, .mini-table td { padding: 0.15rem 0.4rem; border-bottom: 1px solid var(--border); }
 .align-right { text-align: right; }
 
+/* Wi-Fi IE tags (js/phy/dot11.js): the tag beside its hex and ASCII dump, as the old UI drew them.
+   Dump lines never wrap; a dump too wide for its cell scrolls sideways on its own.  Light monospace
+   faces first (SF Mono, Cascadia, Noto, Source Code Pro and JetBrains Mono have a 300 weight) */
+.ietag-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.ietag-table td { padding: 0.2rem 0.4rem; vertical-align: top; }
+.ietag-table tr:nth-child(even) { background: var(--row-alt); }
+.ietag-label { width: 22%; }
+.ietag-scroll { overflow-x: auto; }
+.ietag-line { display: flex; column-gap: 3ch; white-space: pre; width: max-content;
+    font-family: ui-monospace, "SF Mono", "Cascadia Mono", "Noto Sans Mono", "Source Code Pro", "JetBrains Mono", Menlo, Consolas, monospace;
+    font-weight: 300; font-size: 0.85em; }
+.ietag-line code { white-space: pre; font: inherit; }
+.ietag-note { margin: 0 0 0.4rem; }
+.ietag-option { white-space: nowrap; }
+/* A narrow panel puts the tag above its dump, so names don't break mid-word */
+@container (max-width: 32rem) {
+    .ietag-table tr, .ietag-table td { display: block; }
+    .ietag-label { width: auto; padding-bottom: 0; }
+    .ietag-label > div { display: inline; margin-right: 0.8em; }
+}
+
 /* Settings */
 
 /* Sized like the column chooser; the height stays put as sections change */
