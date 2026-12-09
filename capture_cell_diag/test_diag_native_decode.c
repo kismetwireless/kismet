@@ -2726,6 +2726,132 @@ static bool check_security_events(void) {
     return ok;
 }
 
+/* A v6/v7 0xB0C0 header: pci 1, earfcn 100, the channel, the SIB bitmap and
+ * the PDU length, then the PDU (17 bytes before it). */
+static size_t b0c0_v6(uint8_t ver, uint8_t chan, uint32_t bitmap, const uint8_t *pdu,
+                      size_t pdu_len, size_t msg_len, uint8_t *out, size_t out_sz) {
+    static const uint8_t head[10] = {0x06, 0x09, 0xB1, 0x00, 0x01, 0x00, 0x64, 0x00,
+                                     0x45, 0x01};
+    if (17 + pdu_len > out_sz)
+        return 0;
+    memcpy(out, head, 10);
+    out[0] = ver;
+    out[10] = chan;
+    for (int i = 0; i < 4; i++)
+        out[11 + i] = (uint8_t)(bitmap >> (8 * i));
+    out[15] = (uint8_t)(msg_len & 0xff);
+    out[16] = (uint8_t)(msg_len >> 8);
+    memcpy(out + 17, pdu, pdu_len);
+    return 17 + pdu_len;
+}
+
+/* The same v6/v7 header 4 bytes short, as the parse lays one out without the
+ * SIB bitmap: the length at 11 and the "PDU" at 13. */
+static size_t b0c0_v6_short(uint8_t ver, uint8_t chan, const uint8_t *pdu, size_t pdu_len,
+                            uint8_t *out, size_t out_sz) {
+    uint8_t full[256];
+    size_t n = b0c0_v6(ver, chan, 0, pdu, 0, 0, full, sizeof(full));
+    if (n == 0 || 13 + pdu_len > out_sz)
+        return 0;
+    memcpy(out, full, 11);
+    out[11] = (uint8_t)(pdu_len & 0xff);
+    out[12] = (uint8_t)(pdu_len >> 8);
+    memcpy(out + 13, pdu, pdu_len);
+    return 13 + pdu_len;
+}
+
+#define V6_DL_CCCH 5
+#define V6_DL_DCCH 6
+#define V6_UL_DCCH 8
+
+/* v6 and v7 always carry the SIB bitmap. The GSMTAP leg declines a record
+ * the parse lays out without it (check_gsmtap_frame); the measConfig join and
+ * the security events read the same misplaced PDU, so they decline it too,
+ * and still take the same PDU behind a whole 17-byte header. */
+static bool check_b0c0_v6_short_header(void) {
+    bool ok = true;
+    uint8_t pdu[128], rec[160], rc[512], mr[128];
+    diag_native_obs_t got[8];
+    size_t n, pl;
+
+    for (unsigned ver = 0x06; ver <= 0x07; ver++) {
+        /* A MeasurementReport with a cgi-Info neighbour at 13 */
+        size_t cl = unhex(kHex_b0c0_v20_report_cgi, rec, sizeof(rec));
+        pl = cl - 19;
+        memcpy(pdu, rec + 19, pl);
+        n = b0c0_v6(ver, V6_UL_DCCH, 0x2, pdu, pl, pl, rec, sizeof(rec));
+        if (diag_native_lte_meas_neighbours(NULL, 0xB0C0, rec, n, got, 8) != 1) {
+            printf("  FAIL v%u short header: whole-header report lost its CGI row\n", ver);
+            ok = false;
+        }
+        n = b0c0_v6_short(ver, V6_UL_DCCH, pdu, pl, rec, sizeof(rec));
+        int rows = diag_native_lte_meas_neighbours(NULL, 0xB0C0, rec, n, got, 8);
+        if (rows != 0) {
+            printf("  FAIL v%u short header: report read at 13 gave %d row(s), want 0\n",
+                   ver, rows);
+            ok = false;
+        }
+
+        /* A genuine DL-CCCH record whose bitmap low half equals len - 13: read
+         * at 13, its "PDU" starts with the bitmap's zero high half, which is
+         * DL-CCCH c1 0, a reestablishment, and would drop every measId. */
+        diag_native_sib1_map_t *map = diag_native_sib1_map_new();
+        if (map == NULL) {
+            printf("  FAIL v%u short header: map allocation\n", ver);
+            return false;
+        }
+        size_t rc_len = unhex(kHex_b0c0_v20_reconfig_b66_v9e0, rc, sizeof(rc));
+        size_t mr_len = unhex(kHex_b0c0_v20_report_meas_id_1, mr, sizeof(mr));
+        diag_native_sib1_learn(map, 0xB0C0, rc, rc_len);
+        static const uint8_t setup4[4] = {0x60, 0x12, 0x34, 0x56};
+        n = b0c0_v6(ver, V6_DL_CCCH, 21 - 13, setup4, 4, 4, rec, sizeof(rec));
+        diag_native_sib1_learn(map, 0xB0C0, rec, n);
+        rows = diag_native_lte_meas_neighbours(map, 0xB0C0, mr, mr_len, got, 8);
+        if (rows != 1) {
+            printf("  FAIL v%u short header: bitmap == len - 13 record cleared the "
+                   "measConfig (%d row(s), want 1)\n", ver, rows);
+            ok = false;
+        }
+        /* The same record with another bitmap is a whole RRCConnectionSetup,
+         * which does reset the measConfig. */
+        n = b0c0_v6(ver, V6_DL_CCCH, 0x2, setup4, 4, 4, rec, sizeof(rec));
+        diag_native_sib1_learn(map, 0xB0C0, rec, n);
+        rows = diag_native_lte_meas_neighbours(map, 0xB0C0, mr, mr_len, got, 8);
+        if (rows != 0) {
+            printf("  FAIL v%u short header: whole-header setup kept the measConfig "
+                   "(%d row(s))\n", ver, rows);
+            ok = false;
+        }
+        diag_native_sib1_map_free(map);
+
+        /* An EEA0 SecurityModeCommand */
+        diag_native_security_t *st = diag_native_security_new();
+        if (st == NULL) {
+            printf("  FAIL v%u short header: security allocation\n", ver);
+            return false;
+        }
+        pl = smc_pdu(pdu, 0, 2);
+        n = b0c0_v6(ver, V6_DL_DCCH, 0x2, pdu, pl, pl, rec, sizeof(rec));
+        if (sec_feed(st, 0xB0C0, rec, n) != 1) {
+            printf("  FAIL v%u short header: whole-header eea0 smc gave no event\n", ver);
+            ok = false;
+        }
+        n = b0c0_v6_short(ver, V6_DL_DCCH, pdu, pl, rec, sizeof(rec));
+        int ev = sec_feed(st, 0xB0C0, rec, n);
+        if (ev != 0) {
+            printf("  FAIL v%u short header: smc read at 13 gave %d event(s), want 0\n",
+                   ver, ev);
+            ok = false;
+        }
+        diag_native_security_free(st);
+    }
+
+    if (ok)
+        printf("  ok   v6/v7 short header declined by the measConfig join and "
+               "security events\n");
+    return ok;
+}
+
 int main(void) {
     bool ok = true;
 
@@ -2851,6 +2977,7 @@ int main(void) {
     ok &= check_nr_cell_config();
     ok &= check_gsmtap_frame();
     ok &= check_security_events();
+    ok &= check_b0c0_v6_short_header();
 
     printf("%s\n", ok ? "PASS: all diag_native_decode tests"
                       : "FAIL: diag_native_decode tests");
