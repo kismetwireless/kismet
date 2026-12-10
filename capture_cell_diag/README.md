@@ -115,7 +115,14 @@ the message bus, its counts into `diag_stats` (`inventory_distinct_codes`,
 its `table` onto the `diag_census` control line. Until the first census the
 keys are omitted, not sent as `0`.
 
-`decoded` means "a native leg claimed the record". A code no leg reads gets one
+`decoded` means "a native leg claimed the record". A record its leg refuses is
+counted dropped instead: a version outside the leg's allowlist, a layout or
+length that doesn't match (such as a `0xB192`/`0xB195` with the wrong subpacket
+count or kind, or a `0x512F` whose length disagrees), a truncated record, or a
+parse that threw. Declines that only mean the record isn't what the leg wants
+still count as decoded: a v6/v7 `0xB0C0` laid out without its SIB bitmap, a
+`0x512F` whose SI3 body is short, or a `0xB192`/`0xB195` with no cell array.
+A code no leg reads gets one
 of three states:
 
 | state | means | escalates |

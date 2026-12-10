@@ -176,11 +176,17 @@ int diag_native_decode(uint16_t log_code, const uint8_t *payload, size_t payload
 /* diag_native_decode, plus whether the leg REFUSED the record, and whether
  * it GATED it.
  *
- * *refused is true exactly when the leg refuses this record (version gate,
- * layout/truncation decline, or an exception the shim caught), and false for
- * a completed parse, whatever its row count. The two would otherwise collapse
- * into the same 0 return, and the census would count a refused record as
- * decoded rather than dropped.
+ * *refused is true exactly when the leg's is_refusal() says so for its decline:
+ * a version gate, a layout or length mismatch, truncation, or an exception the
+ * shim caught (e.g. 0xB192/0xB195 kNumSubpackets and kNotResponseSubpacket,
+ * 0x512F kLengthMismatch). It is false for a completed parse, whatever its row
+ * count. The two would otherwise collapse into the same 0 return, and the
+ * census would count a refused record as decoded rather than dropped.
+ * Declines that only mean the record isn't what the leg wants are completed
+ * parses, counted decoded: a v6/v7 0xB0C0 laid out without its SIB bitmap
+ * (Decline::kNoSibMask, not gated either, since it may have been a SIB1), a
+ * 0x512F whose SI3 body is short (kShortSi3), a 0xB192/0xB195 with no cell
+ * array (kNullCells).
  *
  * *gated is true when the parse completed but the record, by its structure,
  * can never yield an observation: today a 0xB0C0 on a channel other than
