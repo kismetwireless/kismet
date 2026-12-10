@@ -862,6 +862,9 @@ int cf_clear_keepcaps(void);
  * thread to the real uid and gid for good, saved ids included, and clears the calling
  * thread's capabilities.  Other threads lose theirs with the uid change only if keep-caps
  * was cleared before they started (cf_clear_keepcaps).  Opened descriptors stay usable.
+ * Call it from main (the thread that runs cf_handler_loop): a remote retry child's
+ * parent-death signal, which the drop clears, is armed again only for the calling
+ * thread, and is lost when that thread exits.
  *
  * Returns:
  * -1   Error; the ids may be partly changed, so the caller should fail
@@ -978,6 +981,16 @@ int cf_handler_ws_remote_connect(kis_capture_handler_t *caph);
  * Capture drivers should call this after configuring callbacks and parsing options,
  * but before dropping privileges, setting up any unique state inside the main loop,
  * or running cf_handler_loop.
+ *
+ * With retries on, SIGTERM, SIGINT and SIGHUP to the monitor go to the capture child;
+ * the monitor waits for it (SIGKILL after 5 s, and gives up 5 s after that) and then
+ * exits by that signal; a second stop signal kills the child and exits at once.  On
+ * Linux the child also gets SIGTERM (SIGKILL while SIGTERM is ignored or blocked) if
+ * the monitor dies; the kernel clears that on an id change, so the framework arms it
+ * again on the loop thread after main's drop and after an open, and in
+ * cf_drop_to_real_ids, which must run on main for it to last.  A helper that changes
+ * ids anywhere else (a capture thread), or ignores SIGTERM after the loop starts,
+ * outlives a killed monitor.
  */
 void cf_handler_remote_capture(kis_capture_handler_t *caph);
 

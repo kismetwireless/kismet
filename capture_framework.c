@@ -583,6 +583,40 @@ static void cf_block_core_signals(void) {
     }
 }
 
+#ifdef SYS_LINUX
+/* The monitor's pid in a remote retry child, 0 elsewhere; set before the child starts
+ * a thread, then only read */
+static pid_t cf_monitor_parent = 0;
+#endif
+
+/* A retry child dies with its monitor through the parent-death signal, which the
+ * kernel clears whenever the effective or filesystem ids change: a child that drops
+ * root to the user or to nobody would outlive its monitor holding the device.  Armed
+ * again after main's drops (the loop's start), an open, and cf_drop_to_real_ids; a
+ * monitor gone in between means the signal was missed, so it is taken now.  It is
+ * the arming thread's: a thread that arms it and exits takes it along.
+ *
+ * SIGTERM lets the helper close cleanly; while SIGTERM is ignored, or blocked in the
+ * arming thread, it would do nothing, so SIGKILL instead. */
+static void cf_monitor_arm_death_signal(void) {
+#ifdef SYS_LINUX
+    struct sigaction sa;
+    sigset_t cur;
+    int sig = SIGTERM;
+
+    if (cf_monitor_parent <= 0)
+        return;
+
+    if (sigaction(SIGTERM, NULL, &sa) != 0 ||
+            (!(sa.sa_flags & SA_SIGINFO) && sa.sa_handler == SIG_IGN) ||
+            pthread_sigmask(SIG_BLOCK, NULL, &cur) != 0 || sigismember(&cur, SIGTERM))
+        sig = SIGKILL;
+
+    if (prctl(PR_SET_PDEATHSIG, sig) < 0 || getppid() != cf_monitor_parent)
+        kill(getpid(), sig);
+#endif
+}
+
 kis_capture_handler_t *cf_handler_init(const char *in_type) {
     kis_capture_handler_t *ch;
     pthread_mutexattr_t mutexattr;
@@ -4106,6 +4140,9 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
             cbret = (*(caph->open_cb))(caph, seqno, definition,
                     msgstr, &dlt, &uuid, &interfaceparams, &spectrumparams);
 
+            /* Opens drop root once the device is open */
+            cf_monitor_arm_death_signal();
+
             cf_set_source_label(caph, definition, uuid);
 
             /* Capture thread first, so a refused launch is a failed open and not
@@ -5513,6 +5550,9 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
     int spindown;
     int ret;
     int rv = 0;
+
+    /* After main's privilege drop, which may have changed ids */
+    cf_monitor_arm_death_signal();
 
     /* Every helper reaches the loop only after its jail and cap drop, so --list runs
      * with exactly the privileges a server's list request is answered with */
@@ -8246,9 +8286,204 @@ void cf_handler_daemonize(kis_capture_handler_t *caph) {
     }
 }
 
+/* The retry monitor only forks, waits and starts the next capture child.  A stop
+ * signal to it goes to the child, which it waits for, so the device is free once the
+ * monitor is gone; then it exits by that signal, as it did before passing it on.  One
+ * inherited as ignored (nohup) stays ignored, and one inherited blocked stays blocked.
+ * Only the main thread runs the monitor. */
+static const int cf_monitor_stop_sigs[] = { SIGTERM, SIGINT, SIGHUP };
+#define CF_MONITOR_NSTOP (sizeof(cf_monitor_stop_sigs) / sizeof(cf_monitor_stop_sigs[0]))
+
+/* After a stop is passed on, the child's time to exit before SIGKILL, and again after
+ * SIGKILL before the monitor gives up on it */
+#define CF_MONITOR_STOP_GRACE_MS    5000U
+/* SIGCHLD and the stop signals end a wait; this only bounds one that a signal taken
+ * by another thread (a sanitizer's) failed to end */
+#ifndef CF_MONITOR_IDLE_MS
+#define CF_MONITOR_IDLE_MS          30000U
+#endif
+#define CF_MONITOR_BACKOFF_MS       5000U
+
+static volatile sig_atomic_t cf_monitor_stop_sig = 0;
+static volatile sig_atomic_t cf_monitor_stop_count = 0;
+
+static struct {
+    struct sigaction old_act[CF_MONITOR_NSTOP];
+    int taken[CF_MONITOR_NSTOP];
+    /* The mask before the stop signals were blocked */
+    sigset_t old_mask;
+    /* That mask without SIGCHLD: what the monitor waits under */
+    sigset_t wait_mask;
+} cf_monitor_sigs;
+
+static void cf_monitor_stop_handler(int sig) {
+    if (cf_monitor_stop_sig == 0)
+        cf_monitor_stop_sig = sig;
+    if (cf_monitor_stop_count < 2)
+        cf_monitor_stop_count++;
+}
+
+/* Outside its waits the monitor holds the stop signals blocked, so one never lands
+ * between a check and a wait */
+static void cf_monitor_take_signals(void) {
+    struct sigaction sa;
+    sigset_t block;
+    size_t i;
+
+    sigemptyset(&block);
+    for (i = 0; i < CF_MONITOR_NSTOP; i++)
+        sigaddset(&block, cf_monitor_stop_sigs[i]);
+
+    pthread_sigmask(SIG_BLOCK, &block, &cf_monitor_sigs.old_mask);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = cf_monitor_stop_handler;
+    sigfillset(&sa.sa_mask);
+
+    for (i = 0; i < CF_MONITOR_NSTOP; i++) {
+        struct sigaction *old = &cf_monitor_sigs.old_act[i];
+
+        cf_monitor_sigs.taken[i] = 0;
+
+        if (sigaction(cf_monitor_stop_sigs[i], NULL, old) != 0)
+            continue;
+
+        if (!(old->sa_flags & SA_SIGINFO) && old->sa_handler == SIG_IGN)
+            continue;
+
+        if (sigaction(cf_monitor_stop_sigs[i], &sa, NULL) == 0)
+            cf_monitor_sigs.taken[i] = 1;
+    }
+
+    cf_monitor_sigs.wait_mask = cf_monitor_sigs.old_mask;
+    sigdelset(&cf_monitor_sigs.wait_mask, SIGCHLD);
+}
+
+/* The helper's own handling back, actions first, as they were before the monitor */
+static void cf_monitor_release_signals(void) {
+    size_t i;
+
+    for (i = 0; i < CF_MONITOR_NSTOP; i++) {
+        if (cf_monitor_sigs.taken[i])
+            sigaction(cf_monitor_stop_sigs[i], &cf_monitor_sigs.old_act[i], NULL);
+    }
+
+    pthread_sigmask(SIG_SETMASK, &cf_monitor_sigs.old_mask, NULL);
+}
+
+/* Up to ms; a stop signal or SIGCHLD (the framework's no-op handler) ends it early */
+static void cf_monitor_wait_ms(unsigned int ms) {
+    struct timespec ts;
+
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long) (ms % 1000) * 1000000L;
+
+    pselect(0, NULL, NULL, NULL, &ts, &cf_monitor_sigs.wait_mask);
+}
+
+/* The child is gone; leave by the stop signal */
+static void cf_monitor_exit(void) {
+    int sig = cf_monitor_stop_sig;
+
+    cf_monitor_release_signals();
+    raise(sig);
+
+    /* A helper's own handler that returned */
+    exit(128 + sig);
+}
+
+/* Returns once the child is reaped or lost, or given up on.  A stop is passed on to
+ * it once, and a child still there CF_MONITOR_STOP_GRACE_MS later is killed; one that
+ * outlasts that grace again, or a second stop signal, ends the wait at once. */
+static void cf_monitor_wait_child(pid_t pid) {
+    uint64_t deadline = 0, now;
+    int forwarded = 0, killed = 0;
+    int status;
+    unsigned int wait_ms;
+
+    while (1) {
+        pid_t wpid = waitpid(pid, &status, WNOHANG);
+
+        if (wpid < 0 && errno == EINTR)
+            continue;
+
+        /* Already reaped (SIGCHLD ignored behind our back); waiting on ECHILD would
+         * never end */
+        if (wpid < 0) {
+            fprintf(stderr, "INFO: lost track of capture process: %s\n", strerror(errno));
+            return;
+        }
+
+        if (wpid == pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+            fprintf(stderr, "INFO: capture process exited %d signal %d\n",
+                    WIFEXITED(status) ? WEXITSTATUS(status) : 0,
+                    WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+            return;
+        }
+
+        if (cf_monitor_stop_sig != 0 && !forwarded) {
+            kill(pid, cf_monitor_stop_sig);
+            forwarded = 1;
+            deadline = cf_mono_ms() + CF_MONITOR_STOP_GRACE_MS;
+        }
+
+        if (forwarded && cf_monitor_stop_count > 1) {
+            fprintf(stderr, "ERROR: stopped again; killing capture process %d and "
+                    "exiting without waiting for it\n", (int) pid);
+            kill(pid, SIGKILL);
+            return;
+        }
+
+        now = cf_mono_ms();
+
+        if (forwarded && now >= deadline) {
+            if (killed) {
+                fprintf(stderr, "ERROR: capture process %d is still there %u ms after "
+                        "SIGKILL; exiting without it\n", (int) pid, CF_MONITOR_STOP_GRACE_MS);
+                return;
+            }
+
+            fprintf(stderr, "ERROR: capture process %d did not stop within %u ms, "
+                    "killing it\n", (int) pid, CF_MONITOR_STOP_GRACE_MS);
+            kill(pid, SIGKILL);
+            killed = 1;
+            deadline = now + CF_MONITOR_STOP_GRACE_MS;
+        }
+
+        /* SIGCHLD ends the wait; the deadline is the only thing to wake for */
+        wait_ms = CF_MONITOR_IDLE_MS;
+        if (forwarded && deadline - now < wait_ms)
+            wait_ms = (unsigned int) (deadline - now);
+
+        cf_monitor_wait_ms(wait_ms);
+    }
+}
+
+static void cf_monitor_backoff(void) {
+    uint64_t end = cf_mono_ms() + CF_MONITOR_BACKOFF_MS;
+    uint64_t now;
+
+    while (cf_monitor_stop_sig == 0 && (now = cf_mono_ms()) < end)
+        cf_monitor_wait_ms(end - now < CF_MONITOR_IDLE_MS ?
+                (unsigned int) (end - now) : CF_MONITOR_IDLE_MS);
+}
+
+/* In the child, before it does anything else */
+static void cf_monitor_child_start(pid_t monitor) {
+    /* The helper's own handling first: it decides the death signal */
+    cf_monitor_release_signals();
+
+#ifdef SYS_LINUX
+    cf_monitor_parent = monitor;
+    cf_monitor_arm_death_signal();
+#else
+    (void) monitor;
+#endif
+}
+
 void cf_handler_remote_capture(kis_capture_handler_t *caph) {
     pid_t monitor_pid;
-    int status;
+    pid_t self = 0;
 
     /* --list connects nowhere; cf_handler_loop lists */
     if (caph->list_devices)
@@ -8261,46 +8496,43 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
         return;
     }
 
+    if (caph->remote_retry) {
+        /* SIGCHLD back on the no-op handler, should the helper have reset it, so it
+         * wakes the monitor's waits */
+        cf_block_core_signals();
+        cf_monitor_take_signals();
+    }
+
     while (1) {
         cf_handler_reset_shutdown(caph);
 
-        monitor_pid = caph->remote_retry ? fork() : 0;
+        if (caph->remote_retry) {
+            if (cf_monitor_stop_sig != 0)
+                cf_monitor_exit();
 
-        if (monitor_pid > 0) {
+            self = getpid();
+            monitor_pid = fork();
+        } else {
+            monitor_pid = 0;
+        }
+
+        if (monitor_pid < 0) {
+            fprintf(stderr, "ERROR: could not start a capture process: %s\n", strerror(errno));
+        } else if (monitor_pid > 0) {
             pthread_mutex_lock(&(caph->handler_lock));
             caph->monitor_pid = monitor_pid;
             pthread_mutex_unlock(&(caph->handler_lock));
 
-            while (1) {
-                /* Parent loop waiting for spaned process to exit, then restart */
-                pid_t wpid;
-                wpid = waitpid(monitor_pid, &status, 0);
-
-                if (wpid < 0 && errno == EINTR)
-                    continue;
-
-                /* Already reaped (SIGCHLD ignored behind our back); spinning on
-                 * ECHILD would never end */
-                if (wpid < 0) {
-                    fprintf(stderr, "INFO: lost track of capture process: %s\n",
-                            strerror(errno));
-                    break;
-                }
-
-                if (wpid == monitor_pid) {
-                    if (WIFEXITED(status) || WIFSIGNALED(status)) {
-                        fprintf(stderr, "INFO: capture process exited %d signal %d\n",
-                                WEXITSTATUS(status), WTERMSIG(status));
-                        break;
-                    }
-                }
-            }
+            cf_monitor_wait_child(monitor_pid);
 
             /* Reaped, so its pid can be reused: shutdown must not signal it */
             pthread_mutex_lock(&(caph->handler_lock));
             caph->monitor_pid = 0;
             pthread_mutex_unlock(&(caph->handler_lock));
         } else {
+            if (caph->remote_retry)
+                cf_monitor_child_start(self);
+
             if (caph->use_tcp) {
                 if (cf_handler_tcp_remote_connect(caph) < 1) {
                     exit(KIS_EXTERNAL_RETCODE_TCP);
@@ -8347,10 +8579,16 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
             exit(1);
         }
 
-        fprintf(stderr, "INFO: Sleeping 5 seconds before attempting to reconnect to "
-                "remote server\n");
-        sleep(5);
+        if (cf_monitor_stop_sig != 0)
+            cf_monitor_exit();
 
+        if (monitor_pid < 0)
+            fprintf(stderr, "INFO: Sleeping 5 seconds before trying to start a capture "
+                    "process again\n");
+        else
+            fprintf(stderr, "INFO: Sleeping 5 seconds before attempting to reconnect to "
+                    "remote server\n");
+        cf_monitor_backoff();
     }
 }
 
@@ -8462,6 +8700,8 @@ int cf_drop_to_real_ids(void) {
     /* The saved gid went too, so the old group can't come back */
     if (getgid() != egid && setegid(egid) == 0)
         return -1;
+
+    cf_monitor_arm_death_signal();
 
     return 1;
 }
