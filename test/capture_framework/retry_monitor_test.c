@@ -13,7 +13,7 @@
  * rather than when pselect returns, and the backoff cases time out on the 30 s default.
  *
  * The test is the server (TCP, loopback) and a child subreaper, so a capture child
- * left behind by its monitor comes to it.  Each capture child writes its pid to a pipe
+ * left behind by its monitor comes to it.  Each capture child writes its pid to a FIFO
  * and holds a flock on a scratch file: the lock coming free is the child's resources
  * coming free.  Cases:
  *   term       SIGTERM to the monitor: the child goes, then the monitor, by SIGTERM
@@ -36,6 +36,24 @@
  *              ends it at once
  *   twice      the child ignores SIGTERM; a second SIGTERM kills it and ends the
  *              monitor without the grace
+ *
+ * On Linux a monitor starts every capture child after the first by running this
+ * binary again (--retry-child), unless no_new_privs or the like means a fresh start
+ * couldn't give back what the monitor holds; then it forks them.  Such a child finds
+ * its case in the environment (RMT_*) and reports over a FIFO.  These cases check the
+ * second child, started fresh where the test runs as root, or as a user when built with
+ * -DCF_MONITOR_REEXEC_UNPRIVILEGED, without no_new_privs (the host), and forked
+ * otherwise (a user's plain build, sbox):
+ *   xterm      SIGTERM to the monitor reaches it, and the monitor waits for it
+ *   xkill      a killed monitor takes it along: the new process armed its death signal
+ *   xcleared   it loses its death signal in main; the loop arms it again
+ *   xblocked   SIGTERM and SIGUSR2 were blocked when the helper started: the new
+ *              process starts with exactly those blocked, and its death signal is SIGKILL
+ *   nnp        the helper sets no_new_privs: the monitor forks every child
+ *   thread     the helper starts a thread before the monitor (libusb does): the drop
+ *              wouldn't reach it, so the monitor forks every child
+ *   xfail      every fresh child exits 255 at once: the monitor exits 3 after the third
+ * Under TSan the runtime's own thread makes every monitor fork.
  */
 
 #define _GNU_SOURCE 1
@@ -45,6 +63,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +71,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -83,13 +103,25 @@ static int failures = 0;
 enum test_case {
     CASE_TERM, CASE_KILL, CASE_CLEARED, CASE_OPENCLEAR, CASE_RESPAWN, CASE_BACKOFF,
     CASE_IGNORE, CASE_NOHUP, CASE_HANDLER, CASE_SIGINT, CASE_BLOCKED, CASE_FORKFAIL,
-    CASE_TWICE, CASE_MAX
+    CASE_TWICE, CASE_XTERM, CASE_XKILL, CASE_XCLEARED, CASE_XBLOCKED, CASE_NNP, CASE_THREAD,
+    CASE_XFAIL, CASE_MAX
 };
 
 static const char *case_names[CASE_MAX] = {
     "term", "kill", "cleared", "openclear", "respawn", "backoff", "ignore", "nohup",
-    "handler", "sigint", "blocked", "forkfail", "twice"
+    "handler", "sigint", "blocked", "forkfail", "twice", "xterm", "xkill", "xcleared",
+    "xblocked", "nnp", "thread", "xfail"
 };
+
+/* The monitor gives up after this many fresh children fail in a row, 5 s apart */
+#define XFAIL_EXIT          3
+#define XFAIL_MS            16000
+
+/* What a capture child started by running this binary again finds its case by */
+#define ENV_HELPER  "RMT_HELPER"
+#define ENV_CASE    "RMT_CASE"
+#define ENV_LOCK    "RMT_LOCK"
+#define ENV_FIFO    "RMT_FIFO"
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -132,18 +164,58 @@ static int test_open_cb(kis_capture_handler_t *caph, uint32_t seqno, char *defin
     return 1;
 }
 
+static void *idle_thread(void *arg) {
+    (void) arg;
+    while (1)
+        pause();
+    return NULL;
+}
+
 static void test_capture_cb(kis_capture_handler_t *caph) {
     while (!caph->spindown && !caph->shutdown)
         usleep(50000);
 }
 
-static void run_helper(int port, int pid_fd, const char *lock_path) {
+/* The helper's main: argv is the one the monitor was started with, or that plus
+ * --retry-child in a capture child started fresh */
+static void run_helper(int argc, char **argv) {
     kis_capture_handler_t *caph;
-    char connect[64];
-    char *argv[8];
-    int argc = 0;
-    int lock_fd;
+    const char *lock_path = getenv(ENV_LOCK);
+    const char *fifo_path = getenv(ENV_FIFO);
+    const char *cname = getenv(ENV_CASE);
+    int lock_fd, pid_fd, i, fresh = 0;
     pid_t self;
+
+    if (lock_path == NULL || fifo_path == NULL || cname == NULL)
+        _exit(104);
+
+    for (i = 0; i < CASE_MAX && strcmp(case_names[i], cname) != 0; i++)
+        ;
+    if (i == CASE_MAX)
+        _exit(104);
+    helper_case = (enum test_case) i;
+
+    for (i = 1; i < argc; i++)
+        if (strncmp(argv[i], "--retry-child=", 14) == 0)
+            fresh = 1;
+
+    /* A fresh child starts with the mask the helper first had (SIGTERM and SIGUSR2
+     * blocked), none of the monitor's */
+    if (helper_case == CASE_XBLOCKED && fresh) {
+        sigset_t cur;
+
+        if (sigprocmask(SIG_BLOCK, NULL, &cur) < 0 || sigismember(&cur, SIGTERM) != 1 ||
+                sigismember(&cur, SIGUSR2) != 1 || sigismember(&cur, SIGCHLD) != 0 ||
+                sigismember(&cur, SIGINT) != 0 || sigismember(&cur, SIGHUP) != 0)
+            _exit(107);
+    }
+
+    /* As if a fresh start refused its own arguments */
+    if (helper_case == CASE_XFAIL && fresh)
+        _exit(255);
+
+    if (helper_case == CASE_NNP && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+        _exit(105);
 
     if (helper_case == CASE_NOHUP)
         signal(SIGHUP, SIG_IGN);
@@ -160,6 +232,7 @@ static void run_helper(int port, int pid_fd, const char *lock_path) {
         sigaction(SIGTERM, &sa, NULL);
     }
 
+    /* xblocked has it from the test, before this process started */
     if (helper_case == CASE_BLOCKED) {
         sigset_t b;
 
@@ -175,16 +248,6 @@ static void run_helper(int port, int pid_fd, const char *lock_path) {
         setrlimit(RLIMIT_NPROC, &rl);
     }
 
-    snprintf(connect, sizeof(connect), "127.0.0.1:%d", port);
-
-    argv[argc++] = "retry_monitor_test";
-    argv[argc++] = "--connect";
-    argv[argc++] = connect;
-    argv[argc++] = "--source";
-    argv[argc++] = "retrytest:name=test";
-    argv[argc++] = "--tcp";
-    argv[argc] = NULL;
-
     caph = cf_handler_init("retrytest");
     if (caph == NULL)
         _exit(100);
@@ -195,6 +258,14 @@ static void run_helper(int port, int pid_fd, const char *lock_path) {
 
     if (cf_handler_parse_opts(caph, argc, argv) != 2)
         _exit(101);
+
+    /* As libusb_init does in a helper's main */
+    if (helper_case == CASE_THREAD) {
+        pthread_t t;
+
+        if (pthread_create(&t, NULL, idle_thread, NULL) != 0)
+            _exit(106);
+    }
 
     cf_handler_remote_capture(caph);
 
@@ -207,12 +278,14 @@ static void run_helper(int port, int pid_fd, const char *lock_path) {
         signal(SIGTERM, SIG_IGN);
 
     /* What the kernel does to the death signal when main drops root */
-    if (helper_case == CASE_CLEARED)
+    if (helper_case == CASE_CLEARED || helper_case == CASE_XCLEARED)
         prctl(PR_SET_PDEATHSIG, 0);
 
     self = getpid();
-    if (write(pid_fd, &self, sizeof(self)) != (ssize_t) sizeof(self))
+    pid_fd = open(fifo_path, O_WRONLY | O_CLOEXEC);
+    if (pid_fd < 0 || write(pid_fd, &self, sizeof(self)) != (ssize_t) sizeof(self))
         _exit(103);
+    close(pid_fd);
 
     cf_handler_loop(caph);
     cf_handler_shutdown(caph);
@@ -367,7 +440,7 @@ static void drop_conns(struct server *s) {
     s->nconns = 0;
 }
 
-/* Next capture child pid from the pipe, serving the connection meanwhile */
+/* Next capture child pid from the FIFO, serving the connection meanwhile */
 static pid_t next_child(struct server *s, int pid_rd, uint64_t ms) {
     uint64_t end = now_ms() + ms;
     pid_t pid;
@@ -442,16 +515,56 @@ static void kill_reap(pid_t pid) {
         waitpid(pid, &status, 0);
 }
 
+/* 1 when pid was started by running this binary again for monitor, 0 when it wasn't,
+ * -1 when it can't be read */
+static int started_fresh(pid_t pid, pid_t monitor) {
+    char path[64], buf[4096], want[48];
+    size_t used = 0, i;
+    ssize_t r;
+    int fd;
+
+    snprintf(path, sizeof(path), "/proc/%ld/cmdline", (long) pid);
+    snprintf(want, sizeof(want), "--retry-child=%ld", (long) monitor);
+
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+        return -1;
+    while (used < sizeof(buf) - 1 && (r = read(fd, buf + used, sizeof(buf) - 1 - used)) > 0)
+        used += (size_t) r;
+    close(fd);
+    buf[used] = 0;
+
+    for (i = 0; i < used; i += strlen(buf + i) + 1)
+        if (strcmp(buf + i, want) == 0)
+            return 1;
+
+    return 0;
+}
+
+/* Whether this run can start a child fresh at all */
+static int fresh_expected(enum test_case tc) {
+#ifdef RETRY_TEST_TSAN
+    (void) tc;
+    return 0;
+#else
+#ifndef CF_MONITOR_REEXEC_UNPRIVILEGED
+    /* A user's run has nothing to drop */
+    if (geteuid() != 0)
+        return 0;
+#endif
+    return tc != CASE_NNP && tc != CASE_THREAD && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0;
+#endif
+}
+
 static void run_case(enum test_case tc) {
     struct server s;
     struct sockaddr_in sin;
     socklen_t slen = sizeof(sin);
-    char lock_path[256];
+    char lock_path[256], fifo_path[300];
     const char *tmp = getenv("TMPDIR");
-    int pipefd[2];
+    int pid_rd;
     int lock_fd;
     int status, cstatus;
-    pid_t monitor, child, child2;
+    pid_t monitor, child, child2 = 0;
     uint64_t t0;
     int before = failures;
 
@@ -471,24 +584,59 @@ static void run_case(enum test_case tc) {
 
     snprintf(lock_path, sizeof(lock_path), "%s/retry_monitor_XXXXXX", tmp != NULL ? tmp : "/tmp");
     lock_fd = mkstemp(lock_path);
-    if (lock_fd < 0 || pipe2(pipefd, O_CLOEXEC) < 0) {
+    if (lock_fd < 0) {
         CHECK(!"scratch");
         return;
     }
     close(lock_fd);
 
-    helper_case = tc;
+    /* Read-write, so it never reads as closed between children */
+    snprintf(fifo_path, sizeof(fifo_path), "%s.fifo", lock_path);
+    if (mkfifo(fifo_path, 0600) < 0 ||
+            (pid_rd = open(fifo_path, O_RDWR | O_NONBLOCK | O_CLOEXEC)) < 0) {
+        CHECK(!"fifo");
+        unlink(lock_path);
+        return;
+    }
+
     monitor = fork();
     if (monitor == 0) {
-        close(pipefd[0]);
+        char connect[64];
+        char *argv[8];
+        int argc = 0;
+
+        close(pid_rd);
         close(s.lfd);
-        /* Not cloexec in the helper; nothing execs */
-        run_helper(ntohs(sin.sin_port), pipefd[1], lock_path);
+
+        setenv(ENV_HELPER, "1", 1);
+        setenv(ENV_CASE, case_names[tc], 1);
+        setenv(ENV_LOCK, lock_path, 1);
+        setenv(ENV_FIFO, fifo_path, 1);
+
+        if (tc == CASE_XBLOCKED) {
+            sigset_t b;
+
+            sigemptyset(&b);
+            sigaddset(&b, SIGTERM);
+            sigaddset(&b, SIGUSR2);
+            sigprocmask(SIG_BLOCK, &b, NULL);
+        }
+
+        snprintf(connect, sizeof(connect), "127.0.0.1:%d", ntohs(sin.sin_port));
+
+        argv[argc++] = "retry_monitor_test";
+        argv[argc++] = "--connect";
+        argv[argc++] = connect;
+        argv[argc++] = "--source";
+        argv[argc++] = "retrytest:name=test";
+        argv[argc++] = "--tcp";
+        argv[argc] = NULL;
+
+        run_helper(argc, argv);
     }
-    close(pipefd[1]);
 
     if (tc == CASE_FORKFAIL) {
-        child = next_child(&s, pipefd[0], 3000);
+        child = next_child(&s, pid_rd, 3000);
         CHECK(child == 0 && s.accepted == 0);
         CHECK(alive(monitor));
         t0 = now_ms();
@@ -500,10 +648,51 @@ static void run_case(enum test_case tc) {
         goto out;
     }
 
-    child = next_child(&s, pipefd[0], CONNECT_MS);
+    child = next_child(&s, pid_rd, CONNECT_MS);
     CHECK(child > 0 && child != monitor);
     if (child <= 0)
         goto out;
+
+    /* The first child always runs on as forked */
+    CHECK(started_fresh(child, monitor) == 0);
+
+    /* Fresh children that die at once: the monitor stops after 3 in a row.  Where it
+     * forks them they run, and it carries on */
+    if (tc == CASE_XFAIL) {
+        pump(&s, 200);
+        drop_conns(&s);
+
+        if (fresh_expected(tc)) {
+            t0 = now_ms();
+            status = 0;
+            while (now_ms() - t0 < XFAIL_MS && waitpid(monitor, &status, WNOHANG) == 0)
+                pump(&s, 20);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == XFAIL_EXIT);
+            CHECK(s.accepted == 1);
+            monitor = 0;
+        } else {
+            child2 = next_child(&s, pid_rd, RESPAWN_MS);
+            CHECK(child2 > 0 && started_fresh(child2, monitor) == 0);
+            CHECK(alive(monitor));
+            child = child2;
+        }
+        goto out;
+    }
+
+    /* The x cases and nnp work on the second child */
+    if (tc >= CASE_XTERM) {
+        pump(&s, 200);
+        drop_conns(&s);
+        child2 = next_child(&s, pid_rd, RESPAWN_MS);
+        CHECK(child2 > 0 && child2 != child);
+        if (child2 <= 0)
+            goto out;
+        CHECK(!alive(child));
+        CHECK(started_fresh(child2, monitor) == fresh_expected(tc));
+        fprintf(stderr, "case %s: second child %s\n", case_names[tc],
+                started_fresh(child2, monitor) == 1 ? "started fresh" : "forked");
+        child = child2;
+    }
 
     if (tc == CASE_OPENCLEAR) {
         t0 = now_ms();
@@ -518,6 +707,7 @@ static void run_case(enum test_case tc) {
 
     switch (tc) {
         case CASE_TERM:
+        case CASE_XTERM:
             signal_monitor(monitor, SIGTERM);
             CHECK(wait_status(monitor, CHILD_GONE_MS, &status) == 0);
             CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
@@ -531,6 +721,10 @@ static void run_case(enum test_case tc) {
         case CASE_KILL:
         case CASE_CLEARED:
         case CASE_OPENCLEAR:
+        case CASE_XKILL:
+        case CASE_XCLEARED:
+        case CASE_NNP:
+        case CASE_THREAD:
             kill(monitor, SIGKILL);
             CHECK(wait_status(monitor, CHILD_GONE_MS, &status) == 0);
             CHECK(wait_status(child, CHILD_GONE_MS, &cstatus) == 0);
@@ -540,11 +734,12 @@ static void run_case(enum test_case tc) {
 
         case CASE_RESPAWN:
             drop_conns(&s);
-            child2 = next_child(&s, pipefd[0], RESPAWN_MS);
+            child2 = next_child(&s, pid_rd, RESPAWN_MS);
             CHECK(child2 > 0 && child2 != child);
             CHECK(!alive(child));
             if (child2 <= 0)
                 break;
+            CHECK(started_fresh(child2, monitor) == fresh_expected(tc));
             pump(&s, 200);
             CHECK(alive(child2) && !lock_free(lock_path));
             kill(monitor, SIGKILL);
@@ -618,6 +813,7 @@ static void run_case(enum test_case tc) {
             break;
 
         case CASE_BLOCKED:
+        case CASE_XBLOCKED:
             kill(monitor, SIGKILL);
             CHECK(wait_status(monitor, CHILD_GONE_MS, &status) == 0);
             CHECK(wait_status(child, CHILD_GONE_MS, &cstatus) == 0);
@@ -653,7 +849,8 @@ out:
     }
     drop_conns(&s);
     close(s.lfd);
-    close(pipefd[0]);
+    close(pid_rd);
+    unlink(fifo_path);
     unlink(lock_path);
 
     fprintf(stderr, "case %s: %s\n", case_names[tc], failures == before ? "ok" : "FAILED");
@@ -661,6 +858,10 @@ out:
 
 int main(int argc, char **argv) {
     int i, ran = 0;
+
+    /* A capture child its monitor started by running this binary again */
+    if (getenv(ENV_HELPER) != NULL)
+        run_helper(argc, argv);
 
     signal(SIGPIPE, SIG_IGN);
 

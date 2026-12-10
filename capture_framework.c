@@ -60,6 +60,8 @@
 #include <sys/statvfs.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
+#include <dirent.h>
 #endif
 
 #include <limits.h>
@@ -587,7 +589,125 @@ static void cf_block_core_signals(void) {
 /* The monitor's pid in a remote retry child, 0 elsewhere; set before the child starts
  * a thread, then only read */
 static pid_t cf_monitor_parent = 0;
+
+/* What the process started with, before the framework touched any signal: a capture
+ * process the monitor starts again from the executable gets the same.  Main thread,
+ * written once in cf_handler_init */
+static int cf_initial_sigs_saved = 0;
+static sigset_t cf_initial_mask;
+static sigset_t cf_initial_ignored;
+
+#ifdef NSIG
+#define CF_NSIG NSIG
+#else
+#define CF_NSIG 65
 #endif
+
+static void cf_save_initial_signals(void) {
+    struct sigaction sa;
+    int s;
+
+    if (cf_initial_sigs_saved)
+        return;
+
+    if (pthread_sigmask(SIG_BLOCK, NULL, &cf_initial_mask) != 0)
+        sigemptyset(&cf_initial_mask);
+
+    sigemptyset(&cf_initial_ignored);
+    for (s = 1; s < CF_NSIG; s++) {
+        if (sigaction(s, NULL, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO) &&
+                sa.sa_handler == SIG_IGN)
+            sigaddset(&cf_initial_ignored, s);
+    }
+
+    cf_initial_sigs_saved = 1;
+}
+
+/* In a forked child about to exec: only async-signal-safe calls */
+static void cf_restore_initial_signals(void) {
+    struct sigaction sa;
+    int s;
+
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+
+    for (s = 1; s < CF_NSIG; s++) {
+        if (s == SIGKILL || s == SIGSTOP)
+            continue;
+        sa.sa_handler = sigismember(&cf_initial_ignored, s) == 1 ? SIG_IGN : SIG_DFL;
+        sigaction(s, &sa, NULL);
+    }
+
+    sigprocmask(SIG_SETMASK, &cf_initial_mask, NULL);
+}
+#endif
+
+/* The original argv, from cf_handler_parse_opts, which a retry monitor starts each
+ * later capture process with; kept only for a remote helper with retries */
+static char **cf_retry_argv = NULL;
+static int cf_retry_argc = 0;
+
+static void cf_retry_argv_free(void) {
+    int i;
+
+    if (cf_retry_argv == NULL)
+        return;
+
+    for (i = 0; i < cf_retry_argc; i++)
+        free(cf_retry_argv[i]);
+    free(cf_retry_argv);
+
+    cf_retry_argv = NULL;
+    cf_retry_argc = 0;
+}
+
+static void cf_retry_argv_save(int argc, char *argv[]) {
+    int i;
+
+    cf_retry_argv_free();
+
+    if (argc < 1 || argv == NULL)
+        return;
+
+    cf_retry_argv = (char **) calloc((size_t) argc + 1, sizeof(char *));
+    if (cf_retry_argv == NULL)
+        return;
+
+    cf_retry_argc = argc;
+
+    for (i = 0; i < argc; i++) {
+        if (argv[i] == NULL || (cf_retry_argv[i] = strdup(argv[i])) == NULL) {
+            cf_retry_argv_free();
+            return;
+        }
+    }
+}
+
+/* The internal --retry-child=<monitor pid> value: plain decimal, no sign, no leading
+ * zero, above 1.  Returns 0 and the pid, or -1 */
+static int cf_parse_retry_child(const char *arg, pid_t *pid) {
+    long long v = 0;
+    size_t i, len;
+
+    if (arg == NULL)
+        return -1;
+
+    len = strlen(arg);
+    if (len == 0 || len > 10 || arg[0] == '0')
+        return -1;
+
+    for (i = 0; i < len; i++) {
+        if (arg[i] < '0' || arg[i] > '9')
+            return -1;
+        v = v * 10 + (arg[i] - '0');
+    }
+
+    if (v <= 1 || v > INT_MAX)
+        return -1;
+
+    *pid = (pid_t) v;
+    return 0;
+}
 
 /* A retry child dies with its monitor through the parent-death signal, which the
  * kernel clears whenever the effective or filesystem ids change: a child that drops
@@ -621,6 +741,10 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     kis_capture_handler_t *ch;
     pthread_mutexattr_t mutexattr;
     pthread_condattr_t condattr;
+
+#ifdef SYS_LINUX
+    cf_save_initial_signals();
+#endif
 
     /* Before any helper or framework thread exists */
     cf_block_core_signals();
@@ -1181,6 +1305,8 @@ void cf_handler_free(kis_capture_handler_t *caph) {
     free(caph->cli_sourcedef);
     caph->cli_sourcedef = NULL;
 
+    cf_retry_argv_free();
+
 #ifdef HAVE_LIBWEBSOCKETS
     free(caph->lwsuuid);
     caph->lwsuuid = NULL;
@@ -1734,6 +1860,9 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
     int retry = 1;
     int daemon = 0;
     int retired_autodetect = 0;
+    const char *retry_child_arg = NULL;
+    int retry_child_count = 0;
+    pid_t retry_monitor = 0;
 
     static struct option longopt[] = {
         { "in-fd", required_argument, 0, 1 },
@@ -1754,6 +1883,9 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
         { "apikey", required_argument, 0, 16},
         { "endpoint", required_argument, 0, 17},
         { "ssl-certificate", required_argument, 0, 18},
+        /* Internal, not in the help: what a retry monitor starts each later capture
+         * process with.  It only turns the monitor off in that process */
+        { "retry-child", required_argument, 0, 19},
         { "help", no_argument, 0, 'h'},
         { "version", no_argument, 0, 'v'},
         { 0, 0, 0, 0 }
@@ -1767,6 +1899,9 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
 #endif
 
     int ret = 0;
+
+    /* Before getopt_long reorders it */
+    cf_retry_argv_save(argc, argv);
 
     while (1) {
         int r = getopt_long(argc, argv, "vh-", longopt, &option_idx);
@@ -1813,7 +1948,6 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
             fprintf(stderr, "INFO: Disabling automatic reconnection to remote servers\n");
             retry = 0;
         } else if (r == 6) {
-            fprintf(stderr, "INFO: Entering daemon mode after initial setup\n");
             daemon = 1;
         } else if (r == 7) {
             caph->list_devices = 1;
@@ -1888,8 +2022,38 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
             ret = -1;
             goto cleanup;
 #endif
+        } else if (r == 19) {
+            retry_child_arg = optarg;
+            retry_child_count++;
         }
     }
+
+    if (retry_child_count > 0) {
+        if (retry_child_count > 1 || cf_parse_retry_child(retry_child_arg, &retry_monitor) < 0 ||
+                caph->list_devices || caph->use_ipc || caph->remote_host == NULL) {
+            fprintf(stderr, "FATAL: --retry-child is internal to remote capture retries\n");
+            ret = -1;
+            goto cleanup;
+        }
+
+        if (getppid() != retry_monitor) {
+            fprintf(stderr, "FATAL: --retry-child does not name this process's parent\n");
+            ret = -1;
+            goto cleanup;
+        }
+
+        /* This process is the capture process; its parent is the monitor */
+        retry = 0;
+        daemon = 0;
+
+#ifdef SYS_LINUX
+        cf_monitor_parent = retry_monitor;
+        cf_monitor_arm_death_signal();
+#endif
+    }
+
+    if (daemon)
+        fprintf(stderr, "INFO: Entering daemon mode after initial setup\n");
 
     if (retired_autodetect) {
         fprintf(stderr, "FATAL: --autodetect is no longer supported; Kismet servers no longer "
@@ -2033,6 +2197,10 @@ int cf_handler_parse_opts(kis_capture_handler_t *caph, int argc, char *argv[]) {
 cleanup:
     if (gps_arg != NULL)
         free(gps_arg);
+
+    /* Only a retry monitor starts anything from it */
+    if (ret != 2 || caph->remote_retry == 0)
+        cf_retry_argv_free();
 
 #ifdef HAVE_LIBWEBSOCKETS
     if (user != NULL)
@@ -8304,6 +8472,15 @@ static const int cf_monitor_stop_sigs[] = { SIGTERM, SIGINT, SIGHUP };
 #endif
 #define CF_MONITOR_BACKOFF_MS       5000U
 
+/* A capture process whose exec failed exits with this; that many in a row and the
+ * monitor, which can't get its privileges back, stops so it can be started again */
+#define CF_REEXEC_FAILED            127
+#define CF_REEXEC_MAX_FAILS         3U
+
+/* Tests only: start capture processes fresh even with nothing to drop.  A real
+ * unprivileged run gains nothing from it and forks them */
+/* #define CF_MONITOR_REEXEC_UNPRIVILEGED */
+
 static volatile sig_atomic_t cf_monitor_stop_sig = 0;
 static volatile sig_atomic_t cf_monitor_stop_count = 0;
 
@@ -8394,8 +8571,9 @@ static void cf_monitor_exit(void) {
 
 /* Returns once the child is reaped or lost, or given up on.  A stop is passed on to
  * it once, and a child still there CF_MONITOR_STOP_GRACE_MS later is killed; one that
- * outlasts that grace again, or a second stop signal, ends the wait at once. */
-static void cf_monitor_wait_child(pid_t pid) {
+ * outlasts that grace again, or a second stop signal, ends the wait at once.  Returns
+ * the child's exit code, or -1 when it was signalled, lost or given up on. */
+static int cf_monitor_wait_child(pid_t pid) {
     uint64_t deadline = 0, now;
     int forwarded = 0, killed = 0;
     int status;
@@ -8411,18 +8589,26 @@ static void cf_monitor_wait_child(pid_t pid) {
          * never end */
         if (wpid < 0) {
             fprintf(stderr, "INFO: lost track of capture process: %s\n", strerror(errno));
-            return;
+            return -1;
         }
 
         if (wpid == pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
             fprintf(stderr, "INFO: capture process exited %d signal %d\n",
                     WIFEXITED(status) ? WEXITSTATUS(status) : 0,
                     WIFSIGNALED(status) ? WTERMSIG(status) : 0);
-            return;
+            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         }
 
         if (cf_monitor_stop_sig != 0 && !forwarded) {
-            kill(pid, cf_monitor_stop_sig);
+            /* A monitor without privileges can't signal a capture process that moved to
+             * another user; leaving lets its death signal stop it */
+            if (kill(pid, cf_monitor_stop_sig) < 0 && errno == EPERM) {
+                fprintf(stderr, "ERROR: can't pass the stop on to capture process %d, which "
+                        "runs as another user; exiting so it stops with the monitor\n",
+                        (int) pid);
+                return -1;
+            }
+
             forwarded = 1;
             deadline = cf_mono_ms() + CF_MONITOR_STOP_GRACE_MS;
         }
@@ -8431,7 +8617,7 @@ static void cf_monitor_wait_child(pid_t pid) {
             fprintf(stderr, "ERROR: stopped again; killing capture process %d and "
                     "exiting without waiting for it\n", (int) pid);
             kill(pid, SIGKILL);
-            return;
+            return -1;
         }
 
         now = cf_mono_ms();
@@ -8440,7 +8626,7 @@ static void cf_monitor_wait_child(pid_t pid) {
             if (killed) {
                 fprintf(stderr, "ERROR: capture process %d is still there %u ms after "
                         "SIGKILL; exiting without it\n", (int) pid, CF_MONITOR_STOP_GRACE_MS);
-                return;
+                return -1;
             }
 
             fprintf(stderr, "ERROR: capture process %d did not stop within %u ms, "
@@ -8481,9 +8667,612 @@ static void cf_monitor_child_start(pid_t monitor) {
 #endif
 }
 
+/* A retry monitor would otherwise hold whatever the helper started with for as long as
+ * it runs.  On Linux it drops all of it once the first capture process is running, and
+ * starts each later one by running its own executable again (/proc/self/exe, never a
+ * PATH lookup) with the original argv and environment plus --retry-child=<monitor pid>.
+ * That process gets what any fresh start gets: the set-user-id bit, file capabilities,
+ * or root's capabilities.  This only works when a fresh start gets back exactly what the
+ * monitor holds; otherwise the monitor keeps it and forks capture processes from itself,
+ * as before. */
+
+#ifdef SYS_LINUX
+/* security.capability, as the kernel stores it (vfs_cap_data, vfs_ns_cap_data) */
+#define CF_VFS_CAP_REVISION_MASK    0xFF000000U
+#define CF_VFS_CAP_REVISION_1       0x01000000U
+#define CF_VFS_CAP_REVISION_2       0x02000000U
+#define CF_VFS_CAP_REVISION_3       0x03000000U
+#define CF_VFS_CAP_FLAGS_EFFECTIVE  0x000001U
+#define CF_VFS_CAP_LEN_1            12
+#define CF_VFS_CAP_LEN_2            20
+#define CF_VFS_CAP_LEN_3            24
+
+typedef struct {
+    int effective;
+    uint64_t permitted;
+    uint64_t inheritable;
+    /* Revision 3 only: the namespace root the capabilities apply to */
+    uint32_t rootid;
+} cf_file_caps_t;
+
+static uint32_t cf_le32_at(const uint8_t *p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) |
+        ((uint32_t) p[3] << 24);
+}
+
+/* Returns 1 and the sets, or -1 for anything but an exact revision 1, 2 or 3 record */
+static int cf_parse_file_caps(const uint8_t *buf, size_t len, cf_file_caps_t *fc) {
+    uint32_t magic, rev;
+
+    memset(fc, 0, sizeof(*fc));
+
+    if (buf == NULL || len < 4)
+        return -1;
+
+    magic = cf_le32_at(buf);
+    rev = magic & CF_VFS_CAP_REVISION_MASK;
+
+    if (magic & ~(CF_VFS_CAP_REVISION_MASK | CF_VFS_CAP_FLAGS_EFFECTIVE))
+        return -1;
+
+    if (rev == CF_VFS_CAP_REVISION_1) {
+        if (len != CF_VFS_CAP_LEN_1)
+            return -1;
+        fc->permitted = cf_le32_at(buf + 4);
+        fc->inheritable = cf_le32_at(buf + 8);
+    } else if (rev == CF_VFS_CAP_REVISION_2 || rev == CF_VFS_CAP_REVISION_3) {
+        if (len != (rev == CF_VFS_CAP_REVISION_2 ? CF_VFS_CAP_LEN_2 : CF_VFS_CAP_LEN_3))
+            return -1;
+        fc->permitted = cf_le32_at(buf + 4) | ((uint64_t) cf_le32_at(buf + 12) << 32);
+        fc->inheritable = cf_le32_at(buf + 8) | ((uint64_t) cf_le32_at(buf + 16) << 32);
+        if (rev == CF_VFS_CAP_REVISION_3)
+            fc->rootid = cf_le32_at(buf + 20);
+    } else {
+        return -1;
+    }
+
+    fc->effective = (magic & CF_VFS_CAP_FLAGS_EFFECTIVE) != 0;
+
+    return 1;
+}
+
+/* What decides whether a fresh start gives back what the monitor holds */
+typedef struct {
+    int nnp;                /* PR_GET_NO_NEW_PRIVS; -1 unknown */
+    int securebits;         /* -1 unknown */
+    int ambient_known;
+    uint64_t ambient;
+    int caps_known;
+    uint64_t permitted;
+    uint64_t bounding;
+    uid_t ruid, euid, suid;
+    gid_t rgid, egid, sgid;
+    int exe_known;
+    mode_t exe_mode;
+    uid_t exe_uid;
+    gid_t exe_gid;
+    int exe_nosuid;
+    int exe_noexec;
+    /* The real gid or a supplementary group is exe_gid */
+    int in_exe_group;
+    /* 0 none, 1 in file_caps, -1 unreadable */
+    int fcaps;
+    cf_file_caps_t file_caps;
+    int init_userns;
+    /* Entries in /proc/self/task; 0 unknown */
+    int threads;
+    /* /proc/self/exe is the file this code was loaded from, not ld.so or valgrind */
+    int exe_is_image;
+    pid_t pid;
+} cf_retry_privs_t;
+
+/* Whether the monitor holds anything a drop would give up */
+static int cf_retry_privs_held(const cf_retry_privs_t *p) {
+    return p->euid == 0 || p->ruid != p->euid || p->suid != p->euid || p->rgid != p->egid ||
+        p->sgid != p->egid || !p->caps_known || p->permitted != 0;
+}
+
+/* Whether running the executable again gives a capture process exactly the privileges
+ * the monitor holds, as the kernel's exec rules (capabilities(7)) work them out with the
+ * inheritable and ambient sets empty.  Returns 1, or 0 and why not */
+static int cf_retry_exec_restores(const cf_retry_privs_t *p, const char **why) {
+    uid_t euid_after;
+    gid_t egid_after;
+    mode_t xbit;
+    uint64_t expect;
+    int from_file = 0, fcaps;
+
+    if (!p->exe_known) {
+        *why = "its executable can't be found through /proc/self/exe";
+        return 0;
+    }
+
+    /* Started through ld.so or valgrind, /proc/self/exe is the loader */
+    if (!p->exe_is_image) {
+        *why = "/proc/self/exe isn't the helper (started through a loader?)";
+        return 0;
+    }
+
+    /* A capture process couldn't name pid 1 as its parent: that's also who adopts
+     * orphans */
+    if (p->pid <= 1) {
+        *why = "it runs as pid 1";
+        return 0;
+    }
+
+    /* Capabilities are per thread: the drop would reach only this one (a library such
+     * as libusb may already run its own) */
+    if (p->threads != 1) {
+        *why = "it runs other threads";
+        return 0;
+    }
+
+    if (p->nnp != 0) {
+        *why = "no_new_privs is set";
+        return 0;
+    }
+
+    if (p->securebits != 0) {
+        *why = "securebits are set";
+        return 0;
+    }
+
+    if (!p->ambient_known || p->ambient != 0) {
+        *why = "it has ambient capabilities";
+        return 0;
+    }
+
+    if (!p->caps_known) {
+        *why = "its capabilities can't be read";
+        return 0;
+    }
+
+    if (p->exe_noexec) {
+        *why = "its executable is on a noexec mount";
+        return 0;
+    }
+
+    /* Dropping to the real ids would make it root */
+    if (p->ruid == 0 && p->euid != 0) {
+        *why = "root started it through a set-user-id file";
+        return 0;
+    }
+
+    euid_after = ((p->exe_mode & S_ISUID) && !p->exe_nosuid) ? p->exe_uid : p->ruid;
+    /* Set-group-id without group execute is mandatory locking, not set-group-id */
+    egid_after = ((p->exe_mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) &&
+            !p->exe_nosuid) ? p->exe_gid : p->rgid;
+
+    if (p->euid != euid_after || p->suid != p->euid || p->egid != egid_after ||
+            p->sgid != p->egid) {
+        *why = "its user or group ids aren't the ones a fresh start gets";
+        return 0;
+    }
+
+    /* Without capabilities, root is held to the mode bits like anyone else */
+    if (p->ruid == p->exe_uid)
+        xbit = S_IXUSR;
+    else if (p->in_exe_group)
+        xbit = S_IXGRP;
+    else
+        xbit = S_IXOTH;
+
+    if (!(p->exe_mode & xbit)) {
+        *why = "its user can't run the executable";
+        return 0;
+    }
+
+    if (p->fcaps < 0 && !p->exe_nosuid) {
+        *why = "its file capabilities can't be read";
+        return 0;
+    }
+
+    /* The kernel ignores file capabilities on a nosuid mount */
+    if (p->exe_nosuid)
+        fcaps = 0;
+    else
+        fcaps = p->fcaps;
+
+    if (fcaps > 0 && euid_after == 0 && p->ruid != 0) {
+        /* Set-user-id root with file capabilities: the kernel takes the file's */
+        expect = p->file_caps.permitted & p->bounding;
+        from_file = 1;
+    } else if (euid_after == 0 || p->ruid == 0) {
+        expect = p->bounding;
+    } else if (fcaps > 0) {
+        expect = p->file_caps.permitted & p->bounding;
+        from_file = 1;
+    } else {
+        expect = 0;
+    }
+
+    if (from_file && (!p->init_userns || p->file_caps.rootid != 0)) {
+        *why = "its file capabilities are namespaced";
+        return 0;
+    }
+
+    if (p->permitted != expect) {
+        *why = "its capabilities aren't the ones a fresh start gets";
+        return 0;
+    }
+
+    return 1;
+}
+
+/* Hidden by the include order ahead of _GNU_SOURCE */
+extern int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid);
+extern int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid);
+
+#ifndef PR_GET_NO_NEW_PRIVS
+#define PR_GET_NO_NEW_PRIVS         39
+#endif
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT              47
+#endif
+#ifndef PR_CAP_AMBIENT_IS_SET
+#define PR_CAP_AMBIENT_IS_SET       1
+#endif
+#ifndef ST_NOEXEC
+#define ST_NOEXEC                   8
+#endif
+
+/* capget/capset directly, so this works without libcap */
+#define CF_CAP_VERSION_3            0x20080522U
+#define CF_CAP_MAX                  64
+
+struct cf_cap_header {
+    uint32_t version;
+    int pid;
+};
+
+struct cf_cap_data {
+    uint32_t effective;
+    uint32_t permitted;
+    uint32_t inheritable;
+};
+
+static int cf_caps_get(uint64_t *eff, uint64_t *prm, uint64_t *inh) {
+    struct cf_cap_header h = { CF_CAP_VERSION_3, 0 };
+    struct cf_cap_data d[2];
+
+    memset(d, 0, sizeof(d));
+
+    if (syscall(SYS_capget, &h, d) < 0)
+        return -1;
+
+    *eff = d[0].effective | ((uint64_t) d[1].effective << 32);
+    *prm = d[0].permitted | ((uint64_t) d[1].permitted << 32);
+    *inh = d[0].inheritable | ((uint64_t) d[1].inheritable << 32);
+
+    return 0;
+}
+
+/* Lowering every set needs no privilege */
+static int cf_caps_clear(void) {
+    struct cf_cap_header h = { CF_CAP_VERSION_3, 0 };
+    struct cf_cap_data d[2];
+
+    memset(d, 0, sizeof(d));
+
+    return syscall(SYS_capset, &h, d) < 0 ? -1 : 0;
+}
+
+/* /proc/self/uid_map is the identity map of the initial namespace */
+static int cf_in_init_userns(void) {
+    char buf[128];
+    unsigned long a, b, c;
+    int fd, n, used = 0;
+    ssize_t r;
+
+    fd = open("/proc/self/uid_map", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+
+    while (used < (int) sizeof(buf) - 1 &&
+            (r = read(fd, buf + used, sizeof(buf) - 1 - (size_t) used)) > 0)
+        used += (int) r;
+    close(fd);
+    buf[used] = 0;
+
+    if (sscanf(buf, "%lu %lu %lu%n", &a, &b, &c, &n) != 3)
+        return 0;
+
+    while (buf[n] == ' ' || buf[n] == '\n')
+        n++;
+
+    return a == 0 && b == 0 && c == 4294967295UL && buf[n] == 0;
+}
+
+/* One whole /proc/self/maps line: 1 and its inode when its range holds addr, 0 when it
+ * doesn't, -1 when it isn't a maps line */
+static int cf_maps_line_inode(const char *line, uintptr_t addr, unsigned long *ino) {
+    unsigned long start, end, off, inode;
+    unsigned int major, minor;
+    char perms[5];
+
+    if (sscanf(line, "%lx-%lx %4s %lx %x:%x %lu", &start, &end, perms, &off, &major, &minor,
+                &inode) != 7 || start >= end)
+        return -1;
+
+    if (addr < start || addr >= end)
+        return 0;
+
+    *ino = inode;
+    return 1;
+}
+
+/* Whether the file this code runs from is /proc/self/exe.  Inodes only: btrfs reports a
+ * different device in stat() than in maps */
+static int cf_exe_is_image(ino_t exe_ino) {
+    char line[512];
+    unsigned long ino = 0;
+    uintptr_t addr = (uintptr_t) (void *) cf_exe_is_image;
+    int whole = 1, found = 0, r;
+    FILE *f = fopen("/proc/self/maps", "re");
+
+    if (f == NULL)
+        return 0;
+
+    while (!found && fgets(line, sizeof(line), f) != NULL) {
+        /* The rest of a line too long for the buffer is never parsed as a line */
+        int starts = whole;
+
+        whole = strchr(line, '\n') != NULL;
+        if (!starts)
+            continue;
+
+        r = cf_maps_line_inode(line, addr, &ino);
+        if (r == 1)
+            found = 1;
+    }
+
+    fclose(f);
+
+    return found && ino != 0 && (ino_t) ino == exe_ino;
+}
+
+/* Threads in this process, or 0 when /proc/self/task can't be read */
+static int cf_count_threads(void) {
+    DIR *d = opendir("/proc/self/task");
+    struct dirent *de;
+    int n = 0;
+
+    if (d == NULL)
+        return 0;
+
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] != '.')
+            n++;
+    }
+
+    closedir(d);
+    return n;
+}
+
+static int cf_in_group(gid_t rgid, gid_t g) {
+    gid_t *groups;
+    int n, i, found = 0;
+
+    if (rgid == g)
+        return 1;
+
+    n = getgroups(0, NULL);
+    if (n <= 0)
+        return 0;
+
+    groups = (gid_t *) calloc((size_t) n, sizeof(gid_t));
+    if (groups == NULL)
+        return 0;
+
+    n = getgroups(n, groups);
+    for (i = 0; i < n; i++) {
+        if (groups[i] == g) {
+            found = 1;
+            break;
+        }
+    }
+
+    free(groups);
+    return found;
+}
+
+static void cf_retry_privs_read(cf_retry_privs_t *p) {
+    static const char exe[] = "/proc/self/exe";
+    struct stat sb;
+    struct statvfs vb;
+    uint8_t xbuf[CF_VFS_CAP_LEN_3 + 1];
+    uint64_t eff, inh;
+    ssize_t xl;
+    int cap, r;
+
+    memset(p, 0, sizeof(*p));
+
+    p->threads = cf_count_threads();
+    p->pid = getpid();
+    p->nnp = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    p->securebits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+
+    /* EINVAL past the last capability, or for every one on a kernel without the set */
+    p->ambient_known = 1;
+    for (cap = 0; cap < CF_CAP_MAX; cap++) {
+        r = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, cap, 0, 0);
+        if (r < 0) {
+            if (errno != EINVAL)
+                p->ambient_known = 0;
+            break;
+        }
+        if (r > 0)
+            p->ambient |= 1ULL << cap;
+    }
+
+    p->caps_known = cf_caps_get(&eff, &p->permitted, &inh) == 0;
+
+    for (cap = 0; cap < CF_CAP_MAX; cap++) {
+        r = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
+        if (r < 0)
+            break;
+        if (r > 0)
+            p->bounding |= 1ULL << cap;
+    }
+
+    if (getresuid(&p->ruid, &p->euid, &p->suid) < 0 ||
+            getresgid(&p->rgid, &p->egid, &p->sgid) < 0) {
+        p->caps_known = 0;
+        return;
+    }
+
+    if (stat(exe, &sb) != 0 || !S_ISREG(sb.st_mode) || statvfs(exe, &vb) != 0)
+        return;
+
+    p->exe_known = 1;
+    p->exe_mode = sb.st_mode;
+    p->exe_uid = sb.st_uid;
+    p->exe_gid = sb.st_gid;
+    p->exe_nosuid = (vb.f_flag & ST_NOSUID) != 0;
+    p->exe_noexec = (vb.f_flag & ST_NOEXEC) != 0;
+    p->in_exe_group = cf_in_group(p->rgid, sb.st_gid);
+    p->exe_is_image = cf_exe_is_image(sb.st_ino);
+
+    xl = getxattr(exe, "security.capability", xbuf, sizeof(xbuf));
+    if (xl >= 0)
+        p->fcaps = cf_parse_file_caps(xbuf, (size_t) xl, &p->file_caps);
+    else if (errno == ENODATA || errno == ENOTSUP)
+        p->fcaps = 0;
+    else
+        p->fcaps = -1;
+
+    p->init_userns = cf_in_init_userns();
+}
+
+static void cf_close_fds_from(int lowfd);
+
+/* The exec argv: the original with --retry-child=<monitor pid> after argv[0], where
+ * no option can take it as its value */
+static char **cf_retry_exec_argv = NULL;
+static char cf_retry_child_opt[32];
+
+/* After the first capture process: give up everything a fresh start gets back */
+static void cf_monitor_drop_privileges(void) {
+    uint64_t eff, prm, inh;
+    int ids = getuid() != geteuid() || getgid() != getegid();
+
+    if (ids && cf_drop_to_real_ids() < 0)
+        fprintf(stderr, "WARNING: remote capture monitor could not drop to uid %u: %s\n",
+                (unsigned int) getuid(), strerror(errno));
+
+    /* Without capabilities, any process of the same uid (root with a smaller bounding
+     * set too) could otherwise trace the monitor and exec with its rights */
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+
+    cf_caps_clear();
+
+    if (cf_caps_get(&eff, &prm, &inh) < 0 || (eff | prm | inh) != 0 ||
+            getuid() != geteuid() || getgid() != getegid() ||
+            prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        fprintf(stderr, "WARNING: remote capture monitor could not drop all of its "
+                "privileges; capture processes still start fresh\n");
+        return;
+    }
+
+    fprintf(stderr, "INFO: remote capture monitor now runs as uid %u with no capabilities; "
+            "each later capture process starts fresh\n", (unsigned int) getuid());
+}
+
+/* In the forked child: become a fresh capture process.  Only async-signal-safe calls;
+ * never returns */
+static void cf_monitor_reexec_child(pid_t monitor) {
+    static const char msg[] = "ERROR: could not start a capture process again: exec errno ";
+    char num[12];
+    int e, n = 0;
+
+    cf_restore_initial_signals();
+
+    /* Until exec clears it (a set-user-id or file capability start); the new
+     * process arms it again in cf_handler_parse_opts */
+    cf_monitor_parent = monitor;
+    cf_monitor_arm_death_signal();
+
+    cf_close_fds_from(3);
+
+    execv("/proc/self/exe", cf_retry_exec_argv);
+
+    e = errno;
+    do {
+        num[sizeof(num) - 2 - n++] = (char) ('0' + e % 10);
+        e /= 10;
+    } while (e > 0 && n < (int) sizeof(num) - 2);
+    num[sizeof(num) - 1] = '\n';
+
+    if (write(STDERR_FILENO, msg, sizeof(msg) - 1) < 0 ||
+            write(STDERR_FILENO, num + sizeof(num) - 1 - n, (size_t) n + 1) < 0) { }
+
+    _exit(CF_REEXEC_FAILED);
+}
+#endif
+
+/* Once, before the first capture process.  Returns 1 when later capture processes
+ * start fresh (Linux), 0 when the monitor keeps its privileges and forks them */
+static int cf_monitor_reexec_prepare(void) {
+#ifdef SYS_LINUX
+    cf_retry_privs_t p;
+    const char *why = NULL;
+    int i;
+
+    cf_retry_privs_read(&p);
+
+    /* Nothing to drop, nothing to gain */
+#ifndef CF_MONITOR_REEXEC_UNPRIVILEGED
+    if (!cf_retry_privs_held(&p))
+        return 0;
+#endif
+
+    if (cf_retry_argv == NULL || !cf_initial_sigs_saved) {
+        why = "its arguments weren't kept";
+    } else if (cf_retry_exec_restores(&p, &why)) {
+        cf_retry_exec_argv = (char **) calloc((size_t) cf_retry_argc + 2, sizeof(char *));
+        if (cf_retry_exec_argv == NULL)
+            why = "out of memory";
+    }
+
+    if (why != NULL) {
+        if (cf_retry_privs_held(&p))
+            fprintf(stderr, "INFO: remote capture monitor keeps its privileges and forks "
+                    "each capture process: %s\n", why);
+        return 0;
+    }
+
+    snprintf(cf_retry_child_opt, sizeof(cf_retry_child_opt), "--retry-child=%ld",
+            (long) getpid());
+
+    cf_retry_exec_argv[0] = cf_retry_argv[0];
+    cf_retry_exec_argv[1] = cf_retry_child_opt;
+    for (i = 1; i < cf_retry_argc; i++)
+        cf_retry_exec_argv[i + 1] = cf_retry_argv[i];
+    cf_retry_exec_argv[cf_retry_argc + 1] = NULL;
+
+    return 1;
+#else
+    if (geteuid() == 0 || getuid() != geteuid() || getgid() != getegid())
+        fprintf(stderr, "INFO: remote capture monitor keeps its privileges and forks each "
+                "capture process: starting them fresh is Linux-only\n");
+    return 0;
+#endif
+}
+
+/* A capture process the monitor forked has no use for the exec argv */
+static void cf_monitor_reexec_forget(void) {
+#ifdef SYS_LINUX
+    free(cf_retry_exec_argv);
+    cf_retry_exec_argv = NULL;
+#endif
+    cf_retry_argv_free();
+}
+
 void cf_handler_remote_capture(kis_capture_handler_t *caph) {
     pid_t monitor_pid;
     pid_t self = 0;
+    int reexec = 0, code;
+    unsigned int started = 0, fresh_fails = 0;
 
     /* --list connects nowhere; cf_handler_loop lists */
     if (caph->list_devices)
@@ -8501,6 +9290,12 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
          * wakes the monitor's waits */
         cf_block_core_signals();
         cf_monitor_take_signals();
+
+        /* After the daemon fork, so the pid is the monitor's */
+        reexec = cf_monitor_reexec_prepare();
+#ifndef SYS_LINUX
+        (void) reexec;
+#endif
     }
 
     while (1) {
@@ -8517,21 +9312,56 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
         }
 
         if (monitor_pid < 0) {
-            fprintf(stderr, "ERROR: could not start a capture process: %s\n", strerror(errno));
+            /* A monitor dropped to the user counts against its RLIMIT_NPROC */
+            if (errno == EAGAIN && reexec && started > 0)
+                fprintf(stderr, "ERROR: could not start a capture process: the user %u has "
+                        "reached its process limit (RLIMIT_NPROC)\n", (unsigned int) getuid());
+            else
+                fprintf(stderr, "ERROR: could not start a capture process: %s\n",
+                        strerror(errno));
         } else if (monitor_pid > 0) {
+            int fresh = reexec && started > 0;
+
             pthread_mutex_lock(&(caph->handler_lock));
             caph->monitor_pid = monitor_pid;
             pthread_mutex_unlock(&(caph->handler_lock));
 
-            cf_monitor_wait_child(monitor_pid);
+#ifdef SYS_LINUX
+            if (reexec && started == 0)
+                cf_monitor_drop_privileges();
+#endif
+            if (started < UINT_MAX)
+                started++;
+
+            code = cf_monitor_wait_child(monitor_pid);
 
             /* Reaped, so its pid can be reused: shutdown must not signal it */
             pthread_mutex_lock(&(caph->handler_lock));
             caph->monitor_pid = 0;
             pthread_mutex_unlock(&(caph->handler_lock));
+
+            /* Exec failed, or the fresh helper refused its own arguments: the monitor
+             * can't get its privileges back to fork instead, so retrying is pointless */
+            if (fresh && (code == CF_REEXEC_FAILED || code == 255)) {
+                if (++fresh_fails >= CF_REEXEC_MAX_FAILS) {
+                    fprintf(stderr, "FATAL: %u capture processes in a row failed to start "
+                            "again (exit %d); remote capture monitor exiting\n",
+                            fresh_fails, code);
+                    exit(KIS_EXTERNAL_RETCODE_FORK);
+                }
+            } else {
+                fresh_fails = 0;
+            }
         } else {
-            if (caph->remote_retry)
+            if (caph->remote_retry) {
+#ifdef SYS_LINUX
+                /* The first one runs on as forked, with what the helper started with */
+                if (reexec && started > 0)
+                    cf_monitor_reexec_child(self);
+#endif
+                cf_monitor_reexec_forget();
                 cf_monitor_child_start(self);
+            }
 
             if (caph->use_tcp) {
                 if (cf_handler_tcp_remote_connect(caph) < 1) {

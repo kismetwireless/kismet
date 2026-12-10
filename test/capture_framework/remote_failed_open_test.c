@@ -84,11 +84,37 @@ static int test_open_cb(kis_capture_handler_t *caph, uint32_t seqno, char *defin
     return -1;
 }
 
-static void run_helper(int port, int use_tcp, int retry) {
+/* Set in the helper, so a capture process its retry monitor starts by running this
+ * binary again runs the helper too */
+#define ENV_HELPER "RFO_HELPER"
+
+static void run_helper_main(int argc, char **argv) {
     kis_capture_handler_t *caph;
+
+    caph = cf_handler_init("remotefailtest");
+    if (caph == NULL)
+        _exit(100);
+
+    cf_handler_set_probe_cb(caph, test_probe_cb);
+    cf_handler_set_open_cb(caph, test_open_cb);
+
+    if (cf_handler_parse_opts(caph, argc, argv) != 2)
+        _exit(101);
+
+    cf_handler_remote_capture(caph);
+    cf_handler_loop(caph);
+    cf_handler_shutdown(caph);
+
+    /* The framework leaves the websocket context to process exit */
+    _exit(open_calls);
+}
+
+static void run_helper(int port, int use_tcp, int retry) {
     char connect[64];
     char *argv[12];
     int argc = 0;
+
+    setenv(ENV_HELPER, "1", 1);
 
     snprintf(connect, sizeof(connect), "127.0.0.1:%d", port);
 
@@ -109,22 +135,7 @@ static void run_helper(int port, int use_tcp, int retry) {
     }
     argv[argc] = NULL;
 
-    caph = cf_handler_init("remotefailtest");
-    if (caph == NULL)
-        _exit(100);
-
-    cf_handler_set_probe_cb(caph, test_probe_cb);
-    cf_handler_set_open_cb(caph, test_open_cb);
-
-    if (cf_handler_parse_opts(caph, argc, argv) != 2)
-        _exit(101);
-
-    cf_handler_remote_capture(caph);
-    cf_handler_loop(caph);
-    cf_handler_shutdown(caph);
-
-    /* The framework leaves the websocket context to process exit */
-    _exit(open_calls);
+    run_helper_main(argc, argv);
 }
 
 /* Server side */
@@ -671,7 +682,10 @@ static void run_case(int use_tcp, int mode) {
         CHECK(res.open_calls == 1);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (getenv(ENV_HELPER) != NULL)
+        run_helper_main(argc, argv);
+
     signal(SIGPIPE, SIG_IGN);
 
     run_case(0, MODE_PIPELINED);
