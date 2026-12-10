@@ -2572,6 +2572,35 @@ static void cellat_open_reset(local_cell_t *local) {
     local->lock_channel[0] = '\0';
     free(local->source_uuid);
     local->source_uuid = NULL;
+
+    /* Settings queued for an open whose capture never started.  Nothing races
+     * this: chancontrol and open both run under the framework's handler_lock,
+     * and no capture thread runs during an open.  The lock is the fields' rule. */
+    pthread_mutex_lock(&local->optset_lock);
+    local->pending_strategy = NULL;
+    local->pending_anchor_set = 0;
+    local->pending_anchor_ms = 0;
+    local->stats_now = 0;
+    local->pending_lock[0] = '\0';
+    pthread_mutex_unlock(&local->optset_lock);
+
+    /* Per capture, as a server-launched helper starts each open fresh.
+     * clock_anchor_seq stays per process, as celldiag's anchor seq does: a
+     * reopen under the same source uuid must not repeat (source, seq). */
+    local->rawat_records = 0;
+    local->rawat_dropped = 0;
+    local->rawat_oversize_said = 0;
+    local->obs_total = 0;
+    local->last_obs_epoch = 0;
+    local->anchor_sent = 0;
+    local->anchor_last_epoch = 0;
+    local->stats_last = 0;
+    local->rate_mark_time = 0;
+    local->rate_mark_obs = 0;
+    local->serving_last_ms = 0;
+    local->neighbor_last_ms = 0;
+    local->fullscan_last_ms = 0;
+    local->fullscan_started = 0;
 }
 
 int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,

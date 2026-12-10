@@ -127,6 +127,46 @@ int main(void) {
     check(local.qeng_unknown_rat[0] == '\0', "unknown-RAT note cleared");
     check(local.source_uuid == NULL, "source uuid cleared");
 
+    printf("\n[reopen] settings queued on an open that never captured, and its counters, "
+           "are not the next open's\n");
+    {
+        static const cellat_strategy_t queued;
+
+        local.pending_strategy = &queued;
+        local.pending_anchor_set = 1;
+        local.pending_anchor_ms = 5000;
+        local.stats_now = 1;
+        snprintf(local.pending_lock, sizeof(local.pending_lock), "LTE:1");
+        local.rawat_records = 7;
+        local.rawat_dropped = 3;
+        local.rawat_oversize_said = 1;
+        local.clock_anchor_seq = 4;
+        local.obs_total = 11;
+        local.last_obs_epoch = 1;
+        local.anchor_sent = 2;
+        local.anchor_last_epoch = 1;
+        local.stats_last = 1;
+        local.rate_mark_time = 1;
+        local.rate_mark_obs = 5;
+        local.serving_last_ms = 1;
+        local.neighbor_last_ms = 1;
+        local.fullscan_last_ms = 1;
+        local.fullscan_started = 1;
+        check(reopen(caph, "cellat-" IMEI_B ":enabled=false") == 1, "disabled open");
+        check(local.pending_strategy == NULL && !local.pending_anchor_set &&
+              local.pending_anchor_ms == 0 && !local.stats_now &&
+              local.pending_lock[0] == '\0', "queued settings dropped");
+        check(local.rawat_records == 0 && local.rawat_dropped == 0 &&
+              !local.rawat_oversize_said, "RawAT counters reset");
+        check(local.anchor_sent == 0 && local.anchor_last_epoch == 0, "clock anchor counts reset");
+        /* One source uuid can reopen in a process: (source, seq) must not repeat */
+        check(local.clock_anchor_seq == 4, "clock anchor sequence kept across opens");
+        check(local.obs_total == 0 && local.last_obs_epoch == 0 && local.stats_last == 0 &&
+              local.rate_mark_time == 0 && local.rate_mark_obs == 0, "stats counters reset");
+        check(local.serving_last_ms == 0 && local.neighbor_last_ms == 0 &&
+              local.fullscan_last_ms == 0 && local.fullscan_started == 0, "poll stamps reset");
+    }
+
 #ifdef REOPEN_HEAP_CHECK
     printf("\n[reopen] heap use stays flat across opens\n");
     {
