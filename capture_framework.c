@@ -1288,9 +1288,12 @@ void cf_params_spectrum_free(cf_params_spectrum_t *si) {
     free(si);
 }
 
-/* Under handler_lock */
+/* Under handler_lock.  Set under out_ringbuf_lock too, as cf_handler_reset_shutdown
+ * clears it, so it holds still for the websocket writer, which holds only that */
 static void cf_handler_spindown_locked(kis_capture_handler_t *caph) {
+    pthread_mutex_lock(&(caph->out_ringbuf_lock));
     caph->spindown = 1;
+    pthread_mutex_unlock(&(caph->out_ringbuf_lock));
     __atomic_store_n(&caph->env_report_ms, 0, __ATOMIC_RELEASE);
 }
 
@@ -2399,8 +2402,11 @@ int cf_handler_launch_capture_thread(kis_capture_handler_t *caph) {
     if (ret < 0) {
         cf_send_error(caph, 0, msg);
 
-        if (ret == -2)
+        if (ret == -2) {
+            fprintf(stderr, "FATAL: Capture source (%s) could not start its capture "
+                    "threads\n", caph->capsource_type);
             cf_handler_spindown(caph);
+        }
 
         return -1;
     }
@@ -3661,6 +3667,8 @@ static void cf_int_chanhop_loop(kis_capture_handler_t *caph) {
         /* Stop once every position of the list has failed; stale entries outside
          * it don't count, as in the prune */
         if (noted && cf_hop_failed_in_list(caph) >= caph->channel_hop_list_sz) {
+            fprintf(stderr, "FATAL: Capture source (%s) has every configured channel in "
+                    "error state\n", caph->capsource_type);
             snprintf(errstr, STATUS_MAX, "All configured channels are in error state!");
             cf_send_error(caph, 0, errstr);
             caph->hopping_running = 0;
@@ -3681,6 +3689,8 @@ static void cf_int_chanhop_loop(kis_capture_handler_t *caph) {
             /* Once around the list, drop the channels the source can't tune */
             if (hoppos == 0 && caph->channel_hop_failure_list_sz != 0) {
                 if (cf_hop_prune_failures(caph) < 0) {
+                    fprintf(stderr, "FATAL: Capture source (%s) could not drop its failed "
+                            "channels from the hop list\n", caph->capsource_type);
                     caph->hopping_running = 0;
                     pthread_mutex_unlock(&caph->handler_lock);
                     cf_handler_spindown(caph);
@@ -3732,6 +3742,8 @@ int cf_handler_launch_hopping_thread(kis_capture_handler_t *caph) {
         caph->hopping_running = 0;
         pthread_mutex_unlock(&(caph->handler_lock));
         pthread_attr_destroy(&attr);
+        fprintf(stderr, "FATAL: Capture source (%s) could not start its channel hopping "
+                "thread\n", caph->capsource_type);
         cf_send_error(caph, 0, "failed to launch channel hopping thread");
         cf_handler_spindown(caph);
         return -1;
@@ -3879,7 +3891,7 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
             if (caph->close_grace_ms > 0 && caph->capture_running) {
                 caph->close_deadline_ms = cf_mono_ms() + caph->close_grace_ms;
             } else {
-                caph->spindown = 1;
+                cf_handler_spindown_locked(caph);
             }
         }
 
@@ -4109,8 +4121,11 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
             cf_send_openresp(caph, seqno, cbret < 0 ? 0 : 1, msgstr, dlt, uuid,
                     interfaceparams, spectrumparams);
 
-            if (launchret == -2)
+            if (launchret == -2) {
+                fprintf(stderr, "FATAL: Capture source (%s) could not start its capture "
+                        "threads\n", caph->capsource_type);
                 cf_handler_spindown(caph);
+            }
 
             if (uuid != NULL)
                 free(uuid);
@@ -4544,7 +4559,11 @@ int cf_handle_rx_content(kis_capture_handler_t *caph, const uint8_t *buffer, siz
     /* Incoming size */
     uint32_t packet_sz;
 
+    /* Only a websocket message can be this short; the TCP and IPC readers wait
+     * for a whole header */
     if (len < sizeof(kismet_external_frame_t)) {
+        fprintf(stderr, "FATAL: Capture source (%s) got a %zu byte frame, too short "
+                "for a Kismet header\n", caph->capsource_type, len);
         return -1;
     }
 
@@ -4573,6 +4592,8 @@ int cf_handle_rx_content(kis_capture_handler_t *caph, const uint8_t *buffer, siz
          * version discovery in the new ping handshake for v3.  respond with a
          * v3 answer. */
         if (len < sizeof(kismet_external_frame_v2_t)) {
+            fprintf(stderr, "FATAL: Capture source (%s) got a %zu byte v2 frame, too short "
+                    "for a v2 header\n", caph->capsource_type, len);
             return -1;
         }
 
@@ -4987,7 +5008,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     if (caph->probe_cb == NULL) {
         fprintf(stderr, "FATAL: unable to connect as remote source when no probe callback "
                 "provided.\n");
-        caph->spindown = 1;
+        cf_handler_spindown(caph);
         return;
     }
 
@@ -5006,7 +5027,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     if (cbret <= 0) {
         cf_stderr_printable("FATAL: Could not probe local source prior to connecting to the "
                 "remote host: ", msgstr);
-        caph->spindown = 1;
+        cf_handler_spindown(caph);
         return;
     }
 
@@ -5015,7 +5036,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
                     msgstr, sizeof(msgstr))) < 0) {
         fprintf(stderr, "FATAL: Could not connect to remote host '%s:%u': %s\n",
                 caph->remote_host, caph->remote_port, msgstr);
-        caph->spindown = 1;
+        cf_handler_spindown(caph);
         return;
     }
 
@@ -5037,8 +5058,10 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     caph->lwsci.protocol = "kismet-remote";
     caph->lwsci.pwsi = &caph->lwsclientwsi;
 
+    /* lws may also have raised CLIENT_CONNECTION_ERROR; both only end the loop */
     if (!lws_client_connect_via_info(&caph->lwsci)) {
         fprintf(stderr, "FATAL: Datasource could not connect websocket\n");
+        cf_handler_spindown(caph);
         return;
     }
 }
@@ -5050,7 +5073,7 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
     kis_capture_handler_t *caph = (kis_capture_handler_t *) lws_context_user(lws_get_context(wsi));
 
     struct cf_ws_msg *wmsg;
-    int m;
+    int m, spun;
 
     switch (reason) {
         case LWS_CALLBACK_PROTOCOL_INIT:
@@ -5151,12 +5174,19 @@ spun_down:
             pthread_mutex_unlock(&caph->out_ringbuf_lock);
             return -1;
         case LWS_CALLBACK_CLIENT_CLOSED:
-            fprintf(stderr, "FATAL: Datasource websocket closed\n");
             pthread_mutex_lock(&caph->handler_lock);
             caph->lwsclientwsi = NULL;
             caph->lwsestablished = 0;
             caph->shutdown = 1;
+            spun = caph->spindown ||
+                __atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE);
             pthread_mutex_unlock(&caph->handler_lock);
+
+            /* Always said; only a close we didn't start or ask for is fatal */
+            if (spun)
+                fprintf(stderr, "Datasource websocket closed\n");
+            else
+                fprintf(stderr, "FATAL: Datasource websocket closed\n");
             return -1;
         case LWS_CALLBACK_CLIENT_RECEIVE:
             /* As over TCP: send what is queued, such as a failed open's report,
@@ -5564,7 +5594,7 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
                 fprintf(stderr, "ERROR: Capture source %u did not finish its close "
                         "within %u ms; closing without the rest of its teardown\n",
                         getpid(), caph->close_grace_ms);
-                caph->spindown = 1;
+                cf_handler_spindown_locked(caph);
             }
 
             /* Copy spindown state outside of lock */
@@ -5782,7 +5812,16 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
         while (ret >= 0 && !caph->shutdown)
             lws_service(caph->lwscontext, 0);
 
-        fprintf(stderr, "FATAL:  Datasource exiting libwebsocket loop\n");
+        /* Always said; fatal unless this helper was spinning down or asked to close */
+        pthread_mutex_lock(&(caph->handler_lock));
+        int spun = caph->spindown ||
+            __atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&(caph->handler_lock));
+
+        if (spun)
+            fprintf(stderr, "Datasource exiting libwebsocket loop\n");
+        else
+            fprintf(stderr, "FATAL:  Datasource exiting libwebsocket loop\n");
 
         pthread_mutex_lock(&(caph->handler_lock));
         caph->ipcthread_stop = 1;

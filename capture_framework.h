@@ -364,7 +364,8 @@ struct kis_capture_handler {
     /* TCP client connection */
     int tcp_fd;
 
-    /* Die when we hit the end of our write buffer */
+    /* Die when we hit the end of our write buffer.  Changed under handler_lock and
+     * out_ringbuf_lock (cf_handler_spindown_locked), so it holds still under either */
     atomic_int spindown;
 
     /* Graceful close.  close_grace_ms > 0 means the source opted in with
