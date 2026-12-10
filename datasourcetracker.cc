@@ -492,9 +492,6 @@ void datasource_tracker::trigger_deferred_startup() {
 
     next_source_num = 0;
 
-    tcp_buffer_sz =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<size_t>("kismet.remote_capture.tcp_buffer_kb", 512);
-
     config_defaults =
         Globalreg::globalreg->entrytracker->register_and_get_field_as<datasource_tracker_defaults>("kismet.datasourcetracker.defaults",
                 tracker_element_factory<datasource_tracker_defaults>(),
@@ -577,6 +574,9 @@ void datasource_tracker::trigger_deferred_startup() {
         _MSG_ERROR("kismet.remote_capture.allow_http_auth is no longer supported and is ignored: web login "
                 "tokens are only given to external plugins Kismet launches itself, never to capture "
                 "sources or remote captures.");
+
+    if (Globalreg::globalreg->kismet_config->fetch_opt("kismet.remote_capture.tcp_buffer_kb").length())
+        _MSG_INFO("kismet.remote_capture.tcp_buffer_kb is no longer used and is ignored.");
 
     config_defaults->set_remote_cap_listen(remotecap_listen);
     config_defaults->set_remote_cap_port(remotecap_port);
