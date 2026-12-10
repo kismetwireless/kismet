@@ -38,6 +38,10 @@ MONITOR_OBJS = \
 	cell_discover.c.o
 MONITOR_BIN = kismet_cap_cell_at
 
+# Selftest that #includes capture_cell_at.c and links every other object the
+# helper does, to drive the real open_callback
+TEST_REOPEN_BIN = test_cellat_reopen
+
 CELL_USBSERIAL = @CELL_USBSERIAL@
 
 # Modems with no host driver, reached over libusb (../capture_cell_diag/
@@ -46,9 +50,11 @@ MONITOR_OBJS += cell_usbport.c.o
 ifeq ($(CELL_USBSERIAL),1)
 MONITOR_OBJS += usbserial.c.o
 MONITOR_LIBS = $(LIBUSBLIBS)
-capture_cell_at.c.o cell_usbport.c.o: CPPFLAGS += -DHAVE_CELL_USBSERIAL
+capture_cell_at.c.o cell_usbport.c.o $(TEST_REOPEN_BIN): CPPFLAGS += -DHAVE_CELL_USBSERIAL
 cell_usbport.c.o usbserial.c.o: CPPFLAGS += $(LIBUSBCFLAGS)
 endif
+
+TEST_REOPEN_OBJS = $(filter-out capture_cell_at.c.o,$(MONITOR_OBJS))
 
 # Standalone AT probe (no Kismet link) + selftest for the shared serial core.
 # Both #include at_serial.inc, so they exercise the exact serial_open/at_command
@@ -238,7 +244,8 @@ SELFTEST_BINS = $(TEST_SERIAL_BIN) \
 	$(TEST_PORTADMIT_BIN) \
 	$(TEST_IDENTVOUCH_BIN) \
 	$(TEST_LOCK_BIN) \
-	$(TEST_TACFIX_BIN)
+	$(TEST_TACFIX_BIN) \
+	$(TEST_REOPEN_BIN)
 
 all: $(SELFTEST_BINS)
 
@@ -340,6 +347,12 @@ $(TEST_IDENTVOUCH_BIN):	../capture_cell_diag/test_diag_identvouch.c ../capture_c
 
 $(TEST_STD3GPP_BIN):	test_cellat_std3gpp.c cellat_std3gpp.inc cellat_generic.h cellat_qeng.inc cellat_selftest_json.h
 		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_STD3GPP_BIN) test_cellat_std3gpp.c
+
+# capture_cell_at.c.o is not linked: its depfile names every header and .inc
+# capture_cell_at.c includes, so an edit to one rebuilds it and relinks this.
+$(TEST_REOPEN_BIN):	test_cellat_reopen.c capture_cell_at.c capture_cell_at.c.o $(TEST_REOPEN_OBJS) ../libkismetdatasource.a
+		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_REOPEN_BIN) test_cellat_reopen.c \
+		    $(TEST_REOPEN_OBJS) ../libkismetdatasource.a $(DATASOURCE_LIBS) $(MONITOR_LIBS)
 endif
 
 # AT!GSTATUS? decode-core fuzz harness, built only on request, never by all.
@@ -389,6 +402,7 @@ clean:
 	@-rm -f $(TEST_STATS_BIN)
 	@-rm -f $(TEST_OPTSET_BIN)
 	@-rm -f $(TEST_LOCK_BIN)
+	@-rm -f $(TEST_REOPEN_BIN)
 	@-rm -f *.o
 	@-rm -f *.d
 

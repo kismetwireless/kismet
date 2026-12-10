@@ -2524,6 +2524,56 @@ static void report_scan_detail(kis_capture_handler_t *caph) {
     }
 }
 
+/* Replace a string a previous open set: the new one is stored before the old
+ * one is freed. Returns 0 when out of memory, leaving the slot NULL. */
+static int cellat_replace_str(char **slot, const char *val) {
+    char *old = *slot;
+    *slot = strdup(val);
+    free(old);
+    return *slot != NULL;
+}
+
+/* What one open learns about the modem, cleared before the next open sets it.
+ * The framework refuses an open while a capture thread runs, so a port still
+ * held here is from an open whose capture thread never started. */
+static void cellat_open_reset(local_cell_t *local) {
+    if (local->serial_fd >= 0) {
+        if (local->device_path && local->device_path[0])
+            identvouch_withdraw(local->device_path);
+        serial_close(&local->serial_fd);
+    }
+
+    local->disabled = 0;
+
+    local->has_qeng = 0;
+    local->has_qscan = 0;
+    local->has_rfsts = 0;
+    local->has_servinfo = 0;
+    local->has_moni = 0;
+    local->has_csurvc = 0;
+    local->has_gstatus = 0;
+    local->has_lteinfo = 0;
+    local->has_nrinfo = 0;
+    local->has_scellinfo = 0;
+    local->has_qcrsrp = 0;
+    local->has_cpsi = 0;
+    local->has_gtccinfo = 0;
+    local->has_xmci = 0;
+
+    local->qeng_unknown_rat[0] = '\0';
+
+    local->cached_tac = 0;
+    local->cached_cell_id = 0;
+    local->cached_pci = -1;
+    local->cached_valid = 0;
+
+    /* Set again only by a modem open; a disabled open has neither */
+    local->lock_capable = 0;
+    local->lock_channel[0] = '\0';
+    free(local->source_uuid);
+    local->source_uuid = NULL;
+}
+
 int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                   char *msg, uint32_t *dlt, char **uuid,
                   cf_params_interface_t **ret_interface,
@@ -2542,6 +2592,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
      * below, so every bring-up exchange (CPIN/CEREG/COPS/CIMI/ICCID/...) is
      * captured too, one RawAT row per exchange. */
     local->caph = caph;
+    cellat_open_reset(local);
 
     *ret_spectrum = NULL;
     *ret_interface = cf_params_interface_new();
@@ -2643,11 +2694,18 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if (local->disabled) {
         char hw_desc[512];
 
-        local->serial_fd = -1;
-        local->device_path = strdup("");
-        local->modem_imei = strdup(imei_def);
-        local->modem_firmware = strdup("disabled");
-        local->modem_model = strdup("AT disabled");
+        char log_name[512];
+        snprintf(log_name, sizeof(log_name), "AT disabled %s", src_name);
+
+        if (!cellat_replace_str(&local->device_path, "") ||
+            !cellat_replace_str(&local->modem_imei, imei_def) ||
+            !cellat_replace_str(&local->modem_firmware, "disabled") ||
+            !cellat_replace_str(&local->modem_model, "AT disabled") ||
+            !cellat_replace_str(&local->name, log_name)) {
+            snprintf(msg, STATUS_MAX, "Out of memory opening %s", src_name);
+            free(interface);
+            return -1;
+        }
 
         if (imei_def[0])
             snprintf(hw_desc, sizeof(hw_desc), "%s IMEI:%s",
@@ -2655,12 +2713,6 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         else
             snprintf(hw_desc, sizeof(hw_desc), "%s %s",
                      local->modem_model, src_name);
-        {
-            char log_name[512];
-            snprintf(log_name, sizeof(log_name), "%s %s", local->modem_model,
-                     src_name);
-            local->name = strdup(log_name);
-        }
         (*ret_interface)->capif = strdup("");
         (*ret_interface)->hardware = strdup(hw_desc);
 
@@ -2899,9 +2951,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         cf_send_message(caph, buf, MSGFLAG_INFO);
     }
 
-    local->device_path = strdup(device_path);
-    local->modem_firmware = strdup(fw_buf);
-    local->modem_imei = strdup(imei_buf);
+    if (!cellat_replace_str(&local->device_path, device_path) ||
+        !cellat_replace_str(&local->modem_firmware, fw_buf) ||
+        !cellat_replace_str(&local->modem_imei, imei_buf)) {
+        snprintf(msg, STATUS_MAX, "Out of memory opening %s", src_name);
+        serial_close(&local->serial_fd);
+        return -1;
+    }
 
     /* Vouch at once with what the scan just verified on this port (IMEI
      * + firmware). The full record, with make and model, replaces it when the
@@ -2919,12 +2975,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     /* Detect vendor and capabilities */
     stdat_generic_reset(&local->generic);
-    local->has_qeng = 0;
-    local->has_qscan = 0;
-    local->has_rfsts = 0;
-    local->has_servinfo = 0;
-    local->has_moni = 0;
-    local->has_csurvc = 0;
+    char model[256] = "";
 
     /* The identity record starts here -- detect_vendor's AT+CGMI is the
      * make, so it is kept rather than asked for twice. */
@@ -2968,7 +3019,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                (isalnum((unsigned char) fw_buf[mi]) || fw_buf[mi] == '-'))
             mi++;
         snprintf(model_buf, sizeof(model_buf), "Quectel %.*s", mi, fw_buf);
-        local->modem_model = strdup(model_buf);
+        snprintf(model, sizeof(model), "%s", model_buf);
 
     } else if (local->vendor == VENDOR_TELIT) {
         /* Probe Telit-specific commands */
@@ -3015,14 +3066,14 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 if (*mline && strcmp(mline, "OK") != 0 && strncmp(mline, "+CME", 4) != 0) {
                     char mbuf[64];
                     snprintf(mbuf, sizeof(mbuf), "Telit %s", mline);
-                    local->modem_model = strdup(mbuf);
+                    snprintf(model, sizeof(model), "%s", mbuf);
                     break;
                 }
                 mline = strtok_r(NULL, "\n", &saveptr2);
             }
         }
-        if (!local->modem_model)
-            local->modem_model = strdup("Telit");
+        if (!model[0])
+            snprintf(model, sizeof(model), "Telit");
 
     } else if (local->vendor == VENDOR_SIERRA) {
         /* Unlock the advanced AT commands with the default password, only
@@ -3059,14 +3110,14 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 if (*mline && strcmp(mline, "OK") != 0 && strncmp(mline, "+CME", 4) != 0) {
                     char mbuf[64];
                     snprintf(mbuf, sizeof(mbuf), "Sierra %s", mline);
-                    local->modem_model = strdup(mbuf);
+                    snprintf(model, sizeof(model), "%s", mbuf);
                     break;
                 }
                 mline = strtok_r(NULL, "\n", &saveptr2);
             }
         }
-        if (!local->modem_model)
-            local->modem_model = strdup("Sierra");
+        if (!model[0])
+            snprintf(model, sizeof(model), "Sierra");
 
     } else if (local->vendor == VENDOR_ORBIC) {
         /* Probe Orbic/Qualcomm MDM9607 commands */
@@ -3092,14 +3143,14 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 if (*mline && strcmp(mline, "OK") != 0 && strncmp(mline, "+CME", 4) != 0) {
                     char mbuf[64];
                     snprintf(mbuf, sizeof(mbuf), "Orbic %s", mline);
-                    local->modem_model = strdup(mbuf);
+                    snprintf(model, sizeof(model), "%s", mbuf);
                     break;
                 }
                 mline = strtok_r(NULL, "\n", &saveptr2);
             }
         }
-        if (!local->modem_model)
-            local->modem_model = strdup("Orbic");
+        if (!model[0])
+            snprintf(model, sizeof(model), "Orbic");
 
     } else if (local->vendor == VENDOR_SIMCOM) {
         /* SIMCom's serving-cell command is AT+CPSI? across the whole line —
@@ -3119,7 +3170,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
         char model_buf[64];
         snprintf(model_buf, sizeof(model_buf), "SIMCom %.40s", fw_buf);
-        local->modem_model = strdup(model_buf);
+        snprintf(model, sizeof(model), "%s", model_buf);
 
     } else if (local->vendor == VENDOR_FIBOCOM) {
         /* AT+GTCCINFO? answers the prefix line on any camped-or-not modem that
@@ -3148,20 +3199,20 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 if (*mline && strcmp(mline, "OK") != 0 && strncmp(mline, "+CME", 4) != 0) {
                     char mbuf[64];
                     snprintf(mbuf, sizeof(mbuf), "Fibocom %s", mline);
-                    local->modem_model = strdup(mbuf);
+                    snprintf(model, sizeof(model), "%s", mbuf);
                     break;
                 }
                 mline = strtok_r(NULL, "\n", &saveptr2);
             }
         }
-        if (!local->modem_model)
-            local->modem_model = strdup("Fibocom");
+        if (!model[0])
+            snprintf(model, sizeof(model), "Fibocom");
 
     } else {
         /* Unknown vendor — try probing for common commands. The commands and
          * the reply each needs are STDAT_UNKNOWN_VENDOR_SURVEY's, which
          * --list judges by; keep the two in step. */
-        local->modem_model = strdup(fw_buf);
+        snprintf(model, sizeof(model), "%s", fw_buf);
 
         int n = at_command_t(local,"AT+QENG=\"servingcell\"",
                            resp, sizeof(resp), 5000);
@@ -3285,6 +3336,19 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         cf_send_message(caph, buf, MSGFLAG_INFO);
     }
 
+    /* The message-bus label is the model and the source name, never an IMEI
+     * the scan resolved for a bare name: these lines get pasted into reports.
+     * hw_desc keeps the IMEI for the hardware fallback below. */
+    char log_name[512];
+    snprintf(log_name, sizeof(log_name), "%s %s", model, src_name);
+    if (!cellat_replace_str(&local->modem_model, model) ||
+        !cellat_replace_str(&local->name, log_name)) {
+        snprintf(msg, STATUS_MAX, "Out of memory opening %s", src_name);
+        identvouch_withdraw(device_path);
+        serial_close(&local->serial_fd);
+        return -1;
+    }
+
     /* Disable echo */
     at_command_t(local,"ATE0", resp, sizeof(resp), 2000);
 
@@ -3341,15 +3405,6 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     char hw_desc[512];
     snprintf(hw_desc, sizeof(hw_desc), "%s IMEI:%s", local->modem_model, imei_buf);
 
-    /* The message-bus label is the model and the source name, never an IMEI
-     * the scan resolved for a bare name: these lines get pasted into reports.
-     * hw_desc keeps the IMEI for the hardware fallback below. */
-    {
-        char log_name[512];
-        snprintf(log_name, sizeof(log_name), "%s %s", local->modem_model, src_name);
-        local->name = strdup(log_name);
-    }
-
     /* Parse clock_anchor_sec= -- periodic cadence for the host<->modem-RTC
      * ClockAnchor. Default 30s (shared with celldiag);
      * `0` disables the periodic tick, but the mandatory start and end anchors
@@ -3392,7 +3447,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     cellat_compose_uuid(uuid_key, definition, uuid);
     /* Keep a copy for the capture thread: the ClockAnchor source_name is this
      * datasource's uuid, and capture_thread only has `local`. */
-    local->source_uuid = (*uuid != NULL) ? strdup(*uuid) : NULL;
+    {
+        char *old_uuid = local->source_uuid;
+        local->source_uuid = (*uuid != NULL) ? strdup(*uuid) : NULL;
+        free(old_uuid);
+    }
 
     snprintf(buf, STATUS_MAX, "Cell modem %s opened on %s (strategy: %s)",
              local->modem_model, device_path, local->strategy->name);
@@ -4978,6 +5037,7 @@ int main(int argc, char *argv[]) {
     free(local.modem_firmware);
     free(local.modem_model);
     free(local.name);
+    free(local.source_uuid);
 
     return 0;
 }

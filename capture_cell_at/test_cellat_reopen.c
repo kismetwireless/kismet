@@ -1,0 +1,156 @@
+/*
+    This file is part of Kismet
+
+    Kismet is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 2 of the License, or
+    (at your option) any later version.
+
+    Kismet is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Kismet; if not, write to the Free Software
+    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+
+    Selftest for opening one cellat source again in the same process, as a
+    websocket remote does after a failed open. Drives the real open_callback
+    through its enabled=false path, which touches no port, with synthetic
+    IMEIs. The traps: each open leaked the last one's strings, kept the last
+    one's disabled flag, and left a still-held port open.
+
+    Run under ASan/LSan for the leak check; plain glibc builds also compare
+    heap use across many opens.
+*/
+
+#ifdef CELL_SELFTEST
+
+#define main cellat_helper_main
+#include "capture_cell_at.c"
+#undef main
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#include <malloc.h>
+#define REOPEN_HEAP_CHECK 1
+#endif
+
+#define IMEI_A "001010000000001"
+#define IMEI_B "001010000000002"
+
+static int g_fails = 0;
+
+static void check(int cond, const char *what) {
+    if (cond) {
+        printf("  OK    %s\n", what);
+    } else {
+        printf("  FAIL  %s\n", what);
+        g_fails++;
+    }
+}
+
+static int reopen(kis_capture_handler_t *caph, const char *def) {
+    char msg[STATUS_MAX] = "";
+    uint32_t dlt = 0;
+    char *uuid = NULL;
+    cf_params_interface_t *iface = NULL;
+    cf_params_spectrum_t *spec = NULL;
+    char *d = strdup(def);
+
+    if (d == NULL)
+        return -1;
+    int r = open_callback(caph, 1, d, msg, &dlt, &uuid, &iface, &spec);
+    free(uuid);
+    if (iface != NULL)
+        cf_params_interface_free(iface);
+    free(d);
+    return r;
+}
+
+int main(void) {
+    local_cell_t local = {
+        .serial_fd = -1,
+        .gnss_fd = -1,
+        .cached_pci = -1,
+        .optset_lock = PTHREAD_MUTEX_INITIALIZER,
+    };
+    /* Kept to exit, not freed: cf_handler_free may leave it to a framework
+     * thread still exiting, which LSan would report against this test */
+    static kis_capture_handler_t *caph;
+    caph = cf_handler_init("cellat");
+
+    if (caph == NULL) {
+        printf("FAIL: no handler\n");
+        return 1;
+    }
+    /* No server: messages go to stderr */
+    caph->list_devices = 1;
+    cf_handler_set_userdata(caph, &local);
+
+    printf("[reopen] the second open's strings replace the first's\n");
+    check(reopen(caph, "cellat-" IMEI_A ":enabled=false") == 1, "first disabled open");
+    check(local.modem_imei && strcmp(local.modem_imei, IMEI_A) == 0, "first open's imei");
+    check(reopen(caph, "cellat-" IMEI_B ":enabled=false") == 1, "second disabled open");
+    check(local.modem_imei && strcmp(local.modem_imei, IMEI_B) == 0, "second open's imei");
+    check(local.name && strstr(local.name, IMEI_B) && !strstr(local.name, IMEI_A),
+          "second open's name");
+    check(local.disabled, "enabled=false: disabled");
+
+    printf("\n[reopen] the disabled flag is per open\n");
+    check(reopen(caph, "cellat-" IMEI_A ":enabled=maybe") == -1, "bad enabled= refused");
+    check(!local.disabled, "a refused open does not keep the last open's enabled=false");
+
+    printf("\n[reopen] a port the last open left held is closed\n");
+    {
+        int p[2];
+        if (pipe(p) != 0) {
+            printf("  FAIL  pipe\n");
+            g_fails++;
+        } else {
+            local.serial_fd = p[0];
+            check(reopen(caph, "cellat-" IMEI_A ":enabled=false") == 1, "disabled open");
+            check(local.serial_fd == -1 && fcntl(p[0], F_GETFD) == -1 && errno == EBADF,
+                  "the held port is closed, not dropped");
+            close(p[1]);
+        }
+    }
+
+    printf("\n[reopen] a disabled open keeps no modem open's lock or uuid\n");
+    local.lock_capable = 1;
+    snprintf(local.lock_channel, sizeof(local.lock_channel), "LTE:1");
+    snprintf(local.qeng_unknown_rat, sizeof(local.qeng_unknown_rat), "XRAT");
+    free(local.source_uuid);
+    local.source_uuid = strdup("00000000-0000-0000-0000-000000000001");
+    check(reopen(caph, "cellat-" IMEI_A ":enabled=false") == 1, "disabled open");
+    check(!local.lock_capable && local.lock_channel[0] == '\0', "lock state cleared");
+    check(local.qeng_unknown_rat[0] == '\0', "unknown-RAT note cleared");
+    check(local.source_uuid == NULL, "source uuid cleared");
+
+#ifdef REOPEN_HEAP_CHECK
+    printf("\n[reopen] heap use stays flat across opens\n");
+    {
+        for (int i = 0; i < 8; i++)
+            reopen(caph, "cellat-" IMEI_A ":enabled=false");
+        size_t before = mallinfo2().uordblks;
+        for (int i = 0; i < 500; i++)
+            reopen(caph, (i & 1) ? "cellat-" IMEI_A ":enabled=false" :
+                                   "cellat-" IMEI_B ":enabled=false");
+        size_t after = mallinfo2().uordblks;
+        printf("  heap in use: %zu -> %zu bytes\n", before, after);
+        check(after <= before + 4096, "500 opens leave no per-open allocation behind");
+    }
+#endif
+
+    free(local.device_path);
+    free(local.modem_imei);
+    free(local.modem_firmware);
+    free(local.modem_model);
+    free(local.name);
+    free(local.source_uuid);
+
+    printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
+    return g_fails ? 1 : 0;
+}
+
+#endif /* CELL_SELFTEST */
