@@ -1,0 +1,48 @@
+Vendored from https://github.com/merbanan/rtl_433
+Release 25.12, tag commit ea7d504877df751a202432d47dbb0c425ab0a93c (2025-12-12)
+Tarball https://github.com/merbanan/rtl_433/archive/refs/tags/25.12.tar.gz
+sha256 d283ec7a41a02d398e8918b20b65df3bf684cf4478371830662004005dadcdd2
+
+An unmodified copy of the release tarball, without .github/, .ci/, .deploy/,
+docs/, examples/ and the top-level .gitignore, plus the local patches below.
+Make changes upstream and vendor them again.
+
+Local patches (drop each once upstream has its fix):
+  - src/devices/acurite.c, acurite_atlas_decode: free the record before the four
+    DECODE_FAIL_SANITY returns after data_make.  Without it, Atlas frames with an
+    out-of-range temperature, humidity, wind direction or lux leak a record each,
+    so any nearby transmitter grows the helper's memory without bound.  Four added
+    "data_free(data);" lines; regression input in
+    test/rtl433_vendor/decoder_fuzz_corpus/acurite_atlas_leak.
+
+To verify, after "make clean" (build outputs are *.rtl.o and *.rtl.d); the only
+difference must be the local patches above:
+
+    mkdir /some/new/dir
+    tar -xzf rtl_433-25.12.tar.gz -C /some/new/dir
+    diff -r -x '*.rtl.o' -x '*.rtl.d' -x VENDOR -x .github -x .ci -x .deploy \
+        -x docs -x examples -x .gitignore \
+        /some/new/dir/rtl_433-25.12 capture_sdr_rtl433_v2/rtl_433
+
+Kismet builds src/*.c and src/devices/*.c into the capture helper except:
+  - src/rtl_433.c, compiled through ../rtl433_core.c with main() renamed, for its
+    demodulator loop only
+  - src/sdr.c, compiled unchanged through ../rtl433_sdr.c, which adds accessors
+    for its private device struct
+  - src/mongoose.c, src/http_server.c, src/output_mqtt.c, src/output_influx.c,
+    src/output_rtltcp.c, src/output_udp.c, src/write_sigrok.c: carried, not built;
+    their symbols are aborting stubs in ../rtl433_stubs.c
+  - src/getopt/: carried, not built (Windows only)
+conf/, tests/, man/, cmake/ and CMakeLists.txt are carried but not built.
+
+Kismet's build defines NDEBUG (as upstream's release build) RTLSDR LIBUSB1
+GIT_VERSION=25.12, leaves THREADS undefined (Kismet owns the SDR read thread) and
+renames exit
+to kis_rtl433_exit (../rtl433_engine.c); SoapySDR is not built.
+
+Licences:
+  - GPL-2.0-or-later: COPYING and the source headers, and files without a header
+  - src/jsmn.c, include/jsmn.h: jsmn (zserge/jsmn) is MIT upstream; this copy carries no
+    header (built)
+  - src/mongoose.c, include/mongoose.h: GPL-2.0 with Apache-2.0 sections (not built)
+  - src/getopt/: LGPL-2.1-or-later (not built)
