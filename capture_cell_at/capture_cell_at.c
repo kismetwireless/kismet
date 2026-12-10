@@ -631,8 +631,11 @@ static int cellat_no_vendor_cmd(const local_cell_t *local) {
  * row. The host clock is stamped as near the CCLK round-trip as possible (the
  * anchor's value is the host<->modem pair; +CCLK resolution is whole seconds on
  * every firmware seen, so the host stamp carries the fine cadence). */
-/* Graceful-close grace, advertised to the server: see main(). */
+/* Graceful-close grace, advertised to the server: see main(). The capture
+ * loop ends at most CELLAT_CLOSE_INFLIGHT_MS after the close arrives (the
+ * AT command in flight); what is left is the teardown's budget. */
 #define CELLAT_CLOSE_GRACE_MS 8000
+#define CELLAT_CLOSE_INFLIGHT_MS 5000
 
 static void clock_anchor_emit(local_cell_t *local, const char *edge) {
     char resp[512];
@@ -900,7 +903,7 @@ static enum modem_vendor vendor_from_cgmi(const char *resp) {
 /* The registration test forms the open tries when no vendor survey command
  * answered, as one string for the messages. Keep in step with
  * STDAT_GENERIC_TEST[0 .. STDAT_GENERIC_REG_N-1]. */
-#define GENERIC_REG_TESTS "AT+C5GREG=?, AT+CEREG=?, AT+CREG=?"
+#define GENERIC_REG_TESTS "AT+C5GREG=?, AT+CEREG=?, AT+CGREG=?, AT+CREG=?"
 
 /* 1 when the modem on `fd` keeps a registration verb (stdat_reg_test_kept), so
  * a modem with no vendor survey command can still open on the generic poll. */
@@ -3275,7 +3278,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         snprintf(buf, STATUS_MAX,
                  "Modem on %s answered none of %s (vendor detected: %s); "
                  "surveying it with the generic 3GPP poll "
-                 "(AT+C5GREG?/AT+CEREG?/AT+CREG?, AT+COPS?, AT+CESQ/AT+CSQ). "
+                 "(AT+C5GREG?/AT+CEREG?/AT+CGREG?/AT+CREG?, AT+COPS?, AT+CESQ/AT+CSQ). "
                  "A cell is placed only while the modem is registered.",
                  device_path, vendor_probed_cmds(local->vendor),
                  vendor_name(local->vendor));
@@ -4159,11 +4162,139 @@ static void generic_poll_probe(kis_capture_handler_t *caph, local_cell_t *local)
     }
 }
 
+/* The generic poll's AT exchange (stdat_at_fn) on the source's own port.
+ * With stop_on_close, a close that has been asked for ends the poll before
+ * the next command, since a poll can hold the thread for many round trips.
+ * With a deadline (CLOCK_MONOTONIC ns, 0 = none), no exchange runs past it:
+ * each timeout is cut to the time left, and none starts once it has passed. */
+typedef struct {
+    kis_capture_handler_t *caph;
+    local_cell_t *local;
+    int stop_on_close;
+    uint64_t deadline_ns;
+} generic_at_ctx_t;
+
+static int generic_at(void *ctx, const char *cmd, char *resp, size_t resp_sz,
+                      int timeout_ms) {
+    generic_at_ctx_t *c = (generic_at_ctx_t *) ctx;
+
+    if (c->stop_on_close && cf_handler_close_requested(c->caph))
+        return STDAT_AT_STOP;
+    timeout_ms = stdat_deadline_timeout(now_mono_ns(), c->deadline_ns, timeout_ms);
+    if (timeout_ms < 0)
+        return STDAT_AT_STOP;
+    int n = at_command_t(c->local, cmd, resp, resp_sz, timeout_ms);
+    return n < 0 ? -1 : n;
+}
+
+/* Name the verbs in `bits` with their setting command at `value` (or each
+ * one's prior value, when value is negative), comma separated. */
+static void generic_setting_list(const local_cell_t *local, unsigned bits, long value,
+                                 char *out, size_t out_sz) {
+    char cmd[32];
+    size_t off = 0;
+
+    out[0] = '\0';
+    for (int i = 0; i < STDAT_GENERIC_N; i++) {
+        if (!(bits & (1u << i)) ||
+            !stdat_setting_cmd(i, value < 0 ? local->generic.prior[i] : value, cmd, sizeof(cmd)))
+            continue;
+        int w = snprintf(out + off, out_sz - off, "%s%s", off ? ", " : "", cmd);
+        if (w > 0 && (size_t) w < out_sz - off)
+            off += (size_t) w;
+    }
+}
+
+/* Put back every setting the generic poll changed, none of it past
+ * deadline_ns (CLOCK_MONOTONIC, 0 = no deadline). */
+static void generic_restore_settings(kis_capture_handler_t *caph, local_cell_t *local,
+                                     uint64_t deadline_ns) {
+    generic_at_ctx_t ctx = { caph, local, 0, deadline_ns };
+    char failed[160];
+
+    unsigned bits = stdat_generic_restore(&local->generic, generic_at, &ctx);
+    generic_setting_list(local, bits, -1, failed, sizeof(failed));
+
+    if (failed[0] != '\0') {
+        char m[STATUS_MAX];
+        snprintf(m, sizeof(m),
+                 "%s could not restore the modem's own registration or operator "
+                 "format setting (%s did not answer OK, or ran out of time at close)",
+                 local->name, failed);
+        cf_send_message(caph, m, MSGFLAG_INFO);
+    }
+}
+
+/* One generic 3GPP serving poll: the standard TS 27.007 reads (registration,
+ * COPS?, CESQ/CSQ) and the settings they need, merged by the unit-tested
+ * stdat_generic_poll(). The replies are small, so 512 B buffers suffice
+ * (unlike the shared 128 KB `resp`). Returns the observation count; *n_out is
+ * -1 on a serial error. */
+static int generic_serving_poll(kis_capture_handler_t *caph, local_cell_t *local,
+                                char json_obs[][JSON_BUF_MAX], int *n_out) {
+    static char replies[STDAT_GENERIC_N][STDAT_GENERIC_REPLY_MAX];
+    generic_at_ctx_t ctx = { caph, local, 1, 0 };
+    stdat_poll_events_t ev;
+    char m[STATUS_MAX], cmds[160];
+
+    if (!local->generic.probed)
+        generic_poll_probe(caph, local);
+
+    int obs = stdat_generic_poll(&local->generic, generic_at, &ctx, replies,
+                                 json_obs, MAX_OBS_PER_RESP, n_out, &ev);
+
+    if (ev.changed) {
+        generic_setting_list(local, ev.changed, STDAT_SET_WANT, cmds, sizeof(cmds));
+        snprintf(m, sizeof(m),
+                 "%s generic 3GPP poll sent %s so the reads report the cell and "
+                 "PLMN; the modem's own settings are restored when the source closes",
+                 local->name, cmds);
+        cf_send_message(caph, m, MSGFLAG_INFO);
+    }
+    if (ev.refused) {
+        generic_setting_list(local, ev.refused, STDAT_SET_WANT, cmds, sizeof(cmds));
+        snprintf(m, sizeof(m),
+                 "%s generic 3GPP poll: the modem refused %s, so its reads may not "
+                 "report the cell or PLMN", local->name, cmds);
+        cf_send_message(caph, m, MSGFLAG_INFO);
+    }
+
+    return obs;
+}
+
+/* Track the vendor serving command for the generic fallback, and say when the
+ * fallback starts or stops. */
+static void serving_fallback_note(kis_capture_handler_t *caph, local_cell_t *local,
+                                  const char *vendor_cmd, int n, int obs_count,
+                                  const char *resp) {
+    char m[STATUS_MAX];
+
+    switch (stdat_fallback_note(&local->generic, n, obs_count, resp)) {
+        case 1:
+            snprintf(m, sizeof(m),
+                     "%s %s gave no serving cell %d polls in a row; surveying with "
+                     "the generic 3GPP reads as well until it does",
+                     local->name, vendor_cmd, STDAT_FALLBACK_AFTER);
+            cf_send_message(caph, m, MSGFLAG_INFO);
+            break;
+        case -1:
+            generic_restore_settings(caph, local, 0);
+            snprintf(m, sizeof(m),
+                     "%s %s gives a serving cell again; the generic 3GPP reads "
+                     "have stopped", local->name, vendor_cmd);
+            cf_send_message(caph, m, MSGFLAG_INFO);
+            break;
+        default:
+            break;
+    }
+}
+
 void capture_thread(kis_capture_handler_t *caph) {
     local_cell_t *local = (local_cell_t *)caph->userdata;
     char resp[AT_RESP_MAX];
     char errstr[ERRBUF_MAX];
     struct timeval tv;
+    uint64_t teardown_t0_ns = 0;    /* the capture loop ended; the close grace runs */
 
     /* Static array for JSON observations */
     static char json_obs[MAX_OBS_PER_RESP][JSON_BUF_MAX];
@@ -4226,7 +4357,23 @@ void capture_thread(kis_capture_handler_t *caph) {
             int used_generic = 0;
             obs_exchange_t obs_ref[MAX_OBS_PER_RESP];
 
-            if (local->has_qeng) {
+            const char *vendor_cmd =
+                local->has_qeng      ? "AT+QENG=servingcell" :
+                local->has_rfsts     ? "AT#RFSTS" :
+                local->has_servinfo  ? "AT#SERVINFO" :
+                local->has_gstatus   ? "AT!GSTATUS?" :
+                local->has_scellinfo ? "AT^SCELLINFO" :
+                local->has_cpsi      ? "AT+CPSI?" :
+                local->has_gtccinfo  ? "AT+GTCCINFO?" :
+                local->has_xmci      ? "AT+XMCI=1" : NULL;
+            int vendor_sent = vendor_cmd != NULL &&
+                              stdat_fallback_vendor_due(&local->generic);
+
+            resp[0] = '\0';
+            if (!vendor_sent) {
+                if (vendor_cmd != NULL)
+                    stdat_fallback_vendor_skipped(&local->generic);
+            } else if (local->has_qeng) {
                 n = at_command_t(local,"AT+QENG=\"servingcell\"",
                                resp, sizeof(resp), 5000);
                 if (n > 0)
@@ -4305,35 +4452,24 @@ void capture_thread(kis_capture_handler_t *caph) {
                 n = at_command_t(local, "AT+XMCI=1", resp, sizeof(resp), 5000);
                 if (n > 0)
                     obs_count = parse_xmci(resp, json_obs, MAX_OBS_PER_RESP);
-            } else {
-                /* Generic 3GPP fallback: no vendor engineering
-                 * command was detected on this modem. Gather the standard
-                 * TS 27.007 reads and merge them into one serving observation
-                 * (identity+RAT from registration, name from COPS?, signal from
-                 * CESQ/CSQ). The merge lives in the unit-tested
-                 * parse_generic_serving(); this block only gathers + emits. The
-                 * standard replies are small, so 512 B buffers suffice (unlike
-                 * the shared 128 KB `resp`). */
-                char g[STDAT_GENERIC_N][512];
-                int gerr = 0, gn;
-                if (!local->generic.probed)
-                    generic_poll_probe(caph, local);
-                for (int gi = 0; gi < STDAT_GENERIC_N; gi++) {
-                    g[gi][0] = '\0';
-                    if (local->generic.skip & (1u << gi))
-                        continue;
-                    gn = at_command_t(local, STDAT_GENERIC_READ[gi], g[gi],
-                                      sizeof(g[gi]), 3000);
-                    if (gn < 0) gerr = 1; else if (gn <= 0) g[gi][0] = '\0';
-                }
-                obs_count = parse_generic_serving(g[0], g[1], g[2], g[3], g[4], g[5],
-                                                  json_obs, MAX_OBS_PER_RESP);
-                n = gerr ? -1 : (obs_count > 0 ? 1 : 0);
-                used_generic = 1;
             }
             /* Every branch above is one survey exchange, then its parse
-             * (parse_gstatus's own follow-ups use the raw fd, not at_command_t). */
+             * (parse_gstatus's own follow-ups use the raw fd, not at_command_t).
+             * Marked before the fallback note, whose restores are exchanges too. */
             obs_mark(local, obs_ref, 0, obs_count);
+
+            if (vendor_sent && n >= 0)
+                serving_fallback_note(caph, local, vendor_cmd, n, obs_count, resp);
+
+            /* Generic 3GPP reads: the only serving poll on a modem with no
+             * vendor serving command, and the fallback on one whose vendor
+             * command has stopped giving a serving cell. */
+            if (n >= 0 && obs_count == 0 &&
+                (vendor_cmd == NULL || local->generic.fallback)) {
+                obs_count = generic_serving_poll(caph, local, json_obs, &n);
+                used_generic = 1;
+                obs_mark(local, obs_ref, 0, obs_count);
+            }
 
             if (local->debug && obs_count > 0) {
                 snprintf(errstr, ERRBUF_MAX, "%s serving: %d observations",
@@ -4342,15 +4478,8 @@ void capture_thread(kis_capture_handler_t *caph) {
             }
 
             const char *serving_origin =
-                local->has_qeng      ? "AT+QENG=servingcell" :
-                local->has_rfsts     ? "AT#RFSTS" :
-                local->has_servinfo  ? "AT#SERVINFO" :
-                local->has_gstatus   ? "AT!GSTATUS?" :
-                local->has_scellinfo ? "AT^SCELLINFO" :
-                local->has_cpsi      ? "AT+CPSI?" :
-                local->has_gtccinfo  ? "AT+GTCCINFO?" :
-                local->has_xmci      ? "AT+XMCI=1" :
-                used_generic         ? "3gpp-generic" : "at";
+                used_generic       ? "3gpp-generic" :
+                vendor_cmd != NULL ? vendor_cmd : "at";
 
             for (int i = 0; i < obs_count; i++) {
                 inject_prov_x(json_obs[i], JSON_BUF_MAX, local->modem_imei,
@@ -4695,19 +4824,30 @@ void capture_thread(kis_capture_handler_t *caph) {
      * A Kismet-driven stop reaches it through the graceful close: the
      * server's CLOSEREQ ends the loop above and waits for us to exit, so this
      * row still has a pipe to travel. */
+    teardown_t0_ns = now_mono_ns();
     clock_anchor_emit(local, "end");
 
 done:
+    if (teardown_t0_ns == 0)
+        teardown_t0_ns = now_mono_ns();
     cellat_gnss_stop(local);
 
     /* Never leave a modem locked. Both exits come here -- the
      * normal teardown and the `goto done` error path -- because a wedged
      * Kismet ring buffer says nothing about the serial port, and a modem left
-     * locked is the one failure here that outlives the process. */
+     * locked is the one failure here that outlives the process. First, so
+     * the setting restores below can't eat its time. */
     if (local->lock_capable && local->serial_fd >= 0 &&
         (local->lock_state_written ||
          memcmp(&local->lock_cur, &local->lock_orig, sizeof(local->lock_cur)) != 0))
         cellat_lock_apply(local, caph, "AUTO");
+
+    /* The registration and operator-format settings the generic poll changed
+     * go back as the modem had them, on both exits, within what is left of
+     * the close grace; a restore that would run past it is not sent */
+    if (local->serial_fd >= 0)
+        generic_restore_settings(caph, local, teardown_t0_ns +
+                                 (uint64_t)(CELLAT_CLOSE_GRACE_MS - CELLAT_CLOSE_INFLIGHT_MS) * 1000000ULL);
 
     if (local->device_path && local->device_path[0])
         identvouch_withdraw(local->device_path);
@@ -4780,8 +4920,10 @@ int main(int argc, char *argv[]) {
     cf_handler_set_chancontrol_cb(caph, cellat_chancontrol);
     /* Stop on the server's CLOSEREQ with the pipe still open, so the end
      * anchor lands. The grace covers the AT command in flight when the close
-     * arrives (<= 5 s, AT+CPSI?) plus the END AT+CCLK? (3 s timeout); a
-     * responsive modem finishes in well under a second. */
+     * arrives (<= 5 s, AT+CPSI?) plus the teardown: the END AT+CCLK? (3 s
+     * timeout), the band-lock reset, and the generic poll's setting restores,
+     * which are cut short when they would run past the grace; a responsive
+     * modem finishes in well under a second. */
     cf_handler_set_close_grace(caph, CELLAT_CLOSE_GRACE_MS);
 
     int r = cf_handler_parse_opts(caph, argc, argv);

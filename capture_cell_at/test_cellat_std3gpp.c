@@ -112,13 +112,665 @@ static const char *COPS_SCAN_EG25 =
     "+COPS: (1,\"Operator B\",\"Operator B\",\"001002\",7),"
     "(1,\"Operator A\",\"Operator A\",\"001001\",7),,(0-4),(0-2)\r\n\r\nOK";
 
+/* ---------------- synthetic fixtures for the fallback tests ----------------
+ * PLMN 001/01, TAC 1, cell id 11259361 (0xABCDE1); none from a capture. */
+
+static const char *CEREG_CAMPED = "+CEREG: 2,1,\"0001\",\"00ABCDE1\",7\r\n\r\nOK";
+/* An unsolicited +CEREG (no <n>) landed ahead of the read's own line */
+static const char *CEREG_URC_FIRST =
+    "+CEREG: 1,\"0002\",\"00ABCDE2\",7\r\n+CEREG: 2,1,\"0001\",\"00ABCDE1\",7\r\n\r\nOK";
+static const char *COPS_NUMERIC = "+COPS: 0,2,\"00101\",7\r\n\r\nOK";
+
+static void test_reg_read_form(void) {
+    stdat_reg_t reg;
+
+    printf("== registration read form vs unsolicited lines ==\n");
+    check(stdat_reg_decode(CEREG_CAMPED, "+CEREG:", "LTE", &reg) == 1 && reg.registered &&
+          streq(reg.rat, "LTE") && reg.tac == 1 && reg.ci == 11259361,
+          "camped read: TAC 1, cell 11259361");
+    check(stdat_reg_decode(CEREG_URC_FIRST, "+CEREG:", "LTE", &reg) == 1 &&
+          reg.n == 2 && reg.stat == 1 && reg.have_tac && reg.tac == 1 &&
+          reg.have_ci && reg.ci == 11259361,
+          "URC ahead of the read: the read's own line is decoded");
+    check(stdat_reg_decode("+CEREG: 1,\"0001\",\"00ABCDE1\",7\r\n\r\nOK", "+CEREG:",
+                           "LTE", &reg) == 0,
+          "URC only (quoted second field): no read");
+    check(stdat_reg_decode("+CEREG: 1\r\n\r\nOK", "+CEREG:", "LTE", &reg) == 0,
+          "URC with <stat> only: no read");
+    check(stdat_reg_decode("+CEREG: 2,100\r\n\r\nOK", "+CEREG:", "LTE", &reg) == 0,
+          "three-digit <stat>: no read");
+    check(stdat_reg_decode("+CEREG: 6,1\r\n\r\nOK", "+CEREG:", "LTE", &reg) == 0,
+          "<n> 6: no read");
+    check(stdat_reg_decode("+CEREG: 0,1\r\n\r\nOK", "+CEREG:", "LTE", &reg) == 1 &&
+          reg.n == 0 && reg.registered && !reg.have_tac && !reg.have_ci,
+          "<n> 0, registered: no identity");
+    check(stdat_reg_decode(NULL, "+CEREG:", "LTE", &reg) == 0 && reg.n == -1,
+          "NULL reply: no read");
+    check(stdat_reg_decode("+CEREGX: 2,1\r\nOK", "+CEREG:", "LTE", &reg) == 0,
+          "longer prefix is not +CEREG:");
+    {
+        /* a line longer than the decoder's buffer is refused, not cut */
+        char big[600];
+        int o = snprintf(big, sizeof(big), "+CEREG: 2,1,\"0001\",\"00ABCDE1\",7");
+        while (o < (int) sizeof(big) - 8)
+            big[o++] = ',';
+        snprintf(big + o, sizeof(big) - (size_t) o, "\r\nOK");
+        check(stdat_reg_decode(big, "+CEREG:", "LTE", &reg) == 0, "over-long read line refused");
+    }
+}
+
+static void test_area_and_cgreg(void) {
+    stdat_reg_t reg;
+    char obs[MAX_OBS][JSON_BUF_MAX];
+
+    printf("== area widths (LAC / EPS TAC 16 bits, 5GS TAC 24) and CGREG ==\n");
+    check(stdat_reg_decode("+CEREG: 2,1,\"FFFF\",\"00ABCDE1\",7\r\nOK", "+CEREG:", "LTE", &reg) &&
+          reg.have_tac && reg.tac == 0xFFFF, "EPS TAC 0xFFFF kept");
+    check(stdat_reg_decode("+CEREG: 2,1,\"10000\",\"00ABCDE1\",7\r\nOK", "+CEREG:", "LTE", &reg) &&
+          !reg.have_tac && reg.have_ci, "EPS TAC 0x10000 dropped, cell id kept");
+    check(stdat_reg_decode("+C5GREG: 2,1,\"FFFFFF\",\"00ABCDE1\",11\r\nOK", "+C5GREG:", "NR", &reg) &&
+          reg.have_tac && reg.tac == 0xFFFFFF, "5GS TAC 0xFFFFFF kept");
+    check(stdat_reg_decode("+C5GREG: 2,1,\"1000000\",\"00ABCDE1\",11\r\nOK", "+C5GREG:", "NR", &reg) &&
+          !reg.have_tac, "5GS TAC 0x1000000 dropped");
+    check(stdat_reg_decode("+CREG: 2,1,\"-1\",\"00AB\",0\r\nOK", "+CREG:", NULL, &reg) &&
+          !reg.have_tac, "signed LAC refused");
+
+    int n = parse_reg("+CGREG: 2,1,\"0001\",\"00ABCDE1\",2\r\n\r\nOK", "+CGREG:", NULL, obs, MAX_OBS);
+    check(n == 1, "CGREG registered on UTRAN -> 1 record");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"WCDMA\"", "CGREG AcT 2 -> WCDMA");
+        check_has(obs[0], "\"tac\":1", "CGREG LAC 1");
+        check_has(obs[0], "\"cell_id\":11259361", "CGREG cell id 11259361");
+    }
+}
+
+static void test_cops_numeric(void) {
+    stdat_cops_t cops;
+    char obs[MAX_OBS][JSON_BUF_MAX];
+
+    printf("== COPS? numeric format ==\n");
+    check(stdat_cops_decode(COPS_NUMERIC, &cops) && cops.fmt == 2 && cops.have_plmn &&
+          streq(cops.mcc, "001") && streq(cops.mnc, "01") && !cops.have_name &&
+          streq(cops.rat, "LTE"), "numeric 00101 -> mcc 001, mnc 01 (two digits kept)");
+    int n = parse_cops_query(COPS_NUMERIC, obs, MAX_OBS);
+    check(n == 1, "COPS? numeric -> 1 record");
+    if (n == 1) {
+        check_has(obs[0], "\"mcc\":\"001\"", "COPS? numeric mcc");
+        check_has(obs[0], "\"mnc\":\"01\"", "COPS? numeric mnc");
+        check_lacks(obs[0], "\"operator_name\"", "COPS? numeric carries no name");
+    }
+    check(stdat_cops_decode("+COPS: 0,2,\"0010\",7\r\nOK", &cops) && !cops.have_plmn &&
+          !cops.have_name, "four digits: no PLMN, no name");
+    check(parse_cops_query("+COPS: 0,2,\"0010\",7\r\nOK", obs, MAX_OBS) == 0,
+          "COPS? malformed numeric -> 0 records");
+    check(stdat_cops_decode("+COPS: 0,2,\"00101x\",7\r\nOK", &cops) && !cops.have_plmn,
+          "non-digit PLMN refused");
+    check(stdat_cops_decode("+COPS: 0,2,\"0010123\",7\r\nOK", &cops) && !cops.have_plmn,
+          "seven-digit PLMN refused");
+    check(stdat_cops_decode("+COPS: 0,0,\"Op, A\",7\r\nOK", &cops) && cops.have_name &&
+          streq(cops.name, "Op, A"), "comma inside a quoted name kept");
+    check(stdat_cops_decode("+COPS: 0\r\nOK", &cops) && cops.mode == 0 && cops.fmt == -1,
+          "mode-only read: no format");
+    check(stdat_cops_decode("+COPS: (1,\"A\",\"A\",\"00101\",7)\r\nOK", &cops) == 0,
+          "scan form is not a read");
+}
+
+static void test_merge_numeric_plmn(void) {
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    const char *reads[STDAT_GENERIC_N] = { "", "", "", "", "", "", "" };
+
+    printf("== generic merge with a numeric PLMN ==\n");
+    reads[STDAT_G_CEREG] = CEREG_URC_FIRST;
+    reads[STDAT_G_COPS] = COPS_NUMERIC;
+    reads[STDAT_G_CSQ] = "+CSQ: 20,99\r\n\r\nOK";
+    int n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge -> 1 record");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "merge rat LTE");
+        check_has(obs[0], "\"mcc\":\"001\"", "merge mcc from COPS? numeric");
+        check_has(obs[0], "\"mnc\":\"01\"", "merge mnc from COPS? numeric");
+        check_has(obs[0], "\"tac\":1", "merge TAC 1 from the read, not the URC");
+        check_has(obs[0], "\"cell_id\":11259361", "merge cell id from the read, not the URC");
+        check_has(obs[0], "\"rssi\":-73", "merge rssi from CSQ 20");
+        check_has(obs[0], "\"is_serving\":true", "merge is serving");
+    }
+
+    /* CGREG camps when CEREG does not */
+    reads[STDAT_G_CEREG] = CEREG_SEARCHING;
+    reads[STDAT_G_CGREG] = "+CGREG: 2,5,\"0001\",\"00ABCDE1\",6\r\n\r\nOK";
+    n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge from CGREG (roaming) -> 1 record");
+    if (n == 1)
+        check_has(obs[0], "\"rat\":\"WCDMA\"", "merge rat from CGREG AcT 6");
+}
+
+static void test_settings(void) {
+    stdat_generic_t g;
+    char cmd[32];
+    long cur = -1;
+
+    printf("== settings: registration <n> and COPS? <format> ==\n");
+    stdat_generic_reset(&g);
+    check(stdat_setting_current(STDAT_G_CEREG, "+CEREG: 0,1\r\nOK") == 0, "CEREG <n> 0 read");
+    check(stdat_setting_current(STDAT_G_COPS, "+COPS: 0,0,\"Op\",7\r\nOK") == 0, "COPS <format> 0 read");
+    check(stdat_setting_current(STDAT_G_COPS, "+COPS: 0\r\nOK") == -1, "mode-only COPS: unknown");
+    check(stdat_setting_current(STDAT_G_COPS, "+COPS: 0,7,\"Op\",7\r\nOK") == -1, "COPS <format> 7: unknown");
+    check(stdat_setting_current(STDAT_G_CSQ, "+CSQ: 20,99\r\nOK") == -1, "CSQ has no setting");
+
+    check(stdat_setting_wanted(&g, STDAT_G_CEREG, "+CEREG: 0,1\r\nOK", &cur) && cur == 0,
+          "CEREG <n> 0 wants setting");
+    check(stdat_setting_cmd(STDAT_G_CEREG, STDAT_SET_WANT, cmd, sizeof(cmd)) && streq(cmd, "AT+CEREG=2"),
+          "CEREG setting command");
+    check(stdat_setting_cmd(STDAT_G_C5GREG, 2, cmd, sizeof(cmd)) && streq(cmd, "AT+C5GREG=2"),
+          "C5GREG setting command");
+    check(stdat_setting_cmd(STDAT_G_COPS, 2, cmd, sizeof(cmd)) && streq(cmd, "AT+COPS=3,2"),
+          "COPS format command uses mode 3 (format only)");
+    check(!stdat_setting_cmd(STDAT_G_CSQ, 2, cmd, sizeof(cmd)), "no setting command for CSQ");
+    check(!stdat_setting_cmd(STDAT_G_CEREG, 6, cmd, sizeof(cmd)), "value 6 refused");
+    check(!stdat_setting_cmd(STDAT_G_CEREG, 2, cmd, 4), "short buffer refused");
+
+    check(!stdat_setting_wanted(&g, STDAT_G_CREG, "+CREG: 2,1\r\nOK", &cur) &&
+          (g.set_done & (1u << STDAT_G_CREG)), "CREG already <n> 2: done, untouched");
+    check(!stdat_setting_wanted(&g, STDAT_G_CGREG, "+CGREG: 3,1\r\nOK", &cur),
+          "CGREG <n> 3 carries location: untouched");
+    check(!stdat_setting_wanted(&g, STDAT_G_COPS, "+COPS: 0\r\nOK", &cur) &&
+          !(g.set_done & (1u << STDAT_G_COPS)), "mode-only COPS: asked again later");
+    check(!stdat_setting_wanted(&g, STDAT_G_CESQ, "+CESQ: 99\r\nOK", &cur), "CESQ never set");
+
+    check(stdat_setting_note(&g, STDAT_G_CEREG, 0, 6, "\r\nOK\r\n") == STDAT_SET_CHANGED &&
+          (g.set_changed & (1u << STDAT_G_CEREG)) && g.prior[STDAT_G_CEREG] == 0,
+          "OK: changed, prior 0 kept");
+    check(!stdat_setting_wanted(&g, STDAT_G_CEREG, "+CEREG: 0,1\r\nOK", &cur),
+          "changed verb is not set again");
+    check(stdat_restore_cmd(&g, STDAT_G_CEREG, cmd, sizeof(cmd)) && streq(cmd, "AT+CEREG=0"),
+          "restore puts <n> 0 back");
+    check(!stdat_restore_cmd(&g, STDAT_G_CREG, cmd, sizeof(cmd)), "no restore for an untouched verb");
+    stdat_restore_done(&g, STDAT_G_CEREG);
+    check(!(g.set_changed & (1u << STDAT_G_CEREG)) && !(g.set_done & (1u << STDAT_G_CEREG)),
+          "restore done: forgotten, checked afresh later");
+
+    check(stdat_setting_note(&g, STDAT_G_COPS, 1, 7, "\r\nERROR\r\n") == STDAT_SET_REFUSED &&
+          (g.set_done & (1u << STDAT_G_COPS)) && !(g.set_changed & (1u << STDAT_G_COPS)),
+          "ERROR: refused, never asked again, nothing to restore");
+    check(stdat_setting_note(&g, STDAT_G_CEREG, 7, 6, "\r\nOK\r\n") == STDAT_SET_REFUSED &&
+          !(g.set_changed & (1u << STDAT_G_CEREG)), "prior out of range: not recorded");
+    check(stdat_setting_note(&g, STDAT_G_CSQ, 0, 6, "\r\nOK\r\n") == STDAT_SET_REFUSED &&
+          g.set_changed == 0, "CSQ setting note ignored");
+
+    stdat_generic_reset(&g);
+    for (int r = 0; r < STDAT_GENERIC_PROBE_ROUNDS; r++) {
+        check(!(g.set_done & (1u << STDAT_G_CEREG)), "timeouts: still retried under the cap");
+        check(stdat_setting_note(&g, STDAT_G_CEREG, 0, 0, "") == STDAT_SET_RETRY, "timeout: retry");
+    }
+    check((g.set_done & (1u << STDAT_G_CEREG)) && !(g.set_changed & (1u << STDAT_G_CEREG)),
+          "timeouts: cap ends the retries");
+    stdat_generic_reset(&g);
+    check(stdat_setting_note(&g, STDAT_G_CEREG, 0, 6, "\r\n+CME ERROR: 14\r\n") == STDAT_SET_RETRY,
+          "SIM busy: retry");
+}
+
+static void test_fallback_state(void) {
+    stdat_generic_t g;
+    const char *miss = "\r\n+CPSI: NO SERVICE,Online\r\n\r\nOK\r\n";
+
+    printf("== fallback: when the generic reads join a vendor command ==\n");
+    stdat_generic_reset(&g);
+    check(stdat_fallback_vendor_due(&g), "vendor command sent while not on the fallback");
+    check(stdat_fallback_note(&g, 30, 0, miss) == 0 && stdat_fallback_note(&g, 30, 0, miss) == 0 &&
+          !g.fallback, "two misses: no fallback");
+    check(stdat_fallback_note(&g, 30, 0, miss) == 1 && g.fallback, "third miss: fallback on");
+    int skipped = 0;
+    while (!stdat_fallback_vendor_due(&g) && skipped < 100) {
+        stdat_fallback_vendor_skipped(&g);
+        skipped++;
+    }
+    check(skipped == STDAT_FALLBACK_VENDOR_EVERY - 1, "vendor retried every tenth poll on the fallback");
+    check(stdat_fallback_note(&g, 30, 0, miss) == 0 && g.fallback && !stdat_fallback_vendor_due(&g),
+          "a miss on the fallback waits again");
+    check(stdat_fallback_note(&g, 30, 1, "+CPSI: LTE\r\nOK") == -1 && !g.fallback &&
+          stdat_fallback_vendor_due(&g) && g.vendor_misses == 0, "a serving cell turns it off");
+
+    stdat_generic_reset(&g);
+    for (int i = 0; i < 10; i++)
+        stdat_fallback_note(&g, 0, 0, "");
+    check(!g.fallback, "timeouts never count as misses");
+    for (int i = 0; i < 10; i++)
+        stdat_fallback_note(&g, 20, 0, "\r\n+CME ERROR: 14\r\n");
+    check(!g.fallback, "SIM busy never counts as a miss");
+    for (int i = 0; i < 10; i++)
+        stdat_fallback_note(&g, 20, 0, "\r\n+CPSI: NO SERVICE");
+    check(!g.fallback, "a reply cut off before OK never counts");
+    stdat_fallback_note(&g, 30, 0, miss);
+    stdat_fallback_note(&g, 30, 0, miss);
+    stdat_fallback_note(&g, 30, 1, "+CPSI: LTE\r\nOK");
+    stdat_fallback_note(&g, 30, 0, miss);
+    stdat_fallback_note(&g, 30, 0, miss);
+    check(!g.fallback, "misses must be in a row");
+    check(stdat_fallback_note(&g, 6, 0, "\r\nERROR\r\n") == 1, "ERROR replies count as misses");
+}
+
+/* --- replay: a scripted modem behind the generic poll's AT exchange --- */
+
+#define SIM_LOG_MAX 512
+
+typedef struct {
+    int  reg_n[STDAT_GENERIC_REG_N];   /* each registration verb's <n> */
+    int  cops_fmt;
+    int  vendor;            /* 1: has the vendor command */
+    int  vendor_hit;        /* the vendor command gives a serving cell */
+    int  urc;               /* an unsolicited +CEREG lands ahead of each read */
+    int  stop_after;        /* > 0: STDAT_AT_STOP after this many exchanges */
+    int  serial_error_on;   /* exchange number that fails, 0 = never */
+    int  exchanges;
+    int  log_n;
+    char log[SIM_LOG_MAX][24];
+} sim_modem_t;
+
+static int sim_count(const sim_modem_t *s, const char *cmd) {
+    int c = 0;
+    for (int i = 0; i < s->log_n; i++)
+        c += streq(s->log[i], cmd);
+    return c;
+}
+
+static int sim_reg_index(const char *verb) {
+    static const char *const v[STDAT_GENERIC_REG_N] = { "C5GREG", "CEREG", "CGREG", "CREG" };
+    for (int i = 0; i < STDAT_GENERIC_REG_N; i++)
+        if (strncmp(verb, v[i], strlen(v[i])) == 0 &&
+            (verb[strlen(v[i])] == '?' || verb[strlen(v[i])] == '='))
+            return i;
+    return -1;
+}
+
+static int sim_reply(char *resp, size_t sz, const char *text) {
+    snprintf(resp, sz, "%s", text);
+    return (int) strlen(resp);
+}
+
+/* LTE, registered home on PLMN 001/01, TAC 1, cell 11259361. The modem has
+ * CEREG, CGREG (not registered on PS UTRAN) and CREG (refuses <n> 2); no
+ * C5GREG and no CESQ; CSQ index 20. */
+static int sim_at(void *ctx, const char *cmd, char *resp, size_t sz, int timeout_ms) {
+    sim_modem_t *s = (sim_modem_t *) ctx;
+    (void) timeout_ms;
+
+    s->exchanges++;
+    if (s->log_n < SIM_LOG_MAX)
+        snprintf(s->log[s->log_n++], sizeof(s->log[0]), "%s", cmd);
+    if (s->stop_after > 0 && s->exchanges > s->stop_after)
+        return STDAT_AT_STOP;
+    if (s->serial_error_on > 0 && s->exchanges == s->serial_error_on)
+        return -1;
+
+    if (strncmp(cmd, "AT+", 3) != 0)
+        return sim_reply(resp, sz, "\r\nERROR\r\n");
+    const char *verb = cmd + 3;
+
+    if (streq(cmd, "AT+CPSI?")) {
+        if (!s->vendor)
+            return sim_reply(resp, sz, "\r\nERROR\r\n");
+        return sim_reply(resp, sz, s->vendor_hit ?
+                         "\r\n+CPSI: LTE,Online,001-01,0x0001,11259361,1,EUTRAN-BAND3,100,5,5,-90,-1000,-60,15\r\n\r\nOK\r\n" :
+                         "\r\n+CPSI: NO SERVICE,Online\r\n\r\nOK\r\n");
+    }
+
+    int ri = sim_reg_index(verb);
+    if (ri >= 0) {
+        const char *rest = verb + strcspn(verb, "?=");
+        char pfx[16];
+        snprintf(pfx, sizeof(pfx), "+%.*s:", (int) strcspn(verb, "?="), verb);
+        if (ri == STDAT_G_C5GREG)
+            return sim_reply(resp, sz, "\r\nERROR\r\n");
+        if (streq(rest, "=?"))
+            return sim_reply(resp, sz, "\r\n+CREG: (0-2)\r\n\r\nOK\r\n");
+        if (rest[0] == '=') {
+            long v = strtol(rest + 1, NULL, 10);
+            if (ri == STDAT_G_CREG && v == 2)
+                return sim_reply(resp, sz, "\r\n+CME ERROR: 4\r\n");
+            s->reg_n[ri] = (int) v;
+            return sim_reply(resp, sz, "\r\nOK\r\n");
+        }
+        char body[160];
+        const char *urc = (s->urc && ri == STDAT_G_CEREG) ? "+CEREG: 1,\"0002\",\"00ABCDE2\",7\r\n" : "";
+        if (ri == STDAT_G_CEREG && s->reg_n[ri] >= 2)
+            snprintf(body, sizeof(body), "\r\n%s%s %d,1,\"0001\",\"00ABCDE1\",7\r\n\r\nOK\r\n",
+                     urc, pfx, s->reg_n[ri]);
+        else if (ri == STDAT_G_CGREG)
+            snprintf(body, sizeof(body), "\r\n%s %d,0\r\n\r\nOK\r\n", pfx, s->reg_n[ri]);
+        else
+            snprintf(body, sizeof(body), "\r\n%s%s %d,1\r\n\r\nOK\r\n", urc, pfx, s->reg_n[ri]);
+        return sim_reply(resp, sz, body);
+    }
+
+    if (streq(cmd, "AT+COPS?"))
+        return sim_reply(resp, sz, s->cops_fmt == 2 ? "\r\n+COPS: 0,2,\"00101\",7\r\n\r\nOK\r\n" :
+                                                      "\r\n+COPS: 0,0,\"Operator A\",7\r\n\r\nOK\r\n");
+    if (strncmp(cmd, "AT+COPS=3,", 10) == 0) {
+        s->cops_fmt = (int) strtol(cmd + 10, NULL, 10);
+        return sim_reply(resp, sz, "\r\nOK\r\n");
+    }
+    if (streq(cmd, "AT+CESQ") || streq(cmd, "AT+CESQ=?"))
+        return sim_reply(resp, sz, "\r\nERROR\r\n");
+    if (streq(cmd, "AT+CSQ=?"))
+        return sim_reply(resp, sz, "\r\n+CSQ: (0-31,99),(0-7,99)\r\n\r\nOK\r\n");
+    if (streq(cmd, "AT+CSQ"))
+        return sim_reply(resp, sz, "\r\n+CSQ: 20,99\r\n\r\nOK\r\n");
+    return sim_reply(resp, sz, "\r\nERROR\r\n");
+}
+
+/* The probe generic_poll_probe runs on the first generic poll */
+static void sim_probe(stdat_generic_t *g, sim_modem_t *s) {
+    char r[256];
+    for (int i = 0; i < STDAT_GENERIC_N; i++) {
+        if (STDAT_GENERIC_TEST[i] == NULL || (g->settled & (1u << i)))
+            continue;
+        r[0] = '\0';
+        int n = sim_at(s, STDAT_GENERIC_TEST[i], r, sizeof(r), 3000);
+        stdat_generic_note(g, i, n, r);
+    }
+    stdat_generic_round_done(g);
+}
+
+/* One serving poll, in capture_thread's order: the vendor command when due
+ * and its fallback note, then the generic reads when there is no vendor
+ * command or the fallback is on. Returns the observation count. */
+static int sim_serving_poll(stdat_generic_t *g, sim_modem_t *s, int has_vendor,
+                            char obs[][JSON_BUF_MAX], int *n_out, int *vendor_sent) {
+    static char replies[STDAT_GENERIC_N][STDAT_GENERIC_REPLY_MAX];
+    char resp[512];
+    stdat_poll_events_t ev;
+    int n = 0, count = 0;
+
+    *vendor_sent = has_vendor && stdat_fallback_vendor_due(g);
+    resp[0] = '\0';
+    if (!*vendor_sent) {
+        if (has_vendor)
+            stdat_fallback_vendor_skipped(g);
+    } else {
+        n = sim_at(s, "AT+CPSI?", resp, sizeof(resp), 5000);
+        if (n > 0 && strstr(resp, "+CPSI: LTE") != NULL)
+            count = 1;
+    }
+    if (*vendor_sent && n >= 0 && stdat_fallback_note(g, n, count, resp) == -1)
+        stdat_generic_restore(g, sim_at, s);
+    if (n >= 0 && count == 0 && (!has_vendor || g->fallback)) {
+        if (!g->probed)
+            sim_probe(g, s);
+        count = stdat_generic_poll(g, sim_at, s, replies, obs, MAX_OBS, &n, &ev);
+    }
+    *n_out = n;
+    return count;
+}
+
+static void test_replay_vendor_fallback(void) {
+    stdat_generic_t g;
+    static sim_modem_t s;
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    int n, sent, count;
+
+    printf("== replay: vendor command loses the cell, generic fallback, recovery ==\n");
+    stdat_generic_reset(&g);
+    memset(&s, 0, sizeof(s));
+    s.vendor = 1;
+    s.urc = 1;
+
+    for (int p = 0; p < 2; p++) {
+        count = sim_serving_poll(&g, &s, 1, obs, &n, &sent);
+        check(sent && count == 0 && !g.fallback, "polls 1-2: vendor misses, no fallback yet");
+    }
+    check(sim_count(&s, "AT+CEREG?") == 0 && sim_count(&s, "AT+CSQ") == 0,
+          "no generic reads before the fallback");
+
+    count = sim_serving_poll(&g, &s, 1, obs, &n, &sent);
+    check(sent && g.fallback && count == 1 && n == 1, "poll 3: fallback on, generic serving cell");
+    if (count == 1) {
+        check_has(obs[0], "\"observation_type\":\"generic\"", "fallback record is marked generic");
+        check_has(obs[0], "\"rat\":\"LTE\"", "fallback rat LTE");
+        check_has(obs[0], "\"mcc\":\"001\"", "fallback mcc 001");
+        check_has(obs[0], "\"mnc\":\"01\"", "fallback mnc 01");
+        check_has(obs[0], "\"tac\":1", "fallback TAC 1");
+        check_has(obs[0], "\"cell_id\":11259361", "fallback cell id");
+        check_has(obs[0], "\"rssi\":-73", "fallback rssi from CSQ");
+        check_lacks(obs[0], "\"operator_name\"", "numeric COPS carries no name");
+    }
+    check(sim_count(&s, "AT+CEREG=2") == 1 && sim_count(&s, "AT+CGREG=2") == 1 &&
+          sim_count(&s, "AT+COPS=3,2") == 1 && sim_count(&s, "AT+CREG=2") == 1,
+          "each setting asked once");
+    check(sim_count(&s, "AT+C5GREG?") == 0 && sim_count(&s, "AT+CESQ") == 0,
+          "refused verbs never read");
+
+    int vendor_polls = 0, generic_cells = 0;
+    for (int p = 0; p < STDAT_FALLBACK_VENDOR_EVERY - 1; p++) {
+        count = sim_serving_poll(&g, &s, 1, obs, &n, &sent);
+        vendor_polls += sent;
+        generic_cells += count;
+    }
+    check(vendor_polls == 0 && generic_cells == STDAT_FALLBACK_VENDOR_EVERY - 1,
+          "next nine polls: generic cells, vendor command left out");
+    check(sim_count(&s, "AT+CEREG=2") == 1 && sim_count(&s, "AT+CREG=2") == 1 &&
+          sim_count(&s, "AT+COPS=3,2") == 1, "settings never asked twice, refusals not retried");
+    check(sim_count(&s, "AT+CEREG=?") == 1, "test forms probed once");
+
+    s.vendor_hit = 1;
+    int before = s.log_n;
+    count = sim_serving_poll(&g, &s, 1, obs, &n, &sent);
+    check(sent && count == 1 && !g.fallback, "tenth poll: vendor retried, gives a cell, fallback off");
+    check(s.reg_n[STDAT_G_CEREG] == 0 && s.reg_n[STDAT_G_CGREG] == 0 && s.cops_fmt == 0 &&
+          s.reg_n[STDAT_G_CREG] == 0, "the modem's own settings are back");
+    int generic_reads = 0;
+    for (int i = before; i < s.log_n; i++)
+        generic_reads += streq(s.log[i], "AT+CSQ");
+    check(generic_reads == 0, "no generic reads once the vendor command answers");
+    check(g.set_changed == 0, "nothing left to restore");
+
+    count = sim_serving_poll(&g, &s, 1, obs, &n, &sent);
+    check(sent && count == 1, "next poll: vendor command only");
+
+    /* A serial error on the vendor command sends no generic reads */
+    s.vendor_hit = 0;
+    for (int p = 0; p < 3; p++)
+        sim_serving_poll(&g, &s, 1, obs, &n, &sent);
+    check(g.fallback, "fallback on again after three misses");
+    while (!stdat_fallback_vendor_due(&g))
+        stdat_fallback_vendor_skipped(&g);
+    before = s.log_n;
+    s.serial_error_on = s.exchanges + 1;
+    count = sim_serving_poll(&g, &s, 1, obs, &n, &sent);
+    check(n < 0 && count == 0 && s.log_n == before + 1, "serial error: no generic reads after it");
+    s.serial_error_on = 0;
+
+    /* Teardown restores what the fallback set */
+    check(g.set_changed != 0, "settings changed again on the second fallback");
+    check(stdat_generic_restore(&g, sim_at, &s) == 0 && g.set_changed == 0 &&
+          s.reg_n[STDAT_G_CEREG] == 0 && s.cops_fmt == 0, "close restores them");
+}
+
+static void test_replay_no_vendor(void) {
+    stdat_generic_t g;
+    static sim_modem_t s;
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    int n, sent;
+
+    printf("== replay: modem with no vendor command ==\n");
+    stdat_generic_reset(&g);
+    memset(&s, 0, sizeof(s));
+    int cells = 0;
+    for (int p = 0; p < 5; p++)
+        cells += sim_serving_poll(&g, &s, 0, obs, &n, &sent);
+    check(cells == 5 && sim_count(&s, "AT+CPSI?") == 0, "every poll places the cell");
+    check(sim_count(&s, "AT+CEREG=2") == 1 && sim_count(&s, "AT+CEREG?") == 6,
+          "one setting, one re-read, then one read a poll");
+
+    /* A modem already at <n> 2 and the numeric format is left alone */
+    stdat_generic_reset(&g);
+    memset(&s, 0, sizeof(s));
+    for (int i = 0; i < STDAT_GENERIC_REG_N; i++)
+        s.reg_n[i] = 2;
+    s.cops_fmt = 2;
+    cells = sim_serving_poll(&g, &s, 0, obs, &n, &sent);
+    check(cells == 1 && g.set_changed == 0 && sim_count(&s, "AT+CEREG=2") == 0 &&
+          sim_count(&s, "AT+COPS=3,2") == 0, "settings already right: nothing sent");
+    check(stdat_generic_restore(&g, sim_at, &s) == 0 && sim_count(&s, "AT+CEREG=2") == 0,
+          "nothing to restore");
+}
+
+static int fail_at(void *ctx, const char *cmd, char *resp, size_t sz, int timeout_ms) {
+    (void) ctx; (void) cmd; (void) timeout_ms;
+    snprintf(resp, sz, "\r\nOK\r\n");
+    return 0;   /* every exchange times out */
+}
+
+static void test_poll_stop_and_error(void) {
+    stdat_generic_t g;
+    static sim_modem_t s;
+    static char replies[STDAT_GENERIC_N][STDAT_GENERIC_REPLY_MAX];
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    stdat_poll_events_t ev;
+    int n;
+
+    printf("== generic poll: close, serial error, timeouts ==\n");
+    stdat_generic_reset(&g);
+    memset(&s, 0, sizeof(s));
+    s.stop_after = 2;
+    check(stdat_generic_poll(&g, sim_at, &s, replies, obs, MAX_OBS, &n, &ev) == 0 && n == 0 &&
+          s.exchanges == 3, "a close ends the poll at the next exchange, no error");
+
+    stdat_generic_reset(&g);
+    memset(&s, 0, sizeof(s));
+    s.serial_error_on = 2;
+    check(stdat_generic_poll(&g, sim_at, &s, replies, obs, MAX_OBS, &n, &ev) == 0 && n == -1 &&
+          s.exchanges == 2, "a serial error ends the poll with -1");
+
+    stdat_generic_reset(&g);
+    memset(&s, 0, sizeof(s));
+    s.serial_error_on = 3;   /* the AT+CEREG=2 after the CEREG read */
+    check(stdat_generic_poll(&g, sim_at, &s, replies, obs, MAX_OBS, &n, &ev) == 0 && n == -1,
+          "a serial error on a setting command ends the poll with -1");
+
+    stdat_generic_reset(&g);
+    check(stdat_generic_poll(&g, fail_at, NULL, replies, obs, MAX_OBS, &n, &ev) == 0 && n == 0 &&
+          ev.changed == 0 && g.set_done == 0, "timeouts: no cell, no settings, no error");
+    check(stdat_generic_poll(&g, sim_at, &s, replies, obs, 0, &n, &ev) == 0, "max_obs 0: nothing");
+}
+
+/* --- audit round 1 fixes --- */
+
+/* CEREG <n> 0 until AT+CEREG=2; the first set is taken but its reply is late */
+typedef struct {
+    int cereg_n;
+    int set_calls;
+    int restores;
+    int calls;
+    int stop_from;          /* > 0: STDAT_AT_STOP from this call on */
+} late_modem_t;
+
+static int late_at(void *ctx, const char *cmd, char *resp, size_t sz, int timeout_ms) {
+    late_modem_t *m = (late_modem_t *) ctx;
+    (void) timeout_ms;
+    m->calls++;
+    if (m->stop_from > 0 && m->calls >= m->stop_from)
+        return STDAT_AT_STOP;
+    if (streq(cmd, "AT+CEREG?")) {
+        char b[128];
+        if (m->cereg_n >= 2)
+            snprintf(b, sizeof(b), "+CEREG: %d,1,\"0001\",\"00ABCDE1\",7\r\n\r\nOK\r\n", m->cereg_n);
+        else
+            snprintf(b, sizeof(b), "+CEREG: %d,1\r\n\r\nOK\r\n", m->cereg_n);
+        return sim_reply(resp, sz, b);
+    }
+    if (strncmp(cmd, "AT+CEREG=", 9) == 0) {
+        int v = (int) strtol(cmd + 9, NULL, 10);
+        if (v == 2 && m->set_calls++ == 0) {
+            m->cereg_n = 2;
+            return 0;
+        }
+        if (v != 2)
+            m->restores++;
+        m->cereg_n = v;
+        return sim_reply(resp, sz, "\r\nOK\r\n");
+    }
+    if (streq(cmd, "AT+COPS?"))
+        return sim_reply(resp, sz, "+COPS: 0,2,\"00101\",7\r\n\r\nOK\r\n");
+    return sim_reply(resp, sz, "\r\nERROR\r\n");
+}
+
+static void test_audit_r1_fixes(void) {
+    static char replies[STDAT_GENERIC_N][STDAT_GENERIC_REPLY_MAX];
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    stdat_generic_t g;
+    stdat_poll_events_t ev;
+    stdat_reg_t reg;
+    late_modem_t m;
+    int n;
+
+    printf("== a set taken after its reply timed out is still restored ==\n");
+    stdat_generic_reset(&g);
+    memset(&m, 0, sizeof(m));
+    stdat_generic_poll(&g, late_at, &m, replies, obs, MAX_OBS, &n, &ev);
+    check(m.cereg_n == 2 && (g.set_pending & (1u << STDAT_G_CEREG)) &&
+          g.prior[STDAT_G_CEREG] == 0, "late set: pending, prior 0 kept");
+    int c = stdat_generic_poll(&g, late_at, &m, replies, obs, MAX_OBS, &n, &ev);
+    check(c == 1 && (g.set_changed & (1u << STDAT_G_CEREG)) && !(g.set_pending & (1u << STDAT_G_CEREG)) &&
+          (ev.changed & (1u << STDAT_G_CEREG)) && m.set_calls == 1,
+          "next read shows <n> 2: counted as changed, reported, not set again");
+    check(stdat_generic_restore(&g, late_at, &m) == 0 && m.restores == 1 && m.cereg_n == 0,
+          "close restores <n> 0");
+
+    stdat_generic_reset(&g);
+    memset(&m, 0, sizeof(m));
+    stdat_generic_poll(&g, late_at, &m, replies, obs, MAX_OBS, &n, &ev);
+    check(stdat_generic_restore(&g, late_at, &m) == 0 && m.restores == 1 && m.cereg_n == 0,
+          "close while still pending restores too");
+
+    stdat_generic_reset(&g);
+    check(stdat_setting_note(&g, STDAT_G_CEREG, 1, 0, "") == STDAT_SET_RETRY &&
+          stdat_setting_note(&g, STDAT_G_CEREG, 0, 0, "") == STDAT_SET_RETRY &&
+          g.prior[STDAT_G_CEREG] == 1, "retries keep the first prior value");
+    check(stdat_setting_note(&g, STDAT_G_CEREG, 1, 6, "\r\nERROR\r\n") == STDAT_SET_REFUSED &&
+          !(g.set_pending & (1u << STDAT_G_CEREG)), "a refusal clears pending");
+    for (int r = 0; r < STDAT_GENERIC_PROBE_ROUNDS; r++)
+        stdat_setting_note(&g, STDAT_G_COPS, 0, 0, "");
+    long cur = -1;
+    check((g.set_done & (1u << STDAT_G_COPS)) &&
+          !stdat_setting_wanted(&g, STDAT_G_COPS, COPS_NUMERIC, &cur) &&
+          (g.set_changed & (1u << STDAT_G_COPS)),
+          "retry cap reached, then the read shows it took: still changed");
+
+    printf("== read form with spaces after commas ==\n");
+    check(stdat_reg_decode("+CEREG: 2, 1, \"0001\", \"00ABCDE1\", 7\r\n\r\nOK\r\n", "+CEREG:", "LTE", &reg) &&
+          reg.n == 2 && reg.registered && reg.have_tac && reg.tac == 1 && reg.have_ci &&
+          reg.ci == 11259361 && streq(reg.rat, "LTE"), "spaced read form decodes");
+    check(stdat_reg_decode("+CEREG: 2,  5\r\n\r\nOK\r\n", "+CEREG:", "LTE", &reg) && reg.stat == 5,
+          "two spaces before <stat>");
+    check(stdat_reg_decode("+CEREG: 1, \"0001\", \"00ABCDE1\", 7\r\n\r\nOK", "+CEREG:", "LTE", &reg) == 0,
+          "spaced URC form still refused");
+    check(stdat_reg_decode("+CEREG: 2, \r\n\r\nOK", "+CEREG:", "LTE", &reg) == 0,
+          "comma and spaces but no <stat>: refused");
+
+    printf("== restores bounded by the close grace ==\n");
+    const uint64_t ms = 1000000ULL;
+    check(stdat_deadline_timeout(5 * ms, 0, 3000) == 3000, "no deadline: timeout kept");
+    check(stdat_deadline_timeout(0, 10000 * ms, 3000) == 3000, "plenty left: timeout kept");
+    check(stdat_deadline_timeout(9000 * ms, 10000 * ms, 3000) == 1000, "1 s left: timeout cut to 1000");
+    check(stdat_deadline_timeout(9950 * ms, 10000 * ms, 3000) == -1, "50 ms left: not started");
+    check(stdat_deadline_timeout(11000 * ms, 10000 * ms, 3000) == -1, "past the deadline: not started");
+
+    stdat_generic_reset(&g);
+    g.set_changed = (1u << STDAT_G_CEREG) | (1u << STDAT_G_CREG) | (1u << STDAT_G_COPS);
+    memset(&m, 0, sizeof(m));
+    m.stop_from = 2;
+    unsigned failed = stdat_generic_restore(&g, late_at, &m);
+    check(m.calls == 2 && failed == ((1u << STDAT_G_CREG) | (1u << STDAT_G_COPS)) &&
+          g.set_changed == 0, "out of time: no restore sent after the stop, the rest reported");
+}
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
 
-    printf("== stdat_act_to_rat (the cops_rat_name superset) ==\n");
+    printf("== stdat_act_to_rat ==\n");
     check(streq(stdat_act_to_rat(7), "LTE"),  "AcT 7 -> LTE");
-    check(streq(stdat_act_to_rat(11), "NR"),  "AcT 11 -> NR (the gap cops_rat_name misses)");
+    check(streq(stdat_act_to_rat(11), "NR"),  "AcT 11 -> NR (NR connected to 5GCN)");
     check(streq(stdat_act_to_rat(12), "NR"),  "AcT 12 -> NR");
     check(streq(stdat_act_to_rat(2), "WCDMA"), "AcT 2 -> WCDMA");
     check(streq(stdat_act_to_rat(4), "WCDMA"), "AcT 4 (HSDPA) -> WCDMA");
@@ -209,8 +861,9 @@ int main(void) {
         check(parse_reg("+CREG: 2,1,\"\",\"10000\",0\r\n\r\nOK", "+CREG:", NULL,
                         obs, MAX_OBS) == 0,
               "GSM CI 0x10000 and no TAC -> 0 records");
-        check(parse_generic_serving("", "", "+CREG: 2,1,\"\",\"10000\",0\r\n\r\nOK",
-                                    "", "", "", obs, MAX_OBS) == 0,
+        const char *reads[STDAT_GENERIC_N] = { "", "", "", "", "", "", "" };
+        reads[STDAT_G_CREG] = "+CREG: 2,1,\"\",\"10000\",0\r\n\r\nOK";
+        check(parse_generic_serving(reads, obs, MAX_OBS) == 0,
               "generic: GSM CI 0x10000 and no TAC -> 0 records");
     }
 
@@ -259,8 +912,13 @@ int main(void) {
     printf("== generic serving merge (fallback) ==\n");
     /* RM520N-GL real reads: C5GREG populated (5G-SA), COPS? Operator A/NR, CESQ
      * ERROR, CSQ 99 -> a 5G serving cell with identity + operator, no signal. */
-    n = parse_generic_serving(C5GREG_RM520N, CEREG_SEARCHING, CREG_NOT_SEARCH,
-                              COPS_Q_RM520N, "ERROR", CSQ_UNKNOWN, obs, MAX_OBS);
+    {
+        const char *reads[STDAT_GENERIC_N] = {
+            C5GREG_RM520N, CEREG_SEARCHING, NULL, CREG_NOT_SEARCH,
+            COPS_Q_RM520N, "ERROR", CSQ_UNKNOWN,
+        };
+        n = parse_generic_serving(reads, obs, MAX_OBS);
+    }
     check(n == 1, "generic merge (RM520N reads) -> 1 serving record");
     if (n == 1) {
         check_has(obs[0], "\"rat\":\"NR\"", "merge rat NR (from C5GREG AcT 11)");
@@ -272,8 +930,12 @@ int main(void) {
     /* Signal merge is per-field: CESQ supplies rsrp/rsrq, and CSQ fills the
      * rssi gap because CESQ's rxlev here is 99 (unknown). The result is the
      * most complete signal picture, not an all-or-nothing pick. */
-    n = parse_generic_serving(C5GREG_RM520N, "", "", "", CESQ_POPULATED, CSQ_EG25,
-                              obs, MAX_OBS);
+    {
+        const char *reads[STDAT_GENERIC_N] = {
+            C5GREG_RM520N, "", "", "", "", CESQ_POPULATED, CSQ_EG25,
+        };
+        n = parse_generic_serving(reads, obs, MAX_OBS);
+    }
     check(n == 1, "generic merge with signal -> 1 record");
     if (n == 1) {
         check_has(obs[0], "\"rsrp\":-80", "merge takes CESQ rsrp");
@@ -282,10 +944,14 @@ int main(void) {
     }
     /* Registration commands answered but unregistered -> no cell identity ->
      * no observable, even with a good signal and a known operator. */
-    check(parse_generic_serving("ERROR", CEREG_SEARCHING, CREG_NOT_SEARCH,
-                                COPS_Q_RM520N, CESQ_POPULATED, CSQ_EG25,
-                                obs, MAX_OBS) == 0,
-          "generic merge: unregistered -> 0 records despite signal+operator");
+    {
+        const char *reads[STDAT_GENERIC_N] = {
+            "ERROR", CEREG_SEARCHING, "", CREG_NOT_SEARCH,
+            COPS_Q_RM520N, CESQ_POPULATED, CSQ_EG25,
+        };
+        check(parse_generic_serving(reads, obs, MAX_OBS) == 0,
+              "generic merge: unregistered -> 0 records despite signal+operator");
+    }
 
     printf("== generic poll: which verbs a test-form reply drops ==\n");
     /* Replies are the shapes TS 27.007 gives a test command; not captures. */
@@ -385,21 +1051,22 @@ int main(void) {
         }
     }
     {
-        /* CESQ (4) busy on round 1, refused on round 2; the rest answer OK. */
+        /* CESQ busy on round 1, refused on round 2; the rest answer OK. */
+        const int cesq = STDAT_G_CESQ;
         stdat_generic_t g;
         stdat_generic_reset(&g);
         const char *ok = "\r\nOK\r\n";
         for (int i = 0; i < STDAT_GENERIC_N; i++)
             if (STDAT_GENERIC_TEST[i] != NULL)
-                stdat_generic_note(&g, i, 6, i == 4 ? "\r\n+CME ERROR: 14\r\n" : ok);
+                stdat_generic_note(&g, i, 6, i == cesq ? "\r\n+CME ERROR: 14\r\n" : ok);
         stdat_generic_round_done(&g);
         check(!g.probed, "transient CME: probe runs again next poll");
-        check(!(g.skip & (1u << 4)), "transient CME: verb stays in the poll");
-        check(!(g.settled & (1u << 4)), "transient CME: verb not settled");
-        check(stdat_generic_note(&g, 4, 6, "\r\n+CME ERROR: 4\r\n") == 1,
+        check(!(g.skip & (1u << cesq)), "transient CME: verb stays in the poll");
+        check(!(g.settled & (1u << cesq)), "transient CME: verb not settled");
+        check(stdat_generic_note(&g, cesq, 6, "\r\n+CME ERROR: 4\r\n") == 1,
               "re-probe: CME 4 refuses");
         stdat_generic_round_done(&g);
-        check(g.probed && (g.skip == (1u << 4)), "re-probe settles; only CESQ left out");
+        check(g.probed && (g.skip == (1u << cesq)), "re-probe settles; only CESQ left out");
 
         stdat_generic_reset(&g);
         check(!g.probed && g.skip == 0 && g.settled == 0 && g.rounds == 0,
@@ -422,8 +1089,8 @@ int main(void) {
               "CME 3 refuses and settles");
         check(stdat_generic_note(&g, 0, 7, "\r\nERROR\r\n") == 1 && (g.skip & 1u),
               "plain ERROR refuses");
-        check(stdat_generic_note(&g, 4, 6, "\r\n+CME ERROR 14\r\n") == 0 &&
-              !(g.settled & (1u << 4)), "colon-less CME 14: not settled");
+        check(stdat_generic_note(&g, cesq, 6, "\r\n+CME ERROR 14\r\n") == 0 &&
+              !(g.settled & (1u << cesq)), "colon-less CME 14: not settled");
         for (int r = 0; r < STDAT_GENERIC_PROBE_ROUNDS; r++) {
             check(!g.probed, "timeout forever: still probing under the cap");
             stdat_generic_note(&g, 1, 0, "");
@@ -455,14 +1122,40 @@ int main(void) {
         check(probed == STDAT_GENERIC_N - 1, "every other generic verb is probed");
         /* the registration verbs the open asks for come first, in the order
          * parse_generic_serving takes them */
-        check(STDAT_GENERIC_REG_N == 3 &&
+        check(STDAT_GENERIC_REG_N == 4 &&
               streq(STDAT_GENERIC_TEST[0], "AT+C5GREG=?") &&
               streq(STDAT_GENERIC_TEST[1], "AT+CEREG=?") &&
-              streq(STDAT_GENERIC_TEST[2], "AT+CREG=?"),
-              "registration test forms are generic verbs 0..2");
-        check(streq(STDAT_GENERIC_READ[4], "AT+CESQ") && streq(STDAT_GENERIC_READ[5], "AT+CSQ"),
-              "read order matches parse_generic_serving's cesq, csq arguments");
+              streq(STDAT_GENERIC_TEST[2], "AT+CGREG=?") &&
+              streq(STDAT_GENERIC_TEST[3], "AT+CREG=?"),
+              "registration test forms are generic verbs 0..3");
+        check(STDAT_G_C5GREG == 0 && STDAT_G_CEREG == 1 && STDAT_G_CGREG == 2 &&
+              STDAT_G_CREG == 3 && STDAT_GENERIC_REG_N == STDAT_G_COPS,
+              "registration indices come first, before COPS?");
+        int prefixes_match = 1;
+        for (int i = 0; i < STDAT_GENERIC_REG_N; i++) {
+            /* "AT+CEREG?" reads "+CEREG:" */
+            char want[32];
+            size_t vl = strcspn(STDAT_GENERIC_READ[i] + 2, "?");
+            snprintf(want, sizeof(want), "%.*s:", (int)vl, STDAT_GENERIC_READ[i] + 2);
+            prefixes_match &= streq(STDAT_GENERIC_REG[i].prefix, want);
+        }
+        check(prefixes_match, "each registration read's reply prefix matches its verb");
+        check(streq(STDAT_GENERIC_READ[STDAT_G_COPS], "AT+COPS?") &&
+              streq(STDAT_GENERIC_READ[STDAT_G_CESQ], "AT+CESQ") &&
+              streq(STDAT_GENERIC_READ[STDAT_G_CSQ], "AT+CSQ"),
+              "COPS?, CESQ and CSQ sit at their named indices");
     }
+
+    test_reg_read_form();
+    test_area_and_cgreg();
+    test_cops_numeric();
+    test_merge_numeric_plmn();
+    test_settings();
+    test_fallback_state();
+    test_replay_vendor_fallback();
+    test_replay_no_vendor();
+    test_poll_stop_and_error();
+    test_audit_r1_fixes();
 
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
     return g_fails ? 1 : 0;

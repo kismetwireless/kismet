@@ -454,17 +454,6 @@ static int qeng_drops_summary(const qeng_neighbor_drops_t *d, char *buf, size_t 
     return (int)strlen(buf);
 }
 
-/* Map COPS numeric RAT code to string */
-static const char *cops_rat_name(int code) {
-    switch (code) {
-        case 0:  return "GSM";
-        case 2:  return "WCDMA";
-        case 7:  return "LTE";
-        case 12: return "NR";
-        default: return NULL;
-    }
-}
-
 /*
  * Broadcast PLMN helpers. The MNC's digit COUNT is part of the cell
  * identity -- WiGLE keys on the as-broadcast "MCC+MNC" -- so "460-00"
