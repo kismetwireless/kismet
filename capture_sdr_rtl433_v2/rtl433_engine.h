@@ -1,0 +1,106 @@
+/*
+    This file is part of Kismet
+
+    Kismet is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 2 of the License, or
+    (at your option) any later version.
+
+    Kismet is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Kismet; if not, write to the Free Software
+    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+*/
+
+#ifndef __RTL433_ENGINE_H__
+#define __RTL433_ENGINE_H__
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "rtl433_output.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The vendored rtl_433 decoders run in-process (rtl_433/VENDOR).
+ *
+ * One engine is one rtl_433 configuration: decoders, demodulator state and our
+ * JSON output.  It takes CU8 IQ samples and hands each decoded record to the
+ * record callback, on the thread that fed it.  An engine is used from one thread
+ * at a time; rtl_433's log hook is process wide, so only one engine may exist at
+ * a time (a second new fails), and every thread that can log (the SDR's) must be
+ * joined before it is freed.  It knows nothing about the capture framework, so
+ * tests drive it from files. */
+
+/* rtl_433 -s 1024k, as the server's channel_span expects */
+#define KIS_RTL433_SAMPLE_RATE 1024000u
+
+#define KIS_RTL433_LOG_MAX 16
+#define KIS_RTL433_LOG_LEN 320
+
+/* The "time" field: live rtl_433 -F json prints the local date and time; tests
+ * turn it off to compare output */
+#define KIS_RTL433_TIME_DATE 0
+#define KIS_RTL433_TIME_OFF 1
+
+typedef struct kis_rtl433_engine_opts {
+    uint32_t sample_rate;
+    uint32_t frequency;
+    int report_time;
+    /* register_all_protocols level: 0 is rtl_433's default set, 1 adds the
+     * decoders that are off by default */
+    unsigned int disabled_level;
+} kis_rtl433_engine_opts_t;
+
+typedef struct kis_rtl433_engine kis_rtl433_engine_t;
+
+void kis_rtl433_engine_opts_init(kis_rtl433_engine_opts_t *opts);
+
+/* NULL on failure, with the reason in err */
+kis_rtl433_engine_t *kis_rtl433_engine_new(const kis_rtl433_engine_opts_t *opts,
+        kis_rtl433_record_cb cb, void *ctx, char *err, size_t err_sz);
+
+void kis_rtl433_engine_free(kis_rtl433_engine_t *eng);
+
+/* Decode CU8 samples.  sample_rate and center_freq are what the radio reported for
+ * this buffer (0 keeps the configured values).  Input is cut into blocks of
+ * rtl_433's live size. */
+void kis_rtl433_engine_feed(kis_rtl433_engine_t *eng, const uint8_t *iq, size_t len,
+        uint32_t sample_rate, uint32_t center_freq);
+
+/* End of input: a block of silence so a trailing signal completes, then the
+ * demodulator is reset */
+void kis_rtl433_engine_flush(kis_rtl433_engine_t *eng);
+
+/* rtl_433 log lines (from any thread) are queued; take the oldest.  Returns 1 and
+ * fills level and buf, or 0 when the queue is empty.  Text is printable ASCII. */
+int kis_rtl433_engine_take_log(kis_rtl433_engine_t *eng, int *level, char *buf, size_t buf_sz);
+
+unsigned long kis_rtl433_engine_logs_dropped(kis_rtl433_engine_t *eng);
+unsigned long kis_rtl433_engine_records_dropped(kis_rtl433_engine_t *eng);
+
+/* The rtl_433 configuration (struct r_cfg), for the SDR code and tests */
+struct r_cfg *kis_rtl433_engine_cfg(kis_rtl433_engine_t *eng);
+
+/* The vendored code is built with -Dexit=kis_rtl433_exit.  It runs the hook, if
+ * set, then writes the code to stderr and calls _exit(1).  Set the hook before
+ * any thread starts. */
+typedef void (*kis_rtl433_exit_hook_t)(int code);
+void kis_rtl433_set_exit_hook(kis_rtl433_exit_hook_t hook);
+void kis_rtl433_exit(int code) __attribute__((noreturn));
+
+/* Upstream's demodulator loop, from rtl433_core.c */
+void kis_rtl433_process(struct r_cfg *cfg, unsigned char *iq, uint32_t len);
+void kis_rtl433_reset(struct r_cfg *cfg);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,20 +1,75 @@
 include ../Makefile.inc
 
+# rtl_433 decoders vendored unmodified in rtl_433/ (see rtl_433/VENDOR) and run
+# in-process by Kismet's glue (rtl433_engine.c, rtl433_output.c)
+
+V = rtl_433
+
 MONITOR_OBJS = \
 	capture_sdr_rtl433_v2.c.o \
 	capture_hwid_rtlsdr.c.o
 MONITOR_BIN = kismet_cap_sdr_rtl433
 
-all: $(MONITOR_BIN)
+# Each depfile beside its object and naming it
+DEPFLAGS = -MMD -MP -MT $@ -MF $(@:.o=.d)
+
+# Vendored code is built as-is with configure's optimization, hardening and
+# sanitizer flags; warnings in it aren't ours to fix.  NDEBUG as in upstream's
+# release build.  No THREADS: Kismet runs the SDR read loop on its own thread
+# (sdr_start_sync), and with THREADS sdr_close joins a thread sdr_start never made.
+# exit() is renamed so an upstream fatal error reports to Kismet first
+# (rtl433_engine.c).
+RTL433_DEFS = -DNDEBUG -DRTLSDR -DLIBUSB1 -DGIT_VERSION=25.12 -Dexit=kis_rtl433_exit
+RTL433_CFLAGS = -std=gnu99 -pthread -fPIE $(KC_CONF_CFLAGS) -w $(RTL433_DEFS) \
+	-I$(V)/include $(LIBRTLCFLAGS) $(LIBUSBCFLAGS) $(DEPFLAGS)
+
+# Our glue, with Kismet's warnings, against the vendored headers
+GLUE_CFLAGS = $(CFLAGS) $(CPPFLAGS) -I$(V)/include $(LIBRTLCFLAGS) $(LIBUSBCFLAGS) $(DEPFLAGS)
+
+# Not built: rtl_433.c is compiled through rtl433_core.c; the network outputs, HTTP and
+# rtl_tcp servers, mongoose and the sigrok writer are replaced by rtl433_stubs.c
+RTL433_UNBUILT = \
+	$(V)/src/rtl_433.c \
+	$(V)/src/mongoose.c \
+	$(V)/src/http_server.c \
+	$(V)/src/output_mqtt.c \
+	$(V)/src/output_influx.c \
+	$(V)/src/output_rtltcp.c \
+	$(V)/src/output_udp.c \
+	$(V)/src/write_sigrok.c
+
+RTL433_SRCS = $(filter-out $(RTL433_UNBUILT),$(sort $(wildcard $(V)/src/*.c) $(wildcard $(V)/src/devices/*.c)))
+RTL433_VOBJS = $(RTL433_SRCS:.c=.rtl.o)
+RTL433_CORE_OBJ = rtl433_core.rtl.o
+RTL433_GLUE_OBJS = rtl433_engine.glue.o rtl433_output.glue.o rtl433_stubs.glue.o
+RTL433_LIB = librtl433_kismet.a
+
+RTL433_ALL_OBJS = $(RTL433_VOBJS) $(RTL433_CORE_OBJ) $(RTL433_GLUE_OBJS)
+
+all: $(RTL433_LIB) $(MONITOR_BIN)
 
 $(MONITOR_BIN):	$(MONITOR_OBJS) $(patsubst %c.o,%c.d,$(MONITOR_OBJS)) ../libkismetdatasource.a
 		$(CCLD) $(LDFLAGS) -o $(MONITOR_BIN) $(MONITOR_OBJS) ../libkismetdatasource.a \
 		    $(DATASOURCE_LIBS) $(LIBUSBLIBS) $(LIBRTLLIBS)
 
+$(RTL433_LIB): $(RTL433_ALL_OBJS)
+	@-rm -f $@
+	$(AR) rcs $@ $(RTL433_ALL_OBJS)
+
+$(RTL433_VOBJS): %.rtl.o: %.c
+	$(CC) $(RTL433_CFLAGS) -c $< -o $@
+
+$(RTL433_CORE_OBJ): rtl433_core.c
+	$(CC) $(RTL433_CFLAGS) -c $< -o $@
+
+$(RTL433_GLUE_OBJS): %.glue.o: %.c
+	$(CC) $(GLUE_CFLAGS) -c $< -o $@
+
 clean:
 	@-rm -f $(MONITOR_BIN)
 	@-rm -f *.o
 	@-rm -f *.d
+	@-rm -f $(RTL433_LIB) $(RTL433_VOBJS) $(RTL433_VOBJS:.o=.d)
 
 capture_hwid_rtlsdr.c.o: ../capture_hwid_rtlsdr.c capture_hwid_rtlsdr.c.d
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBRTLCFLAGS) -c ../capture_hwid_rtlsdr.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
@@ -25,6 +80,9 @@ capture_hwid_rtlsdr.c.o: ../capture_hwid_rtlsdr.c capture_hwid_rtlsdr.c.d
 
 %.c.d: ;
 
+.PHONY: all clean
+
 .PRECIOUS: %.c.d
 
 include $(wildcard $(patsubst %c.o,%c.d,$(MONITOR_OBJS)))
+-include $(RTL433_ALL_OBJS:.o=.d)
