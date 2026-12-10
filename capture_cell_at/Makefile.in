@@ -352,6 +352,12 @@ FUZZ_CFLAGS =
 $(TEST_GSTATUS_FUZZ_BIN):	test_cellat_gstatus_fuzz.c cellat_gstatus.inc cellat_qeng.inc
 		$(CC) $(CFLAGS) $(CPPFLAGS) $(FUZZ_CFLAGS) -o $(TEST_GSTATUS_FUZZ_BIN) test_cellat_gstatus_fuzz.c
 
+# Generic 3GPP decode-core and poll fuzz harness, built the same way.
+TEST_STD3GPP_FUZZ_BIN = test_cellat_std3gpp_fuzz
+
+$(TEST_STD3GPP_FUZZ_BIN):	test_cellat_std3gpp_fuzz.c cellat_std3gpp.inc cellat_generic.h cellat_qeng.inc
+		$(CC) $(CFLAGS) $(CPPFLAGS) $(FUZZ_CFLAGS) -o $(TEST_STD3GPP_FUZZ_BIN) test_cellat_std3gpp_fuzz.c
+
 clean:
 	@-rm -f $(MONITOR_BIN)
 	@-rm -f $(PROBE_BIN)
@@ -364,6 +370,7 @@ clean:
 	@-rm -f $(TEST_SCELLINFO_BIN)
 	@-rm -f $(TEST_GSTATUS_BIN)
 	@-rm -f $(TEST_GSTATUS_FUZZ_BIN)
+	@-rm -f $(TEST_STD3GPP_FUZZ_BIN)
 	@-rm -f $(TEST_SERIAL_PORT_BIN)
 	@-rm -f $(TEST_STD3GPP_BIN)
 	@-rm -f $(TEST_SERIAL_BIN)

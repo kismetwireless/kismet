@@ -533,9 +533,6 @@ protected:
     unsigned long database_open_evt_id;
     std::atomic<bool> database_logging{false};
 
-    // Buffer sizes
-    size_t tcp_buffer_sz;
-
     // Staggered launch groups for configured sources; stopped and joined before shutdown
     // closes the sources, and declared last so they're gone before anything they use
     std::mutex launch_threads_mutex;
