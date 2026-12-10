@@ -111,9 +111,6 @@ public:
     std::shared_ptr<kis_gps_packinfo> get_best_location();
 	void get_best_location(kis_gps_packinfo& location);
 
-    // Populate packets that don't have a GPS location
-    static int kis_gpspack_hook(CHAINCALL_PARMS);
-
     static std::string event_gps_location() { return "GPS_LOCATION"; }
 
 protected:

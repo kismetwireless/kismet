@@ -242,17 +242,6 @@ bool decode_ccc_digital_key(const uint8_t *data, size_t len) {
     return le16(data) == ccc_digital_key_uuid;
 }
 
-const char *microsoft_type_str(microsoft_type t) {
-    switch (t) {
-        case microsoft_type::cdp:
-            return "cdp";
-        case microsoft_type::swift_pair:
-            return "swift_pair";
-        default:
-            return "none";
-    }
-}
-
 const char *cdp_device_type_str(uint8_t device_type) {
     const char *n = lookup(cdp_device_types, device_type);
     return n != nullptr ? n : "unknown";

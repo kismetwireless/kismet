@@ -193,8 +193,6 @@ bool decode_nan_attributes(const uint8_t *data, size_t len, uint8_t& counter,
         std::vector<message>& out);
 
 const char *ua_type_str(uint8_t ua_type);
-const char *id_type_str(uint8_t id_type);
-const char *status_str(uint8_t status);
 
 }
 

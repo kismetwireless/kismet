@@ -205,8 +205,6 @@ int fetch_opt_bool(const std::string& in_key, const std::map<std::string, std::s
         int dvalue = 0);
 
 int string_to_opts(const std::string& in_line, const std::string& in_sep, std::vector<opt_pair> *in_vec);
-void append_to_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec);
-void replace_all_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec);
 
 // Parse all of s, apart from surrounding whitespace, as a T or throw std::runtime_error.
 // Integers allow one leading '+' and, in base 16, a 0x prefix; '-' on an unsigned type,
@@ -329,10 +327,6 @@ std::vector<std::string_view> quote_sv_tokenize(const std::string_view& in_str,
 std::string in_line_wrap(const std::string& in_txt, unsigned int in_hdr_len, unsigned int in_max_len);
 std::vector<std::string> line_wrap(const std::string& in_txt, unsigned int in_hdr_len, unsigned int in_maxlen);
 
-#ifdef SYS_LINUX
-int fetch_sys_loadavg(uint8_t *in_avgmaj, uint8_t *in_avgmin);
-#endif
-
 // Adler-32 incremental checksum, performs a non-contiguous checksum over 
 // multiple records.
 // Caller must set s1 and s2 to 0 for the initial call and provide them for
@@ -355,7 +349,6 @@ uint32_t adler32_checksum(const std::string& in_buf);
  * Documentation on these formats can be found in the PPI-GEOLOCATION specification
  */
 double fixed3_7_to_double(u_int32_t in);
-double fixed3_6_to_double(u_int32_t in);
 double fixed6_4_to_double(u_int32_t in);
 
 u_int32_t double_to_fixed3_7(double in);
@@ -364,9 +357,7 @@ u_int32_t double_to_fixed6_4(double in);
 
 /*
  * Some values are encoded as 32-bit unsigned nano-second counters.
- * Usually we want to display these values as doubles.
  */
-double    ns_to_double(u_int32_t in);
 u_int32_t double_to_ns(double in);
 
 // Utility class for doing conditional thread locking; allows one thread to wait

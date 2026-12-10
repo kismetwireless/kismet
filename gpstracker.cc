@@ -54,8 +54,6 @@ gps_tracker::gps_tracker() :
 gps_tracker::~gps_tracker() {
     Globalreg::globalreg->remove_global("GPSTRACKER");
 
-    // Globalreg::globalreg->packetchain->remove_handler(&kis_gpspack_hook, CHAINPOS_POSTCAP);
-
     timetracker->remove_timer(log_snapshot_timer);
     timetracker->remove_timer(log_satellites_timer);
     timetracker->remove_timer(event_timer_id);
@@ -637,26 +635,5 @@ void gps_tracker::get_best_location(kis_gps_packinfo& location) {
     }
 
 	location.reset();
-}
-
-int gps_tracker::kis_gpspack_hook(CHAINCALL_PARMS) {
-    // We're an 'external user' of gps_tracker despite being inside it,
-    // so don't do thread locking - that's up to gps_tracker internals
-    
-    gps_tracker *gpstracker = (gps_tracker *) auxdata;
-
-    // Don't override if this packet already has a location, which could
-    // come from a drone or from a PPI file
-	if (in_pack->gps_info.gps_info_ok) {
-		return 1;
-	}
-
-	if (in_pack->suppress_gps) {
-		return 1;
-	}
-
-	gpstracker->get_best_location(in_pack->gps_info);
-
-    return 1;
 }
 

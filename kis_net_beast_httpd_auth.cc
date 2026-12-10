@@ -89,11 +89,6 @@ bool kis_net_beast_httpd::set_admin_login(const std::string& username, const std
     return true;
 }
 
-bool kis_net_beast_httpd::check_admin_login(const std::string& username, const std::string& password) {
-    kis_lock_guard<kis_mutex> lk(admin_login_mutex, "httpd check_admin_login");
-    return compare_admin_login(username, password);
-}
-
 bool kis_net_beast_httpd::compare_admin_login(const std::string& username, const std::string& password) {
     constant_time_string_compare_ne compare;
     // Both are always compared, so the time taken doesn't show whether the username matched

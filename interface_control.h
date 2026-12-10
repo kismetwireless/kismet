@@ -84,43 +84,6 @@ int ifconfig_interface_down(const char *in_dev, char *errstr);
  */
 int ifconfig_get_hwaddr(const char *in_dev, char *errstr, uint8_t *ret_hwaddr);
 
-/* Definitions from ethtool-2 */
-#define ETHTOOL_BUSINFO_LEN	32
-struct ethtool_drvinfo {
-	uint32_t cmd;
-	char driver[32]; // Driver short name
-	char version[32]; // Driver version
-	char fw_version[32]; // Driver firmware version
-	// We don't really care about anything below here but we need it
-	// anyhow.
-	char bus_info[ETHTOOL_BUSINFO_LEN]; // Bus info
-	char reserved1[32];
-	char reserved2[16];
-	uint32_t n_stats; // Number of ETHTOOL_GSTATS
-	uint32_t testinfo_len;
-	uint32_t eedump_len; // Size of ETHTOOL_GEEPROM
-	uint32_t regdump_len;
-};
-
-#ifndef ETHTOOL_GDRVINFO
-#define ETHTOOL_GDRVINFO	0x00000003
-#endif
-
-#ifndef SIOCETHTOOL
-#define SIOCETHTOOL			0x8946
-#endif
-
-/* Get driver info, placed in ethtool_drvinfo.
- *
- * errstr must be allocated by the caller and be able to hold STATUS_MAX characters
- * ethtool_drvinfo must be allocated by the caller.
- *
- * Returns:
- * -1   Error
- *  1   Success
- */
-int linux_getdrvinfo(const char *in_dev, char *errstr, struct ethtool_drvinfo *info);
-
 /* Get driver by crawling the /sys filesystem.
  *
  * ret_driver must be allocated by the caller, and be able to hold at least 32
@@ -131,14 +94,6 @@ int linux_getdrvinfo(const char *in_dev, char *errstr, struct ethtool_drvinfo *i
  *  1   Success
  */
 int linux_getsysdrv(const char *in_dev, char *ret_driver);
-
-/* Get attribute (file in sys driver directory)
- *
- * Returns:
- * 0    Attribute not available (or interface not found)
- * 1    Attribute present
- */
-int linux_getsysdrvattr(const char *in_dev, const char *in_attr);
 
 #endif
 

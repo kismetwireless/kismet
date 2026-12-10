@@ -952,32 +952,6 @@ int string_to_opts(const std::string& in_line, const std::string& in_sep, std::v
     return 1;
 }
 
-void append_to_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec) {
-    opt_pair optp;
-
-    optp.opt = str_lower(opt);
-    optp.val = val;
-
-    in_vec->push_back(optp);
-}
-
-void replace_all_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec) {
-    opt_pair optp;
-
-    optp.opt = str_lower(opt);
-    optp.val = val;
-
-    for (unsigned int x = 0; x < in_vec->size(); x++) {
-        if ((*in_vec)[x].val == optp.val) {
-            in_vec->erase(in_vec->begin() + x);
-            x--;
-            continue;
-        }
-    }
-
-    in_vec->push_back(optp);
-}
-
 std::vector<std::string> line_wrap(const std::string& in_txt, unsigned int in_hdr_len,
         unsigned int in_maxlen) {
     std::vector<std::string> ret;
@@ -1034,29 +1008,6 @@ std::string in_line_wrap(const std::string& in_txt, unsigned int in_hdr_len,
     return ss.str();
 }
 
-#ifdef SYS_LINUX
-int fetch_sys_loadavg(uint8_t *in_avgmaj, uint8_t *in_avgmin) {
-    FILE *lf;
-    short unsigned int tmaj, tmin;
-
-    if ((lf = fopen("/proc/loadavg", "r")) == NULL) {
-        return -1;
-    }
-
-    if (fscanf(lf, "%hu.%hu", &tmaj, &tmin) != 2) {
-        fclose(lf);
-        return -1;
-    }
-
-    (*in_avgmaj) = tmaj;
-    (*in_avgmin) = tmin;
-
-    fclose(lf);
-
-    return 1;
-}
-#endif
-
 int subtract_timeval(struct timeval *in_tv1, struct timeval *in_tv2,
         struct timeval *out_tv) {
     if (in_tv1->tv_usec < in_tv2->tv_usec) {
@@ -1089,14 +1040,6 @@ double fixed3_7_to_double(u_int32_t in) {
     return ret;
 }
 /*
- * input: a native 32 bit unsigned value between 0 and 999999999
- * output: a positive floating point value between 000.0000000 and 999.9999999
- */
-double fixed3_6_to_double(u_int32_t in) {
-    double ret = (double) in  / 1000000.0;
-    return ret;
-}
-/*
  * input: a native 32 bit unsigned value between 0 and 999.999999
  * output: a signed floating point value between -180000.0000 and +180000.0000
  */
@@ -1105,16 +1048,6 @@ double fixed6_4_to_double(u_int32_t in) {
     double ret = (double) ((double) remapped_in / 10000);
     return ret;
 }
-/*
- * input: a native 32 bit nano-second counter
- * output: a signed floating point second counter
- */
-double ns_to_double(u_int32_t in) {
-    double ret;
-    ret = (double) in / 1000000000;
-    return ret;
-}
-
 /*
  * input: a signed floating point value between -180.0000000 and + 180.0000000, inclusive)
  * output: a unsigned 32-bit (native endian) value between 0 and 3600000000 (inclusive)
