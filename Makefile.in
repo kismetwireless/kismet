@@ -325,6 +325,11 @@ TEST_UTIL_CASE = test/util_case/case_regex_test
 TEST_UTIL_CASE_O = \
 	test/util_case/case_regex_test.cc.o test/util_case/ctype_probe.cc.o util.cc.o
 
+# Packet thread count from kismet.packets.threads tests; built on request
+TEST_PACKET_THREADS = test/packet_threads/threads_test
+TEST_PACKET_THREADS_O = \
+	test/packet_threads/threads_test.cc.o util.cc.o
+
 # String view tokenizer tests and the seeded run of its fuzz harness; built on request
 TEST_UTIL_SV_TOKENIZE = test/util_sv_tokenize/sv_tokenize_test
 TEST_UTIL_SV_TOKENIZE_O = \
@@ -594,6 +599,12 @@ TEST_DEVICE_RULES_O = \
 TEST_DEVICE_RULES_TEXT = test/device_rules/text_test
 TEST_DEVICE_RULES_TEXT_O = \
 	test/device_rules/text_test.cc.o \
+	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
+
+# Device rules sort keys from the tree reference, the VM and the JIT compared; built on request
+TEST_DEVICE_RULES_SORT = test/device_rules/sort_test
+TEST_DEVICE_RULES_SORT_O = \
+	test/device_rules/sort_test.cc.o \
 	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
 
 # The probed-interface (list_interfaces) tests; built on request. The
@@ -922,6 +933,9 @@ $(TEST_UTIL_IPV4):	$(TEST_UTIL_IPV4_O)
 $(TEST_UTIL_CASE):	$(TEST_UTIL_CASE_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UTIL_CASE) $(TEST_UTIL_CASE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
+$(TEST_PACKET_THREADS):	$(TEST_PACKET_THREADS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_PACKET_THREADS) $(TEST_PACKET_THREADS_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
 $(TEST_UTIL_SV_TOKENIZE):	$(TEST_UTIL_SV_TOKENIZE_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UTIL_SV_TOKENIZE) $(TEST_UTIL_SV_TOKENIZE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
@@ -1116,6 +1130,9 @@ $(TEST_DEVICE_RULES):	$(TEST_DEVICE_RULES_O)
 
 $(TEST_DEVICE_RULES_TEXT):	$(TEST_DEVICE_RULES_TEXT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_TEXT_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES_SORT):	$(TEST_DEVICE_RULES_SORT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_SORT) $(TEST_DEVICE_RULES_SORT_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_DATASOURCE_PROBED):	$(TEST_DATASOURCE_PROBED_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_PROBED) $(TEST_DATASOURCE_PROBED_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1805,7 +1822,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_eapol/*.o $(TEST_DOT11_EAPOL_HEADER)
 	@-rm -f test/dot11_data_htc/*.o $(TEST_DOT11_DATA_HTC_HEADER)
 	@-rm -f test/dot11_directed_beacon/*.o $(TEST_DOT11_DIRECTED_BEACON)
-	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT)
+	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
 	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
@@ -1816,6 +1833,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
 	@-rm -f test/util_ipv4/*.o $(TEST_UTIL_IPV4)
 	@-rm -f test/util_case/*.o $(TEST_UTIL_CASE)
+	@-rm -f test/packet_threads/*.o $(TEST_PACKET_THREADS)
 	@-rm -f test/util_sv_tokenize/*.o $(TEST_UTIL_SV_TOKENIZE) $(TEST_UTIL_SV_TOKENIZE_FUZZ)
 	@-rm -f test/dhcp_name/*.o $(TEST_DHCP_NAME) $(TEST_DHCP_NAME_FUZZ)
 	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)

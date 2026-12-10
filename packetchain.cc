@@ -42,6 +42,7 @@
 #include "messagebus.h"
 #include "packet.h"
 #include "packetchain.h"
+#include "packetchain_threads.h"
 
 #include "crc32.h"
 #include <random>
@@ -389,11 +390,18 @@ size_t packet_chain::drain_and_stop() {
 }
 
 void packet_chain::start_processing() {
-    n_packet_threads = Globalreg::globalreg->kismet_config->fetch_opt_as<unsigned int>("kismet.packets.threads", 0);
+    const auto configured =
+        Globalreg::globalreg->kismet_config->fetch_opt_as<int64_t>("kismet.packets.threads", 0);
+    const auto count = packet_thread_config::choose_threads(configured, std::thread::hardware_concurrency());
 
-    if (n_packet_threads == 0) {
-        n_packet_threads = std::max(4, static_cast<int>(std::thread::hardware_concurrency() / 4));
-    }
+    n_packet_threads = count.threads;
+
+    if (count.how == packet_thread_config::choice::clamped)
+        _MSG_ERROR("kismet.packets.threads={} is more than the maximum of {} packet threads; using {}.",
+                configured, packet_thread_config::max_threads, n_packet_threads);
+    else if (count.how == packet_thread_config::choice::negative)
+        _MSG_ERROR("kismet.packets.threads={} is negative; using {} packet threads from the CPU count, "
+                "as for 0.", configured, n_packet_threads);
 
     dedupe_windows = std::make_unique<dedupe_window[]>(n_packet_threads);
     uint64_t seed = 0;
