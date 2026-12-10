@@ -120,6 +120,16 @@ int main(void) {
     check(n == 1, "repeated LAC_ID reply parsed");
     check_lacks(obs[0], "\"tac\"", "a bad repeated LAC_ID clears the earlier one");
 
+    printf("\n[PCI] LTE 0..503 only\n");
+    n = scell(SCELL_HEAD "LAC_ID:1\r\nRSRP:-105\r\nCHANNEL:1950\r\nPCI:503\r\n\r\nOK\r\n");
+    check(n == 1 && json_has(obs[0], "\"pci\":503"), "PCI 503 kept");
+    n = scell(SCELL_HEAD "LAC_ID:1\r\nRSRP:-105\r\nCHANNEL:1950\r\nPCI:504\r\n\r\nOK\r\n");
+    check(n == 1, "PCI 504 reply parsed");
+    check_lacks(obs[0], "\"pci\"", "PCI 504 is no pci");
+    check_has(obs[0], "\"earfcn\":1950", "rest of the PCI 504 reply still decoded");
+    n = scell(SCELL_HEAD "LAC_ID:1\r\nRSRP:-105\r\nPCI:504\r\n\r\nOK\r\n");
+    check(n == 0, "PCI 504 and no CHANNEL places nothing");
+
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
     return g_fails ? 1 : 0;
 }

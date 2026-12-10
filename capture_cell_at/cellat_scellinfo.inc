@@ -179,7 +179,7 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
             val[--vlen] = '\0';
 
         if (strcmp(key, "PCI") == 0)
-            h_pci = parse_int(val, &pci);
+            h_pci = parse_int(val, &pci) && cell_pci_ok("LTE", pci);
         else if (strcmp(key, "CHANNEL") == 0)
             h_earfcn = parse_int(val, &earfcn);
         else if (strcmp(key, "BAND") == 0)

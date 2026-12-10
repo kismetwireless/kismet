@@ -456,6 +456,26 @@ int main(void) {
     if (n == 1)
         check_has(obs[0], "\"rsrp\":-97", "garbled branch skipped");
 
+    printf("\n[pci] NR 0..1007 from AT!NRPCI?, LTE 0..503 from AT!LTEINFO?\n");
+    n = parse_gstatus_reply(GSTATUS_NR5G_SA, "!NRPCI: 1007\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":1007"), "NR pci 1007 kept");
+    n = parse_gstatus_reply(GSTATUS_NR5G_SA, "!NRPCI: 1008\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 1, "NR pci 1008 reply parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"pci\"", "NR pci 1008: no pci");
+        check_has(obs[0], "\"cell_id\":7025054008", "rest of the NR reply still decoded");
+    }
+    n = parse_gstatus_reply(GSTATUS_9X30_LTE,
+            "\r\n!LTEINFO: \r\n"
+            "Serving:   EARFCN MCC MNC   TAC      CID Bd D U SNR PCI  RSRQ   RSRP   RSSI RXLV\r\n"
+            "             3450 001  01  6699 01a2b302  8 3 3  18 504  -8.0  -86.0  -60.8  42\r\n"
+            "\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 1, "LTE pci 504 reply parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"pci\"", "LTE pci 504: no pci");
+        check_has(obs[0], "\"mcc\":\"001\"", "rest of the LTE serving line still decoded");
+    }
+
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;
 }

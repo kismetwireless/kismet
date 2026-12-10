@@ -29,9 +29,6 @@
  * decimal is 20 digits plus a sign. */
 #define MONI_KV_VAL_MAX 32
 
-/* LTE has 504 physical cell ids, 0..503 (TS 36.211 6.11) */
-#define MONI_LTE_PCI_MAX 503
-
 /* Copy the space/EOL-terminated value after `key` into `out`. The key must
  * start a token, so "Id:" never matches inside a longer token (a network
  * name such as "XId:9"). Returns 1 iff the key is present and its whole
@@ -149,7 +146,7 @@ static int parse_moni(const char *response, char json_out[][JSON_BUF_MAX],
             if (is_serving) {
                 cell_id = id_val;
                 h_cell_id = 1;
-            } else if (id_val <= MONI_LTE_PCI_MAX) {
+            } else if (id_val <= CELL_LTE_PCI_MAX) {
                 pci = (long)id_val;
                 h_pci = 1;
             }

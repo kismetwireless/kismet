@@ -237,6 +237,17 @@ static const char *SERVING_NR_CID_NEGATIVE = QENG_NR_CID("-1A");
 static const char *SERVING_LTE_CID_MAX = QENG_LTE_CID("FFFFFFF");
 static const char *SERVING_LTE_CID_OVER = QENG_LTE_CID("10000000");
 
+/* PCI range per RAT (synthetic: PLMN 001/01, cell id ABCDE1 = 11259361):
+ * LTE 0..503, NR 0..1007 */
+#define QENG_LTE_PCI(pci) \
+    "+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",001,01,ABCDE1," pci ",66436," \
+    "66,5,5,1,-96,-11,-56,14,0,-,29\nOK\n"
+#define QENG_NR_PCI(pci) \
+    "+QENG: \"servingcell\",\"NOCONN\",\"NR5G-SA\",\"TDD\",001,01,ABCDE1," pci "," \
+    "1,620000,78,12,-88,-11,15,1,31\nOK\n"
+#define QENG_NEIGH_PCI(pci) \
+    "+QENG: \"neighbourcell intra\",\"LTE\",1950," pci ",-16,-101,-65,-20,22,6,2,0,46\nOK\n"
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
@@ -773,6 +784,54 @@ int main(void) {
 #else
         check(!parse_hex("10000000000000000", &u), "parse_hex refuses 2^64 with a 64-bit long");
 #endif
+    }
+
+    printf("\n[pci] range-checked per RAT by the shared builder\n");
+    {
+        char b[JSON_BUF_MAX];
+        struct { const char *rat; long pci; int kept; } pc[] = {
+            { "LTE", 0, 1 }, { "LTE", 503, 1 }, { "LTE", 504, 0 }, { "LTE", -1, 0 },
+            { "NR", 1007, 1 }, { "NR", 1008, 0 }, { "NR", -1, 0 },
+            { "WCDMA", 511, 1 }, { NULL, 1007, 1 }, { NULL, 1008, 0 },
+        };
+        for (size_t i = 0; i < sizeof(pc) / sizeof(pc[0]); i++) {
+            char what[96];
+            build_cell_json(b, sizeof b, pc[i].rat, NULL, "001", "01",
+                            11259361, 1, pc[i].pci, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+                            -96, 1, 0, 0, 0, 0, 0, 0, "serving", 1, NULL);
+            snprintf(what, sizeof what, "%s pci %ld %s", pc[i].rat ? pc[i].rat : "no-rat",
+                     pc[i].pci, pc[i].kept ? "kept" : "dropped");
+            check((strstr(b, "\"pci\"") != NULL) == pc[i].kept &&
+                  json_has(b, "\"cell_id\":11259361") && json_has(b, "\"rsrp\":-96"), what);
+        }
+    }
+    n = parse_qeng_serving(QENG_LTE_PCI("503"), obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":503"), "QENG LTE pci 503 kept");
+    n = parse_qeng_serving(QENG_LTE_PCI("504"), obs, MAX_OBS);
+    check(n == 1, "QENG LTE pci 504 row parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"pci\"", "QENG LTE pci 504 is no pci");
+        check_has(obs[0], "\"cell_id\":11259361", "rest of the LTE pci 504 row still decoded");
+    }
+    n = parse_qeng_serving(QENG_NR_PCI("1007"), obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":1007"), "QENG NR pci 1007 kept");
+    n = parse_qeng_serving(QENG_NR_PCI("1008"), obs, MAX_OBS);
+    check(n == 1, "QENG NR pci 1008 row parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"pci\"", "QENG NR pci 1008 is no pci");
+        check_has(obs[0], "\"cell_id\":11259361", "rest of the NR pci 1008 row still decoded");
+    }
+    n = parse_qeng_serving("+QENG:\"NR5G-NSA\",001,01,1008,-71,13,-11,627264,78,12,1\nOK\n",
+                           obs, MAX_OBS);
+    check(n == 1 && !strstr(obs[0], "\"pci\"") && json_has(obs[0], "\"earfcn\":627264"),
+          "QENG NR5G-NSA pci 1008 is no pci, row kept");
+    {
+        char nobs[MAX_OBS][JSON_BUF_MAX];
+        n = parse_qeng_neighbor(QENG_NEIGH_PCI("1"), nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"pci\":1"), "QENG neighbour pci 1 kept");
+        n = parse_qeng_neighbor(QENG_NEIGH_PCI("504"), nobs, MAX_OBS, NULL);
+        check(n == 1 && !strstr(nobs[0], "\"pci\"") && json_has(nobs[0], "\"earfcn\":1950"),
+              "QENG neighbour pci 504 is no pci");
     }
 
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);

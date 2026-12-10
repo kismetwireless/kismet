@@ -330,6 +330,28 @@ int main(void) {
         check(!gtcc_rssnr_db(255, 1, &v), "rssnr 255 rejected");
     }
 
+    printf("\n[pci] LTE 0..503, NR 0..1007; out of range drops the pci only\n");
+    n = parse_gtccinfo("+GTCCINFO: \r\n"
+                       "1,4,001,1,1234,000ABCDE1,100,504,148,100,26,50,50,21\r\n"
+                       "2,4,001,1,1234,000ABCDE2,100,503,100,39,40,15\r\n"
+                       "OK\r\n", obs, MAX_OBS);
+    check(n == 2, "LTE pci 504 / 503 rows parsed");
+    if (n == 2) {
+        check_lacks(obs[0], "\"pci\"", "LTE pci 504: no pci");
+        check_has(obs[0], "\"cell_id\":11259361", "rest of the LTE row still decoded");
+        check_has(obs[1], "\"pci\":503", "LTE pci 503 kept");
+    }
+    n = parse_gtccinfo("+GTCCINFO: \r\n"
+                       "1,9,001,1,1234,000ABCDE1,100,1008,5078,100,60,80,80,90\r\n"
+                       "2,9,001,1,1234,000ABCDE2,100,1007,60,70,70,80\r\n"
+                       "OK\r\n", obs, MAX_OBS);
+    check(n == 2, "NR pci 1008 / 1007 rows parsed");
+    if (n == 2) {
+        check_lacks(obs[0], "\"pci\"", "NR pci 1008: no pci");
+        check_has(obs[0], "\"cell_id\":11259361", "rest of the NR row still decoded");
+        check_has(obs[1], "\"pci\":1007", "NR pci 1007 kept");
+    }
+
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;
 }

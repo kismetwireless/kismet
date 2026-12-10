@@ -360,6 +360,28 @@ int main(void) {
     if (n == 1)
         check_lacks(obs[0], "\"cell_id\"", "negative: no cell id");
 
+    printf("\n[pci] LTE 0..503, NR 0..1007; out of range drops the pci only\n");
+    n = parse_cpsi("+CPSI: LTE,Online,001-01,0x1234,11259361,504,EUTRAN-BAND1,100,5,5,"
+                   "-125,-987,-663,10\nOK\n", obs, MAX_OBS);
+    check(n == 1, "LTE pci 504 row parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"pci\"", "LTE pci 504: no pci");
+        check_has(obs[0], "\"cell_id\":11259361", "rest of the LTE row still decoded");
+    }
+    n = parse_cpsi("+CPSI: NR5G,Online,001-01,0x1234,11259361,1007,100,-92,-11,15\nOK\n",
+                   obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":1007"), "NR pci 1007 kept");
+    n = parse_cpsi("+CPSI: NR5G,Online,001-01,0x1234,11259361,1008,100,-92,-11,15\nOK\n",
+                   obs, MAX_OBS);
+    check(n == 1, "NR pci 1008 row parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"pci\"", "NR pci 1008: no pci");
+        check_has(obs[0], "\"cell_id\":11259361", "rest of the NR row still decoded");
+    }
+    n = parse_cpsi("+CPSI: NR5G,1008,629952,-11,-92,153\nOK\n", obs, MAX_OBS);
+    check(n == 1 && !strstr(obs[0], "\"pci\"") && json_has(obs[0], "\"earfcn\":629952"),
+          "EN-DC NR pci 1008: no pci, row kept");
+
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;
 }
