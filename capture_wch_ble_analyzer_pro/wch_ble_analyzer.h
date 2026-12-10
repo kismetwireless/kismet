@@ -253,8 +253,4 @@ int  wch_read_packets(wch_device_t    *dev,
  */
 void wch_close_device(wch_device_t *dev);
 
-/* ── Utility ──────────────────────────────────────────────────────────────── */
-const char *wch_pkt_type_name(uint8_t pkt_type);
-void        wch_mac_to_str(const uint8_t mac[6], char out[18]);
-
 #endif /* WCH_BLE_ANALYZER_H */

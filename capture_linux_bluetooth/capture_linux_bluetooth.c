@@ -172,7 +172,6 @@ typedef struct {
 #define BDADDR_STR_LEN      18
 
 static char *eir_get_name(const uint8_t *eir, uint16_t eir_len);
-static unsigned int eir_get_flags(const uint8_t *eir, uint16_t eir_len);
 static char *eir_get_uuids_json(const uint8_t *eir, uint16_t eir_len);
 static void eir_get_manuf(const uint8_t *eir, uint16_t eir_len,
         char **out_company_id_hex, char **out_data_hex);
@@ -560,33 +559,6 @@ static char *eir_get_name(const uint8_t *eir, uint16_t eir_len) {
     }
 
     return NULL;
-}
-
-static unsigned int eir_get_flags(const uint8_t *eir, uint16_t eir_len) {
-    uint8_t parsed = 0;
-
-    if (eir_len < 2)
-        return 0;
-
-    while (parsed < eir_len - 1) {
-        uint8_t field_len = eir[0];
-
-        if (field_len == 0)
-            break;
-
-        parsed += field_len + 1;
-
-        if (parsed > eir_len)
-            break;
-
-        /* Check for flags */
-        if (eir[1] == 0x01)
-            return eir[2];
-
-        eir += field_len + 1;
-    }
-
-    return 0;
 }
 
 /* Builds a JSON array of every 16/32/128-bit service UUID (AD types

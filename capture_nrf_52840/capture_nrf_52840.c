@@ -18,8 +18,6 @@
 #include "../capture_framework.h"
 #include "../device_open.h"
 
-volatile int STOP=FALSE;
-
 #ifndef CRTSCTS
 #define CRTSCTS  020000000000 /*should be defined but isn't with the C99*/
 #endif

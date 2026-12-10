@@ -62,8 +62,6 @@ struct adsb_demod {
 
     /* Mean pulse magnitude of each run of bits, at the index the run starts */
     uint32_t *power;
-
-    unsigned long frames;
 };
 
 static const uint32_t modes_checksum_table[] = {
@@ -269,8 +267,6 @@ static void messages(adsb_demod_t *demod, const uint16_t *buf, size_t len) {
         if (adsb_msg_get_crc(frame, frame_len / 8) != modes_checksum(frame, frame_len / 8))
             continue;
 
-        demod->frames++;
-
         if (demod->cb != NULL)
             demod->cb(demod->cb_ctx, frame, frame_len / 8,
                     10.0f * log10f(((float) run_power + 1e-3f) / FULL_SCALE));
@@ -327,8 +323,4 @@ void adsb_demod_process_cu8(adsb_demod_t *demod, const uint8_t *buf, size_t len)
 
     manchester(demod->mag, demod->power, n);
     messages(demod, demod->mag, n);
-}
-
-unsigned long adsb_demod_frames(adsb_demod_t *demod) {
-    return demod->frames;
 }
