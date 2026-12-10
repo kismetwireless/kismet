@@ -780,6 +780,15 @@ static void cf_handler_wake_loop(kis_capture_handler_t *caph) {
     uint8_t b = 0;
     ssize_t r;
 
+#ifdef HAVE_LIBWEBSOCKETS
+    /* The websocket loop waits in lws_service instead; safe from any thread */
+    if (caph->use_ws) {
+        if (caph->lwscontext != NULL)
+            lws_cancel_service(caph->lwscontext);
+        return;
+    }
+#endif
+
     if (caph->out_ringbuf_wake[1] < 0)
         return;
 
@@ -3816,6 +3825,13 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
 
     pthread_mutex_lock(&(caph->handler_lock));
 
+    /* Spinning down only sends what is queued, then closes; a TCP or IPC loop
+     * stops reading, and a websocket still receives, so nothing more runs here */
+    if (caph->spindown || caph->shutdown) {
+        cbret = 0;
+        goto finish;
+    }
+
     if (cmd == KIS_EXTERNAL_V3_CMD_PING) {
         caph->last_ping = time(0);
         if (cf_send_pong(caph, seqno) > 0)
@@ -5075,10 +5091,12 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
             /* Other threads queue messages and wake the service loop; only this thread
              * may ask for a writeable callback */
             pthread_mutex_lock(&caph->out_ringbuf_lock);
-            /* The writeable callback keeps scheduling itself until the queue empties. */
+            /* The writeable callback keeps scheduling itself until the queue empties,
+             * and closes the connection once it has when spinning down. */
             caph->lwswake = caph->lwsestablished && caph->lwsring != NULL &&
                     caph->lwsclientwsi != NULL &&
-                    lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL;
+                    (caph->spindown ||
+                     lws_ring_get_element(caph->lwsring, &caph->lwstail) != NULL);
             if (caph->lwswake && lws_callback_on_writable(caph->lwsclientwsi) < 0)
                 caph->lwswake = 0;
             pthread_mutex_unlock(&caph->out_ringbuf_lock);
@@ -5089,6 +5107,8 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
             wmsg = (struct cf_ws_msg *) lws_ring_get_element(caph->lwsring, &caph->lwstail);
             if (wmsg == NULL) {
                 caph->lwswake = 0;
+                if (caph->spindown)
+                    goto spun_down;
                 goto skip;
             }
 
@@ -5112,11 +5132,7 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
                 if (lws_callback_on_writable(wsi) < 0)
                     caph->lwswake = 0;
             } else if (caph->spindown) {
-                /* If we have no more packets and we're spinning down, finish */
-                caph->shutdown = 1;
-                lws_cancel_service(caph->lwscontext);
-                pthread_mutex_unlock(&caph->out_ringbuf_lock);
-                return -1;
+                goto spun_down;
             }
 
             /* Signal to any waiting IO that the buffer has some
@@ -5126,6 +5142,14 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
 skip:
             pthread_mutex_unlock(&caph->out_ringbuf_lock);
             break;
+
+spun_down:
+            /* Everything queued is out; close with a normal close frame */
+            caph->shutdown = 1;
+            lws_close_reason(wsi, LWS_CLOSE_STATUS_NORMAL, NULL, 0);
+            lws_cancel_service(caph->lwscontext);
+            pthread_mutex_unlock(&caph->out_ringbuf_lock);
+            return -1;
         case LWS_CALLBACK_CLIENT_CLOSED:
             fprintf(stderr, "FATAL: Datasource websocket closed\n");
             pthread_mutex_lock(&caph->handler_lock);
@@ -5135,11 +5159,10 @@ skip:
             pthread_mutex_unlock(&caph->handler_lock);
             return -1;
         case LWS_CALLBACK_CLIENT_RECEIVE:
-            if (cf_handle_rx_content(caph, (const uint8_t *) in, len) < 0) {
-                caph->lwsestablished = 0;
-                caph->spindown = 1;
-                lws_cancel_service(caph->lwscontext);
-            }
+            /* As over TCP: send what is queued, such as a failed open's report,
+             * then close */
+            if (cf_handle_rx_content(caph, (const uint8_t *) in, len) < 0)
+                cf_handler_spindown(caph);
 
             break;
         default:
