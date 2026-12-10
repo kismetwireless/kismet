@@ -776,7 +776,7 @@ static void cellat_stats_emit(local_cell_t *local, const char *state) {
  * returning the number of observations found.
  * ----------------------------------------------------------------------- */
 
-/* Pure decode core: parse helpers, build_cell_json, inject_prov and the
+/* Pure decode core: parse helpers, build_cell_json, inject_prov_x and the
  * two AT+QENG parsers. Shared with test_cellat_qeng. */
 #include "cellat_qeng.inc"
 #include "cellat_cpsi.inc"

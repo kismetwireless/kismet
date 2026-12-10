@@ -766,12 +766,6 @@ static void inject_prov_x(char *json, size_t json_sz, const char *imei,
     json[len + n] = '\0';
 }
 
-/* The prov block without exchange stamps: no exchange named. */
-static void inject_prov(char *json, size_t json_sz, const char *imei,
-                        const char *origin) {
-    inject_prov_x(json, json_sz, imei, origin, 0, 0);
-}
-
 /*
  * Parse AT+QENG="servingcell" response.
  * Handles LTE, NR5G-SA, and NR5G-NSA secondary.

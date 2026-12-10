@@ -49,6 +49,4 @@ void adsb_demod_free(adsb_demod_t *demod);
 
 void adsb_demod_process_cu8(adsb_demod_t *demod, const uint8_t *buf, size_t len);
 
-unsigned long adsb_demod_frames(adsb_demod_t *demod);
-
 #endif
