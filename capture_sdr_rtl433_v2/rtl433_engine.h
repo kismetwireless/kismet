@@ -35,7 +35,8 @@ extern "C" {
  * record callback, on the thread that fed it.  An engine is used from one thread
  * at a time; rtl_433's log hook is process wide, so only one engine may exist at
  * a time (a second new fails), and every thread that can log (the SDR's) must be
- * joined before it is freed.  It knows nothing about the capture framework, so
+ * joined before it is freed.  sdr.c is built without THREADS and takes no locks: the
+ * device is tuned only before its read loop starts.  It knows nothing about the capture framework, so
  * tests drive it from files. */
 
 /* rtl_433 -s 1024k, as the server's channel_span expects */
@@ -49,6 +50,8 @@ extern "C" {
 #define KIS_RTL433_TIME_DATE 0
 #define KIS_RTL433_TIME_OFF 1
 
+#define KIS_RTL433_PROTOCOLS_MAX 64
+
 typedef struct kis_rtl433_engine_opts {
     uint32_t sample_rate;
     uint32_t frequency;
@@ -56,6 +59,12 @@ typedef struct kis_rtl433_engine_opts {
     /* register_all_protocols level: 0 is rtl_433's default set, 1 adds the
      * decoders that are off by default */
     unsigned int disabled_level;
+    /* Decoder numbers (rtl_433 -R): none for the set above; with proto_negate, the
+     * set above without these; otherwise only these, each of which must be one
+     * rtl_433 can enable (disabled <= 1) */
+    unsigned int proto_count;
+    int proto_negate;
+    uint16_t proto_num[KIS_RTL433_PROTOCOLS_MAX];
 } kis_rtl433_engine_opts_t;
 
 typedef struct kis_rtl433_engine kis_rtl433_engine_t;
@@ -82,16 +91,46 @@ void kis_rtl433_engine_flush(kis_rtl433_engine_t *eng);
  * fills level and buf, or 0 when the queue is empty.  Text is printable ASCII. */
 int kis_rtl433_engine_take_log(kis_rtl433_engine_t *eng, int *level, char *buf, size_t buf_sz);
 
+/* Fatal, error and warning lines dropped because the queue was full */
 unsigned long kis_rtl433_engine_logs_dropped(kis_rtl433_engine_t *eng);
 unsigned long kis_rtl433_engine_records_dropped(kis_rtl433_engine_t *eng);
+
+struct r_cfg;
+struct sdr_dev;
 
 /* The rtl_433 configuration (struct r_cfg), for the SDR code and tests */
 struct r_cfg *kis_rtl433_engine_cfg(kis_rtl433_engine_t *eng);
 
+/* Number of decoders rtl_433 knows, for checking decoder numbers */
+unsigned int kis_rtl433_decoder_count(void);
+
+/* USB strings of an rtl-sdr device, as rtlsdr_get_device_usb_strings gives them */
+#define KIS_RTL433_USB_STR 256
+
+typedef struct {
+    char manuf[KIS_RTL433_USB_STR];
+    char product[KIS_RTL433_USB_STR];
+    char serial[KIS_RTL433_USB_STR];
+} kis_rtl433_usb_id_t;
+
+/* Open rtl-sdr device index and set it up as rtl_433's start_sdr does: sample rate,
+ * gain (NULL or "" for automatic), ppm correction, buffer reset, frequency.  The
+ * opened device's USB strings must match expect, which the caller resolved index
+ * from, so a device swapped in between is refused.  The device belongs to the engine
+ * and is closed by kis_rtl433_engine_free, which must not run while a read loop is
+ * still using it.  Returns -1 with the reason in err. */
+int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
+        const kis_rtl433_usb_id_t *expect, const char *gain, int ppm, char *err, size_t err_sz);
+
+/* The open device (struct sdr_dev), or NULL */
+struct sdr_dev *kis_rtl433_engine_sdr(kis_rtl433_engine_t *eng);
+
 /* The vendored code is built with -Dexit=kis_rtl433_exit.  It runs the hook, if
  * set, then writes the code to stderr and calls _exit(1).  Set the hook before
- * any thread starts. */
-typedef void (*kis_rtl433_exit_hook_t)(int code);
+ * any thread starts.  last_error is the live engine's newest queued fatal or error
+ * line, or "" (none, or its locks were busy).  It is context only: rtl_433's fatal
+ * paths print to stderr and exit without logging. */
+typedef void (*kis_rtl433_exit_hook_t)(int code, const char *last_error);
 void kis_rtl433_set_exit_hook(kis_rtl433_exit_hook_t hook);
 void kis_rtl433_exit(int code) __attribute__((noreturn));
 

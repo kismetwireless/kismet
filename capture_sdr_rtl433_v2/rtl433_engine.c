@@ -30,8 +30,18 @@
 #include "r_device.h"
 #include "r_private.h"
 #include "rtl_433.h"
+#include "rtl_433_devices.h"
+#include "sdr.h"
 
 #include "rtl433_engine.h"
+
+/* r_init_cfg's decoder table is built from the same list */
+#define DECL(name) + 1
+static const unsigned int kis_rtl433_num_decoders = 0 DEVICES;
+#undef DECL
+
+/* rtl433_sdr.c */
+int kis_rtl433_sdr_usb_strings(sdr_dev_t *dev, char *manuf, char *product, char *serial);
 
 typedef struct {
     int level;
@@ -62,16 +72,52 @@ static kis_rtl433_exit_hook_t kis_rtl433_exit_hook = NULL;
 /* rtl_433's log hook is a process global, so only one engine may exist */
 static int kis_rtl433_engine_live = 0;
 
+/* The engine an exit() can read the last queued error from */
+static pthread_mutex_t kis_rtl433_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+static kis_rtl433_engine_t *kis_rtl433_exit_eng = NULL;
+
 void kis_rtl433_set_exit_hook(kis_rtl433_exit_hook_t hook) {
     kis_rtl433_exit_hook = hook;
 }
 
+/* Newest queued fatal or error line.  exit() can come from any thread, even one in the
+ * middle of the engine, so only try the locks: no text beats a deadlock. */
+static void exit_last_error(char *buf, size_t buf_sz) {
+    kis_rtl433_engine_t *eng;
+    size_t i;
+
+    buf[0] = '\0';
+
+    if (pthread_mutex_trylock(&kis_rtl433_exit_lock) != 0)
+        return;
+
+    eng = kis_rtl433_exit_eng;
+
+    if (eng != NULL && pthread_mutex_trylock(&eng->log_mutex) == 0) {
+        for (i = eng->log_count; i > 0; i--) {
+            const kis_rtl433_log_t *slot = &eng->log[(eng->log_head + i - 1) % KIS_RTL433_LOG_MAX];
+
+            if (slot->level == LOG_FATAL || slot->level == LOG_ERROR) {
+                snprintf(buf, buf_sz, "%s", slot->text);
+                break;
+            }
+        }
+
+        pthread_mutex_unlock(&eng->log_mutex);
+    }
+
+    pthread_mutex_unlock(&kis_rtl433_exit_lock);
+}
+
 void kis_rtl433_exit(int code) {
+    char last[KIS_RTL433_LOG_LEN];
     char msg[96];
     int r;
 
-    if (kis_rtl433_exit_hook != NULL)
-        (*kis_rtl433_exit_hook)(code);
+    if (kis_rtl433_exit_hook != NULL) {
+        exit_last_error(last, sizeof(last));
+        (*kis_rtl433_exit_hook)(code, last);
+    }
 
     r = snprintf(msg, sizeof(msg), "FATAL: rtl_433 decoder internal error (exit %d)\n", code);
     if (r > 0 && (size_t) r < sizeof(msg)) {
@@ -109,7 +155,9 @@ static void log_handler(log_level_t level, char const *src, char const *msg, voi
     pthread_mutex_lock(&eng->log_mutex);
 
     if (eng->log_count >= KIS_RTL433_LOG_MAX) {
-        eng->log_dropped++;
+        /* Only lines that would have reached Kismet count as suppressed */
+        if (level == LOG_FATAL || level == LOG_ERROR || level == LOG_WARNING)
+            eng->log_dropped++;
         pthread_mutex_unlock(&eng->log_mutex);
         return;
     }
@@ -196,7 +244,41 @@ kis_rtl433_engine_t *kis_rtl433_engine_new(const kis_rtl433_engine_opts_t *opts,
 
     r_logger_set_log_handler(log_handler, eng);
 
-    register_all_protocols(cfg, opts->disabled_level);
+    if (opts->proto_count > KIS_RTL433_PROTOCOLS_MAX) {
+        snprintf(err, err_sz, "rtl_433: too many protocols");
+        kis_rtl433_engine_free(eng);
+        return NULL;
+    }
+
+    for (unsigned int i = 0; i < opts->proto_count; i++) {
+        unsigned int n = opts->proto_num[i];
+
+        if (n < 1 || n > cfg->num_r_devices) {
+            snprintf(err, err_sz, "rtl_433: no decoder %u (1 to %u)", n, (unsigned int) cfg->num_r_devices);
+            kis_rtl433_engine_free(eng);
+            return NULL;
+        }
+
+        /* Only default-on and default-off decoders, the set the tests fuzz; rtl_433 -R
+         * also takes disabled (2) ones */
+        if (!opts->proto_negate && cfg->devices[n - 1].disabled > 1) {
+            snprintf(err, err_sz, "rtl_433: decoder %u can't be enabled", n);
+            kis_rtl433_engine_free(eng);
+            return NULL;
+        }
+    }
+
+    if (opts->proto_count == 0 || opts->proto_negate)
+        register_all_protocols(cfg, opts->disabled_level);
+
+    for (unsigned int i = 0; i < opts->proto_count; i++) {
+        r_device *r_dev = &cfg->devices[opts->proto_num[i] - 1];
+
+        if (opts->proto_negate)
+            unregister_protocol(cfg, r_dev);
+        else
+            register_protocol(cfg, r_dev, NULL);
+    }
 
     for (void **iter = demod->r_devs.elems; iter != NULL && *iter != NULL; ++iter) {
         r_device *r_dev = (r_device *) *iter;
@@ -210,12 +292,21 @@ kis_rtl433_engine_t *kis_rtl433_engine_new(const kis_rtl433_engine_opts_t *opts,
     pulse_detect_set_levels(demod->pulse_detect, demod->use_mag_est, demod->level_limit,
             demod->min_level, demod->min_snr, demod->detect_verbosity);
 
+    pthread_mutex_lock(&kis_rtl433_exit_lock);
+    kis_rtl433_exit_eng = eng;
+    pthread_mutex_unlock(&kis_rtl433_exit_lock);
+
     return eng;
 }
 
 void kis_rtl433_engine_free(kis_rtl433_engine_t *eng) {
     if (eng == NULL)
         return;
+
+    pthread_mutex_lock(&kis_rtl433_exit_lock);
+    if (kis_rtl433_exit_eng == eng)
+        kis_rtl433_exit_eng = NULL;
+    pthread_mutex_unlock(&kis_rtl433_exit_lock);
 
     /* Closes the SDR, frees the output list (our output too) and clears the log hook */
     if (eng->cfg != NULL) {
@@ -310,4 +401,90 @@ unsigned long kis_rtl433_engine_records_dropped(kis_rtl433_engine_t *eng) {
 
 struct r_cfg *kis_rtl433_engine_cfg(kis_rtl433_engine_t *eng) {
     return eng != NULL ? eng->cfg : NULL;
+}
+
+unsigned int kis_rtl433_decoder_count(void) {
+    return kis_rtl433_num_decoders;
+}
+
+int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
+        const kis_rtl433_usb_id_t *expect, const char *gain, int ppm, char *err, size_t err_sz) {
+    struct r_cfg *cfg;
+    kis_rtl433_usb_id_t *got;
+    char query[16];
+
+    if (eng == NULL || eng->cfg == NULL || eng->cfg->dev != NULL || expect == NULL) {
+        snprintf(err, err_sz, "rtl_433: no engine, or a device is already open");
+        return -1;
+    }
+
+    cfg = eng->cfg;
+
+    /* sdr_open takes only this decimal index from us, never a definition string */
+    snprintf(query, sizeof(query), "%u", index);
+
+    if (sdr_open(&cfg->dev, query, 1) < 0 || cfg->dev == NULL) {
+        cfg->dev = NULL;
+        snprintf(err, err_sz, "rtl_433: could not open rtl-sdr device %u: no permission (udev "
+                "rules), in use by another program, or removed?", index);
+        return -1;
+    }
+
+    got = (kis_rtl433_usb_id_t *) calloc(1, sizeof(*got));
+    if (got == NULL) {
+        snprintf(err, err_sz, "rtl_433: out of memory");
+        return -1;
+    }
+
+    if (kis_rtl433_sdr_usb_strings(cfg->dev, got->manuf, got->product, got->serial) != 0 ||
+            strncmp(got->manuf, expect->manuf, KIS_RTL433_USB_STR) != 0 ||
+            strncmp(got->product, expect->product, KIS_RTL433_USB_STR) != 0 ||
+            strncmp(got->serial, expect->serial, KIS_RTL433_USB_STR) != 0) {
+        free(got);
+        snprintf(err, err_sz, "rtl_433: rtl-sdr device %u changed while it was being opened", index);
+        return -1;
+    }
+
+    free(got);
+
+    if (sdr_get_sample_size(cfg->dev) != 2) {
+        snprintf(err, err_sz, "rtl_433: rtl-sdr device %u doesn't deliver CU8 samples", index);
+        return -1;
+    }
+
+    cfg->demod->sample_size = 2;
+
+    /* rtl_433's start_sdr order */
+    if (sdr_set_sample_rate(cfg->dev, eng->sample_rate, 1) < 0) {
+        snprintf(err, err_sz, "rtl_433: could not set the sample rate on rtl-sdr device %u", index);
+        return -1;
+    }
+
+    if (sdr_set_tuner_gain(cfg->dev, (gain != NULL && gain[0] != '\0') ? gain : NULL, 1) < 0) {
+        snprintf(err, err_sz, "rtl_433: could not set the gain on rtl-sdr device %u", index);
+        return -1;
+    }
+
+    if (ppm != 0 && sdr_set_freq_correction(cfg->dev, ppm, 1) < 0) {
+        snprintf(err, err_sz, "rtl_433: could not set the ppm correction on rtl-sdr device %u", index);
+        return -1;
+    }
+
+    if (sdr_reset(cfg->dev, 0) < 0) {
+        snprintf(err, err_sz, "rtl_433: could not reset rtl-sdr device %u", index);
+        return -1;
+    }
+
+    sdr_activate(cfg->dev);
+
+    if (sdr_set_center_freq(cfg->dev, eng->frequency, 1) < 0) {
+        snprintf(err, err_sz, "rtl_433: could not tune rtl-sdr device %u", index);
+        return -1;
+    }
+
+    return 0;
+}
+
+struct sdr_dev *kis_rtl433_engine_sdr(kis_rtl433_engine_t *eng) {
+    return (eng != NULL && eng->cfg != NULL) ? eng->cfg->dev : NULL;
 }

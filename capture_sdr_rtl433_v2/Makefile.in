@@ -1,7 +1,7 @@
 include ../Makefile.inc
 
-# rtl_433 decoders vendored unmodified in rtl_433/ (see rtl_433/VENDOR) and run
-# in-process by Kismet's glue (rtl433_engine.c, rtl433_output.c)
+# rtl_433 decoders vendored in rtl_433/ (see rtl_433/VENDOR) and run in-process
+# by Kismet's glue (rtl433_*.c); the helper links them as librtl433_kismet.a
 
 V = rtl_433
 
@@ -17,19 +17,26 @@ DEPFLAGS = -MMD -MP -MT $@ -MF $(@:.o=.d)
 # sanitizer flags; warnings in it aren't ours to fix.  NDEBUG as in upstream's
 # release build.  No THREADS: Kismet runs the SDR read loop on its own thread
 # (sdr_start_sync), and with THREADS sdr_close joins a thread sdr_start never made.
+# Without it sdr.c takes no locks, so the helper joins its read thread before
+# closing the device and never retunes while the read loop runs.
 # exit() is renamed so an upstream fatal error reports to Kismet first
-# (rtl433_engine.c).
+# (rtl433_engine.c).  test/rtl433_vendor/vendored_archive.sh reads RTL433_DEFS and
+# RTL433_STD from here; keep each on one line.
 RTL433_DEFS = -DNDEBUG -DRTLSDR -DLIBUSB1 -DGIT_VERSION=25.12 -Dexit=kis_rtl433_exit
-RTL433_CFLAGS = -std=gnu99 -pthread -fPIE $(KC_CONF_CFLAGS) -w $(RTL433_DEFS) \
-	-I$(V)/include $(LIBRTLCFLAGS) $(LIBUSBCFLAGS) $(DEPFLAGS)
+RTL433_STD = -std=gnu99 -pthread -w
+# The vendored headers first, so an installed rtl_433 (Homebrew) can't shadow them
+RTL433_CFLAGS = -I$(V)/include $(RTL433_STD) -fPIE $(KC_CONF_CFLAGS) $(RTL433_DEFS) \
+	$(LIBRTLCFLAGS) $(LIBUSBCFLAGS) $(DEPFLAGS)
 
 # Our glue, with Kismet's warnings, against the vendored headers
-GLUE_CFLAGS = $(CFLAGS) $(CPPFLAGS) -I$(V)/include $(LIBRTLCFLAGS) $(LIBUSBCFLAGS) $(DEPFLAGS)
+GLUE_CFLAGS = -I$(V)/include $(CFLAGS) $(CPPFLAGS) $(LIBRTLCFLAGS) $(LIBUSBCFLAGS) $(DEPFLAGS)
 
-# Not built: rtl_433.c is compiled through rtl433_core.c; the network outputs, HTTP and
-# rtl_tcp servers, mongoose and the sigrok writer are replaced by rtl433_stubs.c
+# Not built: rtl_433.c and sdr.c are compiled through rtl433_core.c and rtl433_sdr.c;
+# the network outputs, HTTP and rtl_tcp servers, mongoose and the sigrok writer are
+# replaced by rtl433_stubs.c
 RTL433_UNBUILT = \
 	$(V)/src/rtl_433.c \
+	$(V)/src/sdr.c \
 	$(V)/src/mongoose.c \
 	$(V)/src/http_server.c \
 	$(V)/src/output_mqtt.c \
@@ -40,16 +47,17 @@ RTL433_UNBUILT = \
 
 RTL433_SRCS = $(filter-out $(RTL433_UNBUILT),$(sort $(wildcard $(V)/src/*.c) $(wildcard $(V)/src/devices/*.c)))
 RTL433_VOBJS = $(RTL433_SRCS:.c=.rtl.o)
-RTL433_CORE_OBJ = rtl433_core.rtl.o
-RTL433_GLUE_OBJS = rtl433_engine.glue.o rtl433_output.glue.o rtl433_stubs.glue.o
+RTL433_CORE_OBJ = rtl433_core.rtl.o rtl433_sdr.rtl.o
+RTL433_GLUE_OBJS = rtl433_engine.glue.o rtl433_output.glue.o rtl433_stubs.glue.o \
+	rtl433_acquire.glue.o rtl433_opts.glue.o
 RTL433_LIB = librtl433_kismet.a
 
 RTL433_ALL_OBJS = $(RTL433_VOBJS) $(RTL433_CORE_OBJ) $(RTL433_GLUE_OBJS)
 
 all: $(RTL433_LIB) $(MONITOR_BIN)
 
-$(MONITOR_BIN):	$(MONITOR_OBJS) $(patsubst %c.o,%c.d,$(MONITOR_OBJS)) ../libkismetdatasource.a
-		$(CCLD) $(LDFLAGS) -o $(MONITOR_BIN) $(MONITOR_OBJS) ../libkismetdatasource.a \
+$(MONITOR_BIN):	$(MONITOR_OBJS) $(patsubst %c.o,%c.d,$(MONITOR_OBJS)) $(RTL433_LIB) ../libkismetdatasource.a
+		$(CCLD) $(LDFLAGS) -o $(MONITOR_BIN) $(MONITOR_OBJS) $(RTL433_LIB) ../libkismetdatasource.a \
 		    $(DATASOURCE_LIBS) $(LIBUSBLIBS) $(LIBRTLLIBS)
 
 $(RTL433_LIB): $(RTL433_ALL_OBJS)
@@ -59,7 +67,7 @@ $(RTL433_LIB): $(RTL433_ALL_OBJS)
 $(RTL433_VOBJS): %.rtl.o: %.c
 	$(CC) $(RTL433_CFLAGS) -c $< -o $@
 
-$(RTL433_CORE_OBJ): rtl433_core.c
+$(RTL433_CORE_OBJ): %.rtl.o: %.c
 	$(CC) $(RTL433_CFLAGS) -c $< -o $@
 
 $(RTL433_GLUE_OBJS): %.glue.o: %.c

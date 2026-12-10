@@ -27,6 +27,8 @@ difference must be the local patches above:
 Kismet builds src/*.c and src/devices/*.c into the capture helper except:
   - src/rtl_433.c, compiled through ../rtl433_core.c with main() renamed, for its
     demodulator loop only
+  - src/sdr.c, compiled unchanged through ../rtl433_sdr.c, which adds accessors
+    for its private device struct
   - src/mongoose.c, src/http_server.c, src/output_mqtt.c, src/output_influx.c,
     src/output_rtltcp.c, src/output_udp.c, src/write_sigrok.c: carried, not built;
     their symbols are aborting stubs in ../rtl433_stubs.c
