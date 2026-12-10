@@ -147,36 +147,6 @@ int ifconfig_delta_flags(const char *in_dev, char *errstr, int flags) {
 
 #ifdef SYS_LINUX
 
-int linux_getdrvinfo(const char *in_dev, char *errstr, 
-					 struct ethtool_drvinfo *info) {
-	struct ifreq ifr;
-	int skfd;
-
-    if ((skfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
-		snprintf(errstr, STATUS_MAX, 
-                "failed to connect to interface '%s' to fetch driver: %s",
-                in_dev, strerror(errno));
-        return -1;
-    }
-
-	memset(&ifr, 0, sizeof(ifr));
-    strncpy(ifr.ifr_name, in_dev, IFNAMSIZ);
-
-	info->cmd = ETHTOOL_GDRVINFO;
-	ifr.ifr_data = (caddr_t) info;
-
-    if (ioctl(skfd, SIOCETHTOOL, &ifr) < 0) {
-		snprintf(errstr, STATUS_MAX, 
-                "failed to get driver info from interface '%s': %s",
-				 in_dev, strerror(errno));
-        close(skfd);
-        return -1;
-    }
-
-    close(skfd);
-    return 0;
-}
-
 int linux_getsysdrv(const char *in_dev, char *ret_driver) {
 	char devlinktarget[512];
 	ssize_t devlinklen;
@@ -197,18 +167,6 @@ int linux_getsysdrv(const char *in_dev, char *ret_driver) {
 	}
 
     return 0;
-}
-
-int linux_getsysdrvattr(const char *in_dev, const char *attr) {
-	char devlink[256];
-	struct stat buf;
-
-	snprintf(devlink, 256, "/sys/class/net/%s/%s", in_dev, attr);
-
-	if (stat(devlink, &buf) != 0)
-		return 0;
-
-	return 1;
 }
 
 int ifconfig_get_hwaddr(const char *in_dev, char *errstr, uint8_t *ret_hwaddr) {

@@ -52,9 +52,6 @@ namespace kis_httpd_ssl {
     // given extra names plus this host's name and addresses if there's no
     // current one.  Throws std::runtime_error on failure.
     generated ensure(const std::string& dir, const std::vector<std::string>& extra_names);
-
-    // SHA-256 fingerprint of the first certificate in a PEM file, colon separated hex
-    std::string fingerprint_file(const std::string& pem_file);
 }
 
 #endif

@@ -638,7 +638,6 @@ export function flow({ onPick = null, linkKinds }) {
     }
 
     function showBar() {
-        const q = find.value.trim();
         backBtn.hidden = !back.length;
         focusChip.hidden = !focus;
         if (focus)

@@ -176,8 +176,6 @@ const char *pid_base = "kismet_server.pid";
 // Some globals for command line options
 char *configfile = NULL;
 
-int packnum = 0, localdropnum = 0;
-
 // Ultimate registry of global components
 global_registry *globalregistry = NULL;
 

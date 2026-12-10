@@ -184,7 +184,6 @@ public:
 
     std::shared_ptr<kis_net_beast_auth> check_auth_token(const boost::beast::string_view& token);
     std::shared_ptr<kis_net_beast_auth> check_jwt_token(const boost::beast::string_view& token);
-    bool check_admin_login(const std::string& username, const std::string& password);
 
     // A web login password from a client address, with failures limited per address
     // (httpd.login.max_failures).  While the address is locked out the password isn't

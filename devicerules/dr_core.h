@@ -433,8 +433,6 @@ enum class bc : uint8_t {
     ret,
 };
 
-const char *bc_name(bc b);
-
 struct insn {
     bc o;
     uint8_t pad;
@@ -570,12 +568,9 @@ public:
     // point into the env and are only good until it's reset.
     void eval_sort(eval_ctx& ctx, size_t s, value *out) const;
     void eval_sort_vm(eval_ctx& ctx, size_t s, value *out) const;
-    void eval_sort_tree(eval_ctx& ctx, size_t s, value *out) const;
 
     // One non-control instruction, for the VM and the JIT slow path
     void step(eval_ctx& ctx, const insn *pc) const;
-
-    std::string disassemble(size_t r) const;
 
     // Shared by every backend
     bool load_cached(eval_ctx& ctx, uint32_t slot, value& out) const;

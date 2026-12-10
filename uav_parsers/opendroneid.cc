@@ -372,26 +372,4 @@ const char *ua_type_str(uint8_t ua_type) {
     }
 }
 
-const char *id_type_str(uint8_t id_type) {
-    switch (static_cast<odid::id_type>(id_type)) {
-        case odid::id_type::none: return "None";
-        case odid::id_type::serial: return "Serial number";
-        case odid::id_type::caa_registration: return "CAA registration";
-        case odid::id_type::utm_uuid: return "UTM UUID";
-        case odid::id_type::session_id: return "Session ID";
-        default: return "Unknown";
-    }
-}
-
-const char *status_str(uint8_t status) {
-    switch (status) {
-        case 0: return "Undeclared";
-        case 1: return "Ground";
-        case 2: return "Airborne";
-        case 3: return "Emergency";
-        case 4: return "Remote ID system failure";
-        default: return "Unknown";
-    }
-}
-
 }

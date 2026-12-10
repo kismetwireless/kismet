@@ -9,8 +9,6 @@ const rs = 'dot11.rate_summary';
 // The server's PHY numbers: 0 none, 1 legacy, 2 HT, 3 VHT, 4 HE, 5 EHT, 6 S1G
 export const legacyMode = 1;
 const modeNames = ['', 'Legacy', 'HT', 'VHT', 'HE', 'EHT', 'S1G'];
-const modeTitles = ['', 'Legacy (802.11a/b/g)', 'HT (Wi-Fi 4)', 'VHT (Wi-Fi 5)', 'HE (Wi-Fi 6)', 'EHT (Wi-Fi 7)',
-    'S1G (HaLow)'];
 
 // More buckets than any reply should have; a longer one is cut
 const maxBuckets = 1440;
@@ -22,11 +20,6 @@ const validMode = (m) => Number.isInteger(m) && m > 0 && m < modeNames.length;
 // A PHY's short name ('HE'), or '' for none or an unknown one
 export function modeName(m) {
     return validMode(m) ? modeNames[m] : '';
-}
-
-// A PHY's name with its Wi-Fi generation ('HE (Wi-Fi 6)')
-export function modeTitle(m) {
-    return validMode(m) ? modeTitles[m] : '';
 }
 
 // A rate in kbps as text: '650 kbit/s', '54 Mbit/s', '1.2 Gbit/s'; '-' for

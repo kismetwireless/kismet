@@ -356,13 +356,6 @@ std::vector<ip_addr> local_addresses() {
 
 namespace kis_httpd_ssl {
 
-std::string fingerprint_file(const std::string& pem_file) {
-    auto cert = load_cert(pem_file);
-    if (!cert)
-        throw std::runtime_error(fmt::format("could not read a certificate from {}", pem_file));
-    return fingerprint(cert.get());
-}
-
 generated ensure(const std::string& in_dir, const std::vector<std::string>& extra_names) {
     auto dir = in_dir;
     while (dir.length() > 1 && dir.back() == '/')

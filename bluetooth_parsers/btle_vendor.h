@@ -108,7 +108,6 @@ bool decode_fastpair(const uint8_t *data, size_t len, fastpair_info& out);
 bool decode_matter(const uint8_t *data, size_t len, matter_info& out);
 bool decode_ccc_digital_key(const uint8_t *data, size_t len);
 
-const char *microsoft_type_str(microsoft_type t);
 const char *cdp_device_type_str(uint8_t device_type);
 const char *swift_pair_mode_str(swift_pair_mode m);
 const char *matter_vendor_name(uint16_t vendor_id);

@@ -22,7 +22,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <sstream>
 
 #include "dr_core.h"
 
@@ -1475,65 +1474,6 @@ bool ruleset::run_exists(eval_ctx& ctx, uint32_t slot) const {
 
     value v;
     return load_cached(ctx, slot, v);
-}
-
-const char *bc_name(bc b) {
-    static const char *names[] = {
-        "ldi", "ldf", "lds", "ldm",
-        "ki", "kf", "ks", "km",
-        "now",
-        "i2f",
-        "addi", "subi", "muli", "divi", "modi", "negi",
-        "addf", "subf", "mulf", "divf", "negf",
-        "eqi", "nei", "lti", "lei", "gti", "gei",
-        "eqf", "nef", "ltf", "lef", "gtf", "gef",
-        "seq", "sne", "scont", "sicont", "spre", "ssuf", "sre", "sieq", "sine",
-        "ini", "inf", "ins", "inm", "insi",
-        "meq", "mne",
-        "mpred",
-        "exists", "count",
-        "lnot",
-        "jf", "jt", "jmp",
-        "ret",
-    };
-
-    static_assert(sizeof(names) / sizeof(names[0]) == (size_t) bc::ret + 1, "bc names");
-
-    return names[(size_t) b];
-}
-
-std::string ruleset::disassemble(size_t r) const {
-    std::stringstream ss;
-    const auto& cr = compiled[r];
-
-    for (size_t i = 0; i < cr.len; i++) {
-        const auto& in = code[cr.entry + i];
-        ss << i << "\t" << bc_name(in.o) << "\tr" << in.a << ", " << in.b << ", " << in.c;
-
-        switch (in.o) {
-            case bc::ldi:
-            case bc::ldf:
-            case bc::lds:
-            case bc::ldm:
-            case bc::exists:
-            case bc::count:
-                ss << "\t; " << fields[in.b].text;
-                if (!fields[in.b].key.empty())
-                    ss << "[\"" << fields[in.b].key << "\"]";
-                break;
-            case bc::jf:
-            case bc::jt:
-            case bc::jmp:
-                ss << "\t; -> " << (in.b - cr.entry);
-                break;
-            default:
-                break;
-        }
-
-        ss << "\n";
-    }
-
-    return ss.str();
 }
 
 }
