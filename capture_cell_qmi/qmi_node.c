@@ -18,6 +18,7 @@
 
 #define _GNU_SOURCE
 
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -93,6 +94,29 @@ int qmi_node_name_ok(const char *name) {
         return 0;
     return name_form(name, "cdc-wdm", NULL) ||
         name_framing(name, &why) != QMI_FRAMING_NONE;
+}
+
+int qmi_parse_ms(const char *v, size_t vl, unsigned int min_ms, unsigned int max_ms,
+                 unsigned int *out) {
+    char num[16];
+    char *end;
+    unsigned long ms;
+    size_t i;
+
+    if (v == NULL || out == NULL || vl == 0 || vl >= sizeof(num))
+        return -1;
+    /* strtoul alone takes leading space and a sign, and negates a '-' value */
+    for (i = 0; i < vl; i++)
+        if (v[i] < '0' || v[i] > '9')
+            return -1;
+    memcpy(num, v, vl);
+    num[vl] = '\0';
+    errno = 0;
+    ms = strtoul(num, &end, 10);
+    if (errno != 0 || *end != '\0' || ms < min_ms || ms > max_ms)
+        return -1;
+    *out = (unsigned int) ms;
+    return 0;
 }
 
 static const char *node_name(const char *dev, char *buf, size_t bufsz) {

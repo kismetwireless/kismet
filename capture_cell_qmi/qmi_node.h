@@ -109,6 +109,11 @@ void qmi_open_decide(const char *dev, qmi_framing_t framing, qmi_open_req_t req,
 void qmi_open_plan(const char *dev, qmi_framing_t framing, qmi_open_req_t req,
                    qmi_open_plan_t *out);
 
+/* A millisecond option value: `vl` bytes of `v` (not terminated), decimal
+ * digits only, in min_ms..max_ms.  0 and *out set, or -1. */
+int qmi_parse_ms(const char *v, size_t vl, unsigned int min_ms, unsigned int max_ms,
+                 unsigned int *out);
+
 /* Selftest hook: prefix /proc and /sys reads with `root` ("" = real). */
 void qmi_node_set_root(const char *root);
 

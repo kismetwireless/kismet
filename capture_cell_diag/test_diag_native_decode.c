@@ -2852,6 +2852,74 @@ static bool check_b0c0_v6_short_header(void) {
     return ok;
 }
 
+#define V6_BCCH_DL_SCH 2
+#define V6_PCCH 4
+
+/* The identity leg declines a v6/v7 record the parse lays out without its SIB
+ * bitmap as the other legs do. It is neither a refusal (the census would count
+ * it dropped) nor gated (a misplaced SIB1 is lost data, not a benign record),
+ * so it stays an ordinary decode that emitted nothing. */
+static bool check_b0c0_v6_identity_layout(void) {
+    bool ok = true;
+    uint8_t ident[128], pdu[128];
+    size_t il = unhex(kHex_b0c0_ident_v6_synthetic, ident, sizeof(ident));
+    if (il <= 17) {
+        printf("  FAIL v6 identity layout: fixture\n");
+        return false;
+    }
+    const size_t pl = il - 17;
+    memcpy(pdu, ident + 17, pl);
+
+    for (unsigned ver = 0x06; ver <= 0x07; ver++) {
+        struct {
+            const char *name;
+            size_t len;
+            int want_rows;
+            bool want_gated;
+        } cases[4];
+        uint8_t bufs[4][160];
+
+        cases[0].name = "whole header";
+        cases[0].len = b0c0_v6(ver, V6_BCCH_DL_SCH, 0x2, pdu, pl, pl, bufs[0], sizeof(bufs[0]));
+        cases[0].want_rows = 1;
+        cases[0].want_gated = false;
+        /* SIB1 read at 13, behind a header 4 bytes short */
+        cases[1].name = "short header";
+        cases[1].len = b0c0_v6_short(ver, V6_BCCH_DL_SCH, pdu, pl, bufs[1], sizeof(bufs[1]));
+        cases[1].want_rows = 0;
+        cases[1].want_gated = false;
+        /* A whole header whose bitmap low half equals len - 13 */
+        cases[2].name = "bitmap == len - 13";
+        cases[2].len = b0c0_v6(ver, V6_BCCH_DL_SCH, (uint32_t) (pl + 4), pdu, pl, pl,
+                               bufs[2], sizeof(bufs[2]));
+        cases[2].want_rows = 0;
+        cases[2].want_gated = false;
+        /* The channel byte precedes the bitmap: paging stays gated */
+        cases[3].name = "short header paging";
+        cases[3].len = b0c0_v6_short(ver, V6_PCCH, pdu, pl, bufs[3], sizeof(bufs[3]));
+        cases[3].want_rows = 0;
+        cases[3].want_gated = true;
+
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            diag_native_obs_t got[MAX_OBS];
+            bool refused = true, gated = !cases[i].want_gated;
+            int n = diag_native_decode_ex(0xB0C0, bufs[i], cases[i].len, got, MAX_OBS,
+                                          &refused, &gated);
+            if (cases[i].len == 0 || n != cases[i].want_rows || refused ||
+                    gated != cases[i].want_gated) {
+                printf("  FAIL v%u identity %s: n=%d refused=%d gated=%d, want n=%d "
+                       "refused=0 gated=%d\n", ver, cases[i].name, n, (int) refused,
+                       (int) gated, cases[i].want_rows, (int) cases[i].want_gated);
+                ok = false;
+            }
+        }
+    }
+
+    if (ok)
+        printf("  ok   v6/v7 short header declined by the identity leg, not refused\n");
+    return ok;
+}
+
 int main(void) {
     bool ok = true;
 
@@ -2978,6 +3046,7 @@ int main(void) {
     ok &= check_gsmtap_frame();
     ok &= check_security_events();
     ok &= check_b0c0_v6_short_header();
+    ok &= check_b0c0_v6_identity_layout();
 
     printf("%s\n", ok ? "PASS: all diag_native_decode tests"
                       : "FAIL: diag_native_decode tests");

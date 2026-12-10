@@ -92,6 +92,9 @@ enum class Decline {
     kThrew,           // the Kaitai / UPER walk threw; the catch answered
     kTruncated,       // header_size + msg_length > the payload (parse refused)
     kVersion,         // byte 0 outside the 0xB0C0 version allowlist (parse refused)
+    kNoSibMask,       // a v6/v7 header laid out without its SIB bitmap, so the PDU
+                      // can't be placed (pdu_layout_trusted); a completed parse,
+                      // not a refusal, and not gated: it may have been a SIB1
 };
 
 // Stable lowercase name for a Decline, for drivers and diagnostics. Never null.
