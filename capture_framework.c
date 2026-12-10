@@ -4110,8 +4110,11 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
             if (spectrumparams != NULL)
                 cf_params_spectrum_free(spectrumparams);
 
-            if (caph->remote_host) {
+            /* cf_send_openresp printed a failure that had a reason */
+            if (caph->remote_host && cbret >= 0) {
                 fprintf(stderr, "INFO: %s:%u starting capture...\n", caph->remote_host, caph->remote_port);
+            } else if (caph->remote_host && msgstr[0] == '\0') {
+                fprintf(stderr, "INFO: %s:%u open failed\n", caph->remote_host, caph->remote_port);
             }
 
             goto finish;
@@ -7907,6 +7910,10 @@ int cf_drop_caps_keep(kis_capture_handler_t *caph, const int *keep, size_t n_kee
 
 int cf_clear_keepcaps(void) {
 #ifdef SYS_LINUX
+    /* Already clear is enough; clearing it fails under SECBIT_KEEP_CAPS_LOCKED */
+    if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) == 0)
+        return 0;
+
     if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) == -1)
         return -1;
 #endif
