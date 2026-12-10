@@ -73,6 +73,7 @@
 
 #define CELLQMI_INTERVAL_MS 2000
 #define CELLQMI_INTERVAL_MIN_MS 500
+#define CELLQMI_INTERVAL_MAX_MS 3600000
 #define CELLQMI_TIMEOUT_MS 3000
 /* A modem that misses this many polls in a row has stopped answering */
 #define CELLQMI_MISSED_MAX 3
@@ -254,22 +255,12 @@ static int parse_definition(char *definition, cellqmi_def_t *d, char *msg) {
     }
 
     if ((vl = cf_find_flag(&v, "interval", definition)) > 0) {
-        char num[16];
-        char *end;
-        if ((size_t) vl >= sizeof(num)) {
-            snprintf(msg, STATUS_MAX, "cellqmi: interval= is a number of milliseconds");
+        if (qmi_parse_ms(v, (size_t) vl, CELLQMI_INTERVAL_MIN_MS, CELLQMI_INTERVAL_MAX_MS,
+                         &d->interval_ms) < 0) {
+            snprintf(msg, STATUS_MAX, "cellqmi: interval= is %d to %d ms",
+                     CELLQMI_INTERVAL_MIN_MS, CELLQMI_INTERVAL_MAX_MS);
             return -1;
         }
-        memcpy(num, v, (size_t) vl);
-        num[vl] = '\0';
-        errno = 0;
-        const unsigned long ms = strtoul(num, &end, 10);
-        if (errno != 0 || *end != '\0' || ms < CELLQMI_INTERVAL_MIN_MS || ms > 3600000UL) {
-            snprintf(msg, STATUS_MAX, "cellqmi: interval= is %d to 3600000 ms",
-                     CELLQMI_INTERVAL_MIN_MS);
-            return -1;
-        }
-        d->interval_ms = (unsigned int) ms;
     }
 
     return 1;

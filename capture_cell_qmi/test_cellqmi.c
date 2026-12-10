@@ -847,6 +847,51 @@ static void link_to(const char *rel, const char *target) {
         printf("note: symlink %s failed\n", path);
 }
 
+/* interval=: digits only and in range; signs, spaces, overflow and garbage
+ * are refused and leave *out alone. */
+static void test_parse_ms(void) {
+    static const struct {
+        const char *v;
+        int rc;
+        unsigned int ms;
+    } cases[] = {
+        {"500", 0, 500},
+        {"2000", 0, 2000},
+        {"3600000", 0, 3600000},
+        {"000000000000750", 0, 750},
+        {"499", -1, 0},
+        {"3600001", -1, 0},
+        {"0", -1, 0},
+        {"+500", -1, 0},
+        {"-500", -1, 0},
+        {" 500", -1, 0},
+        {"\t600", -1, 0},
+        {"500 ", -1, 0},
+        {"500ms", -1, 0},
+        {"0x200", -1, 0},
+        {"1e3", -1, 0},
+        {"-4294966796", -1, 0},
+        {"-18446744073709551000", -1, 0},
+        {"99999999999999999999", -1, 0},
+        {"9999999999999999", -1, 0},
+        {"", -1, 0},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        unsigned int ms = 12345;
+        int rc = qmi_parse_ms(cases[i].v, strlen(cases[i].v), 500, 3600000, &ms);
+        CHECK(rc == cases[i].rc && ms == (rc == 0 ? cases[i].ms : 12345u),
+              "parse_ms '%s': rc %d ms %u", cases[i].v, rc, ms);
+    }
+
+    /* The value is the flag's span, not a C string: bytes after vl are ignored */
+    unsigned int ms = 0;
+    CHECK(qmi_parse_ms("1000,open=auto", 4, 500, 3600000, &ms) == 0 && ms == 1000,
+          "parse_ms reads only vl bytes (%u)", ms);
+    CHECK(qmi_parse_ms(NULL, 3, 500, 3600000, &ms) == -1 &&
+          qmi_parse_ms("500", 3, 500, 3600000, NULL) == -1, "parse_ms NULL refused");
+}
+
 static void test_node_names(void) {
     CHECK(qmi_node_name_ok("cdc-wdm0") && qmi_node_name_ok("cdc-wdm12") &&
           qmi_node_name_ok("wwan0qmi0") && qmi_node_name_ok("wwan1mbim0") &&
@@ -2597,6 +2642,7 @@ int main(void) {
     test_obs_service();
     test_obs_nr();
     test_open_order();
+    test_parse_ms();
     test_node_names();
     test_node_sysfs();
     test_cold_open_backlog();
