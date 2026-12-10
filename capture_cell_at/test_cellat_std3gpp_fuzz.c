@@ -234,7 +234,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     for (int i = 0; i < STDAT_GENERIC_N; i++)
         if ((g.set_changed & (1u << i)) && (!stdat_setting_verb(i) || g.prior[i] > 5))
             fail("setting recorded out of range");
-    stdat_generic_restore(&g, fuzz_at, &m);
+    stdat_generic_restore_ex(&g, fuzz_at, &m, 0);
     if (g.set_changed != 0)
         fail("restore left a change behind");
 

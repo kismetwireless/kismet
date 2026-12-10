@@ -4265,13 +4265,15 @@ static void generic_setting_list(const local_cell_t *local, unsigned bits, long 
 }
 
 /* Put back every setting the generic poll changed, none of it past
- * deadline_ns (CLOCK_MONOTONIC, 0 = no deadline). */
+ * deadline_ns (CLOCK_MONOTONIC, 0 = no deadline). With stop_on_close, a close
+ * that has been asked for stops it before the next command and the settings
+ * not yet sent are left for the teardown, whose restore fits the close grace. */
 static void generic_restore_settings(kis_capture_handler_t *caph, local_cell_t *local,
-                                     uint64_t deadline_ns) {
-    generic_at_ctx_t ctx = { caph, local, 0, deadline_ns };
+                                     uint64_t deadline_ns, int stop_on_close) {
+    generic_at_ctx_t ctx = { caph, local, stop_on_close, deadline_ns };
     char failed[160];
 
-    unsigned bits = stdat_generic_restore(&local->generic, generic_at, &ctx);
+    unsigned bits = stdat_generic_restore_ex(&local->generic, generic_at, &ctx, stop_on_close);
     generic_setting_list(local, bits, -1, failed, sizeof(failed));
 
     if (failed[0] != '\0') {
@@ -4337,7 +4339,7 @@ static void serving_fallback_note(kis_capture_handler_t *caph, local_cell_t *loc
             cf_send_message(caph, m, MSGFLAG_INFO);
             break;
         case -1:
-            generic_restore_settings(caph, local, 0);
+            generic_restore_settings(caph, local, 0, 1);
             snprintf(m, sizeof(m),
                      "%s %s gives a serving cell again; the generic 3GPP reads "
                      "have stopped", local->name, vendor_cmd);
@@ -4906,7 +4908,8 @@ done:
      * the close grace; a restore that would run past it is not sent */
     if (local->serial_fd >= 0)
         generic_restore_settings(caph, local, teardown_t0_ns +
-                                 (uint64_t)(CELLAT_CLOSE_GRACE_MS - CELLAT_CLOSE_INFLIGHT_MS) * 1000000ULL);
+                                 (uint64_t)(CELLAT_CLOSE_GRACE_MS - CELLAT_CLOSE_INFLIGHT_MS) * 1000000ULL,
+                                 0);
 
     if (local->device_path && local->device_path[0])
         identvouch_withdraw(local->device_path);

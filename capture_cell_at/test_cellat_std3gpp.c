@@ -492,7 +492,7 @@ static int sim_serving_poll(stdat_generic_t *g, sim_modem_t *s, int has_vendor,
             count = 1;
     }
     if (*vendor_sent && n >= 0 && stdat_fallback_note(g, n, count, resp) == -1)
-        stdat_generic_restore(g, sim_at, s);
+        stdat_generic_restore_ex(g, sim_at, s, 0);
     if (n >= 0 && count == 0 && (!has_vendor || g->fallback)) {
         if (!g->probed)
             sim_probe(g, s);
@@ -581,7 +581,7 @@ static void test_replay_vendor_fallback(void) {
 
     /* Teardown restores what the fallback set */
     check(g.set_changed != 0, "settings changed again on the second fallback");
-    check(stdat_generic_restore(&g, sim_at, &s) == 0 && g.set_changed == 0 &&
+    check(stdat_generic_restore_ex(&g, sim_at, &s, 0) == 0 && g.set_changed == 0 &&
           s.reg_n[STDAT_G_CEREG] == 0 && s.cops_fmt == 0, "close restores them");
 }
 
@@ -610,7 +610,7 @@ static void test_replay_no_vendor(void) {
     cells = sim_serving_poll(&g, &s, 0, obs, &n, &sent);
     check(cells == 1 && g.set_changed == 0 && sim_count(&s, "AT+CEREG=2") == 0 &&
           sim_count(&s, "AT+COPS=3,2") == 0, "settings already right: nothing sent");
-    check(stdat_generic_restore(&g, sim_at, &s) == 0 && sim_count(&s, "AT+CEREG=2") == 0,
+    check(stdat_generic_restore_ex(&g, sim_at, &s, 0) == 0 && sim_count(&s, "AT+CEREG=2") == 0,
           "nothing to restore");
 }
 
@@ -713,13 +713,13 @@ static void test_audit_r1_fixes(void) {
     check(c == 1 && (g.set_changed & (1u << STDAT_G_CEREG)) && !(g.set_pending & (1u << STDAT_G_CEREG)) &&
           (ev.changed & (1u << STDAT_G_CEREG)) && m.set_calls == 1,
           "next read shows <n> 2: counted as changed, reported, not set again");
-    check(stdat_generic_restore(&g, late_at, &m) == 0 && m.restores == 1 && m.cereg_n == 0,
+    check(stdat_generic_restore_ex(&g, late_at, &m, 0) == 0 && m.restores == 1 && m.cereg_n == 0,
           "close restores <n> 0");
 
     stdat_generic_reset(&g);
     memset(&m, 0, sizeof(m));
     stdat_generic_poll(&g, late_at, &m, replies, obs, MAX_OBS, &n, &ev);
-    check(stdat_generic_restore(&g, late_at, &m) == 0 && m.restores == 1 && m.cereg_n == 0,
+    check(stdat_generic_restore_ex(&g, late_at, &m, 0) == 0 && m.restores == 1 && m.cereg_n == 0,
           "close while still pending restores too");
 
     stdat_generic_reset(&g);
@@ -759,9 +759,74 @@ static void test_audit_r1_fixes(void) {
     g.set_changed = (1u << STDAT_G_CEREG) | (1u << STDAT_G_CREG) | (1u << STDAT_G_COPS);
     memset(&m, 0, sizeof(m));
     m.stop_from = 2;
-    unsigned failed = stdat_generic_restore(&g, late_at, &m);
+    unsigned failed = stdat_generic_restore_ex(&g, late_at, &m, 0);
     check(m.calls == 2 && failed == ((1u << STDAT_G_CREG) | (1u << STDAT_G_COPS)) &&
           g.set_changed == 0, "out of time: no restore sent after the stop, the rest reported");
+}
+
+/* Every restore answers OK, until STDAT_AT_STOP from call stop_from on */
+typedef struct {
+    int calls;
+    int stop_from;
+    char sent[STDAT_GENERIC_N][32];
+    int nsent;
+} restore_modem_t;
+
+static int restore_at(void *ctx, const char *cmd, char *resp, size_t sz, int timeout_ms) {
+    restore_modem_t *m = (restore_modem_t *) ctx;
+    (void) timeout_ms;
+    m->calls++;
+    if (m->stop_from > 0 && m->calls >= m->stop_from)
+        return STDAT_AT_STOP;
+    if (m->nsent < STDAT_GENERIC_N)
+        snprintf(m->sent[m->nsent++], sizeof(m->sent[0]), "%s", cmd);
+    return sim_reply(resp, sz, "\r\nOK\r\n");
+}
+
+static void test_restore_cut_by_close(void) {
+    const unsigned three = (1u << STDAT_G_CEREG) | (1u << STDAT_G_CREG) | (1u << STDAT_G_COPS);
+    stdat_generic_t g;
+    restore_modem_t m;
+    char cmd[32];
+
+    printf("== a mid-capture restore cut short by a close leaves the rest for teardown ==\n");
+    stdat_generic_reset(&g);
+    g.set_changed = three;
+    g.prior[STDAT_G_CEREG] = 0;
+    g.prior[STDAT_G_CREG] = 1;
+    g.prior[STDAT_G_COPS] = 0;
+    memset(&m, 0, sizeof(m));
+    m.stop_from = 2;
+    unsigned failed = stdat_generic_restore_ex(&g, restore_at, &m, 1);
+    check(m.nsent == 1 && streq(m.sent[0], "AT+CEREG=0") && failed == 0,
+          "close after the first restore: one sent, the rest not counted as failed");
+    check(g.set_changed == ((1u << STDAT_G_CREG) | (1u << STDAT_G_COPS)) &&
+          stdat_restore_cmd(&g, STDAT_G_CREG, cmd, sizeof(cmd)) && streq(cmd, "AT+CREG=1") &&
+          stdat_restore_cmd(&g, STDAT_G_COPS, cmd, sizeof(cmd)) && streq(cmd, "AT+COPS=3,0") &&
+          !stdat_restore_cmd(&g, STDAT_G_CEREG, cmd, sizeof(cmd)),
+          "the unsent restores are still owed");
+
+    memset(&m, 0, sizeof(m));
+    failed = stdat_generic_restore_ex(&g, restore_at, &m, 0);
+    check(failed == 0 && m.nsent == 2 && streq(m.sent[0], "AT+CREG=1") &&
+          streq(m.sent[1], "AT+COPS=3,0") && g.set_changed == 0,
+          "the teardown restore sends what the close left");
+
+    stdat_generic_reset(&g);
+    g.set_changed = three;
+    memset(&m, 0, sizeof(m));
+    m.stop_from = 1;
+    failed = stdat_generic_restore_ex(&g, restore_at, &m, 1);
+    check(m.nsent == 0 && failed == 0 && g.set_changed == three,
+          "close already asked for: nothing sent, every restore still owed");
+
+    stdat_generic_reset(&g);
+    g.set_changed = three;
+    memset(&m, 0, sizeof(m));
+    m.stop_from = 2;
+    failed = stdat_generic_restore_ex(&g, restore_at, &m, 0);
+    check(failed == ((1u << STDAT_G_CREG) | (1u << STDAT_G_COPS)) && g.set_changed == 0,
+          "teardown form: out of time still reports the rest and forgets them");
 }
 
 int main(void) {
@@ -1156,6 +1221,7 @@ int main(void) {
     test_replay_no_vendor();
     test_poll_stop_and_error();
     test_audit_r1_fixes();
+    test_restore_cut_by_close();
 
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
     return g_fails ? 1 : 0;
