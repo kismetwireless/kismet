@@ -351,7 +351,7 @@ $(TEST_STD3GPP_BIN):	test_cellat_std3gpp.c cellat_std3gpp.inc cellat_generic.h c
 # capture_cell_at.c.o is not linked: its depfile names every header and .inc
 # capture_cell_at.c includes, so an edit to one rebuilds it and relinks this.
 $(TEST_REOPEN_BIN):	test_cellat_reopen.c capture_cell_at.c capture_cell_at.c.o $(TEST_REOPEN_OBJS) ../libkismetdatasource.a
-		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_REOPEN_BIN) test_cellat_reopen.c \
+		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TEST_REOPEN_BIN) test_cellat_reopen.c \
 		    $(TEST_REOPEN_OBJS) ../libkismetdatasource.a $(DATASOURCE_LIBS) $(MONITOR_LIBS)
 endif
 

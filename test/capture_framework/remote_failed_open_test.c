@@ -2,7 +2,9 @@
  * the connection, and no frame after the failure is dispatched: a second OPENREQ
  * must not reach the open callback.  Each case runs over websockets and over TCP,
  * with the second OPENREQ sent with the first or after the failed report, and with
- * retries on, where the helper must connect again after its backoff.
+ * retries on, where the helper must connect again after its backoff.  The helper's
+ * own close after the failure is reported without FATAL; a server that closes the
+ * websocket first, or a malformed frame, is reported as fatal.
  *
  *   tools/unit.sh <tree> test/capture_framework/remote_failed_open_test.c --set framework \
  *       --cflags -DHAVE_LIBWEBSOCKETS --libs "-llzma -lwebsockets -lcrypto"
@@ -46,11 +48,20 @@ static int failures = 0;
 
 /* The second OPENREQ goes in the same write as the first, or after the failed
  * report; retry sends one and expects the supervisor to connect again; observe
- * only waits for NEWSOURCE */
+ * only waits for NEWSOURCE; peer close waits for NEWSOURCE and then this side
+ * closes, which the helper must report as fatal; short frame sends a message too
+ * short for a header, and short v2 a v2 header cut short, which the helper must
+ * report as fatal */
 #define MODE_PIPELINED      0
 #define MODE_SEPARATE       1
 #define MODE_RETRY          2
 #define MODE_OBSERVE        3
+#define MODE_PEER_CLOSE     4
+#define MODE_SHORT_FRAME    5
+#define MODE_SHORT_V2       6
+
+/* The tail of the helper's stderr */
+#define HELPER_LOG_MAX      16384
 
 /* Helper side */
 
@@ -68,6 +79,7 @@ static int test_open_cb(kis_capture_handler_t *caph, uint32_t seqno, char *defin
         cf_params_spectrum_t **ret_spectrum) {
     open_calls++;
     *dlt = 0;
+
     snprintf(msg, STATUS_MAX, "test open failure %d", open_calls);
     return -1;
 }
@@ -262,6 +274,7 @@ struct case_result {
     int open_calls;
     int reconnected;
     int close_frame;
+    int newsource;
 };
 
 static int send_openreq(int fd, int use_ws, uint32_t seqno, int count) {
@@ -318,6 +331,27 @@ static int handle_v3(int fd, int use_ws, int mode, const uint8_t *f, size_t len,
     if (cmd == KIS_EXTERNAL_V3_KDS_NEWSOURCE && mode == MODE_OBSERVE) {
         res->reconnected = 1;
         return 1;
+    } else if (cmd == KIS_EXTERNAL_V3_KDS_NEWSOURCE && mode == MODE_PEER_CLOSE) {
+        res->newsource = 1;
+        return 1;
+    } else if (cmd == KIS_EXTERNAL_V3_KDS_NEWSOURCE && mode == MODE_SHORT_FRAME) {
+        uint8_t junk[4] = { 0xde, 0xad, 0xbe, 0xef }, wire[16];
+
+        *sent_open = 1;
+        *open_at = now_ms();
+        send_all(fd, wire, ws_wrap(junk, sizeof(junk), wire));
+    } else if (cmd == KIS_EXTERNAL_V3_KDS_NEWSOURCE && mode == MODE_SHORT_V2) {
+        /* A v2 header's first 12 bytes, without its command and seqno */
+        kismet_external_frame_t stub;
+        uint8_t wire[32];
+
+        stub.signature = htonl(KIS_EXTERNAL_PROTO_SIG);
+        stub.data_checksum = htonl((uint32_t) KIS_EXTERNAL_V2_SIG << 16 | 2);
+        stub.data_sz = 0;
+
+        *sent_open = 1;
+        *open_at = now_ms();
+        send_all(fd, wire, ws_wrap((const uint8_t *) &stub, sizeof(stub), wire));
     } else if (cmd == KIS_EXTERNAL_V3_KDS_NEWSOURCE && !*sent_open) {
         *sent_open = 1;
         *open_at = now_ms();
@@ -493,15 +527,43 @@ static const char *mode_name(int mode) {
             return "pipelined";
         case MODE_SEPARATE:
             return "separate";
+        case MODE_PEER_CLOSE:
+            return "peer close";
+        case MODE_SHORT_FRAME:
+            return "short frame";
+        case MODE_SHORT_V2:
+            return "short v2";
         default:
             return "retry";
     }
+}
+
+/* The end of what the helper wrote to stderr, echoed into this log */
+static void read_helper_log(FILE *helper_log, char *out, size_t out_sz) {
+    size_t n = 0;
+    long end;
+
+    out[0] = 0;
+    if (helper_log == NULL)
+        return;
+
+    if (fseek(helper_log, 0, SEEK_END) == 0 && (end = ftell(helper_log)) > (long) (out_sz - 1))
+        fseek(helper_log, end - (long) (out_sz - 1), SEEK_SET);
+    else
+        rewind(helper_log);
+    n = fread(out, 1, out_sz - 1, helper_log);
+    out[n] = 0;
+    fclose(helper_log);
+
+    fputs(out, stderr);
 }
 
 static void run_case(int use_tcp, int mode) {
     struct sockaddr_in sin;
     socklen_t slen = sizeof(sin);
     struct case_result res;
+    FILE *helper_log;
+    char helper_out[HELPER_LOG_MAX];
     int lfd, fd = -1;
     pid_t pid;
 
@@ -524,15 +586,22 @@ static void run_case(int use_tcp, int mode) {
         return;
     }
 
+    helper_log = tmpfile();
+    CHECK(helper_log != NULL);
+
     fflush(NULL);
     pid = fork();
     if (pid == 0) {
         close(lfd);
+        if (helper_log != NULL)
+            dup2(fileno(helper_log), STDERR_FILENO);
         run_helper(ntohs(sin.sin_port), use_tcp, mode == MODE_RETRY);
     }
     CHECK(pid > 0);
     if (pid < 0) {
         close(lfd);
+        if (helper_log != NULL)
+            fclose(helper_log);
         return;
     }
 
@@ -556,11 +625,38 @@ static void run_case(int use_tcp, int mode) {
     close(lfd);
 
     res.open_calls = wait_child(pid);
+    read_helper_log(helper_log, helper_out, sizeof(helper_out));
 
     fprintf(stderr, "%s %s: reports %d code %d seqno %u closed %d (close frame %d) after %llu ms, "
             "open calls %d, reconnected %d\n", use_tcp ? "tcp" : "ws", mode_name(mode),
             res.reports, res.report_code, res.report_seqno, res.closed, res.close_frame,
             (unsigned long long) res.close_ms, res.open_calls, res.reconnected);
+
+    /* The server going away is fatal to the helper; its own close after a
+     * spindown is still reported, without FATAL */
+    if (mode == MODE_PEER_CLOSE) {
+        CHECK(res.newsource);
+        CHECK(res.open_calls == 0);
+        CHECK(strstr(helper_out, "FATAL: Datasource websocket closed") != NULL);
+        CHECK(strstr(helper_out, "FATAL:  Datasource exiting libwebsocket loop") != NULL);
+        return;
+    }
+    /* An error spindown drains and closes like a graceful one; the reason is fatal */
+    if (mode == MODE_SHORT_FRAME || mode == MODE_SHORT_V2) {
+        CHECK(res.closed);
+        CHECK(res.open_calls == 0);
+        CHECK(strstr(helper_out, "FATAL: Capture source") != NULL);
+        CHECK(strstr(helper_out, mode == MODE_SHORT_FRAME ? "too short for a Kismet header" :
+                    "too short for a v2 header") != NULL);
+        CHECK(strstr(helper_out, "Datasource exiting libwebsocket loop") != NULL);
+        CHECK(strstr(helper_out, "FATAL:  Datasource exiting libwebsocket loop") == NULL);
+        return;
+    }
+    if (mode != MODE_RETRY) {
+        CHECK(strstr(helper_out, "FATAL") == NULL);
+        if (!use_tcp)
+            CHECK(strstr(helper_out, "Datasource exiting libwebsocket loop") != NULL);
+    }
 
     CHECK(res.reports == 1);
     CHECK(res.report_code == 0);
@@ -581,6 +677,9 @@ int main(void) {
     run_case(0, MODE_PIPELINED);
     run_case(0, MODE_SEPARATE);
     run_case(0, MODE_RETRY);
+    run_case(0, MODE_PEER_CLOSE);
+    run_case(0, MODE_SHORT_FRAME);
+    run_case(0, MODE_SHORT_V2);
     run_case(1, MODE_PIPELINED);
     run_case(1, MODE_SEPARATE);
     run_case(1, MODE_RETRY);

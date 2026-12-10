@@ -416,7 +416,7 @@ $(TEST_WWANPORT_BIN):	diag_wwanport.c diag_wwanport.h
 		    -o $(TEST_WWANPORT_BIN) diag_wwanport.c
 
 $(TEST_USBSERIAL_BIN):	../usbserial/usbserial.c ../usbserial/usbserial.h
-		$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) -DUSBSERIAL_SELFTEST \
+		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LDFLAGS) -DUSBSERIAL_SELFTEST \
 		    -o $(TEST_USBSERIAL_BIN) ../usbserial/usbserial.c $(LIBUSBLIBS) -lpthread
 
 $(TEST_MODEMIDENT_BIN):	test_diag_modemident.c diag_modemident.c diag_modemident.h
