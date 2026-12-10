@@ -145,6 +145,45 @@ int main(void) {
     n = moni1("#MONI: XTAC:1 RSRP:-100 TAC:1A2B\n", 1);
     check(n == 1 && json_has(obs[0], "\"tac\":6699"), "TAC: after a longer XTAC: token");
 
+    printf("\n[PWR] <n>dbm is the rssi\n");
+    n = moni1("#MONI: Cc:001 Nc:01 RSRP:-100 RSRQ:-10 TAC:1 Id:ABCDE1 EARFCN:1950 "
+              "PWR:-70dbm DRX:128\r\n", 1);
+    check(n == 1 && json_has(obs[0], "\"rssi\":-70"), "serving PWR:-70dbm -> rssi -70");
+    check(json_has(obs[0], "\"cell_id\":11259361"), "serving cell id beside it");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-80dbm\r\n", 0);
+    check(n == 1 && json_has(obs[0], "\"rssi\":-80"), "neighbour PWR:-80dbm at the end of the line");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-80DBM\n", 0);
+    check(n == 1 && json_has(obs[0], "\"rssi\":-80"), "PWR:-80DBM, upper case");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-80\n", 0);
+    check(n == 1 && json_has(obs[0], "\"rssi\":-80"), "PWR:-80 with no unit");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:dbm\n", 0);
+    check(n == 1 && !strstr(obs[0], "\"rssi\""), "PWR:dbm is no rssi");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-80dbmx\n", 0);
+    check(n == 1 && !strstr(obs[0], "\"rssi\""), "PWR:-80dbmx is no rssi");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-8-0dbm\n", 0);
+    check(n == 1 && !strstr(obs[0], "\"rssi\""), "PWR:-8-0dbm is no rssi");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:1dbm\n", 0);
+    check(n == 1 && !strstr(obs[0], "\"rssi\""), "PWR:1dbm, above 0 dBm, is no rssi");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-151dbm\n", 0);
+    check(n == 1 && !strstr(obs[0], "\"rssi\""), "PWR:-151dbm is no rssi");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-150dbm\n", 0);
+    check(n == 1 && json_has(obs[0], "\"rssi\":-150"), "PWR:-150dbm kept");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:0dbm\n", 0);
+    check(n == 1 && json_has(obs[0], "\"rssi\":0"), "PWR:0dbm kept");
+    n = moni1("#MONI: RSRP:-110 RSRQ:-12 Id:1 EARFCN:1950 PWR:-99999999999999999999dbm\n", 0);
+    check(n == 1 && !strstr(obs[0], "\"rssi\""), "PWR past 64 bits is no rssi");
+
+    printf("\n[name] the network name ends at the line's \\r\n");
+    n = moni1("#MONI: NetA\r\n", 1);
+    check(n == 1, "name-only line parsed");
+    check_has(obs[0], "\"operator_name\":\"NetA\"", "name has no trailing \\r");
+    check_lacks(obs[0], "\\u000d", "no escaped \\r in the record");
+    n = moni1("#MONI: NetA RSRP:-100 RSRQ:-10 TAC:1 Id:ABCDE1 EARFCN:1950\r\n", 1);
+    check(n == 1 && json_has(obs[0], "\"operator_name\":\"NetA\""), "name before the keys");
+    n = moni1("#MONI: \r\n", 1);
+    check(n == 1, "empty line parsed");
+    check_lacks(obs[0], "\"operator_name\"", "a bare \\r is no network name");
+
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
     return g_fails ? 1 : 0;
 }

@@ -245,6 +245,17 @@ static uint64_t cell_id_max(const char *rat) {
     return (UINT64_C(1) << 36) - 1;
 }
 
+/* Physical cell ids: LTE 0..503 (TS 36.211 6.11), NR 0..1007 (TS 38.211
+ * 7.4.2.1). Other RATs get NR's range, the widest Kismet takes. */
+#define CELL_LTE_PCI_MAX 503
+#define CELL_NR_PCI_MAX 1007
+
+static int cell_pci_ok(const char *rat, long pci) {
+    if (rat != NULL && strcmp(rat, "LTE") == 0)
+        return pci >= 0 && pci <= CELL_LTE_PCI_MAX;
+    return pci >= 0 && pci <= CELL_NR_PCI_MAX;
+}
+
 /* BANDWIDTH ARRIVES IN THREE ENCODINGS, AND NONE OF THEM IS "MHz".
  *
  * The observation's `bandwidth` key is MHz -- Kismet stores it as
@@ -617,6 +628,9 @@ static int build_cell_json(char *buf, size_t buf_sz,
     /* A cell id wider than its RAT allows is garbage, not a cell */
     if (have_cell_id && cell_id > cell_id_max(rat))
         have_cell_id = 0;
+    /* Likewise a PCI; the rest of the record stands */
+    if (have_pci && !cell_pci_ok(rat, pci))
+        have_pci = 0;
 
 #define JSON_START() cell_json_append(buf, buf_sz, &pos, "{")
 #define JSON_STR(key, val) do { \

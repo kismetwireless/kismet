@@ -1118,8 +1118,11 @@ static int stdat_generic_poll(stdat_generic_t *g, stdat_at_fn at, void *ctx,
 /* Put back every setting the poll changed. Returns the verbs whose restore
  * did not answer OK, or was not sent because the exchange returned
  * STDAT_AT_STOP (out of time); their command is stdat_setting_cmd(i,
- * g->prior[i]). */
-static unsigned stdat_generic_restore(stdat_generic_t *g, stdat_at_fn at, void *ctx) {
+ * g->prior[i]). With keep_unsent, a restore STDAT_AT_STOP kept from being
+ * sent is not counted and stays owed, for a later restore (the teardown's)
+ * to send. */
+static unsigned stdat_generic_restore_ex(stdat_generic_t *g, stdat_at_fn at, void *ctx,
+                                         int keep_unsent) {
     char cmd[32], r[256];
     unsigned failed = 0;
     int stopped = 0;
@@ -1132,8 +1135,12 @@ static unsigned stdat_generic_restore(stdat_generic_t *g, stdat_at_fn at, void *
             int n = at(ctx, cmd, r, sizeof(r), STDAT_GENERIC_TIMEOUT_MS);
             if (n == STDAT_AT_STOP)
                 stopped = 1;
+            if (stopped && keep_unsent)
+                continue;
             if (n <= 0 || stdat_test_classify(r) != STDAT_TEST_KEPT)
                 failed |= 1u << i;
+        } else if (keep_unsent) {
+            continue;
         } else {
             failed |= 1u << i;
         }

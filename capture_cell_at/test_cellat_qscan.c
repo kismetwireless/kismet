@@ -186,6 +186,26 @@ int main(void) {
           "n < 0 (I/O error) -> unsupported");
     check(qscan_probe_supported(5, NULL) == 0, "NULL response -> unsupported");
 
+    printf("== parse_qscan: pci LTE 0..503, NR 0..1007 ==\n");
+    {
+        static const char *QSCAN_PCI =
+            "+QSCAN: \"LTE\",001,01,66436,504,-106,-17,18,17,ABCDE1,1,100,4\n"
+            "+QSCAN: \"LTE\",001,01,66436,503,-106,-17,18,17,ABCDE2,1,100,4\n"
+            "+QSCAN: \"NR5G\",001,01,499200,1008,-95,-11,16,1,ABCDE1,1,245,41\n"
+            "+QSCAN: \"NR5G\",001,01,499200,1007,-95,-11,16,1,ABCDE2,1,245,41\n"
+            "OK\n";
+        int p = parse_qscan(QSCAN_PCI, json, MAX_OBS);
+        check(p == 4, "four rows decode, out-of-range pci or not");
+        if (p == 4) {
+            check(!strstr(json[0], "\"pci\"") && json_has(json[0], "\"cell_id\":11259361"),
+                  "LTE pci 504: no pci, rest kept");
+            check(json_has(json[1], "\"pci\":503"), "LTE pci 503 kept");
+            check(!strstr(json[2], "\"pci\"") && json_has(json[2], "\"cell_id\":11259361"),
+                  "NR pci 1008: no pci, rest kept");
+            check(json_has(json[3], "\"pci\":1007"), "NR pci 1007 kept");
+        }
+    }
+
     printf("\n%s: %d check(s) failed\n", g_fails ? "FAIL" : "PASS", g_fails);
     return g_fails ? 1 : 0;
 }

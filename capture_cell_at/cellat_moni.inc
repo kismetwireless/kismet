@@ -29,9 +29,6 @@
  * decimal is 20 digits plus a sign. */
 #define MONI_KV_VAL_MAX 32
 
-/* LTE has 504 physical cell ids, 0..503 (TS 36.211 6.11) */
-#define MONI_LTE_PCI_MAX 503
-
 /* Copy the space/EOL-terminated value after `key` into `out`. The key must
  * start a token, so "Id:" never matches inside a longer token (a network
  * name such as "XId:9"). Returns 1 iff the key is present and its whole
@@ -75,6 +72,26 @@ static int extract_kv_hex(const char *str, const char *key, unsigned long *out) 
     if (!extract_kv_str(str, key, val, sizeof(val)))
         return 0;
     return parse_hex(val, out);
+}
+
+/* PWR:<n>dbm, the received power (RSSI). The unit may be missing; anything
+ * outside what a receiver can report is no reading. */
+#define MONI_PWR_MIN_DBM (-150)
+#define MONI_PWR_MAX_DBM 0
+
+static int extract_moni_pwr(const char *str, long *out) {
+    char val[MONI_KV_VAL_MAX];
+    if (!extract_kv_str(str, "PWR:", val, sizeof(val)))
+        return 0;
+    size_t n = strlen(val);
+    if (n > 3 && (val[n - 3] | 0x20) == 'd' && (val[n - 2] | 0x20) == 'b' &&
+        (val[n - 1] | 0x20) == 'm')
+        val[n - 3] = '\0';
+    long v = 0;
+    if (!parse_int(val, &v) || v < MONI_PWR_MIN_DBM || v > MONI_PWR_MAX_DBM)
+        return 0;
+    *out = v;
+    return 1;
 }
 
 /* The hex value after `key` as a 64-bit integer; see parse_u64. */
@@ -141,7 +158,7 @@ static int parse_moni(const char *response, char json_out[][JSON_BUF_MAX],
         h_rsrq = extract_kv_int(body, "RSRQ:", &rsrq);
         h_tac = extract_kv_hex(body, "TAC:", &tac);
         h_earfcn = extract_kv_int(body, "EARFCN:", &earfcn);
-        h_rssi = extract_kv_int(body, "PWR:", &rssi);
+        h_rssi = extract_moni_pwr(body, &rssi);
 
         /* Id field: cell ID (hex) for serving, PCI (hex) for neighbors */
         uint64_t id_val = 0;
@@ -149,7 +166,7 @@ static int parse_moni(const char *response, char json_out[][JSON_BUF_MAX],
             if (is_serving) {
                 cell_id = id_val;
                 h_cell_id = 1;
-            } else if (id_val <= MONI_LTE_PCI_MAX) {
+            } else if (id_val <= CELL_LTE_PCI_MAX) {
                 pci = (long)id_val;
                 h_pci = 1;
             }
@@ -160,7 +177,8 @@ static int parse_moni(const char *response, char json_out[][JSON_BUF_MAX],
             strncmp(body, "RSRP:", 5) != 0 && strncmp(body, "PSC:", 4) != 0) {
             /* Network name is the first space-delimited token */
             int ni = 0;
-            while (body[ni] && body[ni] != ' ' && ni < (int)sizeof(name_buf) - 1)
+            while (body[ni] && body[ni] != ' ' && body[ni] != '\r' &&
+                   ni < (int)sizeof(name_buf) - 1)
                 name_buf[ni] = body[ni], ni++;
             name_buf[ni] = '\0';
             if (ni > 0)
