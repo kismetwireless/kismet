@@ -60,6 +60,7 @@ const char* decline_name(Decline d) {
         case Decline::kThrew:          return "threw";
         case Decline::kTruncated:      return "truncated";
         case Decline::kVersion:        return "version";
+        case Decline::kNoSibMask:      return "no_sib_mask";
     }
     return "unknown";
 }
@@ -124,6 +125,14 @@ std::vector<CellObservation> observations(const std::string& payload,
         }
         if (diag_0xb0c0_enrich::channel_name(ver, ct) != kSib1Channel) {
             note(why, Decline::kNotSib1Channel);
+            return out;
+        }
+
+        // A v6/v7 record laid out without its SIB bitmap: msg_data() is not
+        // the PDU, so nothing read from it can be trusted. The channel byte
+        // precedes the bitmap, so the gate above holds in either layout.
+        if (!diag_0xb0c0_enrich::pdu_layout_trusted(ver, rec.nonv20_has_mask())) {
+            note(why, Decline::kNoSibMask);
             return out;
         }
 
