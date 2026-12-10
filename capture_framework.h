@@ -991,6 +991,23 @@ int cf_handler_ws_remote_connect(kis_capture_handler_t *caph);
  * cf_drop_to_real_ids, which must run on main for it to last.  A helper that changes
  * ids anywhere else (a capture thread), or ignores SIGTERM after the loop starts,
  * outlives a killed monitor.
+ *
+ * On Linux the monitor drops every privilege once the first capture child is running
+ * (a set-user-id helper to the user who ran it, a root one to uid 0 with no
+ * capabilities), and starts each later child by running /proc/self/exe again with the
+ * original argv and environment plus the internal --retry-child=<monitor pid> option, so
+ * that child starts exactly as a fresh launch would, main included; descriptors from 3 up
+ * are closed and signals are as the process started.  Where a fresh launch would not get
+ * back what the monitor holds (no_new_privs, securebits, ambient capabilities, a helper
+ * that already changed its capabilities or ids or started a thread, such as libusb's,
+ * whose capabilities the drop can't reach, no /proc/self/exe, a start through ld.so or
+ * valgrind, a monitor that is pid 1) and on macOS and the BSDs, the monitor keeps its
+ * privileges and forks children from itself, and says so once; a monitor with nothing
+ * to drop forks them quietly.  A monitor that can't signal a child which moved to
+ * another user exits on a stop, and the death signal stops the child.  A monitor
+ * dropped to the user counts against that user's RLIMIT_NPROC, which root ignored,
+ * when it forks; and it exits after 3 fresh children in a row fail to start (exec
+ * failed, or exit 255 from their own option checks), since it can't fork them instead.
  */
 void cf_handler_remote_capture(kis_capture_handler_t *caph);
 

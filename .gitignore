@@ -89,6 +89,7 @@ test/capture_framework/verbose_escape_test
 test/capture_framework/list_hwid_test
 test/capture_framework/remote_failed_open_test
 test/capture_framework/retry_monitor_test
+test/capture_framework/retry_exec_test
 test/firmware_file/fw_privilege_test
 test/serial_baud/baud_test
 test/device_open/device_open_test
