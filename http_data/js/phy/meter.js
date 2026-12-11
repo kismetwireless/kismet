@@ -34,6 +34,10 @@ export function register(kismet) {
 
     ui.phyColors.add({ id: 'METER', title: 'RF meters', color: '#b3ffe6', enabled: true });
 
+    // Device cards graph a meter's use per interval, not its ever-growing reading
+    ui.deviceHistory.add({ id: 'meter_consumption', priority: 0, field: `${m}/${m}.consumption`,
+        rrd: `${m}/${m}.consumption_rrd`, counter: true });
+
     const hex = (v) => `0x${v.toString(16)}`;
 
     ui.deviceDetails.add({

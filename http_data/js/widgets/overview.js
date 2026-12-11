@@ -41,10 +41,19 @@
 // the tab.  Each has its own card positions, hidden cards, card settings,
 // and whether the stats ribbon and the messages are hidden while it shows.
 // The presets (Overview, Wardriving) can be reset but not deleted.
+//
+// Cards with multi: true can be added to a dashboard many times, each copy
+// with its own settings (a card for each of several devices, say); hiding a
+// copy removes it.  Cards that read devices say which with wants(), and one
+// request each refresh reads every device the shown cards want:
+//   deviceRecords  Map of device key -> { [field path]: value }; a device the
+//              server no longer has is missing from it (null on servers
+//              without /devices/multikey)
 
 import { el } from '../core/dom.js';
 import * as api from '../core/api.js';
 import * as clock from '../core/clock.js';
+import * as censor from '../core/censor.js';
 import * as settings from '../core/settings.js';
 import { icon } from '../core/icons.js';
 import { dashboardCards } from '../registry/ui.js';
@@ -52,12 +61,18 @@ import { showPane, expandTool } from './panes.js';
 import { dialog, confirm } from './dialog.js';
 import * as loading from './loading.js';
 import { getCurrent } from './environment.js';
+import { devicePicker, fieldPicker } from './devicepicker.js';
+import { maxDashboards, maxTitle, storeVersion, plain, validKey, validPath, instanceCard, newInstanceId,
+    cardSettingList, settingValue, fromPreset, normalizeDashboards, instanceRoom } from './dashstore.js';
 
 const base = 'kismet.device.base';
 const fastSeconds = 5;
 const scanSeconds = 30;
 const bigScanSeconds = 120;
 const bigServer = 20000;
+// Bounds on what the device cards read together
+const maxDeviceKeys = 200;
+const maxDeviceFields = 96;     // room for 40 cards each on its own value and history
 
 // The grid: columns, and the height of a row in pixels (cards span rows)
 const columns = 12;
@@ -67,6 +82,9 @@ const gapPx = 10;
 const gridMinWidth = 1000;
 const minW = 2;
 const minH = 3;
+// Bounds on a saved position, so a damaged setting can't make a page miles long
+const maxH = 60;
+const maxRows = 5000;
 
 export const windows = [
     { id: 300, title: 'the last 5 minutes' },
@@ -163,31 +181,14 @@ function freeSpot(items, w, h) {
     }
 }
 
+// The shared data a card waits for; cards that read devices wait for those
+const needsOf = (entry) => [...(entry?.needs ?? []), ...(typeof entry?.wants === 'function' ? ['deviceRecords'] : [])];
+
 function defaultSize(entry) {
     return {
         w: Math.max(minW, Math.min(columns, entry.w ?? (entry.size === 'wide' ? 6 : 3))),
         h: Math.max(minH, entry.h ?? 5),
     };
-}
-
-// A card's own settings, the well-formed ones
-function cardSettingList(entry) {
-    let list = [];
-    try {
-        list = typeof entry.settings === 'function' ? entry.settings() : entry.settings;
-    } catch (err) {
-        console.error(`dashboard card ${entry.id}: settings failed:`, err);
-    }
-    return Array.isArray(list) ? list.filter((s) => s && typeof s.id === 'string' && typeof s.title === 'string' &&
-        (s.type === 'bool' || (s.type === 'choice' && Array.isArray(s.options) && s.options.length))) : [];
-}
-
-// A stored value, if it's still one the setting allows, else its default
-function settingValue(s, stored) {
-    if (s.type === 'bool')
-        return typeof stored === 'boolean' ? stored : !!s.default;
-    return s.options.some((o) => o.id === stored) ? stored :
-        s.options.some((o) => o.id === s.default) ? s.default : s.options[0].id;
 }
 
 const presets = [
@@ -197,52 +198,42 @@ const presets = [
         cards: { active: { x: 0, y: 0, w: 6, h: 4 }, new: { x: 6, y: 0, w: 6, h: 4 }, map: { x: 0, y: 4, w: 12, h: 16 } },
         cardSettings: { active: { graph: false }, new: { graph: false } } },
 ];
-const maxDashboards = 20;
-const maxTitle = 60;
-
-const plain = (v) => v && typeof v === 'object' && !Array.isArray(v);
-
-// only: cards the dashboard has no place for stay hidden, so cards added
-// later (by plugins) don't turn up on it
-function fromPreset(p) {
-    return { id: p.id, title: p.title, preset: p.id, hideRibbon: !!p.hideRibbon, hideMessages: !!p.hideMessages,
-        only: !!p.only, cards: structuredClone(p.cards ?? {}), hidden: [], cardSettings: structuredClone(p.cardSettings ?? {}) };
-}
-
-// The saved dashboards, checked over, with any preset not seen before.  The
-// first time, the one layout kept before there were dashboards becomes the
-// Overview.  -> { list, active, changed }
+// The saved dashboards, checked over (see js/widgets/dashstore.js)
 function loadDashboards() {
     const saved = settings.get('overview.dashboards', null);
-    const list = [];
-    for (const d of Array.isArray(saved?.list) ? saved.list : []) {
-        if (!plain(d) || typeof d.id !== 'string' || !d.id || d.id.length > 40 || list.some((o) => o.id === d.id) ||
-            list.length >= maxDashboards)
-            continue;
-        const preset = presets.some((p) => p.id === d.preset) && !list.some((o) => o.preset === d.preset) ? d.preset : null;
-        list.push({ id: d.id, title: String(d.title ?? '').trim().slice(0, maxTitle) || 'Dashboard', preset,
-            hideRibbon: d.hideRibbon === true, hideMessages: d.hideMessages === true, only: d.only === true,
-            cards: plain(d.cards) ? d.cards : {},
-            hidden: Array.isArray(d.hidden) ? d.hidden.filter((h) => typeof h === 'string') : [],
-            cardSettings: plain(d.cardSettings) ? d.cardSettings : {} });
-    }
-    let changed = false;
-    presets.forEach((p, i) => {
-        if (list.some((d) => d.preset === p.id))
-            return;
-        const d = fromPreset(p);
-        if (list.some((o) => o.id === d.id))
-            d.id = `${d.id}-${Date.now().toString(36)}`;
-        const old = p.id === 'overview' && !saved ? settings.get('overview.layout', null) : null;
-        if (plain(old)) {
-            d.cards = plain(old.cards) ? old.cards : {};
-            d.hidden = Array.isArray(old.hidden) ? old.hidden.filter((h) => typeof h === 'string') : [];
-        }
-        list.splice(Math.min(i, list.length), 0, d);
-        changed = true;
-    });
-    const active = list.some((d) => d.id === saved?.active) ? saved.active : list[0].id;
-    return { list, active, changed };
+    return normalizeDashboards(saved, presets, saved ? null : settings.get('overview.layout', null));
+}
+
+function writeDashboards(boards, active) {
+    settings.set('overview.dashboards', { v: storeVersion, active, list: boards.list });
+}
+
+// The overview on the page, if it's been made: other parts of the UI add
+// cards through it so its copy of the dashboards stays the one saved
+let live = null;
+
+// The dashboards, for lists elsewhere: [{ id, title }]
+export function dashboardList() {
+    return (live?.boards ?? loadDashboards()).list.map((d) => ({ id: d.id, title: d.title }));
+}
+
+// Add a copy of a multi card to a dashboard, with its settings.  Returns the
+// copy's id, or null when the card can't be added (unknown card, no room).
+export function addCard(cardId, values = {}, dashboardId = null) {
+    const entry = dashboardCards.get(cardId);
+    if (!entry?.multi)
+        return null;
+    if (live)
+        return live.addInstance(entry, values, dashboardId);
+    const boards = loadDashboards();
+    const board = boards.list.find((d) => d.id === dashboardId) ?? boards.list.find((d) => d.id === boards.active);
+    if (!board || instanceRoom(boards.list, board) <= 0)
+        return null;
+    const id = newInstanceId(entry.id, new Set(boards.list.flatMap((d) => d.instances.map((i) => i.id))));
+    board.instances.push({ id, card: entry.id });
+    board.cardSettings[id] = plain(values) ? { ...values } : {};
+    writeDashboards(boards, boards.active);
+    return id;
 }
 
 export function createOverview(container, area = null) {
@@ -279,7 +270,8 @@ export function createOverview(container, area = null) {
     });
     const toolNode = el('span', { class: 'ov-tools' }, editButton, area ? expand.button : null);
 
-    const cards = new Map();   // id -> { entry, node, handle, ready, round, loader, busy, showing }
+    // Card id, or instance id for copies of multi cards -> the card on the page
+    const cards = new Map();   // id -> { id, entry, node, handle, ready, round, loader, busy, showing, setTitle }
     const data = {};
     let visible = false;
     let timer = null;
@@ -296,12 +288,13 @@ export function createOverview(container, area = null) {
     let items = [];
 
     function storeDashboards() {
-        settings.set('overview.dashboards', { active: dash.id, list: boards.list });
+        writeDashboards(boards, dash.id);
     }
     if (boards.changed) {
         storeDashboards();
         settings.remove('overview.layout');
     }
+    live = { boards, addInstance };
 
     function save() {
         dash.cards = Object.fromEntries(items.map((i) => [i.id, { x: i.x, y: i.y, w: i.w, h: i.h }]));
@@ -343,7 +336,7 @@ export function createOverview(container, area = null) {
         for (let n = boards.list.length + 1; !title || boards.list.some((d) => d.title === title); n++)
             title = `Dashboard ${n}`;
         const d = { id: `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, title, preset: null,
-            hideRibbon: false, hideMessages: false, only: false, cards: {}, hidden: [], cardSettings: {} };
+            hideRibbon: false, hideMessages: false, only: false, cards: {}, hidden: [], cardSettings: {}, instances: [] };
         boards.list.push(d);
         useDashboard(d.id);
     }
@@ -359,62 +352,159 @@ export function createOverview(container, area = null) {
         boards.list.splice(i, 1);
         useDashboard(boards.list[Math.max(0, i - 1)].id);
         // Cards drop what they kept for it
-        for (const entry of dashboardCards.list()) {
-            try {
-                entry.forget?.(gone.id);
-            } catch (err) {
-                console.error(`dashboard card ${entry.id}: forget failed:`, err);
-            }
+        for (const entry of dashboardCards.list())
+            forgetCard(entry, gone.id);
+        for (const it of gone.instances)
+            forgetCard(dashboardCards.get(it.card), gone.id, it.id);
+    }
+
+    function forgetCard(entry, board, instance) {
+        try {
+            if (instance === undefined)
+                entry?.forget?.(board);
+            else
+                entry?.forget?.(board, instance);
+        } catch (err) {
+            console.error(`dashboard card ${entry?.id}: forget failed:`, err);
         }
     }
 
-    // The card's settings on this dashboard
-    function cardValues(entry, board) {
+    // A copy of a multi card, with its settings, on `dashboardId` (or the one
+    // showing).  New copies on the dashboard showing open where there's room.
+    function addInstance(entry, values = {}, dashboardId = null) {
+        const board = boards.list.find((d) => d.id === dashboardId) ?? dash;
+        if (instanceRoom(boards.list, board) <= 0)
+            return null;
+        const id = newInstanceId(entry.id, new Set(boards.list.flatMap((d) => d.instances.map((i) => i.id))));
+        board.instances.push({ id, card: entry.id });
+        board.cardSettings[id] = plain(values) ? { ...values } : {};
+        if (board === dash) {
+            build();
+            save();
+            buildEditBar();
+            cards.get(id)?.node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        } else {
+            storeDashboards();
+        }
+        return id;
+    }
+
+    async function removeInstance(id) {
+        const c = cards.get(id);
+        const board = dash;
+        if (!c || !await confirm({ title: 'Remove this card?', ok: 'Remove', danger: true,
+            text: `The ${c.titleText()} card and its settings are removed from ${board.title}.` }))
+            return;
+        board.instances = board.instances.filter((i) => i.id !== id);
+        delete board.cardSettings[id];
+        delete board.cards[id];
+        forgetCard(c.entry, board.id, id);
+        if (board !== dash)
+            return storeDashboards();
+        items = items.filter((i) => i.id !== id);
+        destroyCard(c);
+        cards.delete(id);
+        compact(items);
+        apply();
+        save();
+        buildEditBar();
+    }
+
+    // The card's settings on this dashboard.  set() stores values; the card is
+    // made again with them unless { rebuild: false }.
+    function cardValues(entry, id, board) {
         return {
-            get(id) {
-                const stored = board.cardSettings[entry.id]?.[id];
-                const s = cardSettingList(entry).find((x) => x.id === id);
+            get(key) {
+                const stored = board.cardSettings[id]?.[key];
+                const s = cardSettingList(entry).find((x) => x.id === key);
                 return s ? settingValue(s, stored) : stored;
+            },
+            set(values, { rebuild = true } = {}) {
+                setCardSettings(board, id, values, rebuild);
             },
         };
     }
 
-    function setCardSetting(board, id, key, value) {
-        board.cardSettings[id] = { ...(plain(board.cardSettings[id]) ? board.cardSettings[id] : {}), [key]: value };
+    function setCardSettings(board, id, values, rebuild = true) {
+        if (!plain(values) || !boards.list.includes(board))
+            return;
+        board.cardSettings[id] = { ...(plain(board.cardSettings[id]) ? board.cardSettings[id] : {}), ...values };
         storeDashboards();
         const c = cards.get(id);
-        if (board !== dash || !c)
+        if (!rebuild || board !== dash || !c)
             return;
         destroyCard(c);
-        cards.set(id, makeCard(c.entry));
+        cards.set(id, makeCard(c.entry, id));
         apply();
+        if (visible)
+            refresh();
     }
 
+    // One settings window per card; changes apply at once
+    const settingsOpen = new Map();     // card id -> dialog
+
     function openCardSettings(id) {
-        const entry = cards.get(id)?.entry;
-        if (!entry)
+        const c = cards.get(id);
+        if (!c)
             return;
+        const open = settingsOpen.get(id);
+        if (open?.node.isConnected) {
+            open.raise?.();
+            return;
+        }
+        const entry = c.entry;
         const board = dash;
         const body = el('div', { class: 'ov-card-settings' });
+        const stored = () => board.cardSettings[id] ?? {};
+        const set = (values) => setCardSettings(board, id, values);
+        // Fields depend on the device chosen, so they're drawn again when it changes
+        const fieldSlots = [];
+        const drawFields = () => {
+            for (const { s, slot } of fieldSlots) {
+                const key = settingValue(cardSettingList(entry).find((x) => x.id === s.device) ?? { type: 'device' },
+                    stored()[s.device]);
+                slot.replaceChildren(fieldPicker({ key, value: settingValue(s, stored()[s.id]), id: s.id,
+                    onPick: (path, extra) => set({ [s.id]: path, ...extra }) }));
+            }
+        };
         let group = null;
         for (const s of cardSettingList(entry)) {
             if (s.group && s.group !== group) {
                 group = s.group;
                 body.append(el('h4', {}, s.group));
             }
-            const current = settingValue(s, board.cardSettings[id]?.[s.id]);
+            const current = settingValue(s, stored()[s.id]);
             if (s.type === 'bool') {
                 const box = el('input', { type: 'checkbox', checked: current,
-                    onchange: () => setCardSetting(board, id, s.id, box.checked) });
+                    onchange: () => set({ [s.id]: box.checked }) });
                 body.append(el('label', { class: 'choice-item' }, box, s.title));
-            } else {
+            } else if (s.type === 'choice') {
                 const pick = el('select', {
-                    onchange: () => setCardSetting(board, id, s.id, s.options.find((o) => String(o.id) === pick.value)?.id) },
+                    onchange: () => set({ [s.id]: s.options.find((o) => String(o.id) === pick.value)?.id }) },
                 s.options.map((o) => el('option', { value: String(o.id), selected: o.id === current }, String(o.title))));
                 body.append(el('label', { class: 'field' }, s.title, pick));
+            } else if (s.type === 'text' || s.type === 'number') {
+                const input = el('input', { type: s.type, value: String(current), placeholder: s.placeholder ?? '',
+                    maxlength: s.type === 'text' ? (s.maxLength ?? maxTitle) : null,
+                    min: s.min ?? null, max: s.max ?? null,
+                    onchange: () => set({ [s.id]: s.type === 'number' ? Number(input.value) : input.value.trim() }) });
+                body.append(el('label', { class: 'field' }, s.title, input));
+            } else if (s.type === 'device') {
+                body.append(el('div', { class: 'field' }, el('span', {}, s.title), devicePicker({ value: current, id: s.id,
+                    shown: stored()[`${s.id}_name`],
+                    onPick: (key, extra) => {
+                        set({ [s.id]: key, ...extra });
+                        drawFields();
+                    } })));
+            } else {
+                const slot = el('div');
+                fieldSlots.push({ s, slot });
+                body.append(el('div', { class: 'field' }, el('span', {}, s.title), slot));
             }
         }
-        dialog({ title: `${entry.title} on ${board.title}`, body, className: 'ov-settings-dialog' });
+        drawFields();
+        settingsOpen.set(id, dialog({ title: `${c.titleText()} on ${board.title}`, body,
+            className: 'ov-settings-dialog', onClose: () => settingsOpen.delete(id) }));
     }
 
     // What cards can do beyond drawing
@@ -426,29 +516,37 @@ export function createOverview(container, area = null) {
         },
     };
 
-    function makeCard(entry) {
+    function makeCard(entry, id = entry.id) {
+        const instance = id !== entry.id ? id : undefined;
         const body = el('div', { class: 'ov-card-body' });
         const main = el('div', { class: 'ov-card-main' }, body);
-        const hideButton = el('button', { class: 'icon-button ov-hide', title: 'Hide this card',
-            onclick: () => hideCard(entry.id) }, icon('close'));
+        const hideButton = el('button', { class: 'icon-button ov-hide', title: instance ? 'Remove this card' : 'Hide this card',
+            onclick: () => hideCard(id) }, icon('close'));
         const moveButtons = [
-            el('button', { class: 'icon-button ov-move', title: 'Move up', onclick: () => moveCard(entry.id, -1) }, icon('up')),
-            el('button', { class: 'icon-button ov-move', title: 'Move down', onclick: () => moveCard(entry.id, 1) }, icon('down')),
+            el('button', { class: 'icon-button ov-move', title: 'Move up', onclick: () => moveCard(id, -1) }, icon('up')),
+            el('button', { class: 'icon-button ov-move', title: 'Move down', onclick: () => moveCard(id, 1) }, icon('down')),
         ];
         const gear = cardSettingList(entry).length ? el('button', { class: 'icon-button ov-settings',
-            title: 'Settings for this card', onclick: () => openCardSettings(entry.id) }, icon('gear')) : null;
-        const title = el('h3', { class: 'ov-card-title' }, el('span', {}, entry.title), ...moveButtons, gear, hideButton);
+            title: 'Settings for this card', onclick: () => openCardSettings(id) }, icon('gear')) : null;
+        const titleText = el('span', {}, entry.title);
+        const title = el('h3', { class: 'ov-card-title' }, titleText, ...moveButtons, gear, hideButton);
         const resizer = el('span', { class: 'ov-resize', title: 'Drag to resize', 'aria-hidden': 'true' });
-        const node = el('section', { class: ['ov-card', entry.fill ? 'ov-fill' : null], dataset: { card: entry.id } },
-            title, main, resizer);
+        const node = el('section', { class: ['ov-card', entry.fill ? 'ov-fill' : null],
+            dataset: instance ? { card: entry.id, instance } : { card: entry.id } }, title, main, resizer);
+        // A copy names itself (its device, say); the card's title until then
+        const setTitle = (text) => {
+            titleText.textContent = typeof text === 'string' && text.trim() ? text.trim().slice(0, 120) : entry.title;
+            titleText.title = titleText.textContent;
+        };
         let handle = null;
         try {
-            handle = entry.create(body, { actions, settings: cardValues(entry, dash), dashboard: dash.id }) ?? null;
+            handle = entry.create(body, { actions, settings: cardValues(entry, id, dash), dashboard: dash.id, instance,
+                setTitle, openSettings: () => openCardSettings(id) }) ?? null;
         } catch (err) {
             console.error(`dashboard card ${entry.id} failed:`, err);
         }
-        title.addEventListener('pointerdown', (e) => startDrag(e, entry.id, 'move'));
-        resizer.addEventListener('pointerdown', (e) => startDrag(e, entry.id, 'resize'));
+        title.addEventListener('pointerdown', (e) => startDrag(e, id, 'move'));
+        resizer.addEventListener('pointerdown', (e) => startDrag(e, id, 'resize'));
         if (typeof entry.onClick === 'function') {
             node.classList.add('clickable');
             node.tabIndex = 0;
@@ -469,7 +567,8 @@ export function createOverview(container, area = null) {
                     run(e);
             });
         }
-        const c = { entry, node, handle, ready: false, round: 0, showing: false,
+        const c = { id, entry, node, handle, ready: false, round: 0, showing: false, settings: cardValues(entry, id, dash),
+            titleText: () => titleText.textContent,
             loader: loading.overlay(main, entry.loading ?? 'text', { label: `Loading ${entry.title.toLowerCase()}` }),
             busy: loading.busyBar(node) };
         // Data other cards already loaded draws it straight away
@@ -491,7 +590,7 @@ export function createOverview(container, area = null) {
     function syncShown() {
         const on = new Set(visible ? items.map((i) => i.id) : []);
         for (const c of cards.values()) {
-            const want = on.has(c.entry.id);
+            const want = on.has(c.id);
             if (want === c.showing)
                 continue;
             c.showing = want;
@@ -508,7 +607,7 @@ export function createOverview(container, area = null) {
 
     // Draw a card once everything it needs is in
     function deliver(c) {
-        if (!(c.entry.needs ?? []).every((n) => n in data))
+        if (!needsOf(c.entry).every((n) => n in data))
             return;
         data.now = clock.isKnown() ? clock.now() : Date.now() / 1000;
         try {
@@ -524,8 +623,21 @@ export function createOverview(container, area = null) {
 
     // Cards from the registry, placed where the user left them; new ones go
     // in the first free spot
-    function build() {
+    // The cards of the dashboard: [{ id, entry, instance }], each card once,
+    // then the copies of multi cards whose module is loaded
+    function dashboardEntries() {
         const list = dashboardCards.list();
+        const out = list.filter((entry) => !entry.multi).map((entry) => ({ id: entry.id, entry, instance: false }));
+        for (const it of dash.instances) {
+            const entry = dashboardCards.get(it.card);
+            if (entry?.multi)
+                out.push({ id: it.id, entry, instance: true });
+        }
+        return out;
+    }
+
+    function build() {
+        const list = dashboardEntries();
         const ids = new Set(list.map((c) => c.id));
         for (const [id, c] of cards) {
             if (!ids.has(id)) {
@@ -533,31 +645,31 @@ export function createOverview(container, area = null) {
                 cards.delete(id);
             }
         }
-        for (const entry of list) {
-            const c = cards.get(entry.id);
+        for (const { id, entry } of list) {
+            const c = cards.get(id);
             if (!c || c.entry !== entry) {
                 if (c)
                     destroyCard(c);
-                cards.set(entry.id, makeCard(entry));
+                cards.set(id, makeCard(entry, id));
             }
         }
 
         const next = [];
-        for (const entry of list) {
-            if (hidden.has(entry.id))
+        for (const { id, entry, instance } of list) {
+            if (hidden.has(id))
                 continue;
-            const p = positions.get(entry.id);
-            if (!p && (dash.only || entry.defaultHidden)) {
-                hidden.add(entry.id);
+            const p = positions.get(id);
+            if (!p && !instance && (dash.only || entry.defaultHidden)) {
+                hidden.add(id);
                 continue;
             }
             const size = defaultSize(entry);
             if (p && [p.x, p.y, p.w, p.h].every(Number.isFinite)) {
                 const w = Math.max(minW, Math.min(columns, p.w));
-                next.push({ id: entry.id, x: Math.max(0, Math.min(columns - w, p.x)), y: Math.max(0, p.y),
-                    w, h: Math.max(minH, p.h) });
+                next.push({ id, x: Math.max(0, Math.min(columns - w, p.x)), y: Math.max(0, Math.min(maxRows, p.y)),
+                    w, h: Math.max(minH, Math.min(maxH, p.h)) });
             } else {
-                next.push({ id: entry.id, ...size, new: true });
+                next.push({ id, ...size, new: true });
             }
         }
         // Known positions first, then the new cards fill in
@@ -610,7 +722,12 @@ export function createOverview(container, area = null) {
         syncShown();
     }
 
+    // Copies of multi cards are removed instead
     function hideCard(id) {
+        if (instanceCard(id) !== null) {
+            removeInstance(id);
+            return;
+        }
         hidden.add(id);
         items = items.filter((i) => i.id !== id);
         compact(items);
@@ -653,15 +770,28 @@ export function createOverview(container, area = null) {
     }
 
     function buildEditBar() {
+        // Hidden cards, and cards that can be added again and again while there's room
+        const shownHidden = [...hidden].filter((id) => cards.has(id));
+        const room = instanceRoom(boards.list, dash);
+        const multis = dashboardCards.list().filter((entry) => entry.multi);
         const add = el('select', { 'aria-label': 'Add a card',
             onchange: () => {
-                if (add.value)
-                    showCard(add.value);
+                const v = add.value;
+                if (v.startsWith('new:')) {
+                    const id = addInstance(dashboardCards.get(v.slice(4)));
+                    if (id)
+                        openCardSettings(id);
+                } else if (v) {
+                    showCard(v);
+                }
             } },
-        el('option', { value: '' }, hidden.size ? 'Add a card…' : 'All cards are showing'),
-        [...hidden].filter((id) => cards.has(id)).map((id) =>
-            el('option', { value: id, title: cards.get(id).entry.description || null }, cards.get(id).entry.title)));
-        add.disabled = !hidden.size;
+        el('option', { value: '' }, shownHidden.length || (room && multis.length) ? 'Add a card…' : 'All cards are showing'),
+        shownHidden.map((id) =>
+            el('option', { value: id, title: cards.get(id).entry.description || null }, cards.get(id).entry.title)),
+        multis.map((entry) => el('option', { value: `new:${entry.id}`, disabled: !room,
+            title: room ? entry.description || null : 'This dashboard has as many of these cards as it can hold' },
+        `${entry.title} (add one)`)));
+        add.disabled = !shownHidden.length && !(room && multis.length);
         const name = el('input', { type: 'text', class: 'ov-dash-name', maxlength: maxTitle, value: dash.title,
             'aria-label': 'Dashboard name',
             onchange: () => {
@@ -690,11 +820,15 @@ export function createOverview(container, area = null) {
     }
 
     // Back to the preset's layout and card settings, or to every card for
-    // the user's own dashboards
+    // the user's own dashboards.  Copies of multi cards stay, with their
+    // settings, and are placed again.
     function resetLayout() {
         const p = presets.find((x) => x.id === dash.preset);
         const fresh = p ? fromPreset(p) : { cards: {}, cardSettings: {} };
         dash.cards = fresh.cards;
+        for (const it of dash.instances)
+            if (plain(dash.cardSettings[it.id]))
+                fresh.cardSettings[it.id] = dash.cardSettings[it.id];
         dash.cardSettings = fresh.cardSettings;
         positions = new Map(Object.entries(dash.cards));
         hidden = new Set();
@@ -773,7 +907,7 @@ export function createOverview(container, area = null) {
                 c.node.style.transform = `translate(${rect.left + dx - cell.left}px, ${rect.top + dy - cell.top}px)`;
             } else {
                 it.w = Math.max(minW, Math.min(columns - it.x, Math.round(start.w + dx / colStep)));
-                it.h = Math.max(minH, Math.round(start.h + dy / rowStep));
+                it.h = Math.max(minH, Math.min(maxH, Math.round(start.h + dy / rowStep)));
                 pushDown(items, it);
                 compact(items, it);
                 apply(false);
@@ -812,7 +946,7 @@ export function createOverview(container, area = null) {
     function needed() {
         const set = new Set();
         for (const it of items)
-            for (const n of cards.get(it.id)?.entry.needs ?? [])
+            for (const n of needsOf(cards.get(it.id)?.entry))
                 set.add(n);
         return set;
     }
@@ -825,6 +959,53 @@ export function createOverview(container, area = null) {
         return Array.isArray(list) ? list : [];
     }
 
+    // Every device the shown cards want, in one request, with the fields they
+    // want renamed short on the way and back
+    async function readDevices(shown, options) {
+        const keys = new Set();
+        const paths = new Set();
+        for (const c of shown) {
+            if (typeof c.entry.wants !== 'function')
+                continue;
+            let w = null;
+            try {
+                w = c.entry.wants(c.settings);
+            } catch (err) {
+                console.error(`dashboard card ${c.entry.id}: wants failed:`, err);
+            }
+            for (const k of Array.isArray(w?.devices) ? w.devices : [])
+                if (validKey(k) && keys.size < maxDeviceKeys)
+                    keys.add(k.toUpperCase());
+            for (const p of Array.isArray(w?.fields) ? w.fields : [])
+                if (validPath(p) && paths.size < maxDeviceFields)
+                    paths.add(p);
+        }
+        const out = new Map();
+        if (!keys.size)
+            return out;
+        const order = [...paths];
+        const fields = [[`${base}.key`, 'key'], ...order.map((p, i) => [p, `f${i}`])];
+        const reply = await orMissing(api.post('devices/multikey/as-object/devices.json',
+            { devices: [...keys], fields }, {}, options));
+        if (reply === null)
+            return null;
+        for (const [k, rec] of Object.entries(plain(reply) ? reply : {})) {
+            if (!plain(rec))
+                continue;
+            const r = {};
+            order.forEach((p, i) => {
+                if (!(`f${i}` in rec))
+                    return;
+                r[p] = rec[`f${i}`];
+                // Censor mode learns names by their field names, which the short ones hide
+                if (r[p] === null || typeof r[p] !== 'object')
+                    censor.learn({ [p.split('/').pop()]: r[p] });
+            });
+            out.set(String(typeof rec.key === 'string' ? rec.key : k).toUpperCase(), r);
+        }
+        return out;
+    }
+
     let round = 0;
 
     async function refresh() {
@@ -834,11 +1015,14 @@ export function createOverview(container, area = null) {
         const thisRound = ++round;
         try {
             const want = needed();
+            const shown = items.map((it) => cards.get(it.id)).filter(Boolean);
             const fetch = new Map();
             for (const name of want) {
                 if (loaders[name])
                     fetch.set(name, loaders[name]);
             }
+            if (want.has('deviceRecords'))
+                fetch.set('deviceRecords', (options) => readDevices(shown, options));
             // The device scan is the expensive one; it runs less often, and
             // less still on servers with many devices
             if (want.has('devices')) {
@@ -850,9 +1034,8 @@ export function createOverview(container, area = null) {
                 }
             }
 
-            const shown = items.map((it) => cards.get(it.id)).filter(Boolean);
             const pending = new Set(fetch.keys());
-            const waitsOn = (c) => (c.entry.needs ?? []).some((n) => pending.has(n));
+            const waitsOn = (c) => needsOf(c.entry).some((n) => pending.has(n));
             const refreshing = shown.filter((c) => c.ready && waitsOn(c));
             refreshing.forEach((c) => c.busy.start());
 
@@ -860,7 +1043,7 @@ export function createOverview(container, area = null) {
             const settle = (name) => {
                 pending.delete(name);
                 for (const c of shown) {
-                    if (c.round === thisRound || !(c.entry.needs ?? []).includes(name) || waitsOn(c))
+                    if (c.round === thisRound || !needsOf(c.entry).includes(name) || waitsOn(c))
                         continue;
                     c.round = thisRound;
                     if (refreshing.includes(c))
@@ -875,7 +1058,7 @@ export function createOverview(container, area = null) {
             await Promise.allSettled([...fetch].map(([name, load]) => load(options).then((v) => {
                 data[name] = v;
                 for (const c of shown)
-                    if (!c.ready && (c.entry.needs ?? []).includes(name))
+                    if (!c.ready && needsOf(c.entry).includes(name))
                         c.loader.retry();
                 settle(name);
             }, (err) => {
@@ -888,7 +1071,7 @@ export function createOverview(container, area = null) {
                 }
                 failures.push(err);
                 for (const c of shown)
-                    if (!c.ready && (c.entry.needs ?? []).includes(name))
+                    if (!c.ready && needsOf(c.entry).includes(name))
                         c.loader.error(err?.message ?? String(err));
                 settle(name);
             })));
@@ -930,6 +1113,8 @@ export function createOverview(container, area = null) {
             syncShown();
         },
         destroy() {
+            if (live?.boards === boards)
+                live = null;
             clearInterval(timer);
             visible = false;
             chrome();
