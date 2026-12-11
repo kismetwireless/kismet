@@ -444,7 +444,12 @@ public:
     // Send the hop pattern or the fixed channel the source had again.  A capture tool
     // started by a new open sits on one channel until it's told to hop, so anything that
     // re-opens a source (the open_source API, a plugin) calls this after a successful open.
+    // A source whose hopping was never decided (its first open failed, or a hop option was
+    // overridden since) gets that done now, as a first open would.
     void reapply_channel_config();
+
+    // Set by the tracker once it has decided hopping for this source while it ran
+    void set_hop_calculated() { hop_calculated = true; }
 
     // Override one source-definition option, to take effect on the NEXT open.
     // Public wrapper over the protected update_source_definition()
@@ -1339,6 +1344,10 @@ protected:
     // Ask the source to hop on the shared slot grid, and how often to report hop timing
     std::atomic<bool> hop_sync{false};
     unsigned int hop_report_ms{0};
+
+    // Hopping has been decided for this source (datasource_tracker::calculate_source_hopping);
+    // cleared by an override that changes a hop option, so the next open decides again
+    std::atomic<bool> hop_calculated{false};
 
     // Sensor report interval sent in the last open request, 0 if none; reports are
     // only taken after asking for them, and a malformed one is logged once

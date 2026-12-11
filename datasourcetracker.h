@@ -440,6 +440,10 @@ public:
     // source has it), or an empty string.  Takes dst_lock: never call it with ext_mutex held.
     std::string replace_source_uuid(shared_datasource in_source, const uuid& in_prev_uuid);
 
+    // Work out channel hopping and the channel split for a running source; true when it was
+    // told to hop.  Takes dst_lock: never call it with ext_mutex held.
+    bool calculate_source_hopping(shared_datasource in_ds);
+
     // Remote capture info
     bool remote_enabled() const {
         return remotecap_enabled;
@@ -518,10 +522,6 @@ protected:
     std::map<uuid, unsigned int> uuid_source_num_map;
 
     std::shared_ptr<datasource_tracker_defaults> config_defaults;
-
-    // Re-assign channel hopping because we've opened a new source
-    // and want to do channel split
-    void calculate_source_hopping(shared_datasource in_ds);
 
     std::string hop_group_mismatch(shared_datasource leader, shared_datasource ds);
 
