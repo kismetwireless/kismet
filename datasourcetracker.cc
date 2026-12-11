@@ -2506,8 +2506,14 @@ public:
                 auto ds_hopchans = ds->get_source_hop_vec();
                 int ds_offt = (ds_hopchans->size() / units.size()) * u;
 
-                ds->set_channel_hop(dst->definition_hop_rate(ds), ds_hopchans,
-                        defaults->get_random_channel_order(), ds_offt, 0, NULL);
+                // Peers already hopping keep the rate and order they run with, which may
+                // have been set through the API; only their offset moves
+                if (ds != initial_ds && ds->get_source_hopping())
+                    ds->set_channel_hop(ds->get_source_hop_rate(), ds_hopchans,
+                            ds->get_source_hop_shuffle(), ds_offt, 0, NULL);
+                else
+                    ds->set_channel_hop(dst->definition_hop_rate(ds), ds_hopchans,
+                            defaults->get_random_channel_order(), ds_offt, 0, NULL);
             }
         }
     }
@@ -2654,24 +2660,33 @@ std::vector<shared_datasource> datasource_tracker::hop_group_peers(shared_dataso
     return peers;
 }
 
-void datasource_tracker::calculate_source_hopping(shared_datasource in_ds) {
+bool datasource_tracker::calculate_source_hopping(shared_datasource in_ds) {
     // Failed sources are merged so they can be re-opened, but there's nothing to configure
+    // until then; their re-open calls this through reapply_channel_config
     if (!in_ds->get_source_running())
-        return;
+        return false;
+
+    // Once hopping is decided, on or off, a re-open restores that instead of deciding again
 
     if (!in_ds->get_definition_opt_bool("channel_hop", true)) {
         // Source doesn't hop regardless of defaults
-        return;
+        in_ds->set_hop_calculated();
+        return false;
     }
 
-    // Nothing to hop between
+    // Nothing to hop between yet; a later open may report channels, and decides then
     auto hop_vec = in_ds->get_source_hop_vec();
     if (hop_vec == nullptr || hop_vec->size() == 0)
-        return;
+        return false;
+
+    in_ds->set_hop_calculated();
+
+    if (!config_defaults->get_hop())
+        return false;
 
     // Turn on channel hopping if we do that; without splitting every source gets offset 0,
     // and the worker still works out the hop groups
-    if (config_defaults->get_hop() && in_ds->get_source_builder()->get_tune_capable() &&
+    if (in_ds->get_source_builder()->get_tune_capable() &&
             in_ds->get_source_builder()->get_hop_capable()) {
         dst_chansplit_worker worker(this, config_defaults, in_ds,
                 config_defaults->get_split_same_sources());
@@ -2696,7 +2711,11 @@ void datasource_tracker::calculate_source_hopping(shared_datasource in_ds) {
                         return 0;
                     });
         }
+
+        return true;
     }
+
+    return false;
 }
 
 double datasource_tracker::definition_hop_rate(shared_datasource in_ds) {
