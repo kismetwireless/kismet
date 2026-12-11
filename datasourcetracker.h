@@ -422,6 +422,9 @@ public:
     // The hop rate for a source: its channel_hoprate= option, else the configured default
     double definition_hop_rate(shared_datasource in_ds);
 
+    // The rate a source hops at now, or definition_hop_rate() if it hasn't hopped
+    double current_or_definition_hop_rate(shared_datasource in_ds);
+
     // Set the hop group state of every grouped source among the running sources
     void update_hop_groups(const std::vector<shared_datasource>& running);
 

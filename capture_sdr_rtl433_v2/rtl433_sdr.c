@@ -16,15 +16,24 @@
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
-/* rtl_433's sdr.c, unmodified, with two accessors for its private struct sdr_dev:
- * the USB strings of the device actually opened, so the helper can check it is the
- * one it resolved, and a cancel for other threads.  Built with the vendored flags,
- * as rtl433_core.c is. */
+/* rtl_433's sdr.c, unmodified, with accessors for its private struct sdr_dev: the
+ * USB strings of the device actually opened, so the helper can check it is the one it
+ * resolved, the tuner type, and a cancel for other threads.  Built with the vendored
+ * flags, as rtl433_core.c is. */
 
 #include "rtl_433/src/sdr.c"
 
 int kis_rtl433_sdr_usb_strings(sdr_dev_t *dev, char *manuf, char *product, char *serial);
 int kis_rtl433_sdr_cancel(sdr_dev_t *dev);
+int kis_rtl433_sdr_tuner(sdr_dev_t *dev);
+
+/* librtlsdr's enum rtlsdr_tuner, RTLSDR_TUNER_UNKNOWN (0) without a device */
+int kis_rtl433_sdr_tuner(sdr_dev_t *dev) {
+    if (dev == NULL || dev->rtlsdr_dev == NULL)
+        return 0;
+
+    return (int) rtlsdr_get_tuner_type(dev->rtlsdr_dev);
+}
 
 /* sdr_stop_sync without its write to dev->running, which the read thread also
  * writes; rtlsdr_cancel_async is librtlsdr's cross-thread stop */

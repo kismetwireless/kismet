@@ -292,6 +292,10 @@ int rtl433_acq_stop(rtl433_acq_t *acq, uint64_t deadline_ms) {
     return 0;
 }
 
+int rtl433_acq_running(const rtl433_acq_t *acq) {
+    return acq != NULL && acq->started;
+}
+
 unsigned long rtl433_acq_buffers(rtl433_acq_t *acq) {
     unsigned long n;
 

@@ -36,8 +36,9 @@ extern "C" {
  * at a time; rtl_433's log hook is process wide, so only one engine may exist at
  * a time (a second new fails), and every thread that can log (the SDR's) must be
  * joined before it is freed.  sdr.c is built without THREADS and takes no locks: the
- * device is tuned only before its read loop starts.  It knows nothing about the capture framework, so
- * tests drive it from files. */
+ * device is tuned only while no read loop runs (before it starts, or after it was joined
+ * for a retune).  It knows nothing about the capture framework, so tests drive it from
+ * files. */
 
 /* rtl_433 -s 1024k, as the server's channel_span expects */
 #define KIS_RTL433_SAMPLE_RATE 1024000u
@@ -124,6 +125,28 @@ int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
 
 /* The open device (struct sdr_dev), or NULL */
 struct sdr_dev *kis_rtl433_engine_sdr(kis_rtl433_engine_t *eng);
+
+/* The open device's librtlsdr tuner type (enum rtlsdr_tuner), 0 (unknown) without one */
+int kis_rtl433_engine_tuner(kis_rtl433_engine_t *eng);
+
+/* The frequency the engine decodes for: the open's, or the last retune_end's */
+uint32_t kis_rtl433_engine_frequency(kis_rtl433_engine_t *eng);
+
+/* Retuning, only while no read loop runs on the device:
+ *   retune_begin: end the input at the old frequency (as flush), so a package in flight
+ *     completes or fails with the old label and no demodulator state carries over;
+ *   tune_sdr: tune the device and reset its buffer; KIS_RTL433_TUNE_FREQ_FAILED when the
+ *     tune itself failed (or there is no device), KIS_RTL433_TUNE_RESET_FAILED when only the
+ *     reset did.  After either the device (and the label sdr.c gives its buffers) is at an
+ *     unknown frequency until a tune succeeds;
+ *   retune_end: the engine follows the new frequency, including rtl_433's choice of FSK
+ *     pulse detector (above 800 MHz). */
+#define KIS_RTL433_TUNE_FREQ_FAILED -1
+#define KIS_RTL433_TUNE_RESET_FAILED -2
+
+void kis_rtl433_engine_retune_begin(kis_rtl433_engine_t *eng);
+int kis_rtl433_engine_tune_sdr(kis_rtl433_engine_t *eng, uint32_t hz);
+void kis_rtl433_engine_retune_end(kis_rtl433_engine_t *eng, uint32_t hz);
 
 /* The vendored code is built with -Dexit=kis_rtl433_exit.  It runs the hook, if
  * set, then writes the code to stderr and calls _exit(1).  Set the hook before

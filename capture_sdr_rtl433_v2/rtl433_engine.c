@@ -42,6 +42,7 @@ static const unsigned int kis_rtl433_num_decoders = 0 DEVICES;
 
 /* rtl433_sdr.c */
 int kis_rtl433_sdr_usb_strings(sdr_dev_t *dev, char *manuf, char *product, char *serial);
+int kis_rtl433_sdr_tuner(sdr_dev_t *dev);
 
 typedef struct {
     int level;
@@ -487,4 +488,42 @@ int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
 
 struct sdr_dev *kis_rtl433_engine_sdr(kis_rtl433_engine_t *eng) {
     return (eng != NULL && eng->cfg != NULL) ? eng->cfg->dev : NULL;
+}
+
+int kis_rtl433_engine_tuner(kis_rtl433_engine_t *eng) {
+    return kis_rtl433_sdr_tuner(kis_rtl433_engine_sdr(eng));
+}
+
+uint32_t kis_rtl433_engine_frequency(kis_rtl433_engine_t *eng) {
+    return eng != NULL ? eng->frequency : 0;
+}
+
+void kis_rtl433_engine_retune_begin(kis_rtl433_engine_t *eng) {
+    kis_rtl433_engine_flush(eng);
+}
+
+int kis_rtl433_engine_tune_sdr(kis_rtl433_engine_t *eng, uint32_t hz) {
+    struct sdr_dev *dev = kis_rtl433_engine_sdr(eng);
+
+    if (dev == NULL)
+        return KIS_RTL433_TUNE_FREQ_FAILED;
+
+    /* Quiet: the helper reports the outcome */
+    if (sdr_set_center_freq(dev, hz, 0) < 0)
+        return KIS_RTL433_TUNE_FREQ_FAILED;
+
+    if (sdr_reset(dev, 0) < 0)
+        return KIS_RTL433_TUNE_RESET_FAILED;
+
+    return 0;
+}
+
+void kis_rtl433_engine_retune_end(kis_rtl433_engine_t *eng, uint32_t hz) {
+    if (eng == NULL || eng->cfg == NULL)
+        return;
+
+    eng->frequency = hz;
+    eng->cfg->frequency[0] = hz;
+    eng->cfg->frequency_index = 0;
+    eng->cfg->center_frequency = hz;
 }
