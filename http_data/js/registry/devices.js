@@ -63,3 +63,19 @@ export const channelNames = createRegistry('channelNames', {
 export const sourceChannels = createRegistry('sourceChannels', {
     required: ['match', 'frequency'],
 });
+
+// The server's history (an RRD) of a device value, for graphs of it on the
+// Overview's device cards.  A value with an RRD beside it named <field>_rrd
+// is found without one; add one when the RRD is named otherwise, or holds
+// changes, or the value is a counter.
+//   id, priority (lower is suggested first for a new card),
+//   field: the value's path, like 'meter.device/meter.device.consumption'
+//   rrd: the RRD's path
+//   kind: 'value' (the RRD holds readings; the default) or 'change' (it
+//     holds how much was added in each interval, like packets)
+//   counter: true for a value that only goes up (a meter reading), so its
+//     graph shows the change per interval unless the user picks the reading
+export const deviceHistory = createRegistry('deviceHistory', {
+    required: ['field', 'rrd'],
+    defaults: { kind: 'value', counter: false },
+});

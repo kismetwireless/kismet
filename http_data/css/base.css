@@ -1295,6 +1295,38 @@ body.ov-no-messages #split, body.ov-no-messages #bottom { display: none; }
 
 .ov-settings-dialog .ov-card-settings { display: flex; flex-direction: column; gap: 0.4rem; min-width: 16rem; }
 .ov-card-settings h4 { margin: 0.6rem 0 0; }
+.ov-card-settings > .field { display: flex; flex-direction: column; gap: 0.25rem; }
+.ov-settings-dialog .ov-card-settings { max-width: min(28rem, calc(100vw - 3rem)); }
+
+/* Device cards (js/base/devicecards.js) and their device and value pickers (js/widgets/devicepicker.js) */
+.dc-picker, .dc-fields { display: flex; flex-direction: column; gap: 0.3rem; min-width: 0; }
+.dc-picker input[type=search], .dc-fields select { width: 100%; box-sizing: border-box; }
+.dc-picked { font-weight: 600; overflow-wrap: anywhere; }
+.dc-results { display: flex; flex-direction: column; max-height: 14rem; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; }
+.dc-results:empty { display: none; }
+.dc-result {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 0.05rem; text-align: left;
+    border: none; border-bottom: 1px solid var(--border); border-radius: 0; background: none; padding: 0.3rem 0.5rem; min-width: 0;
+}
+.dc-result:last-child { border-bottom: none; }
+.dc-result:hover, .dc-result:focus-visible { background: var(--row-hover); }
+.dc-result.active { background: var(--accent-soft); }
+.dc-result-name, .dc-result-info { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dc-result-info { font-size: 0.82em; }
+.dc-note:empty { display: none; }
+.dc-card { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+.dc-card .big-stat-value { min-width: 6ch; overflow-wrap: anywhere; }
+.dc-card.dc-gone .big-stat-value, .dc-card.dc-gone .history-graph { opacity: 0.45; }
+.dc-graph-title { font-size: 0.8rem; flex: none; }
+.dc-footer { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.1rem 0.6rem; flex: none; margin-top: auto; font-size: 0.8rem; min-width: 0; }
+.dc-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dc-status { overflow-wrap: anywhere; }
+.dc-find { padding: 0 0.5em; font-size: 0.9em; }
+.dc-find[hidden], .dc-packets[hidden] { display: none; }
+.dc-button { display: flex; flex-direction: column; align-items: flex-start; gap: 0.35rem; }
+.dc-button-info { font-size: 0.82rem; overflow-wrap: anywhere; }
+.dc-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem; }
+.dc-empty p { margin: 0; }
 
 /* 12 columns, rows of 30px with 10px gaps; cards are placed by the script */
 .overview-grid {

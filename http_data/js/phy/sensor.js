@@ -110,6 +110,12 @@ export function register(kismet) {
 
     ui.phyColors.add({ id: 'RFSENSOR', title: 'RF sensors', color: '#ffb3cc', enabled: true });
 
+    // Totals that only go up; device cards graph them per interval.  Other
+    // readings are found by the RRD beside them.
+    for (const [id, group, field] of [['rain', 'weatherstation', 'rain'], ['strikes', 'lightningsensor', 'lightning_strike_count']])
+        ui.deviceHistory.add({ id: `sensor_${id}`, priority: 10, field: `${s}/${s}.${group}/${s}.${field}`,
+            rrd: `${s}/${s}.${group}/${s}.${field}_rrd`, counter: true });
+
     const c = `${s}/${s}.common`;
     const therm = `${s}/${s}.thermometer`;
     const moist = `${s}/${s}.moisturesensor`;

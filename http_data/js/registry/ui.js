@@ -110,19 +110,44 @@ export const mapOverlays = createRegistry('mapOverlays', {
 //     bottom, each a name or { kind, rows }; 'text' if not given,
 //   settings: optional; the card's own settings, kept for each dashboard, as
 //     a list or a function returning one (for choices that come and go):
-//     { id, title, type: 'bool' | 'choice', default, options: [{ id, title }]
-//     for a choice, group: optional heading they're listed under }.
+//     { id, title, type, default, group: optional heading they're listed under }
+//     where type is
+//       'bool', 'choice' (with options: [{ id, title }]),
+//       'text' (maxLength, 60 if not given; placeholder), 'number' (min, max),
+//       'device': a device, chosen by searching; the value is its key, and
+//         <id>_name, <id>_mac and <id>_phy are kept with it,
+//       'deviceField': a value of the device chosen in the 'device' setting
+//         named by `device`; the value is its path, and <id>_rrd (the RRD
+//         beside it, or '') and <id>_title (its name) are kept with it.
 //     Arranging the cards gives the card a settings button; the card is
 //     made again when one changes.
-//   create(body, { actions, settings, dashboard }) -> { update(data), show(), hide(), destroy() }
+//   multi: true for a card that can be added many times to a dashboard,
+//     each copy with its own settings (a card per device, say).  Copies are
+//     added from the add-a-card list or with kismet.widgets.overview.addCard(),
+//     and removed instead of hidden; at most 40 on a dashboard, 200 in all.
+//   wants(settings): optional; the devices and fields the card reads, as
+//     { devices: [key, ...], fields: [path, ...] }.  The shown cards' wants are
+//     read in one request each refresh, into data.deviceRecords: a Map of
+//     device key (upper case) -> { [path]: value }, without the devices the
+//     server no longer has; null on servers without /devices/multikey.
+//   create(body, { actions, settings, dashboard, instance, setTitle, openSettings })
+//       -> { update(data), show(), hide(), destroy() }
 //     update() is first called once all of `needs` has arrived; show() and
 //     hide() (optional) as the card comes on and off screen
 //     actions.showTab(id) (a pane id, or the id given to kismet.ui.addTable),
 //     actions.showDevices(viewId)
-//     settings.get(id): the card's value of one of its settings
+//     settings.get(id): the card's value of one of its settings (validated
+//       for the setting's type; other values kept with the card come back
+//       as stored, so check them)
+//     settings.set({ id: value, ... }, { rebuild }): keep values; the card is
+//       made again with them unless rebuild is false
 //     dashboard: the id of the dashboard the card is on, for state of its own
-//   forget(dashboard): optional; a dashboard was deleted, so drop what the
-//     card kept for it
+//     instance: for a multi card, this copy's id; undefined otherwise
+//     setTitle(text): the card's title (its own title if empty)
+//     openSettings(): open the card's settings
+//   forget(dashboard, instance): optional; a dashboard was deleted, or (with
+//     an instance) a copy of a multi card removed, so drop what the card
+//     kept for it
 //   onClick(actions): optional; clicking anywhere on the card (except its
 //     own buttons and links, and while arranging) calls it
 export const dashboardCards = createRegistry('dashboardCards', {
