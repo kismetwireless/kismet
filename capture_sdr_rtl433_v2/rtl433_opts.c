@@ -142,13 +142,15 @@ int rtl433_match_device(const rtl433_iface_t *iface, int count, rtl433_serial_fn
 }
 
 int rtl433_parse_freq(const char *s, size_t len, uint32_t *hz, char *err, size_t err_sz) {
-    char buf[OPT_VAL_MAX];
+    /* A strict channel plus blanks around it, so every channel is a channel= value */
+    char buf[RTL433_CHANNEL_LEN + 1 + 16];
     char *num, *end = NULL, *unit;
     double v, scale = 1.0;
+    long long r;
     size_t n;
 
     if (copy_val(buf, sizeof(buf), s, len) < 0)
-        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz or nnnMHz");
+        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz, nnnMHz or nnnGHz");
 
     /* Spaces and tabs around the value and before the unit, and a leading '+', as the old
      * helper's sscanf took them */
@@ -165,12 +167,12 @@ int rtl433_parse_freq(const char *s, size_t len, uint32_t *hz, char *err, size_t
     /* Otherwise plain decimal: no '-', hex, inf or nan, which strtod also takes */
     if ((!is_digit(num[0]) && !(num[0] == '.' && is_digit(num[1]))) ||
             strncasecmp(num, "0x", 2) == 0)
-        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz or nnnMHz");
+        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz, nnnMHz or nnnGHz");
 
     v = strtod(num, &end);
 
     if (end == num)
-        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz or nnnMHz");
+        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz, nnnMHz or nnnGHz");
 
     unit = end;
     while (is_blank(*unit))
@@ -182,16 +184,314 @@ int rtl433_parse_freq(const char *s, size_t len, uint32_t *hz, char *err, size_t
         scale = 1e3;
     else if (strcasecmp(unit, "mhz") == 0)
         scale = 1e6;
+    else if (strcasecmp(unit, "ghz") == 0)
+        scale = 1e9;
     else
-        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz or nnnMHz");
+        return fail(err, err_sz, "Invalid channel / frequency, expected nnn, nnnHz, nnnKHz, nnnMHz or nnnGHz");
 
     v *= scale;
 
-    if (!isfinite(v) || v < (double) RTL433_FREQ_MIN || v > (double) RTL433_FREQ_MAX)
+    /* Rounded to whole Hz before the range check, as rtl433_parse_channel does */
+    if (!(v >= 0.0 && v < (double) RTL433_FREQ_MAX + 1.0))
         return fail(err, err_sz, "Channel / frequency out of range (1MHz to 2200MHz)");
 
-    *hz = (uint32_t) llround(v);
+    r = llround(v);
+
+    if (r < (long long) RTL433_FREQ_MIN || r > (long long) RTL433_FREQ_MAX)
+        return fail(err, err_sz, "Channel / frequency out of range (1MHz to 2200MHz)");
+
+    *hz = (uint32_t) r;
     return 0;
+}
+
+#define CHANNEL_EXPECT "expected a number and unit such as 433.92MHz, 868300kHz or 915000000Hz"
+
+int rtl433_parse_channel(const char *s, size_t len, uint32_t *hz, char *err, size_t err_sz) {
+    char buf[RTL433_CHANNEL_LEN + 1];
+    const char *unit;
+    double v, scale;
+    long long r;
+    size_t i = 0;
+
+    if (copy_val(buf, sizeof(buf), s, len) < 0)
+        return fail(err, err_sz, "Invalid channel (empty or too long), " CHANNEL_EXPECT);
+
+    while (is_digit(buf[i]))
+        i++;
+
+    if (i == 0)
+        return fail(err, err_sz, "Invalid channel, " CHANNEL_EXPECT);
+
+    if (buf[i] == '.') {
+        size_t frac = ++i;
+
+        while (is_digit(buf[i]))
+            i++;
+
+        if (i == frac)
+            return fail(err, err_sz, "Invalid channel, " CHANNEL_EXPECT);
+    }
+
+    unit = buf + i;
+
+    if (strcasecmp(unit, "hz") == 0)
+        scale = 1.0;
+    else if (strcasecmp(unit, "khz") == 0)
+        scale = 1e3;
+    else if (strcasecmp(unit, "mhz") == 0)
+        scale = 1e6;
+    else if (strcasecmp(unit, "ghz") == 0)
+        scale = 1e9;
+    else
+        return fail(err, err_sz, "Invalid channel, " CHANNEL_EXPECT);
+
+    /* Digits and one '.' only, so strtod reads exactly the number part.  Rounded to whole
+     * Hz before the range check, so 0.001GHz isn't refused for a rounding error. */
+    v = strtod(buf, NULL) * scale;
+
+    if (!(v >= 0.0 && v < (double) RTL433_FREQ_MAX + 1.0))
+        return fail(err, err_sz, "Channel out of range (1MHz to 2200MHz)");
+
+    r = llround(v);
+
+    if (r < (long long) RTL433_FREQ_MIN || r > (long long) RTL433_FREQ_MAX)
+        return fail(err, err_sz, "Channel out of range (1MHz to 2200MHz)");
+
+    *hz = (uint32_t) r;
+    return 0;
+}
+
+/* At most RTL433_CHANNEL_LEN bytes of a definition value, printable ASCII only */
+static void printable_copy(char *dst, size_t dst_sz, const char *s, size_t len) {
+    size_t i, n = 0;
+
+    for (i = 0; i < len && i < RTL433_CHANNEL_LEN && n + 1 < dst_sz; i++) {
+        unsigned char c = (unsigned char) s[i];
+        dst[n++] = (c >= 0x20 && c < 0x7F && c != '\'') ? (char) c : '?';
+    }
+
+    dst[n] = '\0';
+}
+
+/* The value trimmed of spaces and tabs at both ends, as the server's channel lists are */
+static void trim_blank(const char **s, size_t *len) {
+    while (*len > 0 && is_blank(**s)) {
+        (*s)++;
+        (*len)--;
+    }
+
+    while (*len > 0 && is_blank((*s)[*len - 1]))
+        (*len)--;
+}
+
+static int plan_find(const rtl433_chanplan_t *plan, uint32_t hz) {
+    unsigned int i;
+
+    for (i = 0; i < plan->count; i++) {
+        if (plan->hz[i] == hz)
+            return (int) i;
+    }
+
+    return -1;
+}
+
+int rtl433_chanplan(const char *chan, size_t chan_len, const char *chans, size_t chans_len,
+        rtl433_chanplan_t *plan, char *err, size_t err_sz) {
+    uint32_t hz;
+    size_t pos = 0;
+    int found;
+
+    memset(plan, 0, sizeof(*plan));
+
+    if (chans != NULL && chans_len > 0) {
+        if (memchr(chans, '\0', chans_len) != NULL)
+            return fail(err, err_sz, "Invalid channels list");
+
+        while (pos <= chans_len) {
+            const char *start = chans + pos;
+            const char *comma = (const char *) memchr(start, ',', chans_len - pos);
+            size_t ilen = comma != NULL ? (size_t) (comma - start) : chans_len - pos;
+            const char *tok = start;
+            size_t tlen = ilen;
+            char msg[160];
+            char shown[RTL433_CHANNEL_LEN + 1];
+
+            pos += ilen + 1;
+
+            trim_blank(&tok, &tlen);
+
+            if (tlen > 0) {
+                if (rtl433_parse_channel(tok, tlen, &hz, msg, sizeof(msg)) < 0) {
+                    printable_copy(shown, sizeof(shown), tok, tlen);
+                    snprintf(err, err_sz, "Invalid channels entry '%s': %s", shown, msg);
+                    return -1;
+                }
+
+                if (plan_find(plan, hz) < 0) {
+                    if (plan->count >= RTL433_CHANNELS_MAX)
+                        return fail(err, err_sz, "Too many channels (32 at most)");
+
+                    plan->hz[plan->count] = hz;
+                    memcpy(plan->name[plan->count], tok, tlen);
+                    plan->name[plan->count][tlen] = '\0';
+                    plan->count++;
+                }
+            }
+
+            if (comma == NULL)
+                break;
+        }
+
+        if (plan->count == 0)
+            return fail(err, err_sz, "Empty channels list");
+    }
+
+    if (chan != NULL && chan_len > 0) {
+        const char *tok = chan;
+        size_t tlen = chan_len;
+        uint32_t strict;
+
+        if (rtl433_parse_freq(chan, chan_len, &hz, err, err_sz) < 0)
+            return -1;
+
+        trim_blank(&tok, &tlen);
+
+        if ((found = plan_find(plan, hz)) >= 0) {
+            plan->initial = (unsigned int) found;
+            return 0;
+        }
+
+        plan->hz[plan->count] = hz;
+
+        if (rtl433_parse_channel(tok, tlen, &strict, NULL, 0) == 0 && strict == hz) {
+            memcpy(plan->name[plan->count], tok, tlen);
+            plan->name[plan->count][tlen] = '\0';
+        } else {
+            snprintf(plan->name[plan->count], sizeof(plan->name[0]), "%.6fMHz",
+                    (double) hz / 1000000.0);
+        }
+
+        plan->initial = plan->count++;
+        return 0;
+    }
+
+    if (plan->count > 0) {
+        plan->initial = 0;
+        return 0;
+    }
+
+    plan->hz[0] = 433920000u;
+    snprintf(plan->name[0], sizeof(plan->name[0]), "%.6fMHz", 433.92);
+    plan->initial = 0;
+    plan->count = 1;
+
+    return 0;
+}
+
+int rtl433_count_option(const char *definition, const char *key) {
+    const char *p = definition != NULL ? strchr(definition, ':') : NULL;
+    size_t klen = key != NULL ? strlen(key) : 0;
+    int n = 0;
+
+    if (p == NULL || klen == 0)
+        return 0;
+
+    p++;
+
+    while (*p != '\0') {
+        const char *eq = strchr(p, '=');
+        const char *comma, *quote;
+
+        if (eq == NULL)
+            break;
+
+        if ((size_t) (eq - p) == klen && strncasecmp(p, key, klen) == 0)
+            n++;
+
+        /* As cf_find_flag walks: the next comma from the start of this item, so a bare
+         * word before it ("foo,channel=...") doesn't hide the option after it */
+        comma = strchr(p, ',');
+        quote = strchr(eq + 1, '"');
+
+        /* A quote before the next comma: the value runs to the closing quote */
+        if (quote != NULL && (comma == NULL || quote < comma)) {
+            const char *equote = strchr(quote + 1, '"');
+
+            if (equote == NULL)
+                return -1;
+
+            comma = strchr(equote + 1, ',');
+        }
+
+        if (comma == NULL)
+            break;
+
+        p = comma + 1;
+    }
+
+    return n;
+}
+
+typedef struct {
+    int tuner;
+    const char *text;
+    uint32_t lo[2];
+    uint32_t hi[2];
+} tuner_range_t;
+
+/* The tuners' usual ranges (rtl-sdr.com and osmocom docs, not verified on hardware), for
+ * warnings only; a 0 hi ends the list */
+static const tuner_range_t tuner_ranges[] = {
+    { RTL433_TUNER_E4000, "E4000 (52 to 1100 and 1250 to 2200 MHz)",
+        { 52000000u, 1250000000u }, { 1100000000u, 2200000000u } },
+    { RTL433_TUNER_FC0012, "FC0012 (22 to 948.6 MHz)", { 22000000u, 0 }, { 948600000u, 0 } },
+    { RTL433_TUNER_FC0013, "FC0013 (22 to 1100 MHz)", { 22000000u, 0 }, { 1100000000u, 0 } },
+    { RTL433_TUNER_FC2580, "FC2580 (146 to 308 and 438 to 924 MHz)",
+        { 146000000u, 438000000u }, { 308000000u, 924000000u } },
+    { RTL433_TUNER_R820T, "R820T (24 to 1766 MHz)", { 24000000u, 0 }, { 1766000000u, 0 } },
+    { RTL433_TUNER_R828D, "R828D (24 to 1766 MHz)", { 24000000u, 0 }, { 1766000000u, 0 } },
+};
+
+static const tuner_range_t *tuner_find(int tuner) {
+    size_t i;
+
+    for (i = 0; i < sizeof(tuner_ranges) / sizeof(tuner_ranges[0]); i++) {
+        if (tuner_ranges[i].tuner == tuner)
+            return &tuner_ranges[i];
+    }
+
+    return NULL;
+}
+
+int rtl433_tuner_covers(int tuner, uint32_t hz) {
+    const tuner_range_t *t = tuner_find(tuner);
+    size_t i;
+
+    if (t == NULL)
+        return 1;
+
+    for (i = 0; i < 2 && t->hi[i] != 0; i++) {
+        if (hz >= t->lo[i] && hz <= t->hi[i])
+            return 1;
+    }
+
+    return 0;
+}
+
+const char *rtl433_tuner_range(int tuner) {
+    const tuner_range_t *t = tuner_find(tuner);
+
+    return t != NULL ? t->text : "unknown tuner";
+}
+
+int rtl433_tuner_warning(int tuner, uint32_t hz, char *msg, size_t msg_sz) {
+    if (rtl433_tuner_covers(tuner, hz))
+        return 0;
+
+    snprintf(msg, msg_sz, "%.6fMHz is outside the usual range of this rtl-sdr's tuner, %s; "
+            "it may receive nothing there unless the device or its driver extends the range",
+            (double) hz / 1000000.0, rtl433_tuner_range(tuner));
+    return 1;
 }
 
 #define GAIN_EXPECT "expected auto (or 0, also automatic) or 0.1 to 60 dB"

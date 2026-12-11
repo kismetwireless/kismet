@@ -21,7 +21,9 @@
  *
  * Threads: the service thread opens the device and builds the engine; the capture
  * thread starts the acquire thread (rtl433_acquire.c), decodes each buffer it hands
- * over and sends the records; the acquire thread only runs librtlsdr's read loop. */
+ * over and sends the records; the acquire thread only runs librtlsdr's read loop.
+ * Channel sets and hops (service and hop threads) only post the frequency; the capture
+ * thread retunes between buffers (rtl433_hop.c). */
 
 #include "../config.h"
 
@@ -49,6 +51,7 @@
 
 #include "rtl433_acquire.h"
 #include "rtl433_engine.h"
+#include "rtl433_hop.h"
 #include "rtl433_opts.h"
 
 /* Must cover the teardown from the close request: up to one decode and wait (well
@@ -64,8 +67,20 @@
 /* rtl_433 warnings and errors forwarded to Kismet per minute */
 #define RTL433_MSG_PER_MIN 10
 
+/* A retune slower than this is reported, at most once a minute.  Above the usual stop
+ * (cancel and join of the read loop) plus tune; the lab run on real dongles settles it. */
+#define RTL433_SLOW_RETUNE_MS 2500
+
+/* Frequencies warned about as outside the tuner's usual range, once each */
+#define RTL433_RANGE_WARN_MAX 64
+
 _Static_assert(KIS_RTL433_PROTOCOLS_MAX >= RTL433_PROTOCOLS_MAX,
         "the engine must take every protocol the option parser allows");
+
+_Static_assert(RTL433_TUNER_UNKNOWN == RTLSDR_TUNER_UNKNOWN && RTL433_TUNER_E4000 == RTLSDR_TUNER_E4000 &&
+        RTL433_TUNER_FC0012 == RTLSDR_TUNER_FC0012 && RTL433_TUNER_FC0013 == RTLSDR_TUNER_FC0013 &&
+        RTL433_TUNER_FC2580 == RTLSDR_TUNER_FC2580 && RTL433_TUNER_R820T == RTLSDR_TUNER_R820T &&
+        RTL433_TUNER_R828D == RTLSDR_TUNER_R828D, "tuner ids must match librtlsdr's");
 
 typedef struct {
     kis_capture_handler_t *caph;
@@ -77,6 +92,10 @@ typedef struct {
 
     /* Written by the open, copied by the capture thread at the handoff */
     char open_name[32];
+
+    /* Frequencies the channel callback posts for the capture thread, and the ones the
+     * tuner refused */
+    rtl433_hop_box_t hopbox;
 
     /* Capture thread's copy */
     char name[32];
@@ -97,6 +116,12 @@ typedef struct {
     unsigned int msg_count;
     unsigned long msg_suppressed;
     char last_error[KIS_RTL433_LOG_LEN];
+    rtl433_hop_state_t hop;
+    uint64_t slow_reported_ms;
+    uint64_t reset_reported_ms;
+    int tuner;
+    uint32_t range_warned[RTL433_RANGE_WARN_MAX];
+    unsigned int range_warned_count;
 } local_rtl433_t;
 
 /* The device an interface names, its index and USB strings */
@@ -374,6 +399,171 @@ fail:
     return -1;
 }
 
+/* Channel strings from the server (hop lists, channel sets): the strict grammar, and not
+ * one the tuner refused recently.  NULL refuses one: the framework keeps the current
+ * channel, reports it and drops it from a hop list. */
+void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
+    local_rtl433_t *local = (local_rtl433_t *) caph->userdata;
+    uint32_t *ret;
+    uint32_t hz;
+
+    if (chanstr == NULL ||
+            rtl433_parse_channel(chanstr, strnlen(chanstr, RTL433_CHANNEL_LEN + 1), &hz, NULL, 0) < 0 ||
+            rtl433_hop_bad_has(&local->hopbox, hz, rtl433_now_ms()))
+        return NULL;
+
+    if ((ret = (uint32_t *) malloc(sizeof(*ret))) == NULL)
+        return NULL;
+
+    *ret = hz;
+    return ret;
+}
+
+/* Under handler_lock on the service or hop thread: never touch the device or wait here,
+ * only post the frequency for the capture thread.  The hop thread's seqno is 0. */
+int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *privchan, char *msg) {
+    local_rtl433_t *local = (local_rtl433_t *) caph->userdata;
+
+    (void) msg;
+
+    if (privchan == NULL)
+        return 0;
+
+    rtl433_hop_post(&local->hopbox, *(uint32_t *) privchan, seqno != 0);
+    return 1;
+}
+
+void chanfree_callback(void *privchan) {
+    free(privchan);
+}
+
+static int hop_should_stop(void *ctx) {
+    kis_capture_handler_t *caph = (kis_capture_handler_t *) ctx;
+
+    return caph->shutdown || caph->spindown || cf_handler_close_requested(caph);
+}
+
+/* Once per frequency, on the capture thread, when the radio is tuned there */
+static void warn_range(local_rtl433_t *local, uint32_t hz) {
+    char text[256];
+    char msg[STATUS_MAX];
+    unsigned int i;
+
+    for (i = 0; i < local->range_warned_count; i++) {
+        if (local->range_warned[i] == hz)
+            return;
+    }
+
+    if (local->range_warned_count >= RTL433_RANGE_WARN_MAX ||
+            !rtl433_tuner_warning(local->tuner, hz, text, sizeof(text)))
+        return;
+
+    local->range_warned[local->range_warned_count++] = hz;
+
+    snprintf(msg, STATUS_MAX, "%s %s", local->name, text);
+    cf_send_message(local->caph, msg, MSGFLAG_INFO);
+}
+
+/* A pending retune, between buffers.  0 to carry on, -1 to end the capture loop (any error
+ * is sent), -2 when the read thread was detached and everything it uses must leak. */
+static int hop_service(local_rtl433_t *local, kis_rtl433_engine_t *eng, rtl433_acq_t *acq) {
+    kis_capture_handler_t *caph = local->caph;
+    rtl433_hop_state_t *hop = &local->hop;
+    char errstr[STATUS_MAX];
+    uint32_t want = 0;
+    uint32_t cur = kis_rtl433_engine_frequency(eng);
+    rtl433_retune_t r;
+
+    r = rtl433_hop_step(hop, &local->hopbox, acq, eng, RTL433_STOP_MS, hop_should_stop, caph, &want);
+
+    switch (r) {
+        case RTL433_RETUNE_NONE:
+        case RTL433_RETUNE_SAME:
+            return 0;
+
+        case RTL433_RETUNE_SKIPPED:
+            /* A hop list's entries were reported when the tune failed; a channel set made
+             * since (passed the channel callback just before the failure) is reported */
+            if (hop->from_set) {
+                snprintf(errstr, STATUS_MAX, "%s did not tune to %.6fMHz, which the tuner "
+                        "refused in the last %u minutes, and stays on %.6fMHz; the source's "
+                        "current channel may show %.6fMHz until the next change", local->name,
+                        (double) want / 1000000.0, RTL433_HOP_BAD_EXPIRE_MS / 60000u,
+                        (double) cur / 1000000.0, (double) want / 1000000.0);
+                cf_send_message(caph, errstr, MSGFLAG_INFO);
+            }
+            return 0;
+
+        case RTL433_RETUNE_OK:
+            warn_range(local, want);
+
+            if (caph->verbose) {
+                flockfile(stderr);
+                fprintf(stderr, "%s retuned to %.6fMHz in %llu ms (%lu retunes, %llu ms blind, "
+                        "slowest %llu ms)\n", local->name, (double) want / 1000000.0,
+                        (unsigned long long) hop->took_ms, hop->hops,
+                        (unsigned long long) hop->blind_ms, (unsigned long long) hop->max_ms);
+                funlockfile(stderr);
+            }
+
+            if (hop->took_ms > RTL433_SLOW_RETUNE_MS &&
+                    (local->slow_reported_ms == 0 || rtl433_now_ms() - local->slow_reported_ms >= 60000)) {
+                local->slow_reported_ms = rtl433_now_ms();
+                snprintf(errstr, STATUS_MAX, "%s retuning took %llu ms; nothing is received "
+                        "while it retunes", local->name, (unsigned long long) hop->took_ms);
+                cf_send_message(caph, errstr, MSGFLAG_INFO);
+            }
+            return 0;
+
+        case RTL433_RETUNE_BAD_FREQ:
+            /* Once per frequency until it expires from the bad set: requests for it are
+             * refused or skipped until then */
+            snprintf(errstr, STATUS_MAX, "%s could not tune to %.6fMHz and stays on %.6fMHz; "
+                    "the source's current channel may show %.6fMHz until the next change, and "
+                    "%.6fMHz is skipped for %u minutes", local->name, (double) want / 1000000.0,
+                    (double) cur / 1000000.0, (double) want / 1000000.0,
+                    (double) want / 1000000.0, RTL433_HOP_BAD_EXPIRE_MS / 60000u);
+            cf_send_message(caph, errstr, MSGFLAG_INFO);
+            return 0;
+
+        case RTL433_RETUNE_RESET:
+            /* Not remembered as bad, so a hop list may hit it every pass: once a minute */
+            if (local->reset_reported_ms != 0 && rtl433_now_ms() - local->reset_reported_ms < 60000)
+                return 0;
+            local->reset_reported_ms = rtl433_now_ms();
+            snprintf(errstr, STATUS_MAX, "%s could not reset the rtl-sdr after tuning to "
+                    "%.6fMHz and stays on %.6fMHz; the source's current channel may show "
+                    "%.6fMHz until the next change", local->name, (double) want / 1000000.0,
+                    (double) cur / 1000000.0, (double) want / 1000000.0);
+            cf_send_message(caph, errstr, MSGFLAG_INFO);
+            return 0;
+
+        case RTL433_RETUNE_STOP_TIMEOUT:
+            snprintf(errstr, STATUS_MAX, "%s rtl-sdr read thread did not stop to retune; restart "
+                    "the rtl433 source", local->name);
+            cf_send_error(caph, 0, errstr);
+            return -2;
+
+        case RTL433_RETUNE_DEVICE:
+            snprintf(errstr, STATUS_MAX, "%s could not tune to %.6fMHz or back to %.6fMHz, "
+                    "device removed?", local->name, (double) want / 1000000.0,
+                    (double) cur / 1000000.0);
+            cf_send_error(caph, 0, errstr);
+            return -1;
+
+        case RTL433_RETUNE_START:
+            snprintf(errstr, STATUS_MAX, "%s could not restart the rtl-sdr read thread after "
+                    "retuning", local->name);
+            cf_send_error(caph, 0, errstr);
+            return -1;
+
+        case RTL433_RETUNE_CLOSING:
+            return -1;
+    }
+
+    return 0;
+}
+
 int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
                   cf_params_list_interface_t ***interfaces) {
     return cf_hwid_rtlsdr_list("rtl433", interfaces);
@@ -414,9 +604,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     char name[32];
     char err[STATUS_MAX];
     char buf[STATUS_MAX];
+    rtl433_chanplan_t *plan = NULL;
     char *val = NULL;
-    int val_len;
-    uint32_t freq = 433920000;
+    char *chan = NULL;
+    char *chans = NULL;
+    int val_len, chan_len, chans_len;
+    unsigned int i;
+    uint32_t freq;
     int ppm = 0;
 
     *ret_spectrum = NULL;
@@ -453,21 +647,57 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    if ((val_len = cf_find_flag(&val, "channel", definition)) > 0 ||
-            (val_len = cf_find_flag(&val, "frequency", definition)) > 0) {
-        if (rtl433_parse_freq(val, (size_t) val_len, &freq, msg, STATUS_MAX) < 0)
+    {
+        int nchan = rtl433_count_option(definition, "channel");
+        int nfreq = rtl433_count_option(definition, "frequency");
+        int nchans = rtl433_count_option(definition, "channels");
+
+        if (nchan < 0 || nfreq < 0 || nchans < 0) {
+            snprintf(msg, STATUS_MAX, "Unterminated quote in the rtl433 source definition");
             return -1;
+        }
+
+        if (nchan > 1 || nfreq > 1 || nchans > 1) {
+            snprintf(msg, STATUS_MAX, "rtl433 sources take each of channel=, frequency= and "
+                    "channels= at most once");
+            return -1;
+        }
     }
+
+    if ((chan_len = cf_find_flag(&chan, "channel", definition)) <= 0 &&
+            (chan_len = cf_find_flag(&chan, "frequency", definition)) <= 0) {
+        chan = NULL;
+        chan_len = 0;
+    }
+
+    if ((chans_len = cf_find_flag(&chans, "channels", definition)) <= 0) {
+        chans = NULL;
+        chans_len = 0;
+    }
+
+    plan = (rtl433_chanplan_t *) calloc(1, sizeof(*plan));
+    if (plan == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
+
+    if (rtl433_chanplan(chan, (size_t) chan_len, chans, (size_t) chans_len, plan, msg,
+                STATUS_MAX) < 0) {
+        free(plan);
+        return -1;
+    }
+
+    freq = plan->hz[plan->initial];
 
     if ((val_len = cf_find_flag(&val, "gain", definition)) > 0) {
         if (rtl433_parse_gain(val, (size_t) val_len, gain, sizeof(gain), msg, STATUS_MAX) < 0)
-            return -1;
+            goto fail;
     }
 
     if ((val_len = cf_find_flag(&val, "ppm_error", definition)) > 0 ||
             (val_len = cf_find_flag(&val, "ppm", definition)) > 0) {
         if (rtl433_parse_ppm(val, (size_t) val_len, &ppm, msg, STATUS_MAX) < 0)
-            return -1;
+            goto fail;
     }
 
     kis_rtl433_engine_opts_init(&opts);
@@ -476,53 +706,59 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if ((val_len = cf_find_flag(&val, "protocols", definition)) > 0) {
         if (rtl433_parse_protocols(val, (size_t) val_len, kis_rtl433_decoder_count(), &protos,
                     msg, STATUS_MAX) < 0)
-            return -1;
+            goto fail;
 
         opts.proto_count = protos.count;
         opts.proto_negate = protos.negate;
         memcpy(opts.proto_num, protos.num, protos.count * sizeof(protos.num[0]));
     }
 
-    /* The exact configured frequency, as the only channel and the current one */
-    (*ret_interface)->channels = (char **) calloc(1, sizeof(char *));
+    /* The channels= entries as written, so the server's list merges them without
+     * duplicates, and the initial frequency as the current channel */
+    (*ret_interface)->channels = (char **) calloc(plan->count, sizeof(char *));
     if ((*ret_interface)->channels == NULL) {
         snprintf(msg, STATUS_MAX, "Out of memory");
-        return -1;
+        goto fail;
     }
-    (*ret_interface)->channels_len = 1;
-    snprintf(buf, STATUS_MAX, "%.6fMHz", (double) freq / 1000000.0);
-    if (((*ret_interface)->channels[0] = strdup(buf)) == NULL ||
-            ((*ret_interface)->chanset = strdup(buf)) == NULL) {
+    (*ret_interface)->channels_len = plan->count;
+    for (i = 0; i < plan->count; i++) {
+        if (((*ret_interface)->channels[i] = strdup(plan->name[i])) == NULL) {
+            snprintf(msg, STATUS_MAX, "Out of memory");
+            goto fail;
+        }
+    }
+    if (((*ret_interface)->chanset = strdup(plan->name[plan->initial])) == NULL) {
         snprintf(msg, STATUS_MAX, "Out of memory");
-        return -1;
+        goto fail;
     }
 
     eng = kis_rtl433_engine_new(&opts, record_cb, local, err, sizeof(err));
     if (eng == NULL) {
         snprintf(msg, STATUS_MAX, "%s %s", name, err);
-        return -1;
+        goto fail;
     }
 
     if (kis_rtl433_engine_open_sdr(eng, (unsigned int) dev.index, &dev.usb, gain, ppm,
                 err, sizeof(err)) < 0) {
         snprintf(buf, STATUS_MAX, "%s %s", name, err);
         open_failed_msg(eng, msg, buf);
-        kis_rtl433_engine_free(eng);
-        return -1;
+        goto fail;
     }
 
     acq = rtl433_acq_new();
     if (acq == NULL) {
         snprintf(msg, STATUS_MAX, "%s out of memory", name);
-        kis_rtl433_engine_free(eng);
-        return -1;
+        goto fail;
     }
 
-    if (drop_after_open(local, msg, name) < 0) {
-        rtl433_acq_free(acq);
-        kis_rtl433_engine_free(eng);
-        return -1;
-    }
+    if (drop_after_open(local, msg, name) < 0)
+        goto fail;
+
+    free(plan);
+    plan = NULL;
+
+    /* A request left from an earlier open in this process must not retune this one */
+    rtl433_hop_clear(&local->hopbox);
 
     /* The capture thread takes these.  If it can't be launched the helper is already
      * going down or spins down, and the device goes with the process; it is never
@@ -534,6 +770,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     pthread_mutex_unlock(&local->lock);
 
     return 1;
+
+fail:
+    rtl433_acq_free(acq);
+    kis_rtl433_engine_free(eng);
+    free(plan);
+    return -1;
 }
 
 void capture_thread(kis_capture_handler_t *caph) {
@@ -543,6 +785,7 @@ void capture_thread(kis_capture_handler_t *caph) {
     rtl433_slot_t slot;
     char errstr[STATUS_MAX];
     int loop_rc = 0;
+    int hop_rc = 0;
     int r;
 
     /* The framework cancels capture threads asynchronously; the decoders allocate
@@ -572,10 +815,22 @@ void capture_thread(kis_capture_handler_t *caph) {
     local->msg_count = 0;
     local->msg_suppressed = 0;
     local->last_error[0] = '\0';
+    rtl433_hop_state_init(&local->hop);
+    local->slow_reported_ms = 0;
+    local->reset_reported_ms = 0;
+    local->tuner = kis_rtl433_engine_tuner(eng);
+    local->range_warned_count = 0;
 
     drain_logs(local, eng);
 
-    if (rtl433_acq_start(acq, kis_rtl433_engine_sdr(eng)) < 0) {
+    /* The open's frequency; a channel set before the first read warns on its retune */
+    warn_range(local, kis_rtl433_engine_frequency(eng));
+
+    /* A channel set right after the open tunes before the first read; the retune starts it */
+    if ((hop_rc = hop_service(local, eng, acq)) < 0)
+        goto teardown;
+
+    if (!rtl433_acq_running(acq) && rtl433_acq_start(acq, kis_rtl433_engine_sdr(eng)) < 0) {
         snprintf(errstr, STATUS_MAX, "%s could not start the rtl-sdr read thread", local->name);
         cf_send_error(caph, 0, errstr);
         kis_rtl433_engine_free(eng);
@@ -587,7 +842,12 @@ void capture_thread(kis_capture_handler_t *caph) {
         r = rtl433_acq_wait(acq, RTL433_WAIT_MS, 1, &slot, &loop_rc);
 
         if (r > 0) {
-            kis_rtl433_engine_feed(eng, slot.buf, slot.len, slot.sample_rate, slot.center_freq);
+            const uint8_t *buf = slot.buf;
+            size_t len = slot.len;
+
+            rtl433_hop_settle(&local->hop, &buf, &len);
+            if (len > 0)
+                kis_rtl433_engine_feed(eng, buf, len, slot.sample_rate, slot.center_freq);
             rtl433_acq_release(acq);
         }
 
@@ -623,7 +883,16 @@ void capture_thread(kis_capture_handler_t *caph) {
             cf_send_error(caph, 0, errstr);
             break;
         }
+
+        /* Every pass, buffers or not, so a retune never waits on a quiet device */
+        if ((hop_rc = hop_service(local, eng, acq)) < 0)
+            break;
     }
+
+teardown:
+    /* The detached read thread still uses acq and the device, which the engine owns */
+    if (hop_rc == -2)
+        return;
 
     if (rtl433_acq_stop(acq, rtl433_now_ms() + RTL433_STOP_MS) < 0) {
         /* The detached read thread still uses acq and the device, which the engine owns:
@@ -691,6 +960,7 @@ int main(int argc, char *argv[]) {
 
     memset(&local433, 0, sizeof(local433));
     pthread_mutex_init(&local433.lock, NULL);
+    rtl433_hop_box_init(&local433.hopbox);
 
     kis_capture_handler_t *caph = cf_handler_init("rtl433");
 
@@ -714,7 +984,10 @@ int main(int argc, char *argv[]) {
     /* Set the list callback */
     cf_handler_set_listdevices_cb(caph, list_callback);
 
-    /* No channel callbacks needed since we only allow setting channel on open */
+    /* Channel sets and hops are posted to the capture thread, which retunes */
+    cf_handler_set_chantranslate_cb(caph, chantranslate_callback);
+    cf_handler_set_chancontrol_cb(caph, chancontrol_callback);
+    cf_handler_set_chanfree_cb(caph, chanfree_callback);
 
     /* Set the capture thread */
     cf_handler_set_capture_cb(caph, capture_thread);

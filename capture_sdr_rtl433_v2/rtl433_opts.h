@@ -68,9 +68,63 @@ typedef int (*rtl433_serial_fn)(void *ctx, int i, char *serial);
 int rtl433_match_device(const rtl433_iface_t *iface, int count, rtl433_serial_fn serial_fn,
         void *ctx);
 
-/* "nnn", "nnnHz", "nnnKHz", "nnnMHz" (any case), finite and in range; spaces or tabs
- * around the value and before the unit, and a leading '+', are allowed */
+/* "nnn", "nnnHz", "nnnKHz", "nnnMHz", "nnnGHz" (any case), finite, rounded to whole Hz,
+ * then in range; spaces or tabs around the value and before the unit, and a leading '+',
+ * are allowed.  Takes every value rtl433_parse_channel takes, with the same result. */
 int rtl433_parse_freq(const char *s, size_t len, uint32_t *hz, char *err, size_t err_sz);
+
+/* A hop or tune target (channels= entries, channels from the server): exactly
+ * <digits>[.<digits>]<unit>, unit Hz, kHz, MHz or GHz in any case, no spaces, sign or
+ * exponent; finite and in range.  The server's channel parser reads these the same way. */
+int rtl433_parse_channel(const char *s, size_t len, uint32_t *hz, char *err, size_t err_sz);
+
+/* rtl_433's MAX_FREQS; each entry as written, at most RTL433_CHANNEL_LEN */
+#define RTL433_CHANNELS_MAX 32
+#define RTL433_CHANNEL_LEN 32
+
+/* What an open tunes and reports: the channels= entries (split on ',' and trimmed of spaces
+ * and tabs as the server does, blank ones skipped, repeats of a frequency dropped), plus the
+ * initial frequency if it isn't one of them.  The initial frequency is channel= (lenient,
+ * rtl433_parse_freq), else the first channels= entry, else 433.92MHz.  Entries are reported
+ * as written; an added initial frequency as written if it passes rtl433_parse_channel, else
+ * as %.6fMHz. */
+typedef struct {
+    unsigned int count;
+    unsigned int initial;
+    uint32_t hz[RTL433_CHANNELS_MAX + 1];
+    char name[RTL433_CHANNELS_MAX + 1][RTL433_CHANNEL_LEN + 1];
+} rtl433_chanplan_t;
+
+/* chan (channel= or frequency=) and chans (channels=) may each be NULL with length 0 */
+int rtl433_chanplan(const char *chan, size_t chan_len, const char *chans, size_t chans_len,
+        rtl433_chanplan_t *plan, char *err, size_t err_sz);
+
+/* How many options named key (any case) a definition has after its first ':', with quoted
+ * values skipped as cf_find_flag skips them; -1 for an unterminated quote.  A repeated
+ * option is refused: cf_find_flag takes the first and the server the last. */
+int rtl433_count_option(const char *definition, const char *key);
+
+/* librtlsdr's enum rtlsdr_tuner values (checked against rtl-sdr.h in the helper) */
+#define RTL433_TUNER_UNKNOWN 0
+#define RTL433_TUNER_E4000 1
+#define RTL433_TUNER_FC0012 2
+#define RTL433_TUNER_FC0013 3
+#define RTL433_TUNER_FC2580 4
+#define RTL433_TUNER_R820T 5
+#define RTL433_TUNER_R828D 6
+
+/* Whether hz is in the tuner's usual range.  Only a warning: librtlsdr may report success
+ * for a frequency a tuner can't reach (an R820T whose PLL doesn't lock), but some builds
+ * reach past these ranges (direct sampling, the RTL-SDR Blog V4's HF upconverter), and the
+ * ranges are not verified on hardware.  Unknown tuners cover everything. */
+int rtl433_tuner_covers(int tuner, uint32_t hz);
+
+/* "R820T (24 to 1766 MHz)", for messages */
+const char *rtl433_tuner_range(int tuner);
+
+/* The warning for a frequency outside the tuner's usual range into msg; 0 (msg untouched)
+ * when it is in range */
+int rtl433_tuner_warning(int tuner, uint32_t hz, char *msg, size_t msg_sz);
 
 /* "auto", or 0 / 0.0 as in rtl_433, for automatic gain (out is ""), else dB 0.1..60 with
  * at most one decimal, normalized into out as rtl_433's -g takes it */

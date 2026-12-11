@@ -15,6 +15,9 @@ typedef enum {
     FAKE_CLAIM = 4,     /* rtlsdr_open fails as librtlsdr does when the claim fails */
 } fake_mode_t;
 
+/* The IQ a read loop plays while tuned to freq, or NULL for silence */
+typedef const uint8_t *(*fake_iq_fn)(uint32_t freq, size_t *len);
+
 typedef struct {
     uint32_t count;
     unsigned int start_delay_ms;
@@ -25,6 +28,17 @@ typedef struct {
     int pace;
     const uint8_t *iq;
     size_t iq_len;
+    /* Per-frequency IQ (wins over iq); with iq_once each read loop plays it once from the
+     * start, then silence */
+    fake_iq_fn iq_for;
+    int iq_once;
+    /* rtlsdr_get_tuner_type */
+    int tuner;
+    /* rtlsdr_set_center_freq fails for this frequency, or for every one */
+    uint32_t fail_freq;
+    int fail_tunes;
+    /* The next n rtlsdr_reset_buffer calls fail (the open resets once too) */
+    unsigned int fail_resets;
 } fake_rtlsdr_ctl_t;
 
 extern fake_rtlsdr_ctl_t fake_ctl;
@@ -33,5 +47,9 @@ extern atomic_int fake_opens;
 extern atomic_int fake_closes;
 extern atomic_int fake_lost_cancels;
 extern atomic_int fake_reads;
+/* Tunes and buffer resets, and those made while a read loop ran (must stay 0) */
+extern atomic_int fake_tunes;
+extern atomic_int fake_resets;
+extern atomic_int fake_tunes_while_running;
 
 #endif

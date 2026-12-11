@@ -79,6 +79,9 @@ int rtl433_acq_stalled(rtl433_acq_t *acq, uint64_t now_ms, unsigned int limit_ms
  * -1: the thread is still running and was detached; leak everything it can reach. */
 int rtl433_acq_stop(rtl433_acq_t *acq, uint64_t deadline_ms);
 
+/* Started and not yet stopped; for the thread that starts and stops it */
+int rtl433_acq_running(const rtl433_acq_t *acq);
+
 /* Buffers delivered since start */
 unsigned long rtl433_acq_buffers(rtl433_acq_t *acq);
 

@@ -49,7 +49,7 @@ RTL433_SRCS = $(filter-out $(RTL433_UNBUILT),$(sort $(wildcard $(V)/src/*.c) $(w
 RTL433_VOBJS = $(RTL433_SRCS:.c=.rtl.o)
 RTL433_CORE_OBJ = rtl433_core.rtl.o rtl433_sdr.rtl.o
 RTL433_GLUE_OBJS = rtl433_engine.glue.o rtl433_output.glue.o rtl433_stubs.glue.o \
-	rtl433_acquire.glue.o rtl433_opts.glue.o
+	rtl433_acquire.glue.o rtl433_opts.glue.o rtl433_hop.glue.o
 RTL433_LIB = librtl433_kismet.a
 
 RTL433_ALL_OBJS = $(RTL433_VOBJS) $(RTL433_CORE_OBJ) $(RTL433_GLUE_OBJS)

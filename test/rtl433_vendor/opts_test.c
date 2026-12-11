@@ -1,6 +1,8 @@
 /* The rtl433 helper's definition option parsers (rtl433_opts.c): interface names and device
  * matching, frequency, gain, ppm and protocols, with the inputs the external-binary helper
- * got wrong (its human_to_hz cast unchecked doubles, its index match took trailing junk).
+ * got wrong (its human_to_hz cast unchecked doubles, its index match took trailing junk);
+ * the strict channel grammar, channels= lists and the initial frequency, tuner ranges and
+ * repeated options.
  *
  *   tools/unit.sh <tree> test/rtl433_vendor/opts_test.c --src capture_sdr_rtl433_v2/rtl433_opts.c \
  *       --cflags "-Icapture_sdr_rtl433_v2" --flavor asan
@@ -111,6 +113,22 @@ static void test_freq(void) {
 
     for (i = 0; i < sizeof(good) / sizeof(good[0]); i++)
         CHECK(old_freq_ok(good[i].s));
+
+    /* GHz, which the old helper didn't take, and rounding to whole Hz before the range
+     * check, as the strict channel grammar does */
+    CHECK(freq("1.2GHz", &hz) == 0 && hz == 1200000000u);
+    CHECK(freq("0.001ghz", &hz) == 0 && hz == 1000000u);
+    CHECK(freq("2.2 GHz", &hz) == 0 && hz == 2200000000u);
+    CHECK(freq("2.3GHz", &hz) == -1);
+    CHECK(freq("999999.5", &hz) == 0 && hz == 1000000u);
+    CHECK(freq("999999.4", &hz) == -1);
+    CHECK(freq("2200000000.4Hz", &hz) == 0 && hz == 2200000000u);
+    CHECK(freq("2200000000.6Hz", &hz) == -1);
+    /* The longest strict channel, 32 characters, is a channel= value too */
+    CHECK(rtl433_parse_channel("0.773333333333333333333333337Ghz", 32, &hz, err, sizeof(err)) == 0);
+    CHECK(freq("0.773333333333333333333333337Ghz", &hz) == 0 && hz == 773333333u);
+    CHECK(freq("  0.773333333333333333333333337Ghz\t", &hz) == 0 && hz == 773333333u);
+    CHECK(freq("0.7733333333333333333333333333333333333333333333337Ghz", &hz) == -1);
 
     /* Length bounded: the value isn't NUL terminated where cf_find_flag returns it */
     CHECK(rtl433_parse_freq("433.92MHz,gain=10", 9, &hz, err, sizeof(err)) == 0 && hz == 433920000u);
@@ -327,6 +345,240 @@ static void test_protocols(void) {
     CHECK(protos(big, 300, &p) == -1);
 }
 
+static int chan(const char *s, uint32_t *hz) {
+    return rtl433_parse_channel(s, strlen(s), hz, err, sizeof(err));
+}
+
+/* The strict hop / tune grammar: number and unit, nothing else */
+static void test_channel(void) {
+    static const struct { const char *s; uint32_t hz; } good[] = {
+        { "433.92MHz", 433920000u },
+        { "433.92mhz", 433920000u },
+        { "433.92MHZ", 433920000u },
+        { "433.92mHz", 433920000u },
+        { "868300kHz", 868300000u },
+        { "868300KHZ", 868300000u },
+        { "915000000Hz", 915000000u },
+        { "915000000hz", 915000000u },
+        { "1.2GHz", 1200000000u },
+        { "2.2ghz", 2200000000u },
+        { "1MHz", 1000000u },
+        { "1000000Hz", 1000000u },
+        { "2200MHz", 2200000000u },
+        { "2200000000Hz", 2200000000u },
+        { "0.001GHz", 1000000u },
+        { "433.9200004MHz", 433920000u },
+        { "000433.92MHz", 433920000u },
+        { "315MHz", 315000000u },
+        { "1000001.5Hz", 1000002u },
+    };
+    static const char *bad[] = {
+        "", "MHz", "433920000", "433.92", " 433.92MHz", "433.92MHz ", "433.92 MHz", "+433.92MHz",
+        "-433.92MHz", "4.3392e2MHz", "433.92e0MHz", "0x1AMHz", "nan", "nanMHz", "infMHz",
+        "433.MHz", ".92MHz", "433..92MHz", "433.92.1MHz", "433.92M", "433.92Mhzz", "433.92THz",
+        "999999Hz", "999999.4Hz", "0MHz", "0.999999MHz", "2200000001Hz", "2200.0000006MHz",
+        "2200000000.6Hz", "2.3GHz", "4294967296Hz", "433,92MHz", "433.92\tMHz", "433.92MHz\n",
+        "000000000000000000000000433.92MHz",
+    };
+    uint32_t hz;
+    size_t i;
+
+    for (i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        hz = 0;
+        if (chan(good[i].s, &hz) != 0 || hz != good[i].hz)
+            fprintf(stderr, "  %s -> %u (%s)\n", good[i].s, hz, err);
+        CHECK(chan(good[i].s, &hz) == 0);
+        CHECK(hz == good[i].hz);
+        /* Every strict channel is also a valid channel= value, the same */
+        hz = 0;
+        CHECK(freq(good[i].s, &hz) == 0 && hz == good[i].hz);
+    }
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        hz = 12345;
+        if (chan(bad[i], &hz) != -1)
+            fprintf(stderr, "  accepted '%s'\n", bad[i]);
+        CHECK(chan(bad[i], &hz) == -1);
+        CHECK(hz == 12345);
+        CHECK(err[0] != '\0');
+    }
+
+    /* The edges +-1 Hz */
+    CHECK(chan("999999Hz", &hz) == -1);
+    CHECK(chan("1000000Hz", &hz) == 0 && hz == 1000000u);
+    CHECK(chan("2200000000Hz", &hz) == 0 && hz == 2200000000u);
+    CHECK(chan("2200000001Hz", &hz) == -1);
+
+    /* Rounded to whole Hz first: these round into range, for channel= too */
+    CHECK(chan("999999.5Hz", &hz) == 0 && hz == 1000000u);
+    CHECK(chan("2200000000.4Hz", &hz) == 0 && hz == 2200000000u);
+    CHECK(freq("999999.5Hz", &hz) == 0 && hz == 1000000u);
+    CHECK(freq("2200000000.4Hz", &hz) == 0 && hz == 2200000000u);
+
+    /* Bounded by length, not NUL */
+    CHECK(rtl433_parse_channel("433.92MHz,915MHz", 9, &hz, err, sizeof(err)) == 0 && hz == 433920000u);
+    CHECK(rtl433_parse_channel("433\0.92MHz", 10, &hz, err, sizeof(err)) == -1);
+    CHECK(rtl433_parse_channel("123456789012345678901234567890MHz", 33, &hz, err, sizeof(err)) == -1);
+    CHECK(rtl433_parse_channel(NULL, 0, &hz, err, sizeof(err)) == -1);
+    /* A NULL err is allowed (the channel callback has nowhere to put it) */
+    CHECK(rtl433_parse_channel("x", 1, &hz, NULL, 0) == -1);
+}
+
+static int plan(const char *c, const char *cs, rtl433_chanplan_t *p) {
+    return rtl433_chanplan(c, c != NULL ? strlen(c) : 0, cs, cs != NULL ? strlen(cs) : 0, p, err,
+            sizeof(err));
+}
+
+static void test_chanplan(void) {
+    static rtl433_chanplan_t p;
+    static char many[2048];
+    size_t i, n;
+
+    /* Nothing: today's single default */
+    CHECK(plan(NULL, NULL, &p) == 0);
+    CHECK(p.count == 1 && p.initial == 0 && p.hz[0] == 433920000u);
+    CHECK(strcmp(p.name[0], "433.920000MHz") == 0);
+
+    /* channel= only, lenient: canonical when not strict, as written when strict */
+    CHECK(plan("433920000", NULL, &p) == 0);
+    CHECK(p.count == 1 && p.hz[0] == 433920000u && strcmp(p.name[0], "433.920000MHz") == 0);
+    CHECK(plan(" 868.3 MHz ", NULL, &p) == 0);
+    CHECK(p.count == 1 && strcmp(p.name[0], "868.300000MHz") == 0);
+    CHECK(plan(" 868.3MHz\t", NULL, &p) == 0);
+    CHECK(p.count == 1 && strcmp(p.name[0], "868.3MHz") == 0);
+    CHECK(plan("433.92GHz", NULL, &p) == -1);
+    CHECK(plan("0.43392GHz", NULL, &p) == 0);
+    CHECK(p.count == 1 && p.hz[0] == 433920000u && strcmp(p.name[0], "0.43392GHz") == 0);
+
+    /* channels=: trimmed as the server trims, blanks skipped, repeats by Hz dropped */
+    CHECK(plan(NULL, " 433.92MHz ,\t915MHz,, 433920kHz ,315MHz,", &p) == 0);
+    CHECK(p.count == 3);
+    CHECK(p.initial == 0 && p.hz[0] == 433920000u);
+    CHECK(strcmp(p.name[0], "433.92MHz") == 0);
+    CHECK(strcmp(p.name[1], "915MHz") == 0 && p.hz[1] == 915000000u);
+    CHECK(strcmp(p.name[2], "315MHz") == 0 && p.hz[2] == 315000000u);
+
+    /* channel= picks the initial one; in the list it isn't added again */
+    CHECK(plan("915000000", "433.92MHz,915MHz", &p) == 0);
+    CHECK(p.count == 2 && p.initial == 1);
+
+    /* channel= outside the list is added (as written when strict) */
+    CHECK(plan("868.3MHz", "433.92MHz,915MHz", &p) == 0);
+    CHECK(p.count == 3 && p.initial == 2 && strcmp(p.name[2], "868.3MHz") == 0);
+    CHECK(plan("868300000", "433.92MHz,915MHz", &p) == 0);
+    CHECK(p.count == 3 && p.initial == 2 && strcmp(p.name[2], "868.300000MHz") == 0);
+
+    /* Strict entries only, and the message names the entry */
+    CHECK(plan(NULL, "433.92MHz,915000000", &p) == -1);
+    CHECK(strstr(err, "'915000000'") != NULL);
+    CHECK(plan(NULL, "433.92MHz,9\x01" "15MHz", &p) == -1);
+    CHECK(strstr(err, "'9?15MHz'") != NULL);
+    CHECK(plan(NULL, " , ,", &p) == -1);
+    CHECK(plan(NULL, "433.92MHz,0123456789012345678901234567890123MHz", &p) == -1);
+    CHECK(rtl433_chanplan(NULL, 0, "433.92MHz\0", 10, &p, err, sizeof(err)) == -1);
+
+    /* 32 distinct entries, then 33; repeats don't count */
+    many[0] = '\0';
+    for (i = 0; i < RTL433_CHANNELS_MAX; i++) {
+        n = strlen(many);
+        snprintf(many + n, sizeof(many) - n, "%s%zuMHz", i ? "," : "", 400 + i);
+    }
+    CHECK(plan(NULL, many, &p) == 0 && p.count == RTL433_CHANNELS_MAX);
+    n = strlen(many);
+    snprintf(many + n, sizeof(many) - n, ",400MHz,401000kHz");
+    CHECK(plan(NULL, many, &p) == 0 && p.count == RTL433_CHANNELS_MAX);
+    /* With channel= outside a full list the report has 33 */
+    CHECK(plan("300MHz", many, &p) == 0 && p.count == RTL433_CHANNELS_MAX + 1 &&
+            p.initial == RTL433_CHANNELS_MAX);
+    n = strlen(many);
+    snprintf(many + n, sizeof(many) - n, ",999MHz");
+    CHECK(plan(NULL, many, &p) == -1);
+    CHECK(strstr(err, "Too many") != NULL);
+
+    /* Length bounded: the value isn't NUL terminated where cf_find_flag returns it */
+    CHECK(rtl433_chanplan(NULL, 0, "433.92MHz,915MHz\",gain=10", 16, &p, err, sizeof(err)) == 0);
+    CHECK(p.count == 2);
+}
+
+static void test_tuner(void) {
+    static rtl433_chanplan_t p;
+
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_R820T, 24000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_R820T, 23999999u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_R820T, 1766000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_R820T, 1766000001u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_R828D, 1900000000u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_R828D, 433920000u));
+
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_E4000, 52000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_E4000, 51999999u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_E4000, 1100000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_E4000, 1100000001u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_E4000, 1249999999u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_E4000, 1250000000u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_E4000, 2200000000u));
+
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_FC0012, 22000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_FC0012, 21999999u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_FC0012, 948600000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_FC0012, 948600001u));
+
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_FC0013, 1100000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_FC0013, 1100000001u));
+
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_FC2580, 145999999u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_FC2580, 146000000u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_FC2580, 308000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_FC2580, 308000001u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_FC2580, 433920000u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_FC2580, 438000000u));
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_FC2580, 924000000u));
+    CHECK(!rtl433_tuner_covers(RTL433_TUNER_FC2580, 924000001u));
+
+    /* Unknown tuners, and ids past librtlsdr's list, take anything in the parser's range */
+    CHECK(rtl433_tuner_covers(RTL433_TUNER_UNKNOWN, 2200000000u));
+    CHECK(rtl433_tuner_covers(99, 1000000u));
+    CHECK(rtl433_tuner_covers(-1, 1000000u));
+    CHECK(strcmp(rtl433_tuner_range(RTL433_TUNER_R820T), "R820T (24 to 1766 MHz)") == 0);
+    CHECK(strcmp(rtl433_tuner_range(99), "unknown tuner") == 0);
+
+    /* Outside the usual range is a warning, never a refusal: the RTL-SDR Blog V3 (direct
+     * sampling) and V4 (an R828D with an HF upconverter) receive below 24 MHz */
+    err[0] = '\0';
+    CHECK(rtl433_tuner_warning(RTL433_TUNER_R820T, 433920000u, err, sizeof(err)) == 0 && err[0] == '\0');
+    CHECK(rtl433_tuner_warning(RTL433_TUNER_R820T, 1900000000u, err, sizeof(err)) == 1);
+    CHECK(strstr(err, "1900.000000MHz") != NULL && strstr(err, "R820T (24 to 1766 MHz)") != NULL);
+    CHECK(rtl433_tuner_warning(RTL433_TUNER_R828D, 13560000u, err, sizeof(err)) == 1);
+    CHECK(strstr(err, "13.560000MHz") != NULL && strstr(err, "R828D") != NULL);
+    CHECK(rtl433_tuner_warning(RTL433_TUNER_E4000, 1900000000u, err, sizeof(err)) == 0);
+    CHECK(rtl433_tuner_warning(RTL433_TUNER_UNKNOWN, 1000000u, err, sizeof(err)) == 0);
+
+    /* A definition that opened before still plans: channel=13.56MHz */
+    CHECK(plan("13.56MHz", NULL, &p) == 0 && p.count == 1 && p.hz[0] == 13560000u);
+    CHECK(plan(NULL, "433.92MHz,1900MHz,13.56MHz", &p) == 0 && p.count == 3);
+}
+
+static void test_count_option(void) {
+    CHECK(rtl433_count_option("rtl433-0", "channel") == 0);
+    CHECK(rtl433_count_option("rtl433-0:channel=433.92MHz", "channel") == 1);
+    CHECK(rtl433_count_option("rtl433-0:channel=433.92MHz,channels=1MHz", "channel") == 1);
+    CHECK(rtl433_count_option("rtl433-0:channel=433.92MHz,gain=10,CHANNEL=915MHz", "channel") == 2);
+    CHECK(rtl433_count_option("rtl433-0:channels=\"433.92MHz,915MHz\",channels=1MHz", "channels") == 2);
+    /* A key inside a quoted value isn't an option */
+    CHECK(rtl433_count_option("rtl433-0:name=\"a,channels=1MHz\",channels=2MHz", "channels") == 1);
+    CHECK(rtl433_count_option("rtl433-0:name=\"a,channels=1MHz", "channels") == -1);
+    CHECK(rtl433_count_option("rtl433-0:name=a\"b\"c,channel=1MHz", "channel") == 1);
+    /* A bare word before an option: cf_find_flag skips to the comma after it and finds
+     * the first channel=, so both count */
+    CHECK(rtl433_count_option("rtl433-0:foo,channel=315MHz,channel=433.92MHz", "channel") == 2);
+    CHECK(rtl433_count_option("rtl433-0:foo,channel=315MHz", "channel") == 1);
+    CHECK(rtl433_count_option("rtl433-0:foo,bar,channels=1MHz,gain=1,channels=2MHz", "channels") == 2);
+    CHECK(rtl433_count_option("rtl433-0:channel", "channel") == 0);
+    CHECK(rtl433_count_option("rtl433-0:", "channel") == 0);
+    CHECK(rtl433_count_option(NULL, "channel") == 0);
+    CHECK(rtl433_count_option("rtl433-0:channel=1MHz", "") == 0);
+}
+
 /* logger.h: FATAL 1, CRITICAL 2 (essential information, not an error), ERROR 3, WARNING 4,
  * NOTICE 5, INFO 6, DEBUG 7, TRACE 8 */
 static void test_log_kind(void) {
@@ -348,6 +600,10 @@ int main(void) {
     test_ppm();
     test_protocols();
     test_log_kind();
+    test_channel();
+    test_chanplan();
+    test_tuner();
+    test_count_option();
 
     if (failures) {
         fprintf(stderr, "opts_test: %d failures\n", failures);

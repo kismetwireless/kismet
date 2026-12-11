@@ -6,8 +6,12 @@
  *
  * Linked into a test build of the helper itself, the controls come from the environment
  * when the process starts: FAKE_RTLSDR_IQ (a CU8 file, played in a loop), FAKE_RTLSDR_COUNT,
- * FAKE_RTLSDR_MODE (stream, error, stall, hang, claim), FAKE_RTLSDR_AFTER, FAKE_RTLSDR_HANG_MS and
- * FAKE_RTLSDR_PACE=1 (deliver at the sample rate instead of as fast as possible). */
+ * FAKE_RTLSDR_MODE (stream, error, stall, hang, claim), FAKE_RTLSDR_AFTER, FAKE_RTLSDR_HANG_MS,
+ * FAKE_RTLSDR_PACE=1 (deliver at the sample rate instead of as fast as possible),
+ * FAKE_RTLSDR_TUNER (enum rtlsdr_tuner, default R820T), FAKE_RTLSDR_FAIL_FREQ (a frequency
+ * every tune to fails) and FAKE_RTLSDR_IQ_FOR="HZ:FILE,HZ:FILE" (up to four per-frequency CU8
+ * files, each played once per read loop, then silence).  Like the real R820T, tunes outside
+ * the tuner's range succeed. */
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -39,6 +43,12 @@ fake_rtlsdr_ctl_t fake_ctl = {
     .pace = 0,
     .iq = NULL,
     .iq_len = 0,
+    .iq_for = NULL,
+    .iq_once = 0,
+    .tuner = RTLSDR_TUNER_R820T,
+    .fail_freq = 0,
+    .fail_tunes = 0,
+    .fail_resets = 0,
 };
 
 static atomic_int fake_status = ST_INACTIVE;
@@ -47,6 +57,9 @@ atomic_int fake_opens = 0;
 atomic_int fake_closes = 0;
 atomic_int fake_lost_cancels = 0;
 atomic_int fake_reads = 0;
+atomic_int fake_tunes = 0;
+atomic_int fake_resets = 0;
+atomic_int fake_tunes_while_running = 0;
 
 static void sleep_ms(unsigned int ms) {
     struct timespec ts = { (time_t) (ms / 1000), (long) (ms % 1000) * 1000000L };
@@ -59,6 +72,74 @@ static unsigned int env_uint(const char *name, unsigned int dfl) {
     return v != NULL && *v != '\0' ? (unsigned int) strtoul(v, NULL, 10) : dfl;
 }
 
+static const uint8_t *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    uint8_t *buf;
+    long n;
+
+    if (f == NULL || fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) <= 0 ||
+            fseek(f, 0, SEEK_SET) != 0 || (buf = (uint8_t *) malloc((size_t) n)) == NULL ||
+            fread(buf, 1, (size_t) n, f) != (size_t) n) {
+        fprintf(stderr, "fake_rtlsdr: can't read %s\n", path);
+        abort();
+    }
+
+    fclose(f);
+    *len = (size_t) n;
+    return buf;
+}
+
+#define ENV_STREAMS 4
+
+static struct {
+    uint32_t freq;
+    const uint8_t *iq;
+    size_t len;
+} env_streams[ENV_STREAMS];
+
+static const uint8_t *env_iq_for(uint32_t freq, size_t *len) {
+    unsigned int i;
+
+    for (i = 0; i < ENV_STREAMS; i++) {
+        if (env_streams[i].iq != NULL && env_streams[i].freq == freq) {
+            *len = env_streams[i].len;
+            return env_streams[i].iq;
+        }
+    }
+
+    *len = 0;
+    return NULL;
+}
+
+/* "HZ:FILE,HZ:FILE" */
+static void env_streams_init(const char *spec) {
+    char *copy = strdup(spec), *save = NULL, *item;
+    unsigned int n = 0;
+
+    if (copy == NULL)
+        abort();
+
+    for (item = strtok_r(copy, ",", &save); item != NULL && n < ENV_STREAMS;
+            item = strtok_r(NULL, ",", &save)) {
+        char *colon = strchr(item, ':');
+
+        if (colon == NULL)
+            continue;
+
+        *colon = '\0';
+        env_streams[n].freq = (uint32_t) strtoul(item, NULL, 10);
+        env_streams[n].iq = read_file(colon + 1, &env_streams[n].len);
+        n++;
+    }
+
+    free(copy);
+
+    if (n > 0) {
+        fake_ctl.iq_for = env_iq_for;
+        fake_ctl.iq_once = 1;
+    }
+}
+
 __attribute__((constructor)) static void fake_env_init(void) {
     const char *iq = getenv("FAKE_RTLSDR_IQ");
     const char *mode = getenv("FAKE_RTLSDR_MODE");
@@ -67,6 +148,8 @@ __attribute__((constructor)) static void fake_env_init(void) {
     fake_ctl.after = env_uint("FAKE_RTLSDR_AFTER", fake_ctl.after);
     fake_ctl.hang_ms = env_uint("FAKE_RTLSDR_HANG_MS", fake_ctl.hang_ms);
     fake_ctl.pace = (int) env_uint("FAKE_RTLSDR_PACE", 0);
+    fake_ctl.tuner = (int) env_uint("FAKE_RTLSDR_TUNER", (unsigned int) fake_ctl.tuner);
+    fake_ctl.fail_freq = env_uint("FAKE_RTLSDR_FAIL_FREQ", 0);
 
     if (mode != NULL) {
         if (strcmp(mode, "error") == 0)
@@ -79,22 +162,11 @@ __attribute__((constructor)) static void fake_env_init(void) {
             fake_ctl.mode = FAKE_CLAIM;
     }
 
-    if (iq != NULL && *iq != '\0') {
-        FILE *f = fopen(iq, "rb");
-        uint8_t *buf;
-        long n;
+    if (iq != NULL && *iq != '\0')
+        fake_ctl.iq = read_file(iq, &fake_ctl.iq_len);
 
-        if (f == NULL || fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) <= 0 ||
-                fseek(f, 0, SEEK_SET) != 0 || (buf = (uint8_t *) malloc((size_t) n)) == NULL ||
-                fread(buf, 1, (size_t) n, f) != (size_t) n) {
-            fprintf(stderr, "fake_rtlsdr: can't read FAKE_RTLSDR_IQ\n");
-            abort();
-        }
-
-        fclose(f);
-        fake_ctl.iq = buf;
-        fake_ctl.iq_len = (size_t) n;
-    }
+    if ((iq = getenv("FAKE_RTLSDR_IQ_FOR")) != NULL && *iq != '\0')
+        env_streams_init(iq);
 }
 
 uint32_t rtlsdr_get_device_count(void) {
@@ -172,6 +244,17 @@ int rtlsdr_get_usb_strings(rtlsdr_dev_t *dev, char *manufact, char *product, cha
 }
 
 int rtlsdr_set_center_freq(rtlsdr_dev_t *dev, uint32_t freq) {
+    atomic_fetch_add(&fake_tunes, 1);
+
+    if (atomic_load(&fake_status) != ST_INACTIVE)
+        atomic_fetch_add(&fake_tunes_while_running, 1);
+
+    /* As librtlsdr: a failed tune leaves no frequency */
+    if (fake_ctl.fail_tunes || (fake_ctl.fail_freq != 0 && freq == fake_ctl.fail_freq)) {
+        dev->freq = 0;
+        return -1;
+    }
+
     dev->freq = freq;
     return 0;
 }
@@ -187,7 +270,7 @@ int rtlsdr_set_freq_correction(rtlsdr_dev_t *dev, int ppm) {
 
 enum rtlsdr_tuner rtlsdr_get_tuner_type(rtlsdr_dev_t *dev) {
     (void) dev;
-    return RTLSDR_TUNER_R820T;
+    return (enum rtlsdr_tuner) fake_ctl.tuner;
 }
 
 int rtlsdr_get_tuner_gains(rtlsdr_dev_t *dev, int *gains) {
@@ -248,6 +331,17 @@ int rtlsdr_set_bias_tee(rtlsdr_dev_t *dev, int on) {
 
 int rtlsdr_reset_buffer(rtlsdr_dev_t *dev) {
     (void) dev;
+
+    atomic_fetch_add(&fake_resets, 1);
+
+    if (atomic_load(&fake_status) != ST_INACTIVE)
+        atomic_fetch_add(&fake_tunes_while_running, 1);
+
+    if (fake_ctl.fail_resets > 0) {
+        fake_ctl.fail_resets--;
+        return -1;
+    }
+
     return 0;
 }
 
@@ -268,6 +362,8 @@ int rtlsdr_cancel_async(rtlsdr_dev_t *dev) {
 int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
         uint32_t buf_num, uint32_t buf_len) {
     unsigned char *buf;
+    const uint8_t *iq = fake_ctl.iq;
+    size_t iq_len = fake_ctl.iq_len;
     size_t pos = 0;
     unsigned int n = 0;
     int hung = 0;
@@ -276,6 +372,10 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 
     if (buf_len == 0)
         buf_len = 16 * 32 * 512;
+
+    /* The device can't be retuned while this runs, so the stream is fixed for the loop */
+    if (fake_ctl.iq_for != NULL)
+        iq = fake_ctl.iq_for(dev->freq, &iq_len);
 
     buf = (unsigned char *) malloc(buf_len);
     if (buf == NULL)
@@ -309,10 +409,19 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
             }
         }
 
-        if (fake_ctl.iq != NULL && fake_ctl.iq_len >= buf_len) {
-            if (pos + buf_len > fake_ctl.iq_len)
+        if (iq != NULL && fake_ctl.iq_once) {
+            /* Once through, the tail padded with silence, then silence */
+            size_t k = pos < iq_len ? iq_len - pos : 0;
+
+            if (k > buf_len)
+                k = buf_len;
+            memcpy(buf, iq + pos, k);
+            memset(buf + k, 127, buf_len - k);
+            pos += k;
+        } else if (iq != NULL && iq_len >= buf_len) {
+            if (pos + buf_len > iq_len)
                 pos = 0;
-            memcpy(buf, fake_ctl.iq + pos, buf_len);
+            memcpy(buf, iq + pos, buf_len);
             pos += buf_len;
         } else {
             memset(buf, 127, buf_len);
