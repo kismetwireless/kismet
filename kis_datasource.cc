@@ -21,6 +21,7 @@
 #include "kis_datasource.h"
 #include "config_definition.h"
 #include "configfile.h"
+#include "datasource_channels.h"
 #include "environment_report.h"
 #include "datasourcetracker.h"
 #include "entrytracker.h"
@@ -430,6 +431,9 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
     if (in_transaction == 0)
         in_transaction = next_transaction++;
 
+    // Unknown until this open's report
+    helper_chanctl = false;
+
     set_int_source_definition(in_definition);
     set_int_source_hw_key("");
 
@@ -662,7 +666,7 @@ void kis_datasource::reapply_channel_config() {
         auto builder = get_source_builder();
         auto datasourcetracker = Globalreg::fetch_global_as<datasource_tracker>();
 
-        if (builder != nullptr && builder->get_tune_capable() && builder->get_hop_capable() &&
+        if (builder != nullptr && builder->get_hop_capable() && channel_control_available() &&
                 datasourcetracker != nullptr) {
             // The tracker takes dst_lock, which orders before ext_mutex; a caller holding
             // ext_mutex (the error retry timer, around an open that answers at once) gets
@@ -828,7 +832,8 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
     if (error_timer_id > 0)
         timetracker->cancel_timer(error_timer_id);
 
-    // Reset the state
+    // Reset the state; channel control is unknown until the open report
+    helper_chanctl = false;
     set_int_source_running(true);
     set_int_source_definition(in_definition);
     set_int_source_error(false);
@@ -1066,6 +1071,7 @@ void kis_datasource::handle_error(const std::string& in_error) {
 void kis_datasource::close_source() {
 	set_int_source_running(false);
     set_int_source_hw_key("");
+    helper_chanctl = false;
 
     // Ask the capture binary to finish up and close itself; the plain
     // close follows its EOF, or the grace deadline.
@@ -1308,23 +1314,7 @@ double kis_datasource::get_definition_opt_double(std::string in_opt, double in_d
     return d;
 }
 
-namespace {
-    // Channel list options, split on commas with surrounding whitespace removed
-    std::vector<std::string> definition_channel_list(const std::string& in_list) {
-        std::vector<std::string> ret;
-
-        for (const auto& c : str_tokenize(in_list, ",")) {
-            const auto b = c.find_first_not_of(" \t");
-
-            if (b == std::string::npos)
-                continue;
-
-            ret.push_back(c.substr(b, c.find_last_not_of(" \t") - b + 1));
-        }
-
-        return ret;
-    }
-}
+using datasource_channels::definition_channel_list;
 
 bool kis_datasource::parse_source_definition(std::string in_definition) {
     const auto def = config_definition::from_line(std::move(in_definition));
@@ -2424,6 +2414,9 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
 
         set_int_source_hopping(true);
 
+        if (channel_unknown_while_hopping())
+            set_int_source_channel("");
+
         auto rate_n = mpack_node_map_uint_optional(hopmap, KIS_EXTERNAL_V3_KDS_SUB_CHANHOP_FIELD_RATE);
         if (!mpack_node_is_missing(rate_n)) {
             auto rate = mpack_node_float(rate_n);
@@ -2686,6 +2679,20 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     }
     close_grace_ms = close_grace;
 
+    // Channel control, per open, as graceful close: absent from older capture tools
+    bool chanctl = false;
+    auto chanctl_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CHANCTL);
+    if (!mpack_node_is_missing(chanctl_n)) {
+        chanctl = mpack_node_bool(chanctl_n);
+
+        if (mpack_tree_error(&tree) != mpack_ok) {
+            _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
+            trigger_error("invalid v3 OPENREPORT");
+            return;
+        }
+    }
+    helper_chanctl = chanctl;
+
     if (close_grace > 0 &&
             Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.sources.graceful_close", true)) {
         auto packetchain = Globalreg::fetch_global_as<packet_chain>();
@@ -2827,6 +2834,9 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
 
             set_int_source_hop_rate(rate);
             set_int_source_hopping(true);
+
+            if (channel_unknown_while_hopping())
+                set_int_source_channel("");
         } else {
             set_int_source_hopping(false);
         }
@@ -2993,6 +3003,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         return;
 
     set_int_source_running(code != 0);
+    set_int_source_channel_control(code != 0 && channel_control_available());
     set_source_paused(0);
     set_int_source_error(code == 0);
     set_int_source_hw_key(code != 0 ? open_hw_key : std::string{});
@@ -3830,6 +3841,9 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
             "datasource handle_packet_opensource_report");
     lock.lock();
 
+    // v2 capture tools never advertise channel control
+    helper_chanctl = false;
+
     KismetDatasource::OpenSourceReport report;
 
     if (!report.ParseFromArray(in_content.data(), in_content.length())) {
@@ -4036,6 +4050,7 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
         set_int_source_retry_attempts(0);
 
     set_int_source_running(report.success().success());
+    set_int_source_channel_control(report.success().success() && channel_control_available());
 
     set_int_source_error(!report.success().success());
     if (report.success().success()) {
@@ -4691,27 +4706,7 @@ unsigned int kis_datasource::send_list_interfaces_v2(unsigned int in_transaction
 
 
 double kis_datasource::channel_frequency_khz(const std::string& in_channel) {
-    const char *start = in_channel.c_str();
-    char *end = nullptr;
-
-    errno = 0;
-    double v = strtod(start, &end);
-
-    if (end == start || errno != 0 || !std::isfinite(v) || v <= 0)
-        return 0;
-
-    std::string unit(end);
-
-    if (unit.empty() || iequals(unit, "khz"))
-        return v;
-    if (iequals(unit, "mhz"))
-        return v * 1000;
-    if (iequals(unit, "ghz"))
-        return v * 1000 * 1000;
-    if (iequals(unit, "hz"))
-        return v / 1000;
-
-    return 0;
+    return datasource_channels::channel_frequency_khz(in_channel);
 }
 
 void kis_datasource::update_channel_spans() {
@@ -4833,6 +4828,8 @@ void kis_datasource::register_fields() {
     register_field("kismet.datasource.channels", "Supported channels", &source_channels_vec);
     register_field("kismet.datasource.hopping", "Source is channel hopping", &source_hopping);
     register_field("kismet.datasource.channel", "Current channel", &source_channel);
+    register_field("kismet.datasource.channel_control",
+            "Running, and its capture tool takes channel and hop changes", &source_channel_control);
     register_field("kismet.datasource.hop_rate", "Hop rate if channel hopping", &source_hop_rate);
     source_hop_vec_id =
         register_field("kismet.datasource.hop_channels", "Hop pattern if hopping", &source_hop_vec);

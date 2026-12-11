@@ -117,7 +117,10 @@ export function register(kismet) {
 
     ui.sourceSections.add({
         id: 'channels', title: 'Channels', priority: 20, running: true,
-        when: (s, type) => !!driverField(s, 'tuning_capable') && type?.channels !== false &&
+        // channel_control is false when the capture tool can't change channel
+        // (older rtl433 tools); older servers don't send it
+        when: (s, type) => !!driverField(s, 'tuning_capable') && !!(s[`${ds}.channel_control`] ?? true) &&
+            type?.channels !== false &&
             (s[`${ds}.channels`] ?? []).length > 0,
         render: (s, node, ctx) => {
             node._channels ??= channelControl(node, ctx);

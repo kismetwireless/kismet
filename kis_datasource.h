@@ -393,6 +393,28 @@ public:
     // 0 if it isn't one
     static double channel_frequency_khz(const std::string& in_channel);
 
+    // The type can change channel, and, for a type that needs it, the capture tool of the
+    // last open said it takes channel changes (OPENREPORT channel control)
+    bool channel_control_available() {
+        auto builder = get_source_builder();
+
+        return builder != nullptr && builder->get_tune_capable() &&
+            (!channel_control_needs_advert() || helper_chanctl);
+    }
+
+    // channel_hop= when the definition sets none
+    virtual bool hops_by_default() { return true; }
+
+    // channel_hoprate= when the definition sets none; empty for the tracker's default
+    virtual std::string default_hop_rate() const { return {}; }
+
+    bool definition_wants_hop() {
+        return get_definition_opt_bool("channel_hop", hops_by_default());
+    }
+
+    // Running, and channel_control_available() at the last open
+    __ProxyGetM(source_channel_control, uint8_t, bool, source_channel_control, data_mutex);
+
     // Async command API
     // All commands to change non-local state are asynchronous.  Failure, success,
     // and state change will not be known until the command completes.
@@ -1370,6 +1392,8 @@ protected:
         set_tracker_value<uint8_t>(source_running, in_running);
         if (!in_running && source_hw_key != nullptr && !source_hw_key->get().empty())
             source_hw_key->set("");
+        if (!in_running && source_channel_control != nullptr)
+            set_tracker_value<uint8_t>(source_channel_control, false);
     }
     std::shared_ptr<tracker_element_uint8> source_running;
 
@@ -1447,6 +1471,20 @@ protected:
 
     // Reports, from the io context, other local sources using the hardware this one opened
     void post_hw_contention_check();
+
+    // A type whose older capture tools refused channel changes: channel_control_available()
+    // also needs the capture tool's advert
+    virtual bool channel_control_needs_advert() const { return false; }
+
+    // A type whose capture tool can't say where it is while hopping: an accepted hop clears
+    // the current channel instead of leaving the one it opened or was last set on
+    virtual bool channel_unknown_while_hopping() const { return false; }
+
+    // The capture tool's channel-control advert in its last OPENREPORT; false for v2
+    std::atomic<bool> helper_chanctl{false};
+
+    __ProxySetM(int_source_channel_control, uint8_t, bool, source_channel_control, data_mutex);
+    std::shared_ptr<tracker_element_uint8> source_channel_control;
 };
 
 typedef std::shared_ptr<kis_datasource> shared_datasource;

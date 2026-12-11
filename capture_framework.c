@@ -7024,8 +7024,8 @@ int cf_send_openresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
 
     /* we don't handle spectrum yet in v3 until we figure out how to define it */
 
-    /* key + uint32 for the graceful-close grace */
-    est_len += 8;
+    /* key + uint32 for the graceful-close grace, key + bool for channel control */
+    est_len += 8 + 2;
 
     est_len = est_len * 1.5;
 
@@ -7059,6 +7059,12 @@ int cf_send_openresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
     if (caph->close_grace_ms > 0) {
         mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CLOSEGRACE);
         mpack_write_u32(&writer, caph->close_grace_ms);
+    }
+
+    /* A source with a channel callback takes CONFIGREQ channel and hop changes */
+    if (caph->chancontrol_cb != NULL) {
+        mpack_write_uint(&writer, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CHANCTL);
+        mpack_write_bool(&writer, true);
     }
 
     if (uuid != NULL) {

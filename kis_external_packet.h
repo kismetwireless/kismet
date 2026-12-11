@@ -539,6 +539,10 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CLOSEGRACE         11
 /* string, optional: the opened hardware's attachment, as KDS_SUB_INTERFACE_FIELD_HWID */
 #define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_HWID               12
+/* bool, optional: true when the datasource takes channel and hop changes (CONFIGREQ).
+ * Absent = not known; older capture tools never send it.  The server only relies on it for
+ * source types whose older tools refused channel changes (rtl433). */
+#define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CHANCTL            13
 
 
 

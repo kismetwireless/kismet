@@ -90,6 +90,7 @@ test/capture_framework/list_hwid_test
 test/capture_framework/remote_failed_open_test
 test/capture_framework/retry_monitor_test
 test/capture_framework/retry_exec_test
+test/capture_framework/open_chanctl_test
 test/firmware_file/fw_privilege_test
 test/serial_baud/baud_test
 test/device_open/device_open_test
@@ -148,6 +149,18 @@ test/list_sources/frame_fuzz
 test/list_sources/golden_test
 test/gpsd_tpv/tpv_test
 test/rtl433_json/rtl433_test
+test/rtl433_server/defaults_test
+test/rtl433_vendor/channel_twin_test
+test/rtl433_vendor/acquire_test
+test/rtl433_vendor/decoder_fuzz
+test/rtl433_vendor/demod_fuzz
+test/rtl433_vendor/engine_file_test
+test/rtl433_vendor/engine_retune_test
+test/rtl433_vendor/hop_test
+test/rtl433_vendor/opts_fuzz
+test/rtl433_vendor/opts_test
+test/rtl433_vendor/output_fuzz
+test/rtl433_vendor/output_test
 test/kismetdb_helper/gps_test
 test/kismetdb_journal/journal_test
 test/alert_pcap/alert_pcap_test
