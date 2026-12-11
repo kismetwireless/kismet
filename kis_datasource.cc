@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <future>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -654,6 +655,34 @@ void kis_datasource::set_channel(std::string in_channel, unsigned int in_transac
 }
 
 void kis_datasource::reapply_channel_config() {
+    // The tracker skips sources that aren't running, so one whose first open failed (or whose
+    // hop options were changed since) has no hop decision to send again: let the tracker make it
+    // and split the source with its peers.  If it doesn't hop, send the channel as before.
+    if (!hop_calculated) {
+        auto builder = get_source_builder();
+        auto datasourcetracker = Globalreg::fetch_global_as<datasource_tracker>();
+
+        if (builder != nullptr && builder->get_tune_capable() && builder->get_hop_capable() &&
+                datasourcetracker != nullptr) {
+            // The tracker takes dst_lock, which orders before ext_mutex; a caller holding
+            // ext_mutex (the error retry timer, around an open that answers at once) gets
+            // this from the io context instead
+            if (ext_mutex.owned_by_this_thread()) {
+                auto self = weak_from_this().lock();
+
+                if (self != nullptr) {
+                    boost::asio::post(Globalreg::globalreg->io, [self]() {
+                            std::static_pointer_cast<kis_datasource>(self)->reapply_channel_config();
+                        });
+                    return;
+                }
+            } else if (datasourcetracker->calculate_source_hopping(
+                        std::static_pointer_cast<kis_datasource>(shared_from_this()))) {
+                return;
+            }
+        }
+    }
+
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource reapply_channel_config");
 
     if (get_source_hopping()) {
@@ -1413,8 +1442,27 @@ bool kis_datasource::append_source_definition(const std::string& in_key,
 
 void kis_datasource::update_source_definition(const std::string& in_key,
         const std::string& in_data) {
+    // Options the tracker decides hopping and the channel split from
+    static constexpr std::string_view hop_definition_keys[] = {
+        "channel_hop", "channel_hoprate", "channels", "channel", "add_channels",
+        "block_channels", "split_same_sources"
+    };
+
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource update_interface");
-    source_override_opts[str_lower(in_key)] = in_data;
+
+    const auto key = str_lower(in_key);
+
+    // A changed hop option makes the next open decide hopping again; any other override keeps
+    // the hop state (an API-set rate) the source restores
+    for (const auto& k : hop_definition_keys) {
+        if (key == k) {
+            if (get_definition_opt(key) != in_data)
+                hop_calculated = false;
+            break;
+        }
+    }
+
+    source_override_opts[key] = in_data;
 }
 
 std::string kis_datasource::generate_source_definition() {
