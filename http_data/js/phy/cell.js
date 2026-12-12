@@ -745,7 +745,8 @@ export function register(kismet) {
                 atField(s, 'fullscan_interval_ms') > 0 && incapable ?
                     el('div', { class: 'warn-text' }, 'This modem has no full band scan command (AT+QSCAN or AT#CSURVC), so the full scan won\'t run.') : null);
             }, help: 'How often the modem is asked about the serving cell, its neighbors, and the whole band; the cell counterpart of hop or lock.' },
-            { id: 'lock', title: 'Band / RAT lock', show: (v, s) => atOn(s), draw: (cell, v, s, state, ctx) => lockControl(cell, s, state, ctx) },
+            // channel_control: 0 while stopped or when the helper can't change channel; older servers don't send it
+            { id: 'lock', title: 'Band / RAT lock', show: (v, s) => atOn(s) && !!(s[`${ds}.channel_control`] ?? true), draw: (cell, v, s, state, ctx) => lockControl(cell, s, state, ctx) },
             { title: 'Cell observations', value: (s) => (atOn(s) ? (atField(s, 'obs_total') > 0 ?
                 `${format.count(atField(s, 'obs_total'))} total, ${(atField(s, 'obs_per_sec') || 0).toFixed(2)}/s` : '0 so far') : null) },
             { title: 'Last observation', value: (s) => (atOn(s) ? (atField(s, 'last_obs_epoch') ? ago(atField(s, 'last_obs_epoch')) : muted('None yet')) : null) },
