@@ -41,6 +41,7 @@
 #include <chrono>
 #include <limits>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 
 #include "eventbus.h"
@@ -109,6 +110,7 @@
 
 class kis_packet;
 class kis_datachunk;
+class packetchain_comp_datasource;
 
 // Handoff queue to one packet thread.  Packets come out in the order they were queued,
 // whichever threads queued them, so a source's packets are processed in capture order.
@@ -260,12 +262,16 @@ public:
 
     template<typename T>
     std::shared_ptr<T> new_packet_component() {
-        // One pool per component type, made on first use, for the life of the process: packet
-        // threads and timers can still release components while static destructors run at exit
-        constexpr size_t pool_max = 1024;
-        static kis_no_destroy<shared_object_pool<T>> pool{pool_max, [](T *c) { c->reset(); }};
-
-        return pool->acquire();
+        // These small records fit alongside the shared_ptr control block we already
+        // allocate. Avoid handing them back across threads through a shared free list.
+        if constexpr (std::is_same_v<T, kis_datachunk> || std::is_same_v<T, packetchain_comp_datasource>) {
+            return std::make_shared<T>();
+        } else {
+            // Packet threads and timers can release components during static destruction.
+            constexpr size_t pool_max = 1024;
+            static kis_no_destroy<shared_object_pool<T>> pool{pool_max, [](T *c) { c->reset(); }};
+            return pool->acquire();
+        }
     }
 
 protected:
@@ -435,8 +441,19 @@ protected:
 
         struct bucket {
             uint16_t head = no_slot;
+            uint16_t tail = no_slot;
             // True only when all entries have the head packet's source.
             bool one_source = true;
+
+            // From paired through tail both receivers have already reported each
+            // transmission. Repeated ACKs can otherwise match hundreds of originals.
+            uint16_t paired = no_slot;
+            const void *source_a = nullptr;
+            const void *source_b = nullptr;
+
+            bool in_pair(const void *source) const {
+                return paired != no_slot && (source == source_a || source == source_b);
+            }
         };
 
         // Each occupied ring slot occurs once in the bucket for its hash. Links in both
@@ -452,6 +469,7 @@ protected:
         // Caller holds the window mutex. Release removed packets after dropping it.
         std::shared_ptr<kis_packet> remove_slot(size_t slot);
         std::shared_ptr<kis_packet> insert(const std::shared_ptr<kis_packet>& packet);
+        void record_pair(const kis_packet& original, const void *source);
         void find_candidates(const kis_packet& packet,
                 std::vector<std::shared_ptr<kis_packet>>& candidates) const;
 

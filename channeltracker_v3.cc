@@ -425,7 +425,7 @@ void channel_tracker_v3::update_device_counts(std::unordered_map<double, unsigne
     kis_lock_guard<kis_mutex> lk(lock, __func__);
 
     for (const auto& i : in_counts) {
-        auto const& imi_idx = frequency_map.try_emplace(i.first, channel_tracker_v3_channel{});
+        auto const& imi_idx = frequency_map.try_emplace(i.first);
         auto& freq = imi_idx.first->second;
 
         if (imi_idx.second) {
@@ -439,11 +439,6 @@ void channel_tracker_v3::update_device_counts(std::unordered_map<double, unsigne
 int channel_tracker_v3::packet_chain_handler(CHAINCALL_PARMS) {
     channel_tracker_v3 *cv3 = (channel_tracker_v3 *) auxdata;
 
-    kis_lock_guard<kis_mutex> lk(cv3->lock, __func__);
-
-    // auto l1info = in_pack->fetch<kis_layer1_packinfo>(cv3->pack_comp_l1data);
-
-    // Nothing to do with no l1info
     if (!in_pack->signal_info.data_ok)
         return 1;
 
@@ -464,9 +459,11 @@ int channel_tracker_v3::packet_chain_handler(CHAINCALL_PARMS) {
 
     const bool freq_ok = freq_bounds::khz_valid(in_pack->signal_info.freq_khz);
 
+    kis_lock_guard<kis_mutex> lk(cv3->lock, __func__);
+
     // Find or make a frequency record if we know our frequency
     if (freq_ok) {
-        auto const& imi_idx = cv3->frequency_map.try_emplace(in_pack->signal_info.freq_khz, channel_tracker_v3_channel{});
+        auto const& imi_idx = cv3->frequency_map.try_emplace(in_pack->signal_info.freq_khz);
         auto& freq = imi_idx.first->second;
 
         if (imi_idx.second) {
@@ -501,7 +498,7 @@ int channel_tracker_v3::packet_chain_handler(CHAINCALL_PARMS) {
     if (in_pack->common_info.common_info_ok) {
         if (!(in_pack->common_info.channel == "0" || in_pack->common_info.channel == "")) {
             auto const& smi_idx =
-                cv3->channel_map.try_emplace(in_pack->common_info.channel, channel_tracker_v3_channel{});
+                cv3->channel_map.try_emplace(in_pack->common_info.channel);
             auto& chan = smi_idx.first->second;
 
             if (smi_idx.second) {

@@ -396,6 +396,7 @@ public:
 
     dot11_tracked_ietag(const dot11_tracked_ietag *p) :
         tracker_component{p} {
+        map.reserve(p->size());
         __ImportField(unique_tag_id, p);
         __ImportField(tag_number, p);
         __ImportField(tag_oui, p);
@@ -459,6 +460,7 @@ public:
 
     dot11_probed_ssid(const dot11_probed_ssid *p) :
         tracker_component{p} {
+            map.reserve(p->size());
             __ImportField(ssid, p);
             __ImportField(ssid_len, p);
             __ImportField(bssid, p);
@@ -669,6 +671,7 @@ public:
 
     dot11_advertised_ssid(const dot11_advertised_ssid *p) :
         tracker_component{p} {
+            map.reserve(p->size());
             __ImportField(ssid, p);
             __ImportField(ssid_len, p);
 
@@ -696,12 +699,12 @@ public:
             __ImportField(crypt_set, p);
             __ImportField(crypt_set_old, p);
             __ImportField(crypt_string, p);
-            __ImportField(wpa_mfp_required, p);
-            __ImportField(wpa_mfp_supported, p);
             __ImportField(maxrate, p);
             __ImportField(beaconrate, p);
             __ImportField(beacons_sec, p);
             __ImportField(ietag_checksum, p);
+            __ImportField(wpa_mfp_required, p);
+            __ImportField(wpa_mfp_supported, p);
 
             __ImportId(dot11d_country_id, p);
             __ImportId(dot11d_vec_id, p);
@@ -730,7 +733,9 @@ public:
             __ImportField(ccx_txpower, p);
             __ImportField(cisco_client_mfp, p);
 
-            __ImportField(ie_tag_builder, p);
+            // This prototype is private. Inserting it under ie_tag_content_id
+            // would hide the map of captured tags.
+            ie_tag_builder = tracker_element_clone_adaptor(p->ie_tag_builder);
             __ImportId(ie_tag_list_id, p);
             __ImportId(ie_tag_content_id, p);
             __ImportId(ie_tag_content_element_id, p);
@@ -1082,6 +1087,7 @@ public:
 
     dot11_client(const dot11_client *p) :
         tracker_component{p} {
+            map.reserve(p->size());
             __ImportField(bssid, p);
             __ImportField(bssid_key, p);
 
@@ -1905,7 +1911,9 @@ public:
     __ProxyDynamicTrackable(client_map, tracker_element_mac_map, client_map, client_map_id);
 
     std::shared_ptr<dot11_client> new_client() {
-        return std::make_shared<dot11_client>(client_map_entry_id);
+        // Clone the registered builder so each new client gets independent fields
+        // without registering its location and IP field trees again.
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_client>(client_map_entry_id);
     }
     __Proxy(num_client_aps, uint64_t, uint64_t, uint64_t, num_client_aps);
 
@@ -1913,7 +1921,8 @@ public:
             advertised_ssid_map_id, {advertised_ssid_map->set_as_vector(true);});
 
     std::shared_ptr<dot11_advertised_ssid> new_advertised_ssid() {
-        return std::make_shared<dot11_advertised_ssid>(advertised_ssid_map_entry_id);
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_advertised_ssid>(
+                advertised_ssid_map_entry_id);
     }
 
     __Proxy(num_advertised_ssids, uint64_t, uint64_t, uint64_t, num_advertised_ssids);
@@ -1922,7 +1931,8 @@ public:
             responded_ssid_map_id, {responded_ssid_map->set_as_vector(true);});
 
     std::shared_ptr<dot11_advertised_ssid> new_responded_ssid() {
-        return std::make_shared<dot11_advertised_ssid>(responded_ssid_map_entry_id);
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_advertised_ssid>(
+                responded_ssid_map_entry_id);
     }
 
     __Proxy(num_responded_ssids, uint64_t, uint64_t, uint64_t, num_responded_ssids);
@@ -1931,7 +1941,8 @@ public:
             probed_ssid_map_id, {probed_ssid_map->set_as_vector(true);});
 
     std::shared_ptr<dot11_probed_ssid> new_probed_ssid() {
-        return std::make_shared<dot11_probed_ssid>(probed_ssid_map_entry_id);
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_probed_ssid>(
+                probed_ssid_map_entry_id);
     }
 
     __Proxy(num_probed_ssids, uint64_t, uint64_t, uint64_t, num_probed_ssids);

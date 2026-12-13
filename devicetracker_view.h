@@ -223,8 +223,8 @@ protected:
     uint64_t slots_squeezed = 0;
     uint32_t next_join_serial = 1;
 
-    // Seen-by membership changes only when a device gains a source.
-    bool source_membership_only = false;
+    // Only for views whose predicate depends on the device's phy or source list alone.
+    bool fixed_membership = false;
 
     void device_endpoint_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
     // Devices seen (last_time) or, with modified, changed (mod_time) since a timestamp

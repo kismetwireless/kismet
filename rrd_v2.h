@@ -132,6 +132,8 @@ public:
 
     kis_rrd_v2(kis_rrd_v2&& r) :
         update_first{r.update_first},
+        defer_rollups{r.defer_rollups},
+        rollup_pending{r.rollup_pending},
         last_time{r.last_time},
         serial_time{r.serial_time},
         last_value{r.last_value},
@@ -142,6 +144,8 @@ public:
 
 	kis_rrd_v2& operator =(const kis_rrd_v2& op) {
 		update_first = op.update_first;
+		defer_rollups = op.defer_rollups;
+		rollup_pending = op.rollup_pending;
 		last_time = op.last_time;
 		serial_time = op.serial_time;
 		last_value = op.last_value;
@@ -149,10 +153,12 @@ public:
 		m_array = op.m_array;
 		h_array = op.h_array;
 		d_array = op.d_array;
+		return *this;
 	}
 
 	void reset() {
 		update_first = 0;
+		rollup_pending = false;
 		last_time = 0;
 		serial_time = 0;
 		last_value = M_Aggregator::default_value();
@@ -162,10 +168,20 @@ public:
 		d_array.fill(M_Aggregator::default_value());
 	}
 
-    // Add a sample.  Use combinator function 'c' to derive the new sample value
-    void add_sample(double in_s, time_t in_time) {
-        kis_lock_guard<kis_mutex> lk(mutex, "kis_tracked_rrd add_sample");
+    // Keep individual seconds current, but only roll up repeated or late
+    // samples when time advances or a reader requests the history.
+    void defer_same_second_rollups() {
+        auto lg = kis_lock_guard(mutex, __func__);
+        defer_rollups = true;
+    }
 
+    void add_sample(double in_s, time_t in_time) {
+        auto lg = kis_lock_guard(mutex, __func__);
+        add_sample_locked(in_s, in_time);
+    }
+
+private:
+    void add_sample_locked(double in_s, time_t in_time) {
         // A negative time would index outside the buckets
         if (in_time < 0)
             return;
@@ -187,23 +203,27 @@ public:
         // A late sample joins its own second and the rollups of the newest second; the
         // last time and values stay with the newest second.  60 s back is the newest
         // second's own slot, so anything that old is dropped.
-        if (in_time < ltime) {
+        if (in_time <= ltime) {
             if (ltime - in_time >= 60)
                 return;
 
-            double v = m_array[sec_bucket];
-            m_array[sec_bucket] = M_Aggregator::combine(v, in_s);
+            if (in_time == ltime) {
+                last_value_n1 = last_value;
+                last_value = M_Aggregator::combine(last_value, in_s);
+            }
 
-            update_rollups(last_min_bucket, last_hour_bucket);
+            m_array[sec_bucket] = M_Aggregator::combine(m_array[sec_bucket], in_s);
+            if (defer_rollups)
+                rollup_pending = true;
+            else
+                update_rollups(last_min_bucket, last_hour_bucket);
 
             return;
         } else {
+            // Finish the previous buckets before rotating or clearing any ring.
+            finish_pending_rollup();
             last_value_n1 = last_value;
-            if (in_time == ltime) {
-                last_value = M_Aggregator::combine(last_value, in_s);
-            } else {
-                last_value = in_s;
-            }
+            last_value = in_s;
 
             // If we haven't seen data in a day, we reset everything because
             // none of it is valid.  This is the simplest case.
@@ -277,15 +297,10 @@ public:
                 double hr_val = H_Aggregator::combine(h_array.begin(), h_array.end());
                 d_array[hour_bucket] = hr_val;
             } else {
-                if (in_time == ltime) {
-                    double v = m_array[sec_bucket];
-                    m_array[sec_bucket] = M_Aggregator::combine(v, in_s);
-                } else {
-                    for (size_t s = 0; s < minutes_different(last_sec_bucket + 1, sec_bucket); s++) {
-                        m_array[(last_sec_bucket + 1 + s) % m_array.size()] = M_Aggregator::default_value();
-                    }
-                    m_array[sec_bucket] = in_s;
+                for (size_t s = 0; s < minutes_different(last_sec_bucket + 1, sec_bucket); s++) {
+                    m_array[(last_sec_bucket + 1 + s) % m_array.size()] = M_Aggregator::default_value();
                 }
+                m_array[sec_bucket] = in_s;
 
                 update_rollups(min_bucket, hour_bucket);
             }
@@ -294,14 +309,17 @@ public:
         last_time = in_time;
     }
 
-	virtual void pre_serialize() override {
-		serial_time = Globalreg::globalreg->last_tv_sec;
+public:
+    virtual void pre_serialize() override {
+        auto lg = kis_lock_guard(mutex, __func__);
+        serial_time = Globalreg::globalreg->last_tv_sec;
 
-		// An empty sample behind the newest second would only dilute an older second
-		if (update_first && serial_time >= last_time) {
-			add_sample(M_Aggregator::default_value(), serial_time);
-		}
-	}
+        // An empty sample behind the newest second would only dilute an older second
+        if (update_first && serial_time >= last_time)
+            add_sample_locked(M_Aggregator::default_value(), serial_time);
+
+        finish_pending_rollup();
+    }
 
     virtual void filtered_as_json(std::ostream& os, json_adapter_v2::opts *opts, const json_adapter_v2::field_group_map& fields) override {
         if (fields.size() == 0) {
@@ -393,6 +411,14 @@ protected:
         d_array[hour_bucket] = H_Aggregator::combine(h_array.begin(), h_array.end());
     }
 
+    // Mutex must be held
+    void finish_pending_rollup() {
+        if (rollup_pending) {
+            update_rollups((last_time / 60) % 60, (last_time / 3600) % 24);
+            rollup_pending = false;
+        }
+    }
+
     constexpr size_t minutes_different(size_t m1, size_t m2) const {
         m1 = m1 % 60;
         m2 = m2 % 60;
@@ -439,6 +465,8 @@ protected:
     D_Aggregator d_agg;
 
     bool update_first;
+    bool defer_rollups = false;
+    bool rollup_pending = false;
 
     time_t last_time, serial_time;
 

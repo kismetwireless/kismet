@@ -669,12 +669,8 @@ public:
     // Underlying raw data if this isn't a subset of another chunk
     std::string raw_data_;
 
-    int dlt;
-    uint16_t source_id;
-
-    kis_datachunk() {
-        source_id = 0;
-    }
+    int dlt = 0;
+    uint16_t source_id = 0;
 
     virtual ~kis_datachunk() { }
 

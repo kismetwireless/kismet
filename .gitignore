@@ -107,6 +107,7 @@ test/ethernet/flow_rates_test
 test/ethernet/flow_rrd_test
 test/rrd/rollup_test
 test/rrd/rrd_v2_test
+test/rrd/rrd_bench
 test/entity/graph_test
 test/entity/graph_fuzz
 test/entity/view_walk_test
@@ -122,7 +123,9 @@ test/dot11_ie/parsed_test
 test/dot11_p2p/noa_test
 test/packet_content/content_lock_test
 test/packet_content/pool_lifetime_test
+test/packet_content/pool_return_test
 test/packet_content/dedupe_window_test
+test/packet_content/paired_window_test
 test/dot11_rate/rate_test
 test/dot11_rate/decode_fuzz
 test/dot11_rate/rate_dump

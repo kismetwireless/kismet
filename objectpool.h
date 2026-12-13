@@ -19,15 +19,14 @@
 #ifndef __OBJECTPOOL_H__
 #define __OBJECTPOOL_H__ 
 
+#include <cstddef>
+
 #include <functional>
 #include <memory>
 #include <new>
-#include <stack>
-#include <thread>
 #include <mutex>
 #include <utility>
-
-#include "kis_mutex.h"
+#include <vector>
 
 // An object built in place and never destroyed, for function-local statics that other threads
 // can still use while static destructors run at exit.  What it owns stays reachable, so leak
@@ -53,120 +52,113 @@ private:
 template <class T>
 class shared_object_pool {
 private:
-    // Only the pool reference is kept per object; the deleter is copied into every
-    // shared_ptr control block, so the reset function lives in the pool
-    struct pool_deleter {
-    public:
-        explicit pool_deleter(std::weak_ptr<shared_object_pool<T>* > pool) :
-            pool_(pool) { }
+    using reset_fn = std::function<void (T*)>;
 
-        void operator()(T* ptr) {
-            if (auto pool_ptr = pool_.lock()) {
-                (*pool_ptr.get())->recycle(ptr);
-                return;
-            }
+    // A return already in progress must keep the free list alive until after reset.
+    // A later return can just destroy the object once the pool is gone.
+    struct pool_state {
+        pool_state(size_t limit, reset_fn reset) :
+            max_sz{limit}, resetter{std::move(reset)} { }
 
-            std::default_delete<T>{}(ptr);
+        void add(std::unique_ptr<T> obj) {
+            std::lock_guard<std::recursive_mutex> lk(mutex);
+            if (max_sz == 0 || objects.size() < max_sz)
+                objects.push_back(std::move(obj));
         }
 
-    private:
-        std::weak_ptr<shared_object_pool<T>* > pool_;
+        // A user-supplied resetter's copy constructor or destructor can reenter
+        // the pool. The reset itself always runs outside the lock.
+        std::recursive_mutex mutex;
+        std::vector<std::unique_ptr<T>> objects;
+        size_t max_sz;
+        reset_fn resetter;
     };
 
-    // Owns ptr from the start, so a failed reset or add deletes it exactly once
-    void recycle(T* ptr) noexcept {
-        auto obj = std::unique_ptr<T>{ptr};
+    struct pool_deleter {
+        std::weak_ptr<pool_state> pool;
 
-        try {
-            std::function<void (T*)> reset;
+        void operator()(T *ptr) const noexcept {
+            std::unique_ptr<T> obj{ptr};
+            auto owner = pool.lock();
+            if (!owner)
+                return;
 
-            {
-                kis_lock_guard<kis_mutex> lg(pool_mutex);
-                reset = reset_;
+            try {
+                reset_fn reset;
+                {
+                    std::lock_guard<std::recursive_mutex> lk(owner->mutex);
+                    reset = owner->resetter;
+                }
+
+                reset(obj.get());
+                owner->add(std::move(obj));
+            } catch (...) {
+                // A failed reset or allocation discards the object.
             }
-
-            reset(obj.get());
-            add(std::move(obj));
-        } catch (...) {
-
         }
-    }
+    };
 
 public:
     using ptr_type = std::unique_ptr<T, pool_deleter>;
 
-    shared_object_pool() : 
-        this_(new shared_object_pool<T>*(this)),
-        max_sz{0},
-        reset_{[](T*) {}} { }
+    shared_object_pool() : shared_object_pool(0) { }
 
     shared_object_pool(size_t maxsz) :
-        this_(new shared_object_pool<T>*(this)),
-        max_sz{maxsz},
-        reset_([](T*) {}) { }
+        shared_object_pool(maxsz, [](T*) {}) { }
 
-    shared_object_pool(size_t maxsz, std::function<void (T*)> reset) :
-        this_(new shared_object_pool<T>*(this)),
-        max_sz{maxsz},
-        reset_(std::move(reset)) { }
+    shared_object_pool(size_t maxsz, reset_fn reset) :
+        state{std::make_shared<pool_state>(maxsz, std::move(reset))} { }
 
-    virtual ~shared_object_pool() { }
+    shared_object_pool(const shared_object_pool&) = delete;
+    shared_object_pool& operator=(const shared_object_pool&) = delete;
+    virtual ~shared_object_pool() = default;
 
     void set_max(size_t sz) {
-        kis_lock_guard<kis_mutex> lg(pool_mutex);
-        max_sz = sz;
+        std::lock_guard<std::recursive_mutex> lk(state->mutex);
+        state->max_sz = sz;
     }
 
-    void set_reset(std::function<void (T*)> reset) {
-        kis_lock_guard<kis_mutex> lg(pool_mutex);
-        reset_ = reset;
+    void set_reset(reset_fn reset) {
+        std::lock_guard<std::recursive_mutex> lk(state->mutex);
+        state->resetter.swap(reset);
     }
 
     void add(std::unique_ptr<T> t) {
-        kis_lock_guard<kis_mutex> lg(pool_mutex);
-
-        if (max_sz == 0 || (max_sz != 0 && size() < max_sz)) {
-            pool_.push(std::move(t));
-        } 
+        state->add(std::move(t));
     }
 
     void reduce(size_t sz) {
-        kis_lock_guard<kis_mutex> lg(pool_mutex);
-
-        while (pool_.size() > sz) {
-            pool_.pop();
-        }
+        std::lock_guard<std::recursive_mutex> lk(state->mutex);
+        while (state->objects.size() > sz)
+            state->objects.pop_back();
     }
 
     ptr_type acquire() {
-        kis_lock_guard<kis_mutex> lg(pool_mutex);
-        if (pool_.empty()) {
-            return ptr_type(new T(),
-                    pool_deleter{std::weak_ptr<shared_object_pool<T>*>{this_}});
-        } else {
-            ptr_type tmp(pool_.top().release(),
-                    pool_deleter{std::weak_ptr<shared_object_pool<T>*>{this_}});
-            pool_.pop();
-            return tmp;
+        std::unique_ptr<T> obj;
+        {
+            std::lock_guard<std::recursive_mutex> lk(state->mutex);
+            if (!state->objects.empty()) {
+                obj = std::move(state->objects.back());
+                state->objects.pop_back();
+            }
         }
+
+        if (!obj)
+            obj = std::make_unique<T>();
+        return ptr_type{obj.release(), pool_deleter{state}};
     }
 
-    bool empty() {
-        kis_lock_guard<kis_mutex> lg(pool_mutex);
-        return pool_.empty();
+    bool empty() const {
+        return size() == 0;
     }
 
-    size_t size() {
-        kis_lock_guard<kis_mutex> lg(pool_mutex);
-        return pool_.size();
+    size_t size() const {
+        std::lock_guard<std::recursive_mutex> lk(state->mutex);
+        return state->objects.size();
     }
 
 private:
-    std::shared_ptr<shared_object_pool<T>* > this_;
-    std::stack<std::unique_ptr<T> > pool_;
-    kis_mutex pool_mutex;
-    size_t max_sz;
-    std::function<void (T*)> reset_;
+    std::shared_ptr<pool_state> state;
 };
 
 #endif /* ifndef OBJECTPOOL_H */

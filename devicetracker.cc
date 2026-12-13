@@ -149,6 +149,7 @@ device_tracker::device_tracker() :
     packets_rrd =
         entrytracker->register_and_get_field_as<kis_tracked_rrd<>>("kismet.device.packets_rrd",
             tracker_element_factory<kis_tracked_rrd<>>(), "Packets seen RRD");
+    packets_rrd->defer_same_second_rollups();
 
 	num_packets = num_datapackets = num_errorpackets =
 		num_filterpackets = 0;
@@ -642,6 +643,7 @@ device_tracker::device_tracker() :
                         throw std::runtime_error("expected MAC address in mac or macs[]");
 
                     kis_lock_guard<kis_mutex> mlk(macdevice_mutex, "macdevice add endpoint");
+                    macdevice_alerts_active.store(true, std::memory_order_release);
 
                     for (const auto& mi : mac_list) {
                         auto ek = macdevice_alert_conf_map.find(mi);
@@ -713,6 +715,8 @@ device_tracker::device_tracker() :
                             }
                         }
                     }
+                    if (macdevice_alert_conf_map.empty())
+                        macdevice_alerts_active.store(false, std::memory_order_release);
                 }));
 
     httpd->register_route("/devices/alerts/mac/:type/macs", {"GET"}, httpd->RO_ROLE, {},
@@ -982,6 +986,8 @@ device_tracker::device_tracker() :
             macdevice_alert_conf_map[mac] = 2;
     }
 
+    macdevice_alerts_active.store(!macdevice_alert_conf_map.empty(), std::memory_order_release);
+
     macdevice_alert_timeout_timer =
         timetracker->register_timer(std::chrono::seconds(30), 1,
                 [this](int) -> int {
@@ -1010,6 +1016,7 @@ void device_tracker::trigger_deferred_startup() {
                 [](const std::shared_ptr<kis_tracked_device_base>&) -> bool {
                     return true;
                 });
+    all_view->fixed_membership = true;
     add_view(all_view);
 
 }
@@ -1190,6 +1197,7 @@ int device_tracker::register_phy_handler(kis_phy_handler *in_weak_handler) {
                     }
                     );
 
+        phy_view->fixed_membership = true;
         if (!strongphy->fetch_phy_indexed()) {
             phy_view->set_indexed(false);
         }
@@ -1577,7 +1585,7 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
     // Also keep them in macdevice_flagged_vec to send devicelost alerts
     unsigned int macdevice_conf = 0;
 
-    {
+    if (macdevice_alerts_active.load(std::memory_order_acquire)) {
         kis_lock_guard<kis_mutex> mlk(macdevice_mutex, "update_common_device macdevice");
         auto k = macdevice_alert_conf_map.find(device->get_macaddr());
         if (k != macdevice_alert_conf_map.end())
@@ -2116,12 +2124,12 @@ void device_tracker::update_view_device(std::shared_ptr<kis_tracked_device_base>
 }
 
 void device_tracker::update_packet_views(const std::shared_ptr<kis_tracked_device_base>& device) {
-    if (device->seenby_views_changed.load(std::memory_order_acquire) &&
-            device->seenby_views_changed.exchange(false, std::memory_order_acq_rel)) {
+    if (device->view_membership_changed.load(std::memory_order_acquire) &&
+            device->view_membership_changed.exchange(false, std::memory_order_acq_rel)) {
         try {
             update_view_device(device);
         } catch (...) {
-            device->seenby_views_changed.store(true, std::memory_order_release);
+            device->view_membership_changed.store(true, std::memory_order_release);
             throw;
         }
         return;
@@ -2665,7 +2673,7 @@ void device_tracker::handle_new_datasource_event(std::shared_ptr<eventbus_event>
                         [source_key](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
                             return dev->get_seenby_map()->find(source_key) != dev->get_seenby_map()->end();
                         });
-            seenby_view->source_membership_only = true;
+            seenby_view->fixed_membership = true;
             seenby_view_map[source_uuid] = seenby_view;
             add_view(seenby_view);
         }

@@ -707,9 +707,20 @@ TEST_RRD_V2 = test/rrd/rrd_v2_test
 TEST_RRD_V2_O = test/rrd/rrd_v2_test.cc.o \
 	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
 
+TEST_RRD_BENCH = test/rrd/rrd_bench
+TEST_RRD_BENCH_O = test/rrd/rrd_bench.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+# Concurrent returns to the packet pools
+TEST_POOL_RETURN = test/packet_content/pool_return_test
+TEST_POOL_RETURN_O = test/packet_content/pool_return_test.cc.o
+
 # Packet dedupe window and radiotap FCS/frame hash reuse; built on request, with the same objects
 TEST_DEDUPE_WINDOW = test/packet_content/dedupe_window_test
 TEST_DEDUPE_WINDOW_O = test/packet_content/dedupe_window_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+TEST_PAIRED_WINDOW = test/packet_content/paired_window_test
+TEST_PAIRED_WINDOW_O = test/packet_content/paired_window_test.cc.o \
 	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
 TEST_RADIOTAP_CRC_REUSE = test/radiotap/crc_reuse_test
 TEST_RADIOTAP_CRC_REUSE_O = test/radiotap/crc_reuse_test.cc.o kis_dlt.cc.o kis_dlt_radiotap.cc.o dot11_phy_rate.cc.o \
@@ -1194,8 +1205,17 @@ $(TEST_RRD_ROLLUP):	$(TEST_RRD_ROLLUP_O)
 $(TEST_RRD_V2):	$(TEST_RRD_V2_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_V2_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
+$(TEST_RRD_BENCH):	$(TEST_RRD_BENCH_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_BENCH_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_POOL_RETURN):	$(TEST_POOL_RETURN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_POOL_RETURN_O) $(CXXLIBS) $(PTHREAD_LIBS)
+
 $(TEST_DEDUPE_WINDOW):	$(TEST_DEDUPE_WINDOW_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_DEDUPE_WINDOW_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_PAIRED_WINDOW):	$(TEST_PAIRED_WINDOW_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_PAIRED_WINDOW_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 $(TEST_RADIOTAP_CRC_REUSE):	$(TEST_RADIOTAP_CRC_REUSE_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_RADIOTAP_CRC_REUSE_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1885,8 +1905,8 @@ clean: all-plugins-clean depclean
 		$(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_FUZZ) \
 		$(TEST_ALERT_CONFIG_API)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
-	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2)
-	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW)
+	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2) $(TEST_RRD_BENCH)
+	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW) $(TEST_PAIRED_WINDOW) $(TEST_POOL_RETURN)
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_CRC_REUSE)
 	@-rm -f test/dot11_ie/*.o $(TEST_DOT11_IE_FRAMING) $(TEST_DOT11_IE_VENDOR) $(TEST_DOT11_IE_RSN) \

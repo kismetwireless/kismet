@@ -1,4 +1,5 @@
-/* Late, stale and negative-time samples in the v2 RRDs, against a per-second model.
+/* Late, stale and negative-time samples against a per-second model, and
+ * deferred v2 rollups against the eager history.
  *   make test/rrd/rrd_v2_test && test/rrd/rrd_v2_test
  */
 
@@ -10,7 +11,9 @@
 #include <map>
 #include <random>
 #include <sstream>
+#include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 static int failures = 0;
@@ -39,6 +42,8 @@ class rrd_probe : public kis_rrd_v2<M, H, D> {
 public:
     using agg = M;
     static constexpr bool rollups = true;
+
+    bool pending() const { return this->rollup_pending; }
 
     rrd_state state() const {
         return rrd_state{this->last_time, this->last_value, this->last_value_n1,
@@ -69,10 +74,82 @@ public:
 };
 
 template<typename Rrd>
-static void serialize(Rrd& r) {
+static std::string serialize(Rrd& r, bool filtered = false) {
     json_adapter_v2::opts opts{false, [](const std::string& n) { return "\"" + n + "\""; }, false, {}};
     std::ostringstream os;
-    r.as_json(os, &opts);
+    if (filtered) {
+        json_adapter_v2::field_group_map fields;
+        fields["kismet.common.rrd.hour_vec"].rename = "hour";
+        fields["kismet.common.rrd.day_vec"].rename = "day";
+        r.filtered_as_json(os, &opts, fields);
+    } else {
+        r.as_json(os, &opts);
+    }
+    return os.str();
+}
+
+// Cross midnight with repeated or late samples still pending. Check raw
+// history before any read can hide a missing flush at a bucket boundary.
+template<typename Rrd>
+static void check_deferred(const char *name) {
+    constexpr time_t t = (time_t) 20000 * 86400 - 1;
+    for (time_t lag : {0, 1, 59}) {
+        Rrd eager, deferred;
+        deferred.defer_same_second_rollups();
+        eager.add_sample(1, t);
+        deferred.add_sample(1, t);
+        const auto before = deferred.state();
+        for (double value : {4, 9}) {
+            eager.add_sample(value, t - lag);
+            deferred.add_sample(value, t - lag);
+        }
+        deferred.add_sample(99, t - 60);
+        deferred.add_sample(99, -1);
+
+        const auto expected = eager.state();
+        const auto pending = deferred.state();
+        expect(pending.minute == expected.minute && pending.last_time == expected.last_time &&
+                pending.last_value == expected.last_value && pending.last_value_n1 == expected.last_value_n1,
+                name, "deferral changed seconds or last values", lag);
+        expect(deferred.pending() && pending.hour == before.hour && pending.day == before.day &&
+                !deferred.rollups_current(),
+                name, "rollups were not deferred", lag);
+
+        for (time_t gap : {1, 60, 61, 3600, 3601, 86400, 86401}) {
+            Rrd a, b;
+            a = eager;
+            b = deferred;
+            a.add_sample(3, t + gap);
+            b.add_sample(3, t + gap);
+            expect(!b.pending() && a.state() == b.state(), name, "lost pending rollup on advance", gap);
+        }
+
+        for (time_t offset : {-1, 0, 1}) {
+            Globalreg::globalreg->last_tv_sec = t + offset;
+            for (bool filtered : {false, true}) {
+                Rrd a, b;
+                a = eager;
+                b = deferred;
+                Rrd moved(std::move(b));
+                expect(serialize(a, filtered) == serialize(moved, filtered),
+                        name, "deferred JSON differs", offset);
+                expect(!moved.pending() && a.state() == moved.state(), name, "stale rollups after read", offset);
+                moved.add_sample(99, moved.state().last_time);
+                expect(!moved.rollups_current(), name, "deferral lost after move or read", offset);
+            }
+        }
+
+        eager.reset();
+        deferred.reset();
+        expect(!deferred.pending() && deferred.state() == eager.state(), name, "reset kept pending data", lag);
+        for (double value : {1, 9}) {
+            eager.add_sample(value, t);
+            deferred.add_sample(value, t);
+        }
+        expect(!deferred.rollups_current(), name, "reset lost deferral", lag);
+        expect(serialize(eager) == serialize(deferred) && eager.state() == deferred.state(),
+                name, "read after reset lost pending data", lag);
+    }
 }
 
 // Late samples land in their own second without moving the newest second; samples a minute
@@ -226,6 +303,9 @@ static void check_random(const char *name, unsigned seed) {
 
 template<typename Rrd>
 static void check_all(const char *name) {
+    if constexpr (Rrd::rollups)
+        check_deferred<Rrd>(name);
+
     // Mid-minute, and backfills into the previous minute and hour
     for (time_t t : {(time_t) 20000 * 86400 + 30, (time_t) 20000 * 86400 + 3600 + 2}) {
         check_backfill<Rrd>(name, t);
