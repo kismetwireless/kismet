@@ -52,6 +52,7 @@
 #include "devicetracker_component.h"
 #include "phy_80211.h"
 #include "phy_80211_bssid_list.h"
+#include "phy_80211_cut_frame.h"
 #include "packet_filter.h"
 
 #include "kis_httpd_registry.h"
@@ -2915,11 +2916,16 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
 
         ssid->set_ietag_checksum(ietag_csum);
 
-        if (ssid->get_crypt_set() != cryptset) {
-            auto old_crypt = crypt_for_change_alert(ssid->get_crypt_set());
-            auto new_crypt = crypt_for_change_alert(cryptset);
+        if (ssid->get_crypt_set() != cryptset || ssid->crypt_unconfirmed) {
+            const auto old_crypt = crypt_for_change_alert(ssid->get_crypt_set());
+            const auto new_crypt = crypt_for_change_alert(cryptset);
 
-            if (old_crypt && new_crypt == 0 &&
+            // A record made from a cut frame alerts only on what that frame showed and the report lacks
+            const auto update = dot11_cut_frame::ssid_crypt_update(false, ssid->crypt_unconfirmed,
+                    ssid->get_crypt_set(), cryptset);
+            const bool alert = dot11_cut_frame::crypt_update_alerts(update, old_crypt, new_crypt);
+
+            if (alert && old_crypt && new_crypt == 0 &&
                     d11phy->alertracker->potential_alert(d11phy->alert_wepflap_ref)) {
                 in_pack->tag_map["DOT11_BEACON_SSID"] = true;
 
@@ -2932,8 +2938,7 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
                         in_pack->common_info.network, in_pack->common_info.source,
                         in_pack->common_info.dest, in_pack->common_info.transmitter,
                         in_pack->common_info.channel, al);
-            } else if (old_crypt != new_crypt &&
-                    d11phy->alertracker->potential_alert(d11phy->alert_cryptchange_ref)) {
+            } else if (alert && d11phy->alertracker->potential_alert(d11phy->alert_cryptchange_ref)) {
 
                 auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed advertised "
                         "encryption from {} to {} which may indicate AP spoofing/impersonation",
@@ -2947,8 +2952,10 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
                         in_pack->common_info.channel, al);
             }
 
+            ssid->crypt_unconfirmed = false;
             ssid->set_crypt_set(cryptset);
             ssid->set_crypt_set_old(crypt_to_legacy_bitset(cryptset));
+            ssid->set_crypt_string(crypt_to_simple_string(cryptset));
             bssid_dev->set_crypt_string(crypt_to_simple_string(cryptset));
             // bssid_dev->set_crypt_string(crypt_to_simple_string(cryptset));
         }
@@ -3295,7 +3302,8 @@ void kis_80211_phy::handle_mbssid(const std::shared_ptr<kis_packet>& in_pack,
                 // next frame with this content rebuilds it
                 if (pi == nullptr) {
                     if ((dot11info->subtype == packet_sub_beacon ? dot11->get_last_adv_ie_csum() :
-                                dot11->get_last_resp_ie_csum()) == t.hosted.ietag_csum) {
+                                dot11->get_last_resp_ie_csum()) ==
+                            dot11_cut_frame::cached_ie_csum(t.hosted.ietag_csum, dot11info->cut)) {
                         pi = packetchain->new_packet_component<dot11_packinfo>();
                         pi->type = dot11info->type;
                         pi->subtype = dot11info->subtype;
@@ -3306,6 +3314,7 @@ void kis_80211_phy::handle_mbssid(const std::shared_ptr<kis_packet>& in_pack,
                         pi->bssid_mac = t.hosted.bssid;
                         pi->ietag_csum = t.hosted.ietag_csum;
                         pi->qbss_load = dot11info->qbss_load;
+                        pi->cut = dot11info->cut;
                     } else {
                         stale = true;
                     }
@@ -3548,6 +3557,57 @@ void kis_80211_phy::handle_chan_switch(const std::shared_ptr<kis_tracked_device_
                 cs.new_channel, cs.count, reason));
 }
 
+void kis_80211_phy::handle_ssid_crypt(const std::shared_ptr<kis_tracked_device_base>& basedev,
+        const std::shared_ptr<dot11_advertised_ssid>& ssid,
+        const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info) {
+    const auto update = dot11_cut_frame::ssid_crypt_update(dot11info->cut, ssid->crypt_unconfirmed,
+            ssid->get_crypt_set(), dot11info->cryptset);
+
+    if (update == dot11_cut_frame::crypt_update::keep)
+        return;
+
+    const auto old_crypt = crypt_for_change_alert(ssid->get_crypt_set());
+    const auto new_crypt = crypt_for_change_alert(dot11info->cryptset);
+
+    if (dot11_cut_frame::crypt_update_alerts(update, old_crypt, new_crypt)) {
+        if (old_crypt && new_crypt == 0 &&
+                alertracker->potential_alert(alert_wepflap_ref)) {
+
+            auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed "
+                "advertised encryption from {} to Open which may indicate AP "
+                "spoofing/impersonation", basedev->get_macaddr(),
+                censor::ssid(ssid->get_ssid()), crypt_to_string(ssid->get_crypt_set()));
+
+            alertracker->raise_alert(alert_wepflap_ref, in_pack,
+                    dot11info->bssid_mac, dot11info->source_mac,
+                    dot11info->dest_mac, dot11info->other_mac,
+                    dot11info->channel, al);
+        } else if (alertracker->potential_alert(alert_cryptchange_ref)) {
+
+            auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed advertised "
+                    "encryption from {} to {} which may indicate AP spoofing/impersonation",
+                    basedev->get_macaddr(), censor::ssid(ssid->get_ssid()),
+                    crypt_to_string(ssid->get_crypt_set()),
+                    crypt_to_string(dot11info->cryptset));
+
+            alertracker->raise_alert(alert_cryptchange_ref, in_pack,
+                    dot11info->bssid_mac, dot11info->source_mac,
+                    dot11info->dest_mac, dot11info->other_mac,
+                    dot11info->channel, al);
+        }
+    }
+
+    ssid->crypt_unconfirmed = false;
+
+    ssid->set_crypt_set(dot11info->cryptset);
+    ssid->set_crypt_set_old(crypt_to_legacy_bitset(dot11info->cryptset));
+
+    auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
+    ssid->set_crypt_string(crypt_s);
+    basedev->set_crypt_string(crypt_s);
+}
+
 void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_base>& basedev,
         const std::shared_ptr<dot11_tracked_device>& dot11dev,
         const std::shared_ptr<kis_packet>& in_pack,
@@ -3558,9 +3618,12 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
         return;
     }
 
+    const bool cut = dot11info->cut;
+    const auto ie_csum = dot11_cut_frame::cached_ie_csum(dot11info->ietag_csum, cut);
+
     // If we've processed an identical set of beacon IE tags, don't waste time parsing again,
     // just update the last-seen time and the number of beacons seen this second
-    if (dot11dev->get_last_adv_ie_csum() == dot11info->ietag_csum) {
+    if (dot11dev->get_last_adv_ie_csum() == ie_csum) {
         ssid = dot11dev->get_last_adv_ssid();
 
         if (ssid != nullptr) {
@@ -3577,7 +3640,9 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
         return;
     }
 
-    dot11dev->set_last_adv_ie_csum(dot11info->ietag_csum);
+    // A cut frame's checksum is cached with its SSID record, once it's known to name one
+    if (!cut)
+        dot11dev->set_last_adv_ie_csum(ie_csum);
 
     // Parse the new set of IE tags
     if (packet_dot11_ie_dissector(in_pack.get(), dot11info.get()) < 0) {
@@ -3615,6 +3680,10 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
             basedev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
         } catch (...) { }
     }
+
+    // A frame cut before its SSID element doesn't say which SSID it's for
+    if (!dot11_cut_frame::element_known(cut, dot11info->ie_tags.tags_map().count(0) != 0))
+        return;
 
     bool new_ssid = false;
 
@@ -3690,7 +3759,12 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
 
         auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
         ssid->set_crypt_string(crypt_s);
-        basedev->set_crypt_string(crypt_s);
+
+        // A cut frame's encryption waits for a complete frame, and only names the device's
+        // encryption when nothing else has
+        ssid->crypt_unconfirmed = cut;
+        if (!cut || !dot11dev->has_last_beaconed_ssid_record())
+            basedev->set_crypt_string(crypt_s);
 
         // TODO handle loading SSID from the stored file
         ssid->set_ssid(dot11info->ssid);
@@ -3873,11 +3947,17 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
         return;
     }
 
+    // The cached SSID goes with the cached tag checksum.  Copies of a cut frame carry the same
+    // information, so they skip the parse too; a complete frame never matches its salted
+    // checksum.  The SSID's own checksum and the snapshots come from complete frames.
     dot11dev->set_last_adv_ssid(ssid);
 
-    ssid->set_ietag_checksum(dot11info->ietag_csum);
+    if (cut)
+        dot11dev->set_last_adv_ie_csum(ie_csum);
+    else
+        ssid->set_ietag_checksum(dot11info->ietag_csum);
 
-    if (keep_ie_tags_per_bssid) {
+    if (keep_ie_tags_per_bssid && (!cut || new_ssid)) {
         packet_dot11_parse_ie_list(in_pack.get(), dot11info.get());
         ssid->get_ie_tag_list()->clear();
         for (const auto& ti : dot11info->ie_tags_listed)
@@ -3888,8 +3968,10 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
     }
 
     // Alias the last ssid snapshot
-    auto lbr = dot11dev->get_last_beaconed_ssid_record();
-    lbr->set(ssid);
+    if (!cut || !dot11dev->has_last_beaconed_ssid_record()) {
+        auto lbr = dot11dev->get_last_beaconed_ssid_record();
+        lbr->set(ssid);
+    }
 
     ssid->set_if_earlier_first_time(in_pack->ts.tv_sec);
     ssid->set_if_lt_last_time(in_pack->ts.tv_sec);
@@ -3898,30 +3980,32 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
     if (dot11info->rsn.parsed()) {
         ssid->set_wpa_mfp_required(dot11info->rsn.rsn_capability_mfp_required());
         ssid->set_wpa_mfp_supported(dot11info->rsn.rsn_capability_mfp_supported());
-    } else {
+    } else if (!cut) {
         ssid->set_wpa_mfp_required(false);
         ssid->set_wpa_mfp_supported(false);
     }
 
     if (dot11info->subtype == packet_sub_s1g_beacon) {
-        auto tag_hash = xx_hash_cpp{};
+        if (!cut || dot11dev->get_beacon_fingerprint() == 0) {
+            auto tag_hash = xx_hash_cpp{};
 
-        for (const auto& i : beacon_ie_fingerprint_list) {
-            const auto& te = dot11info->ietag_hash_map.find(i);
+            for (const auto& i : beacon_ie_fingerprint_list) {
+                const auto& te = dot11info->ietag_hash_map.find(i);
 
-            if (te == dot11info->ietag_hash_map.end())
-                continue;
+                if (te == dot11info->ietag_hash_map.end())
+                    continue;
 
-            // Combine the hashes of duplicate tags
-            auto t = dot11info->ietag_hash_map.equal_range(i);
+                // Combine the hashes of duplicate tags
+                auto t = dot11info->ietag_hash_map.equal_range(i);
 
-            for (auto ti = t.first; ti != t.second; ++ti)
-                boost_like::hash_combine(tag_hash, (uint32_t) ti->second);
+                for (auto ti = t.first; ti != t.second; ++ti)
+                    boost_like::hash_combine(tag_hash, (uint32_t) ti->second);
 
+            }
+
+            // xxhash32 says hashes are canonically represented as little-endian
+            dot11dev->set_beacon_fingerprint(htole32(tag_hash.hash()));
         }
-
-        // xxhash32 says hashes are canonically represented as little-endian
-        dot11dev->set_beacon_fingerprint(htole32(tag_hash.hash()));
 
         ssid->inc_beacons_sec();
 
@@ -3946,44 +4030,7 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
         ssid->set_ssid_probe_response(true);
     }
 
-    if (ssid->get_crypt_set() != dot11info->cryptset) {
-        auto old_crypt = crypt_for_change_alert(ssid->get_crypt_set());
-        auto new_crypt = crypt_for_change_alert(dot11info->cryptset);
-
-        if (old_crypt && new_crypt == 0 &&
-                alertracker->potential_alert(alert_wepflap_ref)) {
-
-            auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed "
-                "advertised encryption from {} to Open which may indicate AP "
-                "spoofing/impersonation", basedev->get_macaddr(),
-                censor::ssid(ssid->get_ssid()), crypt_to_string(ssid->get_crypt_set()));
-
-            alertracker->raise_alert(alert_wepflap_ref, in_pack,
-                    dot11info->bssid_mac, dot11info->source_mac,
-                    dot11info->dest_mac, dot11info->other_mac,
-                    dot11info->channel, al);
-        } else if (old_crypt != new_crypt &&
-                alertracker->potential_alert(alert_cryptchange_ref)) {
-
-            auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed advertised "
-                    "encryption from {} to {} which may indicate AP spoofing/impersonation",
-                    basedev->get_macaddr(), censor::ssid(ssid->get_ssid()),
-                    crypt_to_string(ssid->get_crypt_set()),
-                    crypt_to_string(dot11info->cryptset));
-
-            alertracker->raise_alert(alert_cryptchange_ref, in_pack,
-                    dot11info->bssid_mac, dot11info->source_mac,
-                    dot11info->dest_mac, dot11info->other_mac,
-                    dot11info->channel, al);
-        }
-
-        ssid->set_crypt_set(dot11info->cryptset);
-        ssid->set_crypt_set_old(crypt_to_legacy_bitset(dot11info->cryptset));
-
-        auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
-        ssid->set_crypt_string(crypt_s);
-        basedev->set_crypt_string(crypt_s);
-    }
+    handle_ssid_crypt(basedev, ssid, in_pack, dot11info);
 
     if (ssid->get_channel().length() > 0 &&
             ssid->get_channel() != dot11info->channel && dot11info->channel != "0") {
@@ -4298,8 +4345,10 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
     // just update the last-seen time and the number of beacons seen this second.  Beacons and
     // probe responses go in different lists, and each has its own cached tags.
     const bool beacon = dot11info->subtype == packet_sub_beacon;
+    const bool cut = dot11info->cut;
+    const auto ie_csum = dot11_cut_frame::cached_ie_csum(dot11info->ietag_csum, cut);
 
-    if ((beacon ? dot11dev->get_last_adv_ie_csum() : dot11dev->get_last_resp_ie_csum()) == dot11info->ietag_csum) {
+    if ((beacon ? dot11dev->get_last_adv_ie_csum() : dot11dev->get_last_resp_ie_csum()) == ie_csum) {
         ssid = beacon ? dot11dev->get_last_adv_ssid() : dot11dev->get_last_resp_ssid();
 
         if (ssid != nullptr) {
@@ -4348,10 +4397,13 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         return;
     }
 
-    if (beacon)
-        dot11dev->set_last_adv_ie_csum(dot11info->ietag_csum);
-    else
-        dot11dev->set_last_resp_ie_csum(dot11info->ietag_csum);
+    // A cut frame's checksum is cached with its SSID record, once it's known to name one
+    if (!cut) {
+        if (beacon)
+            dot11dev->set_last_adv_ie_csum(ie_csum);
+        else
+            dot11dev->set_last_resp_ie_csum(ie_csum);
+    }
 
     // Parse the new set of IE tags
     if (packet_dot11_ie_dissector(in_pack.get(), dot11info.get()) < 0) {
@@ -4389,6 +4441,10 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
             basedev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
         } catch (...) { }
     }
+
+    // A frame cut before its SSID element doesn't say which SSID it's for
+    if (!dot11_cut_frame::element_known(cut, dot11info->ie_tags.tags_map().count(0) != 0))
+        return;
 
     bool new_ssid = false;
 
@@ -4482,7 +4538,12 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
 
         auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
         ssid->set_crypt_string(crypt_s);
-        basedev->set_crypt_string(crypt_s);
+
+        // A cut frame's encryption waits for a complete frame, and only names the device's
+        // encryption when nothing else has
+        ssid->crypt_unconfirmed = cut;
+        if (!cut || !dot11dev->has_last_beaconed_ssid_record())
+            basedev->set_crypt_string(crypt_s);
 
         // TODO handle loading SSID from the stored file
         ssid->set_ssid(dot11info->ssid);
@@ -4676,14 +4737,24 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         ssid->set_if_lt_last_time(in_pack->ts.tv_sec);
     }
 
+    // The cached SSID goes with the cached tag checksum.  Copies of a cut frame carry the same
+    // information, so they skip the parse too; a complete frame never matches its salted
+    // checksum.  The SSID's own checksum and the snapshots come from complete frames.
     if (beacon)
         dot11dev->set_last_adv_ssid(ssid);
     else
         dot11dev->set_last_resp_ssid(ssid);
 
-    ssid->set_ietag_checksum(dot11info->ietag_csum);
+    if (cut) {
+        if (beacon)
+            dot11dev->set_last_adv_ie_csum(ie_csum);
+        else
+            dot11dev->set_last_resp_ie_csum(ie_csum);
+    } else {
+        ssid->set_ietag_checksum(dot11info->ietag_csum);
+    }
 
-    if (keep_ie_tags_per_bssid) {
+    if (keep_ie_tags_per_bssid && (!cut || new_ssid)) {
         packet_dot11_parse_ie_list(in_pack.get(), dot11info.get());
         ssid->get_ie_tag_list()->clear();
         for (const auto& ti : dot11info->ie_tags_listed)
@@ -4694,8 +4765,10 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
     }
 
     // Alias the last ssid snapshot
-    auto lbr = dot11dev->get_last_beaconed_ssid_record();
-    lbr->set(ssid);
+    if (!cut || !dot11dev->has_last_beaconed_ssid_record()) {
+        auto lbr = dot11dev->get_last_beaconed_ssid_record();
+        lbr->set(ssid);
+    }
 
     ssid->set_if_earlier_first_time(in_pack->ts.tv_sec);
     ssid->set_if_lt_last_time(in_pack->ts.tv_sec);
@@ -4704,7 +4777,7 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
     if (dot11info->rsn.parsed()) {
         ssid->set_wpa_mfp_required(dot11info->rsn.rsn_capability_mfp_required());
         ssid->set_wpa_mfp_supported(dot11info->rsn.rsn_capability_mfp_supported());
-    } else {
+    } else if (!cut) {
         ssid->set_wpa_mfp_required(false);
         ssid->set_wpa_mfp_supported(false);
     }
@@ -4739,24 +4812,26 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         ssid->set_mikrotik_device_name(munge_to_printable(dot11info->mikrotik.device_name()));
 
     if (dot11info->subtype == packet_sub_beacon) {
-        auto tag_hash = xx_hash_cpp{};
+        if (!cut || dot11dev->get_beacon_fingerprint() == 0) {
+            auto tag_hash = xx_hash_cpp{};
 
-        for (const auto& i : beacon_ie_fingerprint_list) {
-            const auto& te = dot11info->ietag_hash_map.find(i);
+            for (const auto& i : beacon_ie_fingerprint_list) {
+                const auto& te = dot11info->ietag_hash_map.find(i);
 
-            if (te == dot11info->ietag_hash_map.end())
-                continue;
+                if (te == dot11info->ietag_hash_map.end())
+                    continue;
 
-            // Combine the hashes of duplicate tags
-            auto t = dot11info->ietag_hash_map.equal_range(i);
+                // Combine the hashes of duplicate tags
+                auto t = dot11info->ietag_hash_map.equal_range(i);
 
-            for (auto ti = t.first; ti != t.second; ++ti)
-                boost_like::hash_combine(tag_hash, (uint32_t) ti->second);
+                for (auto ti = t.first; ti != t.second; ++ti)
+                    boost_like::hash_combine(tag_hash, (uint32_t) ti->second);
 
+            }
+
+            // xxhash32 says hashes are canonically represented as little-endian
+            dot11dev->set_beacon_fingerprint(htole32(tag_hash.hash()));
         }
-
-        // xxhash32 says hashes are canonically represented as little-endian
-        dot11dev->set_beacon_fingerprint(htole32(tag_hash.hash()));
 
         ssid->inc_beacons_sec();
 
@@ -4773,11 +4848,12 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
             ssid->set_dot11r_mobility_domain_id(dot11info->dot11r_mobility.mobility_domain());
         }
 
-        // Set tx power
-        ssid->set_ccx_txpower(dot11info->ccx_txpower);
+        // Set tx power and client mfp; a cut frame may have lost the vendor tags
+        if (dot11_cut_frame::element_known(cut, dot11info->ccx_txpower != 0))
+            ssid->set_ccx_txpower(dot11info->ccx_txpower);
 
-        // Set client mfp
-        ssid->set_cisco_client_mfp(dot11info->cisco_client_mfp);
+        if (dot11_cut_frame::element_known(cut, dot11info->cisco_client_mfp))
+            ssid->set_cisco_client_mfp(dot11info->cisco_client_mfp);
 
         // Set QBSS
         if (dot11info->qbss.parsed()) {
@@ -4891,44 +4967,7 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         ssid->set_ssid_probe_response(true);
     }
 
-    if (ssid->get_crypt_set() != dot11info->cryptset) {
-        auto old_crypt = crypt_for_change_alert(ssid->get_crypt_set());
-        auto new_crypt = crypt_for_change_alert(dot11info->cryptset);
-
-        if (old_crypt && new_crypt == 0 &&
-                alertracker->potential_alert(alert_wepflap_ref)) {
-
-            auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed "
-                "advertised encryption from {} to Open which may indicate AP "
-                "spoofing/impersonation", basedev->get_macaddr(),
-                censor::ssid(ssid->get_ssid()), crypt_to_string(ssid->get_crypt_set()));
-
-            alertracker->raise_alert(alert_wepflap_ref, in_pack,
-                    dot11info->bssid_mac, dot11info->source_mac,
-                    dot11info->dest_mac, dot11info->other_mac,
-                    dot11info->channel, al);
-        } else if (old_crypt != new_crypt &&
-                alertracker->potential_alert(alert_cryptchange_ref)) {
-
-            auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed advertised "
-                    "encryption from {} to {} which may indicate AP spoofing/impersonation",
-                    basedev->get_macaddr(), censor::ssid(ssid->get_ssid()),
-                    crypt_to_string(ssid->get_crypt_set()),
-                    crypt_to_string(dot11info->cryptset));
-
-            alertracker->raise_alert(alert_cryptchange_ref, in_pack,
-                    dot11info->bssid_mac, dot11info->source_mac,
-                    dot11info->dest_mac, dot11info->other_mac,
-                    dot11info->channel, al);
-        }
-
-        ssid->set_crypt_set(dot11info->cryptset);
-        ssid->set_crypt_set_old(crypt_to_legacy_bitset(dot11info->cryptset));
-
-        auto crypt_s = crypt_to_simple_string(dot11info->cryptset);
-        ssid->set_crypt_string(crypt_s);
-        basedev->set_crypt_string(crypt_s);
-    }
+    handle_ssid_crypt(basedev, ssid, in_pack, dot11info);
 
     if (adv_channel.length() > 0 && adv_channel != "0") {
         if (dot11info->subtype == packet_sub_beacon) {
@@ -4974,8 +5013,9 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         }
     }
 
-    // Only process dot11d from beacons
-    if (dot11info->subtype == packet_sub_beacon) {
+    // Only process dot11d from beacons, and from cut ones only when they carry the country element
+    if (dot11info->subtype == packet_sub_beacon &&
+            dot11_cut_frame::element_known(cut, dot11info->ie_tags.tags_map().count(7) != 0)) {
         bool dot11dmismatch = false;
 
         // get_only_ doesn't create the field for APs without 802.11d
@@ -5031,7 +5071,8 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         }
     }
 
-    if (ssid->has_wps_state() || dot11info->wps != DOT11_WPS_NO_WPS) {
+    if ((ssid->has_wps_state() || dot11info->wps != DOT11_WPS_NO_WPS) &&
+            dot11_cut_frame::element_known(cut, dot11info->wps != DOT11_WPS_NO_WPS)) {
         ssid->set_wps_version(dot11info->wps_version);
         ssid->set_wps_state(dot11info->wps);
         ssid->set_wps_config_methods(dot11info->wps_config_methods);
@@ -5101,7 +5142,9 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         ssid->set_beaconrate(Ieee80211Interval2NSecs(dot11info->beacon_interval));
     }
 
-    ssid->set_maxrate(dot11info->maxrate);
+    // The rate elements may be past a cut
+    if (!cut || new_ssid)
+        ssid->set_maxrate(dot11info->maxrate);
 
     // Add the location data, if any
     if (in_pack->gps_info.gps_info_ok && in_pack->gps_info.fix > 1) {

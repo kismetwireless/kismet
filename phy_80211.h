@@ -159,6 +159,7 @@ class dot11_packinfo : public packet_component {
 
         void reset() {
             corrupt = 0;
+            cut = false;
             header_offset = 0;
             type = packet_unknown;
             subtype = packet_sub_unknown;
@@ -273,6 +274,8 @@ class dot11_packinfo : public packet_component {
 
         // Corrupt 802.11 frame
         int corrupt;
+        // Captured shorter than it was sent; elements past the cut are unknown, not absent
+        bool cut = false;
 
         // Offset to data components in frame
         unsigned int header_offset;
@@ -689,6 +692,12 @@ protected:
 
     void handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_base>& basedev,
             const std::shared_ptr<dot11_tracked_device>& dot11dev,
+            const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    // Compare the frame's encryption with an SSID record's for the change alerts and record it
+    void handle_ssid_crypt(const std::shared_ptr<kis_tracked_device_base>& basedev,
+            const std::shared_ptr<dot11_advertised_ssid>& ssid,
             const std::shared_ptr<kis_packet>& in_pack,
             const std::shared_ptr<dot11_packinfo>& dot11info);
 
