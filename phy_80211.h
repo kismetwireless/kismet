@@ -65,6 +65,7 @@
 #include "kis_net_beast_httpd.h"
 #include "phy_80211_components.h"
 #include "phy_80211_directed_beacon.h"
+#include "phy_80211_associds.h"
 #include "phy_80211_pending_alert.h"
 #include "randomized_alias.h"
 #include "phy_80211_ssidtracker.h"
@@ -272,6 +273,17 @@ class dot11_packinfo : public packet_component {
             dest_dot11.reset();
             receive_dot11.reset();
             transmit_dot11.reset();
+
+            frame_uncut = false;
+            mgmt_protected = false;
+            action_parsed = false;
+            action_category = 0;
+            action_code = 0;
+            auth_parsed = false;
+            auth_alg = 0;
+            auth_seq = 0;
+            auth_status = 0;
+            ie_walk_clean = false;
         }
 
         // Corrupt 802.11 frame
@@ -431,6 +443,23 @@ class dot11_packinfo : public packet_component {
         std::shared_ptr<dot11_tracked_device> bssid_dot11;
         std::shared_ptr<dot11_tracked_device> receive_dot11;
         std::shared_ptr<dot11_tracked_device> transmit_dot11;
+
+        // The frame was captured as long as it was sent
+        bool frame_uncut;
+        // A management frame with Protected set; its body is ciphertext and never read
+        bool mgmt_protected;
+        // Category and action code of an unprotected action frame
+        bool action_parsed;
+        uint8_t action_category;
+        uint8_t action_code;
+        // Algorithm, transaction sequence number and status of an authentication frame
+        bool auth_parsed;
+        uint16_t auth_alg;
+        uint16_t auth_seq;
+        uint16_t auth_status;
+        // The elements of the frame were walked and fill its body exactly, with no partial
+        // element at the end and no parse error
+        bool ie_walk_clean;
 };
 
 class packet_filter_mac_addr;
@@ -885,6 +914,27 @@ protected:
     // with no device locks held
     void raise_pending_alerts(const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo* dot11info);
 
+    // SAEnguine single-frame checks (phy_80211_associds.h).  The dissector runs them with no
+    // device lock held, on frames whose FCS isn't known to be bad.
+    enum class ids_ie_frame : uint8_t { assoc_request, authentication, assoc_response };
+
+    // body: the unprotected action frame body, from the category on
+    void check_ids_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
+            std::string_view body, const dot11_ids::frame_lengths& frame);
+    // walk: the frame's elements, whose views point into the packet
+    void check_ids_elements(kis_packet *in_pack, const dot11_packinfo *packinfo,
+            const dot11_ids::ie_walk& walk, ids_ie_frame kind);
+    void check_ids_fragment(kis_packet *in_pack, const dot11_packinfo *packinfo,
+            const dot11_ids::data_fragment& frag);
+    // BADFIXLENIE for an HT Operation element that isn't 22 bytes
+    void raise_bad_ht_op_len(kis_packet *in_pack, const dot11_packinfo *packinfo, uint8_t len);
+    // EAPOLSTAINVALID, for an unprotected 3-address data frame to a beaconing BSSID from a
+    // sender that doesn't beacon; called with no device lock held
+    void check_eapol_sta_invalid(kis_packet *in_pack, const dot11_packinfo *packinfo);
+
+    // Whether the capture validated the frame's FCS, for the text of the alerts above
+    static std::string_view ids_fcs_text(const kis_packet *in_pack);
+
     // A broadcast DHCP offer or ACK names its client only in chaddr
     void process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
             const std::shared_ptr<kis_data_packinfo>& pack_datainfo);
@@ -946,6 +996,10 @@ protected:
         alert_rtlwifi_p2p_ref, alert_deauthflood_ref, alert_noclientmfp_ref,
         alert_rtl8195_vdoo_ref, alert_vdoo_2020_27301_ref, alert_vdoo_2020_27302_ref,
         alert_dot11_csa_ch14_ref;
+
+    // SAEnguine mt_wifi frame shape alerts
+    int alert_mtwifi_actionlen_ref, alert_mtwifi_ielen_ref, alert_mtwifi_frag_ref,
+        alert_eapolstainvalid_ref;
 
     // Map of wepkeys to BSSID (or bssid masks); filled at startup and read without locking
     // by packet threads, so it must not change once packets are being processed

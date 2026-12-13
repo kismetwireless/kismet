@@ -548,6 +548,47 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "Specific attacks have their own alerts; this indicates a general, but "
                 "otherwise unknown, malformed tag.",
                 phyid);
+    alert_mtwifi_actionlen_ref =
+        alertracker->activate_configured_alert("MTWIFIACTIONLEN",
+                "EXPLOIT", kis_alert_severity::high,
+                "Unprotected action frames shaped to reach memory-safety bugs in MediaTek's "
+                "proprietary mt_wifi access point driver, as published in the SAEnguine "
+                "research (https://subjective.work/blog/saenguine/en.html): oversized Fast BSS "
+                "Transition frames, short WNM notification and BSS transition queries, GAS "
+                "query lengths past the frame, neighbor report requests with long SSIDs under "
+                "category 0x85, WNM notifications with an all-zero BSSID, and VHT group ID "
+                "frames sent the wrong way or with the wrong length.  Likely an exploit attempt, "
+                "not proven.",
+                phyid);
+    alert_mtwifi_ielen_ref =
+        alertracker->activate_configured_alert("MTWIFIIELEN",
+                "EXPLOIT", kis_alert_severity::high,
+                "Association or authentication elements shaped to reach memory-safety bugs in "
+                "MediaTek's proprietary mt_wifi access point driver, as published in the "
+                "SAEnguine research (https://subjective.work/blog/saenguine/en.html): RSN "
+                "elements whose cipher, AKM or PMKID counts exceed the element, and OWE "
+                "Diffie-Hellman elements whose key doesn't match its group.  Likely an exploit "
+                "attempt, not proven.",
+                phyid);
+    alert_mtwifi_frag_ref =
+        alertracker->activate_configured_alert("MTWIFIFRAG",
+                "EXPLOIT", kis_alert_severity::high,
+                "Data fragments shaped to reach memory-safety bugs in the reassembly of "
+                "MediaTek's proprietary mt_wifi access point driver, as published in the "
+                "SAEnguine research (https://subjective.work/blog/saenguine/en.html): first "
+                "fragments over 7800 bytes, and protected fragments shorter than their "
+                "encryption header.  Likely an exploit attempt, not proven.",
+                phyid);
+    alert_eapolstainvalid_ref =
+        alertracker->activate_configured_alert("EAPOLSTAINVALID",
+                "EXPLOIT", kis_alert_severity::critical,
+                "A station sent its access point an EAPOL-Key frame no supplicant sends.  With "
+                "Key Ack set (critical) it is the message 3 sent to the access point that crashes "
+                "MediaTek's proprietary mt_wifi driver, as published in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html); reserved descriptor versions "
+                "or key information bits, an all-zero MIC, or a request without a MIC are raised "
+                "at high severity.  Likely an exploit attempt, not proven.",
+                phyid);
     alert_mbssid_ref =
         alertracker->activate_configured_alert("MBSSIDCORRUPT",
                 "EXPLOIT", kis_alert_severity::high,
@@ -2033,6 +2074,13 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         // below, and is released before the next device is locked
         kis_device_lock dev_held;
 
+        // EAPOLSTAINVALID looks at unprotected 3-address frames from a station to a BSSID;
+        // whether each side beacons is read under its lock, the frame after they're released
+        const bool eapol_sta_frame = dot11info->distrib == distrib_to && dot11info->cryptset == 0 &&
+            (dot11info->subtype == packet_sub_data || dot11info->subtype == packet_sub_data_qos_data);
+        bool eapol_bssid_beacons = false;
+        bool eapol_source_beacons = false;
+
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
 
@@ -2121,6 +2169,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             if (dot11info->source_mac == dot11info->bssid_mac)
                 wps_flood(dot11info->bssid_dot11);
+
+            if (eapol_sta_frame)
+                eapol_bssid_beacons =
+                    dot11info->bssid_dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_BEACON_AP) != 0;
         }
 
         dev_held.unlock();
@@ -2215,6 +2267,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
 
             wps_flood(dot11info->source_dot11);
+
+            if (eapol_sta_frame)
+                eapol_source_beacons =
+                    dot11info->source_dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_BEACON_AP) != 0;
         }
 
         dev_held.unlock();
@@ -2388,6 +2444,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         }
 
         dev_held.unlock();
+
+        if (eapol_sta_frame && eapol_bssid_beacons && !eapol_source_beacons &&
+                dot11info->source_dev != nullptr)
+            d11phy->check_eapol_sta_invalid(in_pack.get(), dot11info.get());
 
         if (dot11info->bssid_dev != nullptr) {
             // Map clients

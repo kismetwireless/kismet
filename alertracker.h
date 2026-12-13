@@ -545,6 +545,12 @@ public:
                    mac_addr bssid, mac_addr source, mac_addr dest, mac_addr other,
                    const std::string& in_channel, const censor::marked_string& in_text);
 
+    // The same at another severity than the alert's own, for a weaker form of what it reports
+    int raise_alert(int in_ref, kis_packet* in_pack,
+                   mac_addr bssid, mac_addr source, mac_addr dest, mac_addr other,
+                   const std::string& in_channel, const censor::marked_string& in_text,
+                   kis_alert_severity in_severity);
+
     // Raise a one-shot communications alert
     int raise_one_shot(const std::string& in_header, const std::string& in_class,
             kis_alert_severity in_severity, const censor::marked_string& in_text, int in_phy);
@@ -599,6 +605,11 @@ protected:
 
     // Check and age times
     int check_times(shared_alert_def arec);
+
+    int raise_alert_at(int in_ref, kis_packet* in_pack,
+            mac_addr bssid, mac_addr source, mac_addr dest, mac_addr other,
+            const std::string& in_channel, const censor::marked_string& in_text,
+            std::optional<kis_alert_severity> in_severity);
 
     int pack_comp_alert;
     int pack_comp_alert_suppress;

@@ -813,9 +813,15 @@ int kis_80211_phy::packet_dot11_assign_thread(kis_packet *in_pack) {
 // the TIM keeps only its number, since its length follows the traffic bitmap.  Multiple BSSID
 // elements (71) keep only their number too, and are summed into mbssid_csum instead.  With none
 // of these present it is the CRC of the whole tag list.  p2p_attrs gets the offset of the
-// attributes of the first P2P IE, found the way rtlwifi finds it (npos if none).
+// attributes of the first P2P IE, found the way rtlwifi finds it (npos if none).  shape gets
+// whether the tags fill the body exactly, and the length of an HT operation that isn't 22 bytes.
+struct adv_ie_shape {
+    bool clean = false;
+    std::optional<uint8_t> bad_ht_op_len;
+};
+
 static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& cs,
-        dot11_qbss_load& qbss, uint32_t& mbssid_csum, size_t& p2p_attrs) {
+        dot11_qbss_load& qbss, uint32_t& mbssid_csum, size_t& p2p_attrs, adv_ie_shape& shape) {
     p2p_attrs = std::string_view::npos;
     uint8_t ds_channel = 0, ht_channel = 0;
     uint32_t csum = 0;
@@ -851,6 +857,10 @@ static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& 
             p2p_attrs = pos + 2 + dot11_wfa_p2p_ie::p2p_oui_type.size();
         }
 
+        if (tag == dot11_ids::element_ht_operation && tag_len != dot11_ids::ht_operation_len &&
+                !shape.bad_ht_op_len.has_value())
+            shape.bad_ht_op_len = tag_len;
+
         // Multiple BSSID elements (71) get their own checksum, since EMA APs rotate them
         // between beacons without anything else changing
         if (tag == 71) {
@@ -874,6 +884,7 @@ static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& 
         pos += 2 + tag_len;
     }
 
+    shape.clean = pos == len;
     cs.cur_channel = ht_channel != 0 ? ht_channel : ds_channel;
 
     return crc32_fast(ies + run, len - run, csum);
@@ -1007,6 +1018,15 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
     packinfo = packetchain->new_packet_component<dot11_packinfo>();
 
     const dot11_frame_control fc{reinterpret_cast<const uint8_t *>(chunk->data())};
+
+    // Measured before hidedata cuts data frames
+    const auto linkframe_chunk = in_pack->fetch<kis_datachunk>(pack_comp_linkframe);
+    const auto frame_len = dot11_ids::measure_frame(chunk->length(),
+            linkframe_chunk != nullptr ? linkframe_chunk->length() : chunk->length(), in_pack->original_len);
+    packinfo->frame_uncut = frame_len.uncut;
+
+    // Frames with a bad FCS prove nothing; the classifier drops them too
+    const bool ids_checks = !(in_pack->crc_ok && !in_pack->checksum_valid);
 
     // 18 bytes of normal address ranges
     const uint8_t *addr0 = NULL;
@@ -1182,6 +1202,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
         packinfo->distrib = distrib_unknown;
 
+        packinfo->mgmt_protected = fc.wep();
+
         // Throw away large management frames that don't make any sense.  512b is
         // an arbitrary number to pick, but this should keep some drivers from messing
         // with us
@@ -1230,6 +1252,34 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     chan != 0 ? fmt::format("{}", chan) : packinfo->channel);
         };
 
+        // The elements of association and authentication frames, walked on every frame, unlike
+        // the IE tag dissector; protected bodies are ciphertext
+        auto walk_elements = [&](size_t offset, ids_ie_frame kind) {
+            if (fc.wep() || offset > chunk->length())
+                return;
+
+            // FILS authentication frames carry no ciphertext; (re)association frames do
+            const auto walk = dot11_ids::walk_ies(chunk->substr(offset),
+                    kind == ids_ie_frame::authentication ? dot11_ids::ie_walk_end::body :
+                    dot11_ids::ie_walk_end::fils_session);
+            packinfo->ie_walk_clean = walk.clean;
+
+            if (ids_checks)
+                check_ids_elements(in_pack, packinfo.get(), walk, kind);
+        };
+
+        // Beacons and probe responses, from walk_adv_ies; like the rtlwifi P2P check this runs
+        // on every frame, and the alert rate limit covers repeats
+        auto check_adv_shape = [&](const adv_ie_shape& shape) {
+            if (fc.wep())
+                return;
+
+            packinfo->ie_walk_clean = shape.clean;
+
+            if (ids_checks && shape.bad_ht_op_len.has_value())
+                raise_bad_ht_op_len(in_pack, packinfo.get(), *shape.bad_ht_op_len);
+        };
+
         // Association and reassociation frames have no timestamp or beacon interval; their
         // body starts directly with the capability field
         const char *capability = nullptr;
@@ -1258,6 +1308,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 packinfo->ietag_csum =
                     crc32_fast(chunk->data() + packinfo->header_offset,
                             chunk->length() - packinfo->header_offset);
+
+                walk_elements(packinfo->header_offset, ids_ie_frame::assoc_request);
 
                 break;
 
@@ -1291,6 +1343,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     crc32_fast(chunk->data() + packinfo->header_offset,
                             chunk->length() - packinfo->header_offset);
 
+                walk_elements(packinfo->header_offset, ids_ie_frame::assoc_response);
+
                 break;
 
             case 2:
@@ -1317,6 +1371,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 packinfo->ietag_csum =
                     crc32_fast(chunk->data() + packinfo->header_offset,
                             chunk->length() - packinfo->header_offset);
+
+                walk_elements(packinfo->header_offset, ids_ie_frame::assoc_request);
 
                 break;
 
@@ -1363,11 +1419,13 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 {
                     size_t p2p_attrs = std::string_view::npos;
+                    adv_ie_shape shape;
                     packinfo->ietag_csum =
                         walk_adv_ies(reinterpret_cast<const uint8_t *>(chunk->data()) + packinfo->header_offset,
                             chunk->length() - packinfo->header_offset, packinfo->chan_switch,
-                            packinfo->qbss_load, packinfo->mbssid_csum, p2p_attrs);
+                            packinfo->qbss_load, packinfo->mbssid_csum, p2p_attrs, shape);
                     check_rtlwifi_p2p(p2p_attrs);
+                    check_adv_shape(shape);
                 }
 
                 break;
@@ -1416,11 +1474,13 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 {
                     size_t p2p_attrs = std::string_view::npos;
+                    adv_ie_shape shape;
                     packinfo->ietag_csum =
                         walk_adv_ies(reinterpret_cast<const uint8_t *>(chunk->data()) + packinfo->header_offset,
                             chunk->length() - packinfo->header_offset, packinfo->chan_switch,
-                            packinfo->qbss_load, packinfo->mbssid_csum, p2p_attrs);
+                            packinfo->qbss_load, packinfo->mbssid_csum, p2p_attrs, shape);
                     check_rtlwifi_p2p(p2p_attrs);
+                    check_adv_shape(shape);
                 }
 
                 break;
@@ -1490,6 +1550,24 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
 
                 packinfo->mgt_reason_code = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
+
+                // Algorithm, transaction sequence number, status.  Elements follow directly only
+                // for open system (0), shared key (1), FT (2) and FILS SK (4); SAE (3), FILS with
+                // PFS (5) and FILS PK (6) put their own group and key fields first, and PASN (7)
+                // and vendor algorithms aren't walked
+                if (chunk->length() >= mgmt_hdr + 6) {
+                    constexpr uint16_t auth_alg_ft = 2;
+                    constexpr uint16_t auth_alg_fils_sk = 4;
+
+                    packinfo->auth_parsed = true;
+                    packinfo->auth_alg = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
+                    packinfo->auth_seq = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 2);
+                    packinfo->auth_status = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 4);
+
+                    if (packinfo->auth_alg <= auth_alg_ft || packinfo->auth_alg == auth_alg_fils_sk)
+                        walk_elements(mgmt_hdr + 6, ids_ie_frame::authentication);
+                }
+
                 break;
 
             case 12:
@@ -1522,6 +1600,22 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 break;
 
             case 13:
+                packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
+                packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
+                packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
+
+                // The body of a protected action frame starts with the CCMP header, never the
+                // category.  Unprotected ones are judged before the length check below, which
+                // drops the short WNM frames the mt_wifi checks look for.
+                if (!fc.wep() && chunk->length() >= mgmt_hdr + 2) {
+                    packinfo->action_parsed = true;
+                    packinfo->action_category = mgmt_data[mgmt_hdr];
+                    packinfo->action_code = mgmt_data[mgmt_hdr + 1];
+
+                    if (ids_checks)
+                        check_ids_action(in_pack, packinfo.get(), chunk->substr(mgmt_hdr), frame_len);
+                }
+
                 if (chunk->length() < mgmt_hdr + 6) {
                     packinfo->corrupt = 1;
                     in_pack->insert(pack_comp_80211, packinfo);
@@ -1529,10 +1623,6 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 }
 
                 packinfo->subtype = packet_sub_action;
-
-                packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
-                packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
-                packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
 
                 // Action frames have their own structure and a non-traditional
                 // fixed parameters field, handle it all here; the body starts with
@@ -1838,6 +1928,18 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 packinfo->cryptset |= dot11_crypt_general_wep;
                 in_pack->common_info.basic_crypt_set |= KIS_DEVICE_BASICCRYPT_ENCRYPTED;
             }
+        }
+
+        if (ids_checks && (fc.more_fragments() || packinfo->frag_number != 0)) {
+            dot11_ids::data_fragment frag;
+            frag.more_fragments = fc.more_fragments();
+            frag.frag_number = packinfo->frag_number;
+            frag.protected_frame = fc.wep();
+            frag.wire_len = frame_len.wire;
+            frag.body_captured = chunk->length() > packinfo->header_offset ?
+                chunk->length() - packinfo->header_offset : 0;
+            frag.uncut = frame_len.uncut;
+            check_ids_fragment(in_pack, packinfo.get(), frag);
         }
 
         // Calculate the data size based on the original capture length, but use chunk length for
@@ -2189,8 +2291,13 @@ std::shared_ptr<dot11_packinfo> kis_80211_phy::build_mbssid_packinfo(const dot11
     // Changes only when what the BSS advertises changes, like the transmitter's checksum
     uint32_t mbssid_csum = 0;
     size_t p2p_attrs = std::string_view::npos;
+    adv_ie_shape shape;
     pi->ietag_csum = walk_adv_ies(reinterpret_cast<const uint8_t *>(merged.data()), merged.length(),
-            pi->chan_switch, pi->qbss_load, mbssid_csum, p2p_attrs);
+            pi->chan_switch, pi->qbss_load, mbssid_csum, p2p_attrs, shape);
+
+    // The transmitter's HT operation was already judged on its own frame
+    pi->frame_uncut = tx->frame_uncut;
+    pi->ie_walk_clean = tx->ie_walk_clean && shape.clean;
 
     return pi;
 }
@@ -2232,6 +2339,7 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
         } catch (const std::exception& e) {
             // fmt::print(stderr, "debug - IE tag structure corrupt\n");
             packinfo->corrupt = 1;
+            packinfo->ie_walk_clean = false;
             if (rtlwifi_overflow)
                 raise_rtlwifi_alert(packinfo->channel);
             return -1;
@@ -3116,6 +3224,279 @@ int kis_80211_phy::packet_dot11_ie_dissect_once(kis_packet* in_pack, dot11_packi
         packinfo->ie_dissect_result = packet_dot11_ie_dissector(in_pack, packinfo);
 
     return *packinfo->ie_dissect_result;
+}
+
+std::string_view kis_80211_phy::ids_fcs_text(const kis_packet *in_pack) {
+    if (in_pack->crc_ok && in_pack->checksum_valid)
+        return "The capture validated the frame's FCS.";
+
+    return "The capture did not report whether the frame's FCS was valid.";
+}
+
+void kis_80211_phy::check_ids_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
+        std::string_view body, const dot11_ids::frame_lengths& frame) {
+    using dot11_ids::action_fault;
+
+    if (body.size() < 2 || body.size() > frame.captured)
+        return;
+
+    // The header was captured whole, so the body is the rest of the frame as sent
+    dot11_ids::action_frame f;
+    f.body = body;
+    f.body_wire_len = frame.wire - (frame.captured - body.size());
+    f.uncut = frame.uncut;
+    f.to_ap = packinfo->dest_mac == packinfo->bssid_mac && packinfo->source_mac != packinfo->bssid_mac;
+    f.a3_zero = packinfo->bssid_mac.longmac == 0;
+
+    const auto category = static_cast<uint8_t>(body[0]);
+    const auto action = static_cast<uint8_t>(body[1]);
+
+    if (category == dot11_ids::category_radio_measurement && action == dot11_ids::rm_action_neighbor_request) {
+        const auto ssid_len = dot11_ids::nbr_request_ssid_len(body);
+
+        if (ssid_len.has_value() && *ssid_len > dot11_ids::ssid_len_max)
+            alertracker->raise_alert(alert_longssid_ref, in_pack,
+                    packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                    packinfo->channel,
+                    censor::format("Invalid SSID ({} bytes, more than 32) in an unprotected 802.11k "
+                        "neighbor report request from {} to {} (BSSID {}); this may indicate an "
+                        "exploit attempt against Wi-Fi drivers which copy it without checking, such "
+                        "as MediaTek's mt_wifi (SAEnguine, {}). {}",
+                        *ssid_len, packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
+                        dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+    }
+
+    const auto r = dot11_ids::check_action(f);
+
+    if (r.fault == action_fault::none)
+        return;
+
+    const auto category_hex = fmt::format("{:#04x}", category);
+    censor::marked_string what;
+
+    switch (r.fault) {
+        case action_fault::ft_long:
+            what = censor::format("Unprotected Fast BSS Transition action frame (category {}, "
+                    "action {}) of {} bytes from {} to {} (BSSID {}); FT requests are normally "
+                    "under about 400 bytes.", category_hex, action, r.value,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac);
+            break;
+        case action_fault::wnm_notify_short:
+            what = censor::format("Unprotected WNM notification request (category {}) of {} bytes "
+                    "from {} to {} (BSSID {}); it needs at least 4 bytes for its dialog token and "
+                    "type.", category_hex, r.value,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac);
+            break;
+        case action_fault::btm_query_short:
+            what = censor::format("Unprotected BSS transition management query (category {}) of "
+                    "{} bytes from {} to {} (BSSID {}); it needs at least 4 bytes for its dialog "
+                    "token and reason.", category_hex, r.value,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac);
+            break;
+        case action_fault::gas_query_len:
+            what = censor::format("Unprotected GAS initial request (category {}) from {} to {} "
+                    "(BSSID {}) declaring a query of {} bytes, more than the frame holds or "
+                    "0xff00 and above.", category_hex,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, r.value);
+            break;
+        case action_fault::nbr_ssid_long:
+            what = censor::format("Unprotected neighbor report request with category {} (radio "
+                    "measurement with the error bit set) from {} to {} (BSSID {}) carrying an SSID "
+                    "of {} bytes; SSIDs are at most 32 bytes.", category_hex,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, r.value);
+            break;
+        case action_fault::wnm_notify_zero_a3:
+            what = censor::format("Unprotected WNM notification request (category {}) from {} "
+                    "to {} with address 3 (the BSSID) all zero.", category_hex,
+                    packinfo->source_mac, packinfo->dest_mac);
+            break;
+        case action_fault::vht_gid_to_ap:
+            what = censor::format("VHT group ID management frame sent by station {} to its "
+                    "access point {}; only access points send it.",
+                    packinfo->source_mac, packinfo->bssid_mac);
+            break;
+        case action_fault::vht_gid_len:
+            what = censor::format("VHT group ID management frame of {} bytes from {} to {} "
+                    "(BSSID {}); it is always 26 bytes.", r.value,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac);
+            break;
+        case action_fault::none:
+            return;
+    }
+
+    alertracker->raise_alert(alert_mtwifi_actionlen_ref, in_pack,
+            packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+            packinfo->channel,
+            censor::format("{} Frames like this reach memory-safety bugs in MediaTek's mt_wifi "
+                "driver (SAEnguine, {}); likely an exploit attempt, not proven. {}",
+                what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+}
+
+void kis_80211_phy::check_ids_elements(kis_packet *in_pack, const dot11_packinfo *packinfo,
+        const dot11_ids::ie_walk& walk, ids_ie_frame kind) {
+    using dot11_ids::rsn_count_fault;
+    using dot11_ids::owe_dh_fault;
+
+    if (walk.bad_ht_op_len.has_value())
+        raise_bad_ht_op_len(in_pack, packinfo, *walk.bad_ht_op_len);
+
+    if (kind == ids_ie_frame::assoc_response)
+        return;
+
+    const std::string_view frame_name =
+        kind == ids_ie_frame::authentication ? "Authentication frame" :
+        packinfo->subtype == packet_sub_reassociation_req ? "Reassociation request" :
+        "Association request";
+
+    auto raise_ielen = [&](const censor::marked_string& what) {
+        alertracker->raise_alert(alert_mtwifi_ielen_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                censor::format("{} Elements like this reach memory-safety bugs in MediaTek's "
+                    "mt_wifi driver (SAEnguine, {}); likely an exploit attempt, not proven. {}",
+                    what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+    };
+
+    if (walk.rsn.has_value()) {
+        const auto c = dot11_ids::check_rsn_counts(*walk.rsn);
+
+        // RSNLOOP reports the huge pairwise counts of association requests itself
+        const bool rsnloop = kind == ids_ie_frame::assoc_request && dot11_ids::rsnloop_covers(c);
+
+        if (c.fault != rsn_count_fault::none && !rsnloop) {
+            const std::string_view list =
+                c.fault == rsn_count_fault::pairwise ? "pairwise cipher" :
+                c.fault == rsn_count_fault::akm ? "AKM suite" : "PMKID";
+
+            raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an RSN element of {} bytes "
+                        "whose {} count of {} doesn't fit in the {} bytes left in it.", frame_name,
+                        packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
+                        walk.rsn->size(), list, c.count, c.room));
+        }
+    }
+
+    if (kind != ids_ie_frame::assoc_request || !walk.owe_dh.has_value())
+        return;
+
+    const auto o = dot11_ids::check_owe_dh(*walk.owe_dh);
+
+    if (o.fault == owe_dh_fault::none)
+        return;
+
+    const std::string_view overflow = dot11_ids::owe_dh_overflow_range(o.element_len) ?
+        " Lengths of 132 bytes and more overflow mt_wifi's copy of the key." : "";
+
+    switch (o.fault) {
+        case owe_dh_fault::too_short:
+            raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an OWE Diffie-Hellman "
+                        "parameter element of {} bytes, too short to name a group.", frame_name,
+                        packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, o.element_len));
+            break;
+        case owe_dh_fault::key_len_mismatch:
+            raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an OWE Diffie-Hellman "
+                        "parameter element of {} bytes whose public key of {} bytes is the wrong size "
+                        "for group {}.{}", frame_name,
+                        packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, o.element_len,
+                        o.key_len, o.group, overflow));
+            break;
+        case owe_dh_fault::unknown_group_long:
+            raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an OWE Diffie-Hellman "
+                        "parameter element of {} bytes for unknown group {} with a public key of {} "
+                        "bytes, longer than any group uses.{}", frame_name,
+                        packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, o.element_len,
+                        o.group, o.key_len, overflow));
+            break;
+        case owe_dh_fault::none:
+            break;
+    }
+}
+
+void kis_80211_phy::raise_bad_ht_op_len(kis_packet *in_pack, const dot11_packinfo *packinfo, uint8_t len) {
+    alertracker->raise_alert(alert_bad_fixlen_ie, in_pack,
+            packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+            packinfo->channel,
+            censor::format("IEEE80211 packet from {} to {} BSSID {} included an HT Operation "
+                "element (IE 61) with an invalid length; it should be {} bytes, but was {}.  A "
+                "longer one overflows a buffer in MediaTek's mt_wifi driver (SAEnguine, {}); this "
+                "may be an exploit attempt, but could also be caused by a misconfigured device. {}",
+                packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
+                dot11_ids::ht_operation_len, len, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+}
+
+void kis_80211_phy::check_ids_fragment(kis_packet *in_pack, const dot11_packinfo *packinfo,
+        const dot11_ids::data_fragment& frag) {
+    using dot11_ids::frag_fault;
+
+    const auto fault = dot11_ids::check_fragment(frag);
+
+    if (fault == frag_fault::none)
+        return;
+
+    const auto what = fault == frag_fault::first_fragment_long ?
+        censor::format("Data frame from {} to {} (BSSID {}) is the first fragment of a frame and "
+                "{} bytes long; first fragments over 7800 bytes overflow mt_wifi's reassembly "
+                "buffer.", packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
+                frag.wire_len) :
+        censor::format("Protected data fragment {} from {} to {} (BSSID {}) has a body of {} bytes, "
+                "shorter than its 8 byte CCMP/TKIP header.", frag.frag_number,
+                packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, frag.body_captured);
+
+    alertracker->raise_alert(alert_mtwifi_frag_ref, in_pack,
+            packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+            packinfo->channel,
+            censor::format("{} Fragments like this reach memory-safety bugs in MediaTek's mt_wifi "
+                "driver (SAEnguine, {}); likely an exploit attempt, not proven. {}",
+                what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+}
+
+void kis_80211_phy::check_eapol_sta_invalid(kis_packet *in_pack, const dot11_packinfo *packinfo) {
+    using dot11_ids::eapol_sta_fault;
+
+    const auto chunk = in_pack->fetch<kis_datachunk>(pack_comp_decap, pack_comp_linkframe);
+
+    if (chunk == nullptr || chunk->dlt != KDLT_IEEE802_11 || packinfo->header_offset >= chunk->length())
+        return;
+
+    const auto key = dot11_ids::parse_eapol_key(chunk->substr(packinfo->header_offset));
+
+    if (!key.has_value())
+        return;
+
+    const auto fault = dot11_ids::check_station_eapol(*key);
+
+    if (fault == eapol_sta_fault::none)
+        return;
+
+    const auto key_info = fmt::format("{:#06x}", key->key_info);
+
+    if (fault == eapol_sta_fault::key_ack) {
+        alertracker->raise_alert(alert_eapolstainvalid_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                censor::format("Station {} sent access point {} an EAPOL-Key frame with Key Ack set "
+                    "(key info {}); only the access point sets it.  SAEnguine sends message 3 of the "
+                    "4-way handshake to the access point this way, which crashes MediaTek's mt_wifi "
+                    "driver ({}); likely an exploit attempt, not proven. {}",
+                    packinfo->source_mac, packinfo->bssid_mac, key_info, dot11_ids::saenguine_url,
+                    ids_fcs_text(in_pack)));
+        return;
+    }
+
+    const std::string_view reason =
+        fault == eapol_sta_fault::reserved_version ? "a reserved descriptor version" :
+        fault == eapol_sta_fault::reserved_bits ? "reserved key information bits set" :
+        fault == eapol_sta_fault::zero_mic ? "the MIC flag set and an all-zero MIC" :
+        "a request without a MIC";
+
+    alertracker->raise_alert(alert_eapolstainvalid_ref, in_pack,
+            packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+            packinfo->channel,
+            censor::format("Station {} sent access point {} an EAPOL-Key frame with {} (key info {}); "
+                "no supplicant sends this.  Malformed handshake frames reach the EAPOL handling of "
+                "MediaTek's mt_wifi driver (SAEnguine, {}); likely an exploit attempt, not proven. {}",
+                packinfo->source_mac, packinfo->bssid_mac, reason, key_info, dot11_ids::saenguine_url,
+                ids_fcs_text(in_pack)),
+            kis_alert_severity::high);
 }
 
 std::shared_ptr<kis_datachunk> kis_80211_phy::DecryptWEP(const std::shared_ptr<dot11_packinfo>& in_packinfo,

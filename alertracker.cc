@@ -355,6 +355,22 @@ int alert_tracker::raise_alert(int in_ref, std::shared_ptr<kis_packet> in_pack,
 int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
         mac_addr bssid, mac_addr source, mac_addr dest,
         mac_addr other, const std::string& in_channel, const censor::marked_string& in_text) {
+    return raise_alert_at(in_ref, in_pack, bssid, source, dest, other, in_channel, in_text,
+            std::nullopt);
+}
+
+int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
+        mac_addr bssid, mac_addr source, mac_addr dest,
+        mac_addr other, const std::string& in_channel, const censor::marked_string& in_text,
+        kis_alert_severity in_severity) {
+    return raise_alert_at(in_ref, in_pack, bssid, source, dest, other, in_channel, in_text,
+            in_severity);
+}
+
+int alert_tracker::raise_alert_at(int in_ref, kis_packet* in_pack,
+        mac_addr bssid, mac_addr source, mac_addr dest,
+        mac_addr other, const std::string& in_channel, const censor::marked_string& in_text,
+        std::optional<kis_alert_severity> in_severity) {
 
     kis_unique_lock<kis_mutex> lock(alert_mutex, std::defer_lock, "alert_tracker raise_alert");
 
@@ -398,7 +414,8 @@ int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
 
     info->header = arec->get_header();
     info->alertclass = arec->get_alertclass();
-    info->severity = arec->get_severity();
+    info->severity = in_severity.has_value() ? static_cast<unsigned int>(*in_severity) :
+        arec->get_severity();
     info->phy = arec->get_phy();
 
     info->tm = alert_tm;
