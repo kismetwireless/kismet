@@ -455,10 +455,9 @@ void device_tracker_view::set_present(const std::shared_ptr<kis_tracked_device_b
 
 void device_tracker_view::set_present_direct(const std::shared_ptr<kis_tracked_device_base>& device, bool present) {
     set_present(device, present);
-    // A caller can add or remove a still-tracked device directly. The next packet
-    // reconciles that change with the device's actual source records.
-    if (source_membership_only)
-        device->seenby_views_changed.store(true, std::memory_order_release);
+    // Reconcile direct changes with the view predicate on the next packet.
+    if (fixed_membership)
+        device->view_membership_changed.store(true, std::memory_order_release);
 }
 
 void device_tracker_view::new_device(std::shared_ptr<kis_tracked_device_base> device) {

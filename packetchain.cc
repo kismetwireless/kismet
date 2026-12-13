@@ -791,6 +791,9 @@ void packet_chain::dedupe_packet(const std::shared_ptr<kis_packet>& packet) {
 
     window.pending.erase(std::find(window.pending.begin(), window.pending.end(), packet));
 
+    if (duplicate)
+        window.record_pair(*packet->original, source);
+
     // Hash collision with different frames, or a repeat from the same source; we're an original
     if (!duplicate) {
         packet->packet_no = unique_packet_no.fetch_add(1);
@@ -809,7 +812,8 @@ void packet_chain::dedupe_window::find_candidates(const kis_packet& packet,
     if (source != nullptr && hash_bucket.one_source && pkt[hash_bucket.head]->dedupe_source == source)
         return;
 
-    for (auto i = hash_bucket.head; i != no_slot; i = next[i]) {
+    const auto stop = hash_bucket.in_pair(source) ? hash_bucket.paired : no_slot;
+    for (auto i = hash_bucket.head; i != stop; i = next[i]) {
         if (hash[i] != packet.hash || (source != nullptr && pkt[i]->dedupe_source == source))
             continue;
 
@@ -819,6 +823,27 @@ void packet_chain::dedupe_window::find_candidates(const kis_packet& packet,
         if (dist <= dedupe_list_sz && arrival_distance_us(*pkt[i], packet) <= dedupe_max_age_us)
             candidates.push_back(pkt[i]);
     }
+}
+
+void packet_chain::dedupe_window::record_pair(const kis_packet& original, const void *source) {
+    const auto first = original.dedupe_source;
+    if (source == nullptr || first == nullptr)
+        return;
+
+    // Only extend a contiguous run of confirmed matches, oldest first. A spill,
+    // hash collision or eviction can leave a gap, in which case keep scanning it.
+    auto& b = buckets[bucket_for(original.hash)];
+    const auto slot = b.paired == no_slot ? b.tail : prev[b.paired];
+    if (slot == no_slot || pkt[slot].get() != &original)
+        return;
+
+    if (b.paired == no_slot) {
+        b.source_a = first;
+        b.source_b = source;
+    } else if (!b.in_pair(first) || !b.in_pair(source)) {
+        return;
+    }
+    b.paired = slot;
 }
 
 std::shared_ptr<kis_packet> packet_chain::dedupe_window::remove_slot(size_t slot) {
@@ -834,6 +859,11 @@ std::shared_ptr<kis_packet> packet_chain::dedupe_window::remove_slot(size_t slot
 
     if (next[slot] != no_slot)
         prev[next[slot]] = prev[slot];
+    else
+        hash_bucket.tail = prev[slot];
+
+    if (hash_bucket.paired == slot)
+        hash_bucket.paired = next[slot];
 
     if (hash_bucket.head == no_slot || next[hash_bucket.head] == no_slot)
         hash_bucket.one_source = true;
@@ -853,6 +883,8 @@ std::shared_ptr<kis_packet> packet_chain::dedupe_window::insert(const std::share
         prev[hash_bucket.head] = slot;
         if (pkt[hash_bucket.head]->dedupe_source != packet->dedupe_source)
             hash_bucket.one_source = false;
+    } else {
+        hash_bucket.tail = slot;
     }
     hash_bucket.head = slot;
     hash[slot] = packet->hash;

@@ -450,6 +450,7 @@ public:
 
     void set_phyid(int id) {
         phy_id = id;
+        view_membership_changed.store(true, std::memory_order_release);
     }
 
     // Written out rather than __ProxyL, which stores the value before its lambda runs
@@ -770,9 +771,9 @@ public:
     // Set while the device is in the modified queue
     std::atomic<bool> mod_queued{false};
 
-    // Recheck source views on the first packet (also for imported records) and when
-    // a source is added. A phy may defer the view update until it finishes classification.
-    std::atomic<bool> seenby_views_changed{true};
+    // Recheck all, phy and source views on the first packet, when the phy or
+    // sources change, and after a direct membership edit.
+    std::atomic<bool> view_membership_changed{true};
 
     // Lock the device, or nest inside a lock this thread already holds.  An exclusive
     // request while this thread holds only a shared lock can't be satisfied and throws.

@@ -537,9 +537,9 @@ protected:
     view_snapshot_t view_snapshot;
     view_snapshot_t regular_view_snapshot;
 
-    view_snapshot_t get_view_snapshot(bool include_seenby = true) {
+    view_snapshot_t get_view_snapshot(bool include_fixed = true) {
         kis_lock_guard<kis_mutex> lk(view_snapshot_mutex, "device_tracker view snapshot");
-        return include_seenby ? view_snapshot : regular_view_snapshot;
+        return include_fixed ? view_snapshot : regular_view_snapshot;
     }
 
     // Caller holds the device list lock
@@ -547,7 +547,7 @@ protected:
         auto v = std::make_shared<view_list>(view_vec->begin(), view_vec->end());
         auto regular = std::make_shared<view_list>();
         for (const auto& i : *v) {
-            if (!static_cast<device_tracker_view *>(i.get())->source_membership_only)
+            if (!static_cast<device_tracker_view *>(i.get())->fixed_membership)
                 regular->push_back(i);
         }
         kis_lock_guard<kis_mutex> lk(view_snapshot_mutex, "device_tracker view snapshot");
@@ -658,6 +658,10 @@ protected:
     // Under the device list mutex.  Last, so the members before keep their offsets.
     std::vector<std::pair<unsigned long, removed_hook_t>> removed_hooks;
     unsigned long next_removed_hook_id = 1;
+
+    // Skip the per-packet alert lookup while the monitored MAC list is empty.
+    // Writers set this under macdevice_mutex before inserting the first entry.
+    std::atomic<bool> macdevice_alerts_active{false};
 };
 
 class devicelist_scope_locker {

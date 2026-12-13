@@ -124,17 +124,20 @@ void kis_packet::insert(const unsigned int index, std::shared_ptr<packet_compone
         throw std::runtime_error(e);
     }
 
-	content_vec[index] = data;
+    if (original == nullptr) {
+        content_vec[index] = std::move(data);
+        return;
+    }
+
+    content_vec[index] = data;
 
     // The original's chain is done (dedupe waited for it) and its other duplicates may be
     // inserting too; an original is never a duplicate, so there's no further original.
     // The replaced component is released after the leaf lock.
-    if (original != nullptr) {
-        std::shared_ptr<packet_component> replaced;
+    std::shared_ptr<packet_component> replaced;
 
-        std::lock_guard<std::mutex> lk(original->content_mutex);
-        replaced = std::exchange(original->content_vec[index], std::move(data));
-    }
+    std::lock_guard<std::mutex> lk(original->content_mutex);
+    replaced = std::exchange(original->content_vec[index], std::move(data));
 }
 
 void kis_packet::erase(const unsigned int index) {
