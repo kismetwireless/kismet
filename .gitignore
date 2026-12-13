@@ -26,6 +26,7 @@ test/dot11_eapol/header_test
 test/dot11_data_htc/header_test
 test/dot11_directed_beacon/directed_beacon_test
 test/dot11_cut_frames/cut_frame_test
+test/dot11_crypt_change/crypt_change_test
 test/device_rules/baseline_test
 test/device_rules/text_test
 test/device_rules/sort_test

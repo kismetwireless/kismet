@@ -52,6 +52,7 @@
 #include "devicetracker_component.h"
 #include "phy_80211.h"
 #include "phy_80211_bssid_list.h"
+#include "phy_80211_crypt_change.h"
 #include "phy_80211_cut_frame.h"
 #include "packet_filter.h"
 
@@ -2941,10 +2942,11 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
             } else if (alert && d11phy->alertracker->potential_alert(d11phy->alert_cryptchange_ref)) {
 
                 auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed advertised "
-                        "encryption from {} to {} which may indicate AP spoofing/impersonation",
+                        "encryption from {} to {} ({}) which may indicate AP spoofing/impersonation",
                         bssid_dev->get_macaddr(), censor::ssid(ssid->get_ssid()),
                         crypt_to_string(ssid->get_crypt_set()),
-                        crypt_to_string(cryptset));
+                        crypt_to_string(cryptset),
+                        dot11_crypt_change::change_detail(old_crypt, new_crypt));
 
                 d11phy->alertracker->raise_alert(d11phy->alert_cryptchange_ref, in_pack,
                         in_pack->common_info.network, in_pack->common_info.source,
@@ -3586,10 +3588,11 @@ void kis_80211_phy::handle_ssid_crypt(const std::shared_ptr<kis_tracked_device_b
         } else if (alertracker->potential_alert(alert_cryptchange_ref)) {
 
             auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" changed advertised "
-                    "encryption from {} to {} which may indicate AP spoofing/impersonation",
+                    "encryption from {} to {} ({}) which may indicate AP spoofing/impersonation",
                     basedev->get_macaddr(), censor::ssid(ssid->get_ssid()),
                     crypt_to_string(ssid->get_crypt_set()),
-                    crypt_to_string(dot11info->cryptset));
+                    crypt_to_string(dot11info->cryptset),
+                    dot11_crypt_change::change_detail(old_crypt, new_crypt));
 
             alertracker->raise_alert(alert_cryptchange_ref, in_pack,
                     dot11info->bssid_mac, dot11info->source_mac,

@@ -159,11 +159,11 @@ def scenario(sc):
         want(ref)
         want(bssid, ref=ref)
     elif sc == "mixed_drop":
-        # A WPA+WPA2 AP really dropping WPA1
+        # A WPA+WPA2 AP really dropping WPA1; the alert has to say what changed
         bssid = ap(0x33, 1)
         pc.add(frame(8, bssid, 1, tags(rsn=RSN_MIXED, extra=WPA1)))
         pc.add(frame(8, bssid, 2, tags(rsn=RSN_MIXED)))
-        want(bssid, advcryptchange=1)
+        want(bssid, advcryptchange=1, removed="WPA1")
     elif sc == "uncut_changes":
         # Complete frames: RSN removed, country changed, country removed
         drop = ap(0x34, 1)
@@ -232,7 +232,7 @@ def scenario(sc):
         wpa = ap(0x38, 3)
         add(frame(8, wpa, 1, tags(rsn=RSN_MIXED, extra=WPA1 + WPS)))
         add(frame(8, wpa, 2, tags(rsn=RSN_MIXED, extra=WPS)))
-        want(wpa, advcryptchange=1)
+        want(wpa, advcryptchange=1, removed="WPA1")
     elif sc == "cut_then_drop":
         # Seen first cut after its RSN element, then complete and open: the encryption the cut
         # frame showed is gone, which alerts
