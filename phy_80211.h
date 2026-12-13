@@ -283,7 +283,9 @@ class dot11_packinfo : public packet_component {
             auth_alg = 0;
             auth_seq = 0;
             auth_status = 0;
+            auth_sae_commit = false;
             ie_walk_clean = false;
+            ids_elements = {};
         }
 
         // Corrupt 802.11 frame
@@ -452,14 +454,19 @@ class dot11_packinfo : public packet_component {
         bool action_parsed;
         uint8_t action_category;
         uint8_t action_code;
-        // Algorithm, transaction sequence number and status of an authentication frame
+        // Algorithm, transaction sequence number and status of an unprotected authentication frame
         bool auth_parsed;
         uint16_t auth_alg;
         uint16_t auth_seq;
         uint16_t auth_status;
+        // It is an SAE commit with a plausible group, scalar and element (the group alone when
+        // the capture cut the frame)
+        bool auth_sae_commit;
         // The elements of the frame were walked and fill its body exactly, with no partial
         // element at the end and no parse error
         bool ie_walk_clean;
+        // What the element walk of a (re)association request, beacon or probe response found
+        dot11_ids::element_summary ids_elements;
 };
 
 class packet_filter_mac_addr;
@@ -935,6 +942,18 @@ protected:
     // Whether the capture validated the frame's FCS, for the text of the alerts above
     static std::string_view ids_fcs_text(const kis_packet *in_pack);
 
+    // What the BSS advertises (bss_sec) and when its beacons last carried WPS, from an uncut
+    // beacon or probe response with a clean element walk; caller holds the BSSID's device lock
+    void update_bss_profile(const std::shared_ptr<dot11_tracked_device>& dot11dev,
+            const kis_packet *in_pack, const dot11_packinfo *dot11info);
+    // WPSASSOCBYPASS and SAESTATEABUSE for a client's own authentication or (re)association
+    // request; called by process_client under the BSSID and client pair lock, and queues the
+    // alerts on dot11info
+    void check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
+            const std::shared_ptr<dot11_client>& client_record, const kis_packet *in_pack,
+            dot11_packinfo *dot11info);
+    void queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
+
     // A broadcast DHCP offer or ACK names its client only in chaddr
     void process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
             const std::shared_ptr<kis_data_packinfo>& pack_datainfo);
@@ -1000,6 +1019,8 @@ protected:
     // SAEnguine mt_wifi frame shape alerts
     int alert_mtwifi_actionlen_ref, alert_mtwifi_ielen_ref, alert_mtwifi_frag_ref,
         alert_eapolstainvalid_ref;
+    // SAEnguine association request alerts
+    int alert_wpsassocbypass_ref, alert_saestateabuse_ref, alert_oweassoccrash_ref;
 
     // Map of wepkeys to BSSID (or bssid masks); filled at startup and read without locking
     // by packet threads, so it must not change once packets are being processed

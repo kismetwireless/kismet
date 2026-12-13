@@ -33,12 +33,20 @@ namespace dot11_pending_alert {
 
 enum class kind : uint8_t {
     noclientmfp,
+    wps_assoc_bypass,
+    sae_state_abuse,
 };
 
 struct entry {
     kind what = kind::noclientmfp;
     mac_addr bssid;
     mac_addr client;
+    // What the alert's text reports, as each kind defines it
+    uint8_t reason = 0;
+    uint8_t flags = 0;
+    // Raised below the alert's own severity
+    bool weaker = false;
+    int64_t value = 0;
 };
 
 // A packet decides only a few alerts; a full queue drops the new one, and the caller counts it

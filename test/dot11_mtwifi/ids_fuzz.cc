@@ -1,7 +1,8 @@
-/* libFuzzer harness for the SAEnguine single-frame parsers (phy_80211_associds.h): the action
- * body checks, the element walk with its RSN count and OWE Diffie-Hellman checks, and the
- * EAPOL-Key reader.  The first byte sets the frame flags, the rest is the body, copied to a
- * buffer of its exact size so any read past it is caught.
+/* libFuzzer harness for the SAEnguine parsers (phy_80211_associds.h): the action body checks,
+ * the element walk with its RSN count and OWE Diffie-Hellman checks, the RSN summary and the
+ * association request decisions, and the EAPOL-Key reader.  The first byte sets the frame
+ * flags, the rest is the body, copied to a buffer of its exact size so any read past it is
+ * caught.
  *
  *   unit.sh <tree> test/dot11_mtwifi/ids_fuzz.cc --flavor fuzz --time 60 -- -max_len=2048
  */
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "phy_80211_associds.h"
@@ -76,9 +78,88 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         abort();
 
     // The body as an RSN element or an OWE element on its own
-    check_rsn_counts(body);
+    const auto counts = check_rsn_counts(body);
     check_owe_dh(body);
     rsn_has_fils_akm(body);
+
+    // The RSN summary reads the layout check_rsn_counts checks, and only what fits
+    const auto rs = summarize_rsn(body);
+    if (rs.well_formed && counts.fault != rsn_count_fault::none)
+        abort();
+    if (counts.fault == rsn_count_fault::akm && rs.akms_read)
+        abort();
+    // Version, group cipher and two list counts come before the AKMs; capabilities and the
+    // PMKID count before the PMKIDs
+    if (rs.akms_read && static_cast<size_t>(rs.akm_count) * 4 + 10 > len)
+        abort();
+    if (rs.well_formed && rs.pmkid_count != 0 && static_cast<size_t>(rs.pmkid_count) * 16 + 14 > len)
+        abort();
+    if (!rs.akms_read && rs.akms != 0)
+        abort();
+
+    // The association decisions over the walk's elements and a BSS profile from the flags
+    const auto req = summarize_elements(w);
+    const bool judged = flags & 1;
+    const uint16_t bss = merge_bss_profile(bss_profile_flags(req, flags & 2),
+            static_cast<uint16_t>(len > 1 ? (data[1] << 8) | data[len] : 0), flags & 4);
+    if ((bss_profile_flags(req, false) & bss_flag::beacon_only) != 0)
+        abort();
+
+    const bool bss_wps = flags & 8;
+    const auto wa = check_wps_assoc(req, judged, bss, bss_wps);
+    if (wa.fault != wps_assoc_fault::none &&
+            (!judged || !req.presence.wps || !(bss & bss_flag::rsn) || !(bss & bss_flag::beaconed)))
+        abort();
+    if (wa.high && bss_wps)
+        abort();
+
+    const auto oa = check_owe_assoc(req, flags & 1);
+    if (oa != owe_assoc_fault::none && (!req.rsn.akms_read || !(req.rsn.akms & akm_flag::owe)))
+        abort();
+    if (oa == owe_assoc_fault::no_dh && (!(flags & 1) || req.owe_dh || req.rsn.akm_count != 1))
+        abort();
+    if (sae_without_pmkid(req, judged) && (!judged || req.rsn.pmkid_count != 0 || !req.rsn.well_formed))
+        abort();
+
+    // Authentications and requests at times from the body, in any order
+    assoc_ids ids;
+    for (size_t i = 0; i + 4 <= len; i += 4) {
+        // Sometimes from 0, a capture time like any other
+        const int64_t us = ((flags & 0x10) ? 0 : 1'000'000'000'000) + static_cast<int64_t>(
+                (static_cast<uint32_t>(static_cast<uint8_t>(buf[i + 1])) << 16 |
+                 static_cast<uint32_t>(static_cast<uint8_t>(buf[i + 2])) << 8 |
+                 static_cast<uint8_t>(buf[i + 3])) * 1000);
+        std::optional<int64_t> gap;
+        if (buf[i] & 2)
+            note_sae_commit(ids, us);
+        else
+            gap = (buf[i] & 1) ? note_open_auth(ids, us) : note_sae_assoc_without_pmkid(ids, us);
+        if (gap.has_value() && (*gap < 0 || *gap > sae_stale_window_us ||
+                    !ids.open_auth_us.has_value() || !ids.sae_assoc_us.has_value() ||
+                    detail::sae_commit_between(ids, *ids.open_auth_us, *ids.sae_assoc_us)))
+            abort();
+        if (ids.sae_commit_count > assoc_ids::sae_commits_kept)
+            abort();
+        for (size_t a = 0; a < ids.sae_commit_count; a++)
+            for (size_t b = a + 1; b < ids.sae_commit_count; b++)
+                if (ids.sae_commit_us[a] == ids.sae_commit_us[b])
+                    abort();
+    }
+
+    // The body as an SAE commit after the algorithm, sequence and status fields
+    // (judged: captured as sent; a cut frame counts on the group alone)
+    const uint16_t sae_status = (flags & 0x20) ? ((flags & 0x40) ? 127 : 126) : 0;
+    const uint16_t sae_group = len < 2 ? 0 : static_cast<uint16_t>(static_cast<uint8_t>(body[0]) |
+            static_cast<uint8_t>(body[1]) << 8);
+    const bool sae_plausible = sae_commit_plausible(3, 1, sae_status, body, judged);
+    if (sae_plausible && (len < 2 || sae_group < 19 || sae_group > 21 ||
+                (judged && len < 2 + 3 * sae_group_prime_len(sae_group)) ||
+                !sae_commit_plausible(3, 1, sae_status, body, false)))
+        abort();
+    if (!sae_plausible && !judged && len >= 2 && sae_group_prime_len(sae_group) != 0)
+        abort();
+    if (sae_commit_plausible(3, 2, 0, body, judged) || sae_commit_plausible(0, 1, 0, body, judged))
+        abort();
 
     const auto k = parse_eapol_key(body);
     if (k.has_value()) {

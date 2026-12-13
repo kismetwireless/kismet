@@ -373,6 +373,519 @@ static void test_walk_ies() {
     CHECK(walk_ies("").clean);
 }
 
+// An RSN element body: group cipher group, one CCMP pairwise cipher, the AKMs (00-0F-AC types),
+// then capabilities and PMKIDs when not negative
+static std::string rsn_akms(std::initializer_list<int> akms, int caps = -1, int pmkids = -1, int group = 4) {
+    std::string r = le16(1) + bytes({0, 0x0f, 0xac, group}) + le16(1) + bytes({0, 0x0f, 0xac, 4});
+    r += le16(static_cast<unsigned int>(akms.size()));
+    for (auto a : akms)
+        r += bytes({0, 0x0f, 0xac, a});
+    if (caps < 0)
+        return r;
+    r += le16(static_cast<unsigned int>(caps));
+    if (pmkids < 0)
+        return r;
+    r += le16(static_cast<unsigned int>(pmkids)) + std::string(16 * static_cast<size_t>(pmkids), 'p');
+    return r;
+}
+
+static const std::string wps_min = ie(221, bytes({0x00, 0x50, 0xf2, 0x04}));
+static const std::string wps_short = ie(221, bytes({0x00, 0x50, 0xf2, 0x04, 0x10, 0x4a, 0x00, 0x01, 0x10}));
+static const std::string p2p_ie = ie(221, bytes({0x50, 0x6f, 0x9a, 0x09, 0x02, 0x02, 0x00, 0x25, 0x00}));
+
+static void test_presence() {
+    auto p = walk_ies(wps_min).presence;
+    CHECK(p.wps && !p.p2p && !p.ssid_seen);
+    CHECK(walk_ies(wps_short).presence.wps);
+
+    // Too short for the OUI and type, WPA (type 1), another tag number
+    CHECK(!walk_ies(ie(221, bytes({0x00, 0x50, 0xf2}))).presence.wps);
+    CHECK(!walk_ies(ie(221, bytes({0x00, 0x50, 0xf2, 0x01, 0x01, 0x00}))).presence.wps);
+    CHECK(!vendor_element_is(220, bytes({0x00, 0x50, 0xf2, 0x04}), wps_oui_type));
+    CHECK(!walk_ies(ie(221, "")).presence.wps);
+
+    p = walk_ies(p2p_ie).presence;
+    CHECK(p.p2p && !p.wps);
+    CHECK(walk_ies(ie(221, bytes({0x50, 0x6f, 0x9a, 0x09}))).presence.p2p);
+    CHECK(!walk_ies(ie(221, bytes({0x50, 0x6f, 0x9a, 0x0a, 0}))).presence.p2p);
+
+    // Hidden SSIDs: empty or all NUL; only the first SSID element counts
+    CHECK(walk_ies(ie(0, "")).presence.hidden_ssid);
+    CHECK(walk_ies(ie(0, std::string(8, '\0'))).presence.hidden_ssid);
+    CHECK(!walk_ies(ie(0, "test-net")).presence.hidden_ssid);
+    CHECK(!walk_ies(ie(0, "test-net") + ie(0, "")).presence.hidden_ssid);
+    CHECK(walk_ies(ie(0, "") + ie(0, "x")).presence.ssid_seen);
+
+    // Nothing after a partial element is seen
+    p = walk_ies(ie(0, "x") + bytes({48, 30, 1, 0}) + wps_min).presence;
+    CHECK(!p.wps);
+}
+
+static void test_rsn_summary() {
+    auto r = summarize_rsn(rsn_akms({2}, 0x0080));
+    CHECK(r.well_formed && r.akms_read && r.akm_count == 1 && r.akms == akm_flag::psk);
+    CHECK(r.capabilities == 0x0080 && r.pmkid_count == 0 && !r.group_wep);
+
+    // With and without PMKIDs, and a PMKID count the element can't hold
+    r = summarize_rsn(rsn_akms({8}, 0x00c0, 1));
+    CHECK(r.well_formed && r.pmkid_count == 1 && r.akms == akm_flag::sae);
+    r = summarize_rsn(rsn_akms({8}, 0x00c0, 0));
+    CHECK(r.well_formed && r.pmkid_count == 0);
+    r = summarize_rsn(rsn_akms({8}, 0x00c0, 2).substr(0, rsn_akms({8}, 0x00c0, 1).size()));
+    CHECK(!r.well_formed && r.akms_read);
+    r = summarize_rsn(rsn_akms({8}, 0x00c0) + le16(0xffff));
+    CHECK(!r.well_formed);
+    // A partial PMKID count
+    CHECK(!summarize_rsn(rsn_akms({8}, 0x00c0) + bytes({1})).well_formed);
+
+    // Ending after the AKM list (no capabilities), the version, or nothing at all
+    r = summarize_rsn(rsn_akms({8}));
+    CHECK(r.well_formed && r.akms_read && !r.capabilities.has_value() && r.pmkid_count == 0);
+    r = summarize_rsn(le16(1));
+    CHECK(r.well_formed && !r.akms_read);
+    CHECK(!summarize_rsn("").well_formed);
+    CHECK(!summarize_rsn(bytes({1})).well_formed);
+    CHECK(!summarize_rsn(le16(1) + bytes({0, 0x0f})).well_formed);
+    // A partial capability field
+    CHECK(!summarize_rsn(rsn_akms({2}) + bytes({0x80})).well_formed);
+
+    // Group management cipher, part of one, and bytes after it
+    CHECK(summarize_rsn(rsn_akms({2}, 0x80, 0) + bytes({0, 0x0f, 0xac, 6})).well_formed);
+    CHECK(!summarize_rsn(rsn_akms({2}, 0x80, 0) + bytes({0, 0x0f})).well_formed);
+    CHECK(summarize_rsn(rsn_akms({2}, 0x80, 0) + bytes({0, 0x0f, 0xac, 6, 9, 9})).well_formed);
+
+    // WEP-40 and WEP-104 group ciphers, under the IEEE OUI only
+    CHECK(summarize_rsn(rsn_akms({2}, 0, -1, 1)).group_wep);
+    CHECK(summarize_rsn(rsn_akms({2}, 0, -1, 5)).group_wep);
+    CHECK(!summarize_rsn(rsn_akms({2}, 0, -1, 2)).group_wep);
+    CHECK(!summarize_rsn(le16(1) + bytes({0x00, 0x50, 0xf2, 1})).group_wep);
+
+    // AKM classes
+    for (int t : {2, 4, 6, 19, 20})
+        CHECK(classify_akm(bytes({0, 0x0f, 0xac, t})) == akm_flag::psk);
+    for (int t : {8, 24})
+        CHECK(classify_akm(bytes({0, 0x0f, 0xac, t})) == akm_flag::sae);
+    for (int t : {9, 25})
+        CHECK(classify_akm(bytes({0, 0x0f, 0xac, t})) == akm_flag::ft_sae);
+    CHECK(classify_akm(bytes({0, 0x0f, 0xac, 18})) == akm_flag::owe);
+    for (int t : {0, 1, 3, 5, 11, 14, 17, 21, 23, 255})
+        CHECK(classify_akm(bytes({0, 0x0f, 0xac, t})) == akm_flag::other);
+    CHECK(classify_akm(bytes({0x50, 0x6f, 0x9a, 2})) == akm_flag::other);
+    CHECK(classify_akm(bytes({0x50, 0x6f, 0x9a, 8})) == akm_flag::other);
+    CHECK(classify_akm(bytes({0, 0x0f, 0xac})) == akm_flag::other);
+
+    r = summarize_rsn(rsn_akms({2, 18}, 0));
+    CHECK(r.akm_count == 2 && r.akms == (akm_flag::psk | akm_flag::owe));
+
+    // An AKM count the element can't hold: the list isn't read
+    // Version 2, group 4, pairwise count 2 and one suite 4: the AKM count is at 12
+    auto over = rsn_akms({18});
+    over[12] = 2;
+    r = summarize_rsn(over);
+    CHECK(!r.well_formed && !r.akms_read && r.akms == 0);
+
+    // The longest element: 14 PMKIDs, a group management cipher and 5 bytes for future fields
+    const auto longest = rsn_akms({2}, 0x80, 14) + bytes({0, 0x0f, 0xac, 6, 1, 2, 3, 4, 5});
+    CHECK(longest.size() == 255);
+    r = summarize_rsn(longest);
+    CHECK(r.well_formed && r.pmkid_count == 14);
+
+    // An RSN element whose counts check_rsn_counts reports is never well formed
+    for (const auto& b : {rsn_body(2, 1), rsn_body(1, 1, 3, 2, true), rsn_body(1, 1, 1, 1, true, 2, 1),
+            rsn_body(0xffff, 61)}) {
+        CHECK(check_rsn_counts(b).fault != rsn_count_fault::none);
+        CHECK(!summarize_rsn(b).well_formed);
+    }
+}
+
+static element_summary elements(const std::string& ies) {
+    return summarize_elements(walk_ies(ies));
+}
+
+static void test_bss_profile() {
+    using namespace bss_flag;
+
+    // A hidden SAE-only BSS requiring MFP, with WPS in its beacon
+    const auto sae_hidden = elements(ie(0, "") + ie(48, rsn_akms({8}, 0x00c0)) + wps_min);
+    CHECK(bss_profile_flags(sae_hidden, true) == (beaconed | rsn | akm_sae | mfpc | mfpr | hidden | wps));
+    // The same in a probe response: nothing only beacons say
+    CHECK(bss_profile_flags(sae_hidden, false) == (rsn | akm_sae | mfpc | mfpr));
+
+    CHECK(bss_profile_flags(elements(ie(0, "open")), true) == beaconed);
+    CHECK(bss_profile_flags(elements(ie(0, "x") + ie(48, rsn_akms({2, 9, 18, 1}, 0x0080, -1, 1))), true) ==
+            (beaconed | rsn | akm_psk | akm_sae | akm_owe | akm_other | group_wep | mfpc));
+    CHECK(bss_profile_flags(elements(ie(0, "x") + p2p_ie), true) == (beaconed | p2p));
+
+    // A probe response keeps what the beacons said and takes the rest from itself; a beacon
+    // replaces everything
+    const uint16_t from_beacon = beaconed | rsn | akm_psk | wps | hidden;
+    CHECK(merge_bss_profile(from_beacon, rsn | akm_sae, false) == (beaconed | wps | hidden | rsn | akm_sae));
+    CHECK(merge_bss_profile(0, rsn | akm_sae | wps, false) == (rsn | akm_sae));
+    CHECK(merge_bss_profile(from_beacon, beaconed | rsn | akm_psk, true) == (beaconed | rsn | akm_psk));
+}
+
+static void test_wps_window() {
+    constexpr int64_t s = 1'000'000;
+    constexpr int64_t t = 1'790'000'000 * s;
+
+    CHECK(wps_advertised(bss_flag::wps, 0, t));
+    CHECK(!wps_advertised(bss_flag::beaconed, 0, t));
+    CHECK(wps_advertised(0, t, t + 600 * s));
+    CHECK(!wps_advertised(0, t, t + 600 * s + 1));
+    // A request processed before a newer beacon
+    CHECK(wps_advertised(0, t, t - 5 * s));
+}
+
+static void test_wps_assoc() {
+    using namespace bss_flag;
+
+    const auto psk_bss = beaconed | rsn | akm_psk | mfpc;
+    const auto req_wps = elements(ie(0, "x") + wps_short);
+    const auto req_rsn_wps = elements(ie(0, "x") + ie(48, rsn_akms({2}, 0x0080)) + wps_short);
+    const auto req_rsn = elements(ie(0, "x") + ie(48, rsn_akms({2}, 0x0080)));
+
+    // A WPA2 BSS whose beacons carry no WPS: with or without an RSN element, high
+    auto w = check_wps_assoc(req_wps, true, psk_bss, false);
+    CHECK(w.fault == wps_assoc_fault::wps_not_advertised && w.high);
+    w = check_wps_assoc(req_rsn_wps, true, psk_bss, false);
+    CHECK(w.fault == wps_assoc_fault::wps_not_advertised && w.high);
+    CHECK(check_wps_assoc(elements(ie(0, "x") + wps_min), true, psk_bss, false).high);
+
+    // No WPS element, a request that can't be judged, a BSS without a beacon profile or RSN
+    CHECK(check_wps_assoc(req_rsn, true, psk_bss, false).fault == wps_assoc_fault::none);
+    CHECK(check_wps_assoc(req_wps, false, psk_bss, false).fault == wps_assoc_fault::none);
+    CHECK(check_wps_assoc(req_wps, true, 0, false).fault == wps_assoc_fault::none);
+    CHECK(check_wps_assoc(req_wps, true, rsn | akm_psk, false).fault == wps_assoc_fault::none);
+    CHECK(check_wps_assoc(req_wps, true, beaconed, false).fault == wps_assoc_fault::none);
+
+    // A BSS advertising WPS: an enrollee is quiet, RSN and WPS together is medium
+    CHECK(check_wps_assoc(req_wps, true, psk_bss | wps, true).fault == wps_assoc_fault::none);
+    w = check_wps_assoc(req_rsn_wps, true, psk_bss | wps, true);
+    CHECK(w.fault == wps_assoc_fault::wps_with_rsn && !w.high);
+
+    // SAE-only and OWE-only BSSs; never high when their beacons carry WPS
+    w = check_wps_assoc(req_wps, true, beaconed | rsn | akm_sae | mfpc, false);
+    CHECK(w.fault == wps_assoc_fault::sae_owe_only && w.high);
+    w = check_wps_assoc(req_wps, true, beaconed | rsn | akm_sae | mfpc | wps, true);
+    CHECK(w.fault == wps_assoc_fault::sae_owe_only && !w.high);
+    CHECK(check_wps_assoc(req_wps, true, beaconed | rsn | akm_owe, false).fault == wps_assoc_fault::sae_owe_only);
+    CHECK(check_wps_assoc(req_wps, true, beaconed | rsn | akm_sae | akm_owe, false).fault ==
+            wps_assoc_fault::sae_owe_only);
+
+    // SAE transition (PSK and SAE) is like WPA2
+    w = check_wps_assoc(req_wps, true, beaconed | rsn | akm_psk | akm_sae, false);
+    CHECK(w.fault == wps_assoc_fault::wps_not_advertised && w.high);
+    CHECK(check_wps_assoc(req_wps, true, beaconed | rsn | akm_psk | akm_sae | wps, true).fault ==
+            wps_assoc_fault::none);
+    // An enterprise BSS with SAE isn't SAE-only
+    CHECK(check_wps_assoc(req_wps, true, beaconed | rsn | akm_sae | akm_other | wps, true).fault ==
+            wps_assoc_fault::none);
+
+    // MFP required
+    w = check_wps_assoc(req_wps, true, psk_bss | mfpr, false);
+    CHECK(w.fault == wps_assoc_fault::mfp_required && w.high);
+    w = check_wps_assoc(req_wps, true, psk_bss | mfpr | wps, true);
+    CHECK(w.fault == wps_assoc_fault::mfp_required && !w.high);
+
+    // Wi-Fi Direct: excluded only when both the request and the BSS carry P2P
+    const auto req_p2p = elements(ie(0, "x") + wps_short + p2p_ie);
+    CHECK(check_wps_assoc(req_p2p, true, psk_bss | p2p, false).fault == wps_assoc_fault::none);
+    CHECK(check_wps_assoc(req_p2p, true, psk_bss, false).fault == wps_assoc_fault::wps_not_advertised);
+    CHECK(check_wps_assoc(req_wps, true, psk_bss | p2p, false).fault == wps_assoc_fault::wps_not_advertised);
+
+    // The sticky window: the newest beacon has no WPS, but one 5 minutes ago did
+    constexpr int64_t s = 1'000'000;
+    constexpr int64_t t = 1'790'000'000 * s;
+    CHECK(check_wps_assoc(req_wps, true, psk_bss, wps_advertised(psk_bss, t - 300 * s, t)).fault ==
+            wps_assoc_fault::none);
+    CHECK(check_wps_assoc(req_wps, true, psk_bss, wps_advertised(psk_bss, t - 660 * s, t)).high);
+}
+
+static void test_sae_stale() {
+    const auto sae = elements(ie(0, "x") + ie(48, rsn_akms({8}, 0x00c0)));
+    CHECK(sae_without_pmkid(sae, true));
+    CHECK(!sae_without_pmkid(sae, false));
+    CHECK(sae_without_pmkid(elements(ie(48, rsn_akms({24}, 0x00c0, 0))), true));
+    CHECK(sae_without_pmkid(elements(ie(48, rsn_akms({8}))), true));
+    CHECK(sae_without_pmkid(elements(ie(48, rsn_akms({8, 18}, 0x00c0))), true));
+    // PMKSA caching, FT over SAE, PSK, no RSN, a PMKID count past the element
+    CHECK(!sae_without_pmkid(elements(ie(48, rsn_akms({8}, 0x00c0, 1))), true));
+    CHECK(!sae_without_pmkid(elements(ie(48, rsn_akms({9}, 0x00c0))), true));
+    CHECK(!sae_without_pmkid(elements(ie(48, rsn_akms({25}, 0x00c0))), true));
+    CHECK(!sae_without_pmkid(elements(ie(48, rsn_akms({2}, 0x00c0))), true));
+    CHECK(!sae_without_pmkid(elements(ie(0, "x")), true));
+    CHECK(!sae_without_pmkid(elements(ie(48, rsn_akms({8}, 0x00c0) + le16(3))), true));
+
+    constexpr int64_t s = 1'000'000;
+    constexpr int64_t t = 1'790'000'000 * s;
+
+    assoc_ids ids;
+    CHECK(!note_open_auth(ids, t).has_value());
+    auto gap = note_sae_assoc_without_pmkid(ids, t + 50'000);
+    CHECK(gap == 50'000);
+    // Reported once per authentication
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 60'000).has_value());
+    CHECK(!note_open_auth(ids, t).has_value());
+    CHECK(!note_open_auth(ids, t + 30 * s).has_value());
+    CHECK(note_sae_assoc_without_pmkid(ids, t + 30 * s + 500'000) == 500'000);
+
+    // The request processed first
+    ids = {};
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 5 * s).has_value());
+    CHECK(note_open_auth(ids, t + 4 * s) == s);
+
+    // The window, at 10 s and just past it
+    ids = {};
+    note_open_auth(ids, t);
+    CHECK(note_sae_assoc_without_pmkid(ids, t + 10 * s) == 10 * s);
+    ids = {};
+    note_open_auth(ids, t);
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 10 * s + 1).has_value());
+
+    // An authentication after the request is an ordinary reconnection, and an older one
+    // processed late doesn't move the newest back
+    ids = {};
+    note_sae_assoc_without_pmkid(ids, t + 5 * s);
+    CHECK(!note_open_auth(ids, t + 6 * s).has_value());
+    CHECK(!note_open_auth(ids, t + 4 * s).has_value());
+    CHECK(ids.open_auth_us == t + 6 * s);
+
+    // An SAE commit between the two is a real SAE login, in either processing order
+    ids = {};
+    note_open_auth(ids, t);
+    note_sae_commit(ids, t + 20'000);
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 50'000).has_value());
+    ids = {};
+    note_sae_assoc_without_pmkid(ids, t + 50'000);
+    note_sae_commit(ids, t + 20'000);
+    CHECK(!note_open_auth(ids, t).has_value());
+    // At the same time as either still counts; before the open one or after the request doesn't
+    ids = {};
+    note_sae_commit(ids, t);
+    note_open_auth(ids, t);
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 50'000).has_value());
+    ids = {};
+    note_sae_commit(ids, t - 1);
+    note_open_auth(ids, t);
+    CHECK(note_sae_assoc_without_pmkid(ids, t + 50'000) == 50'000);
+    ids = {};
+    note_open_auth(ids, t);
+    note_sae_assoc_without_pmkid(ids, t + 50'000);
+    note_sae_commit(ids, t + 60'000);
+    CHECK(ids.sae_alerted_auth_us == t);
+    // An older SAE commit processed late is still kept
+    note_sae_commit(ids, t + 10'000);
+    CHECK(ids.sae_commit_count == 2);
+
+    // A capture time of 0 is a time like any other
+    ids = {};
+    CHECK(!note_open_auth(ids, 0).has_value());
+    CHECK(note_sae_assoc_without_pmkid(ids, 50'000) == 50'000);
+    ids = {};
+    note_sae_commit(ids, 0);
+    note_open_auth(ids, 0);
+    CHECK(!note_sae_assoc_without_pmkid(ids, 50'000).has_value());
+}
+
+// Frames from several sources arrive out of order: a commit after the request, delivered
+// before it, must not hide the commit between the authentication and the request
+static void test_sae_reorder() {
+    constexpr int64_t s = 1'000'000;
+    constexpr int64_t t = 1'790'000'000 * s;
+
+    assoc_ids ids;
+    note_open_auth(ids, t);
+    note_sae_commit(ids, t + 10'000);
+    note_sae_commit(ids, t + 30'000);
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 20'000).has_value());
+
+    // The request first, then the later commit, then the one between
+    ids = {};
+    note_open_auth(ids, t);
+    note_sae_assoc_without_pmkid(ids, t + 20'000);
+    note_sae_commit(ids, t + 30'000);
+    note_sae_commit(ids, t + 10'000);
+    CHECK(!note_open_auth(ids, t).has_value());
+
+    // Three later commits delivered first still leave room for the one between
+    ids = {};
+    note_open_auth(ids, t);
+    note_sae_commit(ids, t + 10'000);
+    for (int64_t i = 1; i <= 3; i++)
+        note_sae_commit(ids, t + 20'000 + i * 1'000);
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 20'000).has_value());
+
+    // More than four commits: the newest four are kept, whatever the delivery order
+    ids = {};
+    note_open_auth(ids, t);
+    for (int64_t i : {5, 1, 6, 2, 4, 3})
+        note_sae_commit(ids, t + i * 1'000);
+    CHECK(ids.sae_commit_count == assoc_ids::sae_commits_kept);
+    for (size_t i = 0; i < assoc_ids::sae_commits_kept; i++)
+        CHECK(ids.sae_commit_us[i] >= t + 3'000 && ids.sae_commit_us[i] <= t + 6'000);
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 20'000).has_value());
+
+    // An older commit than all four kept is dropped; a repeated time takes no slot
+    note_sae_commit(ids, t + 1'000);
+    CHECK(!detail::sae_commit_between(ids, t, t + 2'000));
+    ids = {};
+    note_sae_commit(ids, t + 1'000);
+    note_sae_commit(ids, t + 1'000);
+    CHECK(ids.sae_commit_count == 1);
+
+    // Four later commits push out the one between: the limit of what is kept
+    ids = {};
+    note_open_auth(ids, t);
+    note_sae_commit(ids, t + 10'000);
+    for (int64_t i = 1; i <= 4; i++)
+        note_sae_commit(ids, t + 20'000 + i * 1'000);
+    CHECK(note_sae_assoc_without_pmkid(ids, t + 20'000) == 20'000);
+
+    // Out-of-order commits outside the pair don't suppress it, and it's reported once
+    ids = {};
+    note_sae_commit(ids, t + 30'000);
+    note_sae_commit(ids, t - 1);
+    note_open_auth(ids, t);
+    CHECK(note_sae_assoc_without_pmkid(ids, t + 20'000) == 20'000);
+    note_sae_commit(ids, t + 10'000);
+    CHECK(!note_sae_assoc_without_pmkid(ids, t + 20'000).has_value());
+    CHECK(!note_open_auth(ids, t).has_value());
+}
+
+static void test_sae_commit_body() {
+    const auto body = [](unsigned int group, size_t len) {
+        auto b = le16(group);
+        b.resize(len, '\x5a');
+        return b;
+    };
+
+    constexpr bool uncut = true;
+    constexpr bool cut = false;
+
+    // Group, scalar and element (x, y) for P-256, P-384 and P-521
+    CHECK(sae_commit_plausible(3, 1, 0, body(19, 2 + 3 * 32), uncut));
+    CHECK(sae_commit_plausible(3, 1, 0, body(20, 2 + 3 * 48), uncut));
+    CHECK(sae_commit_plausible(3, 1, 0, body(21, 2 + 3 * 66), uncut));
+    CHECK(sae_commit_plausible(3, 1, 126, body(19, 2 + 3 * 32), uncut));
+    // SAE-PK, which uses hash-to-element too; the statuses either side of the two aren't commits
+    CHECK(sae_commit_plausible(3, 1, 127, body(20, 2 + 3 * 48), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 127, body(19, 2), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 125, body(19, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 128, body(19, 2 + 3 * 32), uncut));
+    // An anti-clogging token or password identifier may follow
+    CHECK(sae_commit_plausible(3, 1, 0, body(19, 2 + 3 * 32 + 40), uncut));
+    // One byte short of each
+    CHECK(!sae_commit_plausible(3, 1, 0, body(19, 1 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(20, 1 + 3 * 48), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(21, 1 + 3 * 66), uncut));
+    // A P-384 or P-521 group with only a P-256 sized body
+    CHECK(!sae_commit_plausible(3, 1, 0, body(20, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(21, 2 + 3 * 48), uncut));
+    // Junk: the group alone, a lone byte, nothing
+    CHECK(!sae_commit_plausible(3, 1, 0, body(19, 2), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, std::string("\x13", 1), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, std::string(), uncut));
+    // Other groups: FFC 15, brainpool 28, the byte-swapped P-256, 0
+    CHECK(!sae_commit_plausible(3, 1, 0, body(15, 2 + 3 * 384), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(28, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(0x1300, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(0, 2 + 3 * 32), uncut));
+    // Not a commit: the confirm, another algorithm, a failure or anti-clogging status
+    CHECK(!sae_commit_plausible(3, 2, 0, body(19, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(0, 1, 0, body(19, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(2, 1, 0, body(19, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 1, body(19, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 76, body(19, 2 + 3 * 32), uncut));
+    CHECK(!sae_commit_plausible(3, 1, 77, body(19, 2 + 3 * 32), uncut));
+
+    // Cut by the capture: a P-384 commit cut at a 128-byte snaplen (24 + 6 + 98) counts on its
+    // group, as does a cut right after the group
+    CHECK(sae_commit_plausible(3, 1, 0, body(20, 98), cut));
+    CHECK(sae_commit_plausible(3, 1, 127, body(20, 98), cut));
+    CHECK(sae_commit_plausible(3, 1, 0, body(19, 2), cut));
+    CHECK(sae_commit_plausible(3, 1, 0, body(21, 3), cut));
+    // The same body uncut is junk
+    CHECK(!sae_commit_plausible(3, 1, 0, body(20, 98), uncut));
+    // A cut before or inside the group, an unknown group, or not a commit doesn't count
+    CHECK(!sae_commit_plausible(3, 1, 0, std::string("\x14", 1), cut));
+    CHECK(!sae_commit_plausible(3, 1, 0, std::string(), cut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(15, 98), cut));
+    CHECK(!sae_commit_plausible(3, 1, 0, body(0x1400, 98), cut));
+    CHECK(!sae_commit_plausible(3, 2, 0, body(20, 98), cut));
+    CHECK(!sae_commit_plausible(0, 1, 0, body(20, 98), cut));
+    CHECK(!sae_commit_plausible(3, 1, 1, body(20, 98), cut));
+    CHECK(!sae_commit_plausible(3, 1, 125, body(20, 98), cut));
+
+    static_assert(sae_group_prime_len(19) == 32 && sae_group_prime_len(20) == 48 &&
+            sae_group_prime_len(21) == 66 && sae_group_prime_len(22) == 0);
+    static_assert(!sae_commit_plausible(3, 1, 0, std::string_view("\x13\x00", 2), uncut));
+    static_assert(sae_commit_plausible(3, 1, 0, std::string_view("\x13\x00", 2), cut));
+}
+
+// The single-frame association checks are usable at compile time
+static_assert(classify_akm(std::string_view("\x00\x0f\xac\x08", 4)) == akm_flag::sae);
+static_assert(classify_akm(std::string_view("\x00\x0f\xac\x12", 4)) == akm_flag::owe);
+static_assert(classify_akm(std::string_view("\x00\x50\xf2\x02", 4)) == akm_flag::other);
+static_assert(bss_profile_flags(element_summary{}, true) == bss_flag::beaconed);
+static_assert(check_wps_assoc(element_summary{}, true, bss_flag::beaconed | bss_flag::rsn, false).fault ==
+        wps_assoc_fault::none);
+static_assert(check_owe_assoc(element_summary{}, true) == owe_assoc_fault::none);
+static_assert([] {
+    element_presence p;
+    note_presence(p, element_vendor, std::string_view("\x00\x50\xf2\x04", 4));
+    note_presence(p, element_ssid, std::string_view("\0\0", 2));
+    return p.wps && p.hidden_ssid && !p.p2p;
+}());
+
+// An overrunning element anywhere ends the walk; an AP that stops there sees only the elements
+// before it, so an uncut request is judged on those whatever follows
+static void test_unclean_tail() {
+    const auto sae = ie(48, rsn_akms({8}, 0x00c0));
+    const auto owe_rsn = ie(48, rsn_akms({18}, 0));
+    const auto wps = std::string("\xdd\x04\x00\x50\xf2\x04", 6);
+    const auto tails = {std::string("\xdd"), std::string("\x30"), std::string("\xff\x05", 2),
+        std::string("\xdd\x04\x00\x00", 4), std::string("\xdd\x03\x00\x00", 4),
+        std::string("\x7f\xff", 2) + ie(221, std::string("\x00\x11\x22\x01", 4) + "abcdef"),
+        std::string("\xff\x22\x01\x01\x82", 5),
+        std::string("\x00\x40", 2) + ie(1, "\x82\x84") + ie(50, "\x0c\x12")};
+    constexpr uint16_t sae_bss = bss_flag::beaconed | bss_flag::rsn | bss_flag::akm_sae;
+
+    for (const auto& tail : tails) {
+        // The walk's views point into the body
+        const auto sae_body = sae + wps + tail;
+        const auto ws = walk_ies(sae_body);
+        CHECK(!ws.clean);
+        const auto es = summarize_elements(ws);
+        CHECK(es.presence.wps && sae_without_pmkid(es, true));
+        CHECK(check_wps_assoc(es, true, sae_bss, false).fault == wps_assoc_fault::sae_owe_only);
+
+        const auto owe_body = owe_rsn + tail;
+        CHECK(check_owe_assoc(summarize_elements(walk_ies(owe_body)), true) == owe_assoc_fault::no_dh);
+        CHECK(check_owe_assoc(summarize_elements(walk_ies(owe_body)), false) == owe_assoc_fault::none);
+    }
+}
+
+static void test_owe_assoc() {
+    const auto dh = ie(255, owe(19, 32));
+
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({2, 18}, 0))), true) == owe_assoc_fault::several_akms);
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({8, 18}, 0x00c0)) + dh), true) ==
+            owe_assoc_fault::several_akms);
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({18}, 0))), true) == owe_assoc_fault::no_dh);
+
+    // Several AKMs are seen in a cut request too; a cut request can't show the element is missing
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({2, 18}, 0))), false) == owe_assoc_fault::several_akms);
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({18}, 0))), false) == owe_assoc_fault::none);
+
+    // A proper OWE request, other AKMs, no RSN, and an AKM list past the element
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({18}, 0)) + dh), true) == owe_assoc_fault::none);
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({2}, 0))), true) == owe_assoc_fault::none);
+    CHECK(check_owe_assoc(elements(ie(0, "x")), true) == owe_assoc_fault::none);
+    auto over = rsn_akms({18}, 0);
+    over[12] = 3;
+    CHECK(check_owe_assoc(elements(ie(48, over)), true) == owe_assoc_fault::none);
+}
+
 static std::string eapol(unsigned int key_info, int desc = 2, bool mic_zero = false, size_t trim = 0) {
     std::string r = bytes({0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e});
     r += bytes({2, 3, 0, 95});
@@ -499,6 +1012,16 @@ int main() {
     test_rsn_counts();
     test_owe_dh();
     test_walk_ies();
+    test_presence();
+    test_rsn_summary();
+    test_bss_profile();
+    test_wps_window();
+    test_wps_assoc();
+    test_sae_stale();
+    test_sae_reorder();
+    test_sae_commit_body();
+    test_owe_assoc();
+    test_unclean_tail();
     test_eapol();
     test_fragments();
 

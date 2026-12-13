@@ -1,7 +1,8 @@
 # Test pcaps for the 802.11 association request checks (client capabilities taken from
 # (re)association requests, and NOCLIENTMFP for a client without MFP joining a BSS that
 # advertises MFP capable) and the SAEnguine single-frame checks (EAPOLSTAINVALID,
-# MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, and the BADFIXLENIE and LONGSSID extensions).
+# MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, and the BADFIXLENIE and LONGSSID extensions), and
+# the SAEnguine association request checks (WPSASSOCBYPASS, SAESTATEABUSE, OWEASSOCCRASH).
 # Raw 802.11 (DLT 105) without FCS, or radiotap (DLT 127) for the FCS scenarios.  Written
 # from the frame layouts in 802.11-2020, not from the published proof of concept.
 # Usage: mtwifi_pcaps.py <scenario> <outdir>
@@ -121,8 +122,8 @@ def owe_dh(group, key_len):
 def ft_auth(t, elements):
     return auth(t, 2, 1, elements)
 
-def auth(t, alg, seq, body):
-    return (t, hdr(0xb0, AP, CLIENT, AP) + struct.pack("<HHH", alg, seq, 0) + body)
+def auth(t, alg, seq, body, status=0):
+    return (t, hdr(0xb0, AP, CLIENT, AP) + struct.pack("<HHH", alg, seq, status) + body)
 
 # Bytes that read as an HT operation element of 16 bytes if walked as elements
 NOT_ELEMENTS = bytes([0x3d, 0x10]) + bytes(range(1, 63))
@@ -153,8 +154,218 @@ def data_from_ap(t, body):
 
 LLC_IP = b"\xaa\xaa\x03\x00\x00\x00\x08\x00"
 
+# Association request checks (WPSASSOCBYPASS, SAESTATEABUSE, OWEASSOCCRASH)
+AKM_PSK, AKM_SAE, AKM_FT_SAE, AKM_OWE = 2, 8, 9, 18
+
+# RSN with the given AKMs (00-0F-AC types), capabilities, and a PMKID list when pmkids is set
+def rsn_akms(akms, caps, pmkids=None):
+    body = struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + \
+        struct.pack("<H", len(akms)) + b"".join(b"\x00\x0f\xac" + bytes([a]) for a in akms) + struct.pack("<H", caps)
+    if pmkids is not None:
+        body += struct.pack("<H", pmkids) + b"\x5a" * (16 * pmkids)
+    return ie(48, body)
+
+# WPS with no attributes, and with version 1.0 and request type 1 (enrollee)
+WPS_MIN = ie(221, b"\x00\x50\xf2\x04")
+WPS_SHORT = ie(221, b"\x00\x50\xf2\x04\x10\x4a\x00\x01\x10\x10\x3a\x00\x01\x01")
+# P2P with a P2P capability attribute
+P2P_IE = ie(221, b"\x50\x6f\x9a\x09\x02\x02\x00\x25\x00")
+OWE_DH = owe_dh(19, 32)
+EXT_CAPS = ie(127, b"\x04\x00\x08\x00\x00\x00\x00\x40")
+
+# A beacon with the given RSN element (b"" for an open BSS) and extra elements
+def adv_beacon(t, ssid, rsn, extra=b""):
+    body = struct.pack("<QHH", 50_000_000 + t, 100, CAPABILITY if rsn else 0x0001) + ie(0, ssid) + RATES + \
+        ie(3, b"\x06") + rsn + ht_op() + extra
+    return (t, hdr(0x80, BC, AP, AP) + body)
+
+def adv_beacons(ssid, rsn, extra=b"", count=20, start=0, step=102_400):
+    return [adv_beacon(start + i * step, ssid, rsn, extra) for i in range(count)]
+
+def adv_probe_resp(t, ssid, rsn, extra=b""):
+    body = struct.pack("<QHH", 50_000_000 + t, 100, CAPABILITY) + ie(0, ssid) + RATES + ie(3, b"\x06") + rsn + extra
+    return (t, hdr(0x50, CLIENT, AP, AP) + body)
+
+# A (re)association request with the given elements after the SSID, rates and power capability
+def assoc_with(t, elements, reassoc=False, dst=AP):
+    fixed = struct.pack("<HH", CAPABILITY, 10) + (AP if reassoc else b"")
+    return (t, hdr(0x20 if reassoc else 0x00, dst, CLIENT, AP) + fixed + ie(0, SSID) + RATES +
+            ie(33, bytes([POWER_MIN, POWER_MAX])) + elements)
+
+def open_auth(t):
+    return auth(t, 0, 1, b"")
+
+# A P-256 SAE commit: group 19, scalar, element (x, y)
+def sae_commit(t):
+    return auth(t, 3, 1, struct.pack("<H", 19) + b"s" * 32 + b"e" * 64)
+
+def cut(frame, n):
+    return (frame[0], frame[1][:-n], len(frame[1]))
+
+PSK_BSS = rsn_akms([AKM_PSK], MFPC)
+SAE_BSS = rsn_akms([AKM_SAE], MFPC | MFPR)
+OWE_BSS = rsn_akms([AKM_OWE], MFPC)
+PSK_REQ = rsn_akms([AKM_PSK], MFPC)
+SAE_REQ = rsn_akms([AKM_SAE], MFPC | MFPR)
+S = 1_000_000
+
+# Partial elements at the end of an uncut request (dd04: a vendor element 2 bytes short), and a
+# vendor element whose length runs past the end, swallowing the whole elements after it
+TAILS = {"dd": b"\xdd", "30": b"\x30", "ff05": b"\xff\x05", "dd04": b"\xdd\x04\x00\x00"}
+SWALLOW = b"\xdd\x60" + EXT_CAPS + ie(50, b"\x0c\x12\x18\x60")
+
+def build_assoc_checks(name, t):
+    # An overrunning element doesn't hide the elements before it from any of the three checks
+    for k, tail in TAILS.items():
+        if name == "wps_tail_" + k:
+            return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, SAE_REQ + WPS_MIN + tail)]
+        if name == "stale_sae_tail_" + k:
+            return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS), assoc_with(t, SAE_REQ + tail)]
+        if name == "owe_nodh_tail_" + k:
+            return adv_beacons(SSID, OWE_BSS) + [assoc_with(t, rsn_akms([AKM_OWE], MFPC) + tail)]
+    if name == "wps_swallowed":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, SAE_REQ + WPS_MIN + SWALLOW)]
+    if name == "owe_nodh_swallowed":
+        return adv_beacons(SSID, OWE_BSS) + [assoc_with(t, rsn_akms([AKM_OWE], MFPC) + SWALLOW)]
+    if name == "stale_sae_commit_junk":
+        # an SAE confirm (sequence 2) isn't a login; only a commit is
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS),
+            auth(t - 30 * MS, 3, 2, struct.pack("<H", 1) + b"j" * 32), assoc_with(t, SAE_REQ)]
+    if name == "stale_sae_commit_short":
+        # a commit with a group and nothing else isn't a login
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS),
+            auth(t - 30 * MS, 3, 1, struct.pack("<H", 19)), assoc_with(t, SAE_REQ)]
+    if name == "stale_sae_commit_group":
+        # nor is one for a group WPA3 doesn't use (FFC group 15), or one a byte short for P-256
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS),
+            auth(t - 30 * MS, 3, 1, struct.pack("<H", 15) + b"s" * 32 + b"e" * 64),
+            auth(t - 25 * MS, 3, 1, struct.pack("<H", 19) + b"s" * 32 + b"e" * 63), assoc_with(t, SAE_REQ)]
+    if name == "sae_commit_reordered":
+        # a later commit delivered before the request still leaves the one between counted
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS), sae_commit(t - 30 * MS),
+                                            sae_commit(t + 20 * MS), assoc_with(t, SAE_REQ)]
+    if name == "sae_pk_after_open":
+        # an SAE-PK commit (status 127, P-384) between the open authentication and the request
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS),
+            auth(t - 30 * MS, 3, 1, struct.pack("<H", 20) + b"s" * 48 + b"e" * 96, status=127),
+            assoc_with(t, SAE_REQ)]
+    if name == "sae_commit_snaplen":
+        # a P-384 commit cut by a 128-byte snaplen, its original length kept, still counts
+        commit = auth(t - 30 * MS, 3, 1, struct.pack("<H", 20) + b"s" * 48 + b"e" * 96)
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS), cut(commit, len(commit[1]) - 128),
+                                            assoc_with(t, SAE_REQ)]
+    if name == "stale_sae_commit_cut_group":
+        # a commit cut before its group shows no login
+        commit = auth(t - 30 * MS, 3, 1, struct.pack("<H", 20) + b"s" * 48 + b"e" * 96)
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS), cut(commit, len(commit[1]) - 31),
+                                            assoc_with(t, SAE_REQ)]
+    if name == "stale_sae_protected_auth":
+        # a protected (shared key, sequence 3) authentication whose ciphertext starts like an
+        # open one isn't read
+        return adv_beacons(SSID, SAE_BSS) + [
+            (t - 50 * MS, hdr(0xb0, AP, CLIENT, AP, flags=0x40) + struct.pack("<HHH", 0, 1, 0) + b"w" * 24),
+            assoc_with(t, SAE_REQ)]
+    if name == "wps_self_addressed":
+        # addressed to its own sender: checked once
+        return adv_beacons(SSID, PSK_BSS) + [assoc_with(t, WPS_SHORT, dst=CLIENT)]
+
+    # WPSASSOCBYPASS
+    if name == "wps_nowps_bss":
+        return adv_beacons(SSID, PSK_BSS) + [assoc_with(t, WPS_SHORT)]
+    if name == "wps_rsn_nowps_bss":
+        return adv_beacons(SSID, PSK_BSS) + [assoc_with(t, PSK_REQ + WPS_SHORT)]
+    if name == "wps_reassoc_nowps_bss":
+        return adv_beacons(SSID, PSK_BSS) + [assoc_with(t, WPS_MIN, reassoc=True)]
+    if name == "wps_sae_only":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, SAE_REQ + WPS_MIN)]
+    if name == "wps_sae_only_wps_beacons":
+        return adv_beacons(SSID, SAE_BSS, WPS_SHORT) + [assoc_with(t, SAE_REQ + WPS_MIN)]
+    if name == "wps_mfpr_wps_beacons":
+        return adv_beacons(SSID, rsn_akms([AKM_PSK], MFPC | MFPR), WPS_SHORT) + [assoc_with(t, WPS_SHORT)]
+    if name == "wps_rsn_wps_bss":
+        return adv_beacons(SSID, PSK_BSS, WPS_SHORT) + [assoc_with(t, PSK_REQ + WPS_SHORT)]
+    if name == "wps_enrollee":
+        return adv_beacons(SSID, PSK_BSS, WPS_SHORT) + [assoc_with(t, WPS_SHORT)]
+    if name in ("wps_sticky_quiet", "wps_sticky_expired"):
+        # WPS in the beacons, then not; the request 5 or 11 minutes after the last WPS beacon
+        gap = 300 if name == "wps_sticky_quiet" else 660
+        start = 2_100_000
+        return adv_beacons(SSID, PSK_BSS, WPS_SHORT) + \
+            adv_beacons(SSID, PSK_BSS, count=gap // 10 + 2, start=start, step=10 * S) + \
+            [assoc_with(1_945_600 + gap * S, WPS_SHORT)]
+    if name == "wps_p2p_join":
+        # a P2P group owner without WPS in its beacons, joined with WPS and P2P elements
+        return adv_beacons(SSID, PSK_BSS, P2P_IE) + [assoc_with(t, WPS_SHORT + P2P_IE)]
+    if name == "wps_p2p_nonp2p_bss":
+        return adv_beacons(SSID, PSK_BSS) + [assoc_with(t, WPS_SHORT + P2P_IE)]
+    if name == "wps_cut":
+        return adv_beacons(SSID, PSK_BSS) + [cut(assoc_with(t, WPS_SHORT + EXT_CAPS), 4)]
+    if name == "wps_no_beacons":
+        return [assoc_with(t, WPS_SHORT)]
+    if name == "wps_open_bss":
+        return adv_beacons(SSID, b"") + [assoc_with(t, WPS_SHORT)]
+    if name == "wps_beacons_cut":
+        return [cut(b, 3) for b in adv_beacons(SSID, PSK_BSS)] + [assoc_with(t, WPS_SHORT)]
+    if name == "wps_beacons_unclean":
+        # a partial element at the end of every beacon
+        return adv_beacons(SSID, PSK_BSS, b"\xdd") + [assoc_with(t, WPS_SHORT)]
+    if name == "wps_probe_resp_only":
+        return [adv_probe_resp(t - 10 * MS, SSID, PSK_BSS), assoc_with(t, WPS_SHORT)]
+    if name == "wps_hidden":
+        return adv_beacons(b"", PSK_BSS) + [assoc_with(t, WPS_SHORT)]
+
+    # SAESTATEABUSE
+    if name == "stale_sae":
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS), assoc_with(t, SAE_REQ)]
+    if name == "stale_sae_reassoc":
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS), assoc_with(t, SAE_REQ, reassoc=True)]
+    if name == "sae_join":
+        # SAE commit and confirm (group 19), then the request
+        return adv_beacons(SSID, SAE_BSS) + [
+            auth(t - 30 * MS, 3, 1, struct.pack("<H", 19) + b"s" * 32 + b"e" * 64),
+            auth(t - 20 * MS, 3, 2, struct.pack("<H", 1) + b"c" * 32), assoc_with(t, SAE_REQ)]
+    if name == "sae_pmksa":
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS),
+                                            assoc_with(t, rsn_akms([AKM_SAE], MFPC | MFPR, pmkids=1))]
+    if name == "ft_sae":
+        # FT authentication, and an open one, before FT over SAE requests
+        ft_rsn = rsn_akms([AKM_FT_SAE], MFPC | MFPR)
+        return adv_beacons(SSID, rsn_akms([AKM_SAE, AKM_FT_SAE], MFPC | MFPR)) + [
+            ft_auth(t - 60 * MS, ft_rsn), open_auth(t - 50 * MS), assoc_with(t, ft_rsn)]
+    if name == "sae_after_open":
+        # an open authentication, then a real SAE login, then the request
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS),
+            auth(t - 30 * MS, 3, 1, struct.pack("<H", 19) + b"s" * 32 + b"e" * 64),
+            auth(t - 20 * MS, 3, 2, struct.pack("<H", 1) + b"c" * 32), assoc_with(t, SAE_REQ)]
+    if name == "stale_sae_late":
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 11 * S), assoc_with(t, SAE_REQ)]
+    if name == "stale_sae_cut":
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS), cut(assoc_with(t, SAE_REQ + EXT_CAPS), 4)]
+
+    # OWEASSOCCRASH
+    if name == "owe_psk_owe":
+        return adv_beacons(SSID, OWE_BSS) + [assoc_with(t, rsn_akms([AKM_PSK, AKM_OWE], MFPC))]
+    if name == "owe_psk_owe_cut":
+        # cut in the extended capabilities after the whole RSN element
+        return adv_beacons(SSID, OWE_BSS) + [cut(assoc_with(t, rsn_akms([AKM_PSK, AKM_OWE], MFPC) + EXT_CAPS), 4)]
+    if name == "owe_nodh":
+        return adv_beacons(SSID, OWE_BSS) + [assoc_with(t, rsn_akms([AKM_OWE], MFPC))]
+    if name == "owe_sae_owe_then_wps":
+        return adv_beacons(SSID, SAE_BSS) + [open_auth(t - 50 * MS),
+                                            assoc_with(t, rsn_akms([AKM_SAE, AKM_OWE], MFPC | MFPR)),
+                                            assoc_with(t + 1_100 * MS, SAE_REQ + WPS_MIN)]
+    if name == "owe_client_dh":
+        return adv_beacons(SSID, OWE_BSS) + [assoc_with(t, rsn_akms([AKM_OWE], MFPC) + OWE_DH)]
+    if name == "owe_cut_nodh":
+        # the Diffie-Hellman element is where the capture cut the request
+        return adv_beacons(SSID, OWE_BSS) + [cut(assoc_with(t, rsn_akms([AKM_OWE], MFPC) + OWE_DH), 30)]
+    return None
+
 # The scenarios whose frames get a radiotap header, and its flags (0x40: failed FCS check)
 RADIOTAP_FLAGS = {"wnm_26_badfcs": 0x40, "wnm_26_radiotap": 0x00}
+
+# The scenarios written in list order rather than time order, as several sources may deliver them
+IN_LIST_ORDER = {"sae_commit_reordered"}
 
 def build(name):
     t = 2_500 * MS
@@ -296,6 +507,10 @@ def build(name):
     if name == "frag_protected_ok":
         return beacons(SSID, 0) + [data_to_ap(t, b"\x01\x00\x00\x20\x00\x00\x00\x00" + b"c" * 40,
                                               flags=MORE_FRAG | PROTECTED)]
+
+    frames = build_assoc_checks(name, t)
+    if frames is not None:
+        return frames
     raise SystemExit("unknown scenario " + name)
 
 # Version 0, length 9, present: flags
@@ -303,7 +518,9 @@ def radiotap(flags):
     return struct.pack("<BBHIB", 0, 0, 9, 0x02, flags)
 
 def write(name, outdir):
-    frames = sorted(build(name), key=lambda f: f[0])
+    frames = build(name)
+    if name not in IN_LIST_ORDER:
+        frames = sorted(frames, key=lambda f: f[0])
     rt = RADIOTAP_FLAGS.get(name)
     with open("%s/%s.pcap" % (outdir, name), "wb") as f:
         f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535,

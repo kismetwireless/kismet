@@ -1,7 +1,8 @@
 #!/bin/bash
 # Replay the mtwifi test pcaps through a Kismet build and check the alerts each raises:
-# NOCLIENTMFP and the client capabilities taken from (re)association requests, and the
-# SAEnguine single-frame alerts.  Each scenario runs in its own Kismet instance; every JSON
+# NOCLIENTMFP and the client capabilities taken from (re)association requests, the SAEnguine
+# single-frame alerts, and the SAEnguine association request alerts (WPSASSOCBYPASS,
+# SAESTATEABUSE, OWEASSOCCRASH).  Each scenario runs in its own Kismet instance; every JSON
 # reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
 #
 # Usage: test/dot11_mtwifi/run.sh [kismet build dir] [scenario...]
@@ -88,6 +89,57 @@ expect() {
         frag_7800)                  echo "" ;;
         frag_protected_short)       echo "MTWIFIFRAG=1/15" ;;
         frag_protected_ok)          echo "" ;;
+
+        wps_nowps_bss)              echo "WPSASSOCBYPASS=1/15 must=carried_no_WPS" ;;
+        wps_rsn_nowps_bss)          echo "WPSASSOCBYPASS=1/15 must=and_an_RSN" ;;
+        wps_reassoc_nowps_bss)      echo "WPSASSOCBYPASS=1/15 must=a_reassociation_request" ;;
+        wps_sae_only)               echo "WPSASSOCBYPASS=1/15 must=only_SAE_or_OWE" ;;
+        wps_sae_only_wps_beacons)   echo "WPSASSOCBYPASS=1/10 must=carry_a_WPS_element_anyway" ;;
+        wps_mfpr_wps_beacons)       echo "WPSASSOCBYPASS=1/10 must=requires_management_frame" ;;
+        wps_rsn_wps_bss)            echo "WPSASSOCBYPASS=1/10 must=advertises_WPS" ;;
+        wps_enrollee)               echo "" ;;     # WPS enrollee to a BSS advertising WPS
+        wps_sticky_quiet)           echo "" ;;     # WPS left the beacons 5 minutes ago
+        wps_sticky_expired)         echo "WPSASSOCBYPASS=1/15" ;;  # 11 minutes ago
+        wps_p2p_join)               echo "" ;;     # Wi-Fi Direct join
+        wps_p2p_nonp2p_bss)         echo "WPSASSOCBYPASS=1/15" ;;
+        wps_cut)                    echo "" ;;
+        wps_no_beacons)             echo "" ;;
+        wps_open_bss)               echo "" ;;
+        wps_beacons_cut)            echo "" ;;     # no profile from cut beacons
+        wps_beacons_unclean)        echo "" ;;     # or from beacons with a partial element
+        wps_probe_resp_only)        echo "" ;;     # or from probe responses alone
+        wps_hidden)                 echo "WPSASSOCBYPASS=1/15 must=hides_its_SSID" ;;
+
+        stale_sae)                  echo "SAESTATEABUSE=1/15 must=50_ms_later,_an_association" ;;
+        stale_sae_reassoc)          echo "SAESTATEABUSE=1/15 must=a_reassociation_request" ;;
+        sae_join)                   echo "" ;;     # SAE authentication first
+        sae_pmksa)                  echo "" ;;     # PMKSA caching
+        ft_sae)                     echo "" ;;
+        sae_after_open)             echo "" ;;     # SAE login between the open auth and request
+        stale_sae_late)             echo "" ;;     # 11 s after the authentication
+        stale_sae_cut)              echo "" ;;
+
+        owe_psk_owe)                echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
+        owe_psk_owe_cut)            echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
+        owe_nodh)                   echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
+        owe_sae_owe_then_wps)       echo "OWEASSOCCRASH=1/20 SAESTATEABUSE=1/15 WPSASSOCBYPASS=1/15" ;;
+        wps_tail_dd|wps_tail_30|wps_tail_ff05|wps_tail_dd04|wps_swallowed)
+                                    echo "WPSASSOCBYPASS=1/15 must=only_SAE_or_OWE" ;;
+        stale_sae_tail_dd|stale_sae_tail_30|stale_sae_tail_ff05|stale_sae_tail_dd04)
+                                    echo "SAESTATEABUSE=1/15" ;;
+        owe_nodh_tail_dd|owe_nodh_tail_30|owe_nodh_tail_ff05|owe_nodh_tail_dd04|owe_nodh_swallowed)
+                                    echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
+        stale_sae_commit_junk)      echo "SAESTATEABUSE=1/15" ;;   # an SAE confirm isn't a login
+        stale_sae_commit_short)     echo "SAESTATEABUSE=1/15" ;;   # nor a commit with only a group
+        stale_sae_commit_group)     echo "SAESTATEABUSE=1/15" ;;   # or an unused group, or a short body
+        sae_commit_reordered)       echo "" ;;     # later commit delivered before the request
+        sae_pk_after_open)          echo "" ;;     # SAE-PK commit (status 127) between the two
+        sae_commit_snaplen)         echo "" ;;     # P-384 commit cut at a 128-byte snaplen
+        stale_sae_commit_cut_group) echo "SAESTATEABUSE=1/15" ;;   # cut before the group: no login seen
+        stale_sae_protected_auth)   echo "" ;;     # a protected authentication isn't an open one
+        wps_self_addressed)         echo "WPSASSOCBYPASS=1/15" ;;
+        owe_client_dh)              echo "" ;;
+        owe_cut_nodh)               echo "" ;;
         *)                          echo "unknown" ;;
     esac
 }
@@ -101,7 +153,18 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        rsn_counts_assoc rsn_counts_auth owe_dh_200 owe_dh_ok owe_dh_cut fils_auth fils_assoc sae_auth
        fils_session_first
        htop_23
-       frag_7900 frag_7800 frag_protected_short frag_protected_ok"
+       frag_7900 frag_7800 frag_protected_short frag_protected_ok
+       wps_nowps_bss wps_rsn_nowps_bss wps_reassoc_nowps_bss wps_sae_only wps_sae_only_wps_beacons
+       wps_mfpr_wps_beacons wps_rsn_wps_bss wps_enrollee wps_sticky_quiet wps_sticky_expired wps_p2p_join
+       wps_p2p_nonp2p_bss wps_cut wps_no_beacons wps_open_bss wps_beacons_cut wps_beacons_unclean
+       wps_probe_resp_only wps_hidden
+       stale_sae stale_sae_reassoc sae_join sae_after_open sae_pmksa ft_sae stale_sae_late stale_sae_cut
+       wps_tail_dd wps_tail_30 wps_tail_ff05 stale_sae_tail_dd stale_sae_tail_30 stale_sae_tail_ff05
+       owe_nodh_tail_dd owe_nodh_tail_30 owe_nodh_tail_ff05 wps_swallowed owe_nodh_swallowed
+       wps_tail_dd04 stale_sae_tail_dd04 owe_nodh_tail_dd04
+       stale_sae_commit_junk stale_sae_commit_short stale_sae_commit_group sae_commit_reordered
+       sae_pk_after_open sae_commit_snaplen stale_sae_commit_cut_group stale_sae_protected_auth wps_self_addressed
+       owe_psk_owe owe_psk_owe_cut owe_nodh owe_sae_owe_then_wps owe_client_dh owe_cut_nodh"
 
 extra() {
     [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
@@ -154,16 +217,22 @@ def load(p):
                 parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
 d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
-           "LONGSSID", "BADFIXLENIE", "RSNLOOP"]
+           "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "SAESTATEABUSE", "OWEASSOCCRASH"]
+# Headers raised for the client's frames to the AP
+addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "SAESTATEABUSE", "OWEASSOCCRASH")
 # Text every raise of the header carries
 texts = {"NOCLIENTMFP": "does not support management frame protection",
          "BADFIXLENIE": "HT Operation"}
 counts = {h: (0, None) for h in checked}
 tx_want = None
+# Text some alert must carry, with _ for spaces
+musts = []
 for w in want:
     k, v = w.split("=")
     if k == "tx":
         tx_want = int(v)
+    elif k == "must":
+        musts.append(v.replace("_", " "))
     else:
         n, _, sev = v.partition("/")
         counts[k] = (int(n), int(sev) if sev else None)
@@ -179,9 +248,12 @@ for h in checked:
             bad.append("%s-severity:%d" % (h, a["kismet.alert.severity"]))
         if texts.get(h, "SAEnguine") not in a["kismet.alert.text"]:
             bad.append("%s-text" % h)
-        if h in ("NOCLIENTMFP", "EAPOLSTAINVALID") and \
+        if h in addressed and \
                 (a["kismet.alert.transmitter_mac"] != ap or a["kismet.alert.source_mac"] != client):
             bad.append("%s-addrs:%s,%s" % (h, a["kismet.alert.transmitter_mac"], a["kismet.alert.source_mac"]))
+for m in musts:
+    if not any(m in a["kismet.alert.text"] for a in alerts if a["kismet.alert.header"] in checked):
+        bad.append("text-missing:" + m.replace(" ", "_"))
 if tx_want is not None:
     devs = load(d + "/client.json")
     if len(devs) != 1:

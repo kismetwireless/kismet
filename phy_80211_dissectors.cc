@@ -814,10 +814,12 @@ int kis_80211_phy::packet_dot11_assign_thread(kis_packet *in_pack) {
 // elements (71) keep only their number too, and are summed into mbssid_csum instead.  With none
 // of these present it is the CRC of the whole tag list.  p2p_attrs gets the offset of the
 // attributes of the first P2P IE, found the way rtlwifi finds it (npos if none).  shape gets
-// whether the tags fill the body exactly, and the length of an HT operation that isn't 22 bytes.
+// whether the tags fill the body exactly, the length of an HT operation that isn't 22 bytes, and
+// what the association checks need to know about the BSS (WPS, P2P, hidden SSID, first RSN).
 struct adv_ie_shape {
     bool clean = false;
     std::optional<uint8_t> bad_ht_op_len;
+    dot11_ids::element_summary elements;
 };
 
 static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& cs,
@@ -860,6 +862,17 @@ static uint32_t walk_adv_ies(const uint8_t *ies, size_t len, dot11_chan_switch& 
         if (tag == dot11_ids::element_ht_operation && tag_len != dot11_ids::ht_operation_len &&
                 !shape.bad_ht_op_len.has_value())
             shape.bad_ht_op_len = tag_len;
+
+        {
+            const std::string_view body(reinterpret_cast<const char *>(d), tag_len);
+
+            dot11_ids::note_presence(shape.elements.presence, tag, body);
+
+            if (tag == dot11_ids::element_rsn && !shape.elements.rsn_present) {
+                shape.elements.rsn_present = true;
+                shape.elements.rsn = dot11_ids::summarize_rsn(body);
+            }
+        }
 
         // Multiple BSSID elements (71) get their own checksum, since EMA APs rotate them
         // between beacons without anything else changing
@@ -1264,6 +1277,9 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     dot11_ids::ie_walk_end::fils_session);
             packinfo->ie_walk_clean = walk.clean;
 
+            if (kind == ids_ie_frame::assoc_request)
+                packinfo->ids_elements = dot11_ids::summarize_elements(walk);
+
             if (ids_checks)
                 check_ids_elements(in_pack, packinfo.get(), walk, kind);
         };
@@ -1275,6 +1291,7 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 return;
 
             packinfo->ie_walk_clean = shape.clean;
+            packinfo->ids_elements = shape.elements;
 
             if (ids_checks && shape.bad_ht_op_len.has_value())
                 raise_bad_ht_op_len(in_pack, packinfo.get(), *shape.bad_ht_op_len);
@@ -1554,8 +1571,9 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 // Algorithm, transaction sequence number, status.  Elements follow directly only
                 // for open system (0), shared key (1), FT (2) and FILS SK (4); SAE (3), FILS with
                 // PFS (5) and FILS PK (6) put their own group and key fields first, and PASN (7)
-                // and vendor algorithms aren't walked
-                if (chunk->length() >= mgmt_hdr + 6) {
+                // and vendor algorithms aren't walked.  A protected body (shared key, sequence 3)
+                // is encrypted and not read at all
+                if (!fc.wep() && chunk->length() >= mgmt_hdr + 6) {
                     constexpr uint16_t auth_alg_ft = 2;
                     constexpr uint16_t auth_alg_fils_sk = 4;
 
@@ -1563,6 +1581,10 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     packinfo->auth_alg = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
                     packinfo->auth_seq = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 2);
                     packinfo->auth_status = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 4);
+                    packinfo->auth_sae_commit = dot11_ids::sae_commit_plausible(packinfo->auth_alg,
+                            packinfo->auth_seq, packinfo->auth_status,
+                            std::string_view{reinterpret_cast<const char *>(mgmt_data + mgmt_hdr + 6),
+                                chunk->length() - (mgmt_hdr + 6)}, packinfo->frame_uncut);
 
                     if (packinfo->auth_alg <= auth_alg_ft || packinfo->auth_alg == auth_alg_fils_sk)
                         walk_elements(mgmt_hdr + 6, ids_ie_frame::authentication);
@@ -2298,6 +2320,7 @@ std::shared_ptr<dot11_packinfo> kis_80211_phy::build_mbssid_packinfo(const dot11
     // The transmitter's HT operation was already judged on its own frame
     pi->frame_uncut = tx->frame_uncut;
     pi->ie_walk_clean = tx->ie_walk_clean && shape.clean;
+    pi->ids_elements = shape.elements;
 
     return pi;
 }
@@ -3375,7 +3398,32 @@ void kis_80211_phy::check_ids_elements(kis_packet *in_pack, const dot11_packinfo
         }
     }
 
-    if (kind != ids_ie_frame::assoc_request || !walk.owe_dh.has_value())
+    if (kind != ids_ie_frame::assoc_request)
+        return;
+
+    const auto& req = packinfo->ids_elements;
+    const auto owe_fault = dot11_ids::check_owe_assoc(req, packinfo->frame_uncut);
+
+    if (owe_fault != dot11_ids::owe_assoc_fault::none && alertracker->potential_alert(alert_oweassoccrash_ref)) {
+        const auto what = owe_fault == dot11_ids::owe_assoc_fault::several_akms ?
+            censor::format("{} from {} to {} (BSSID {}) lists OWE among the {} AKM suites of its RSN "
+                    "element, where a station selects one.{}", frame_name,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, req.rsn.akm_count,
+                    packinfo->frame_uncut && !req.owe_dh ? "  It carries no OWE Diffie-Hellman parameter element "
+                    "either." : "") :
+            censor::format("{} from {} to {} (BSSID {}) selects OWE but carries no OWE Diffie-Hellman "
+                    "parameter element, which OWE requires.", frame_name,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac);
+
+        alertracker->raise_alert(alert_oweassoccrash_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                censor::format("{}  Requests like this make MediaTek's mt_wifi driver dereference a "
+                    "NULL OWE key and crash, taking the access point down (SAEnguine, {}); likely an "
+                    "exploit attempt, not proven. {}", what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+    }
+
+    if (!walk.owe_dh.has_value())
         return;
 
     const auto o = dot11_ids::check_owe_dh(*walk.owe_dh);
