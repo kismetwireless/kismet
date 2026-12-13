@@ -1955,6 +1955,12 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
             check_ids_fragment(in_pack, packinfo.get(), frag);
         }
 
+        // Before hidedata cuts the body; only its LLC/SNAP header is read
+        if (ids_checks && !fc.wep()) {
+            const auto body_pos = std::min<size_t>(packinfo->header_offset, chunk->length());
+            check_ids_unprotected_data(packinfo.get(), chunk->substr(body_pos), fc);
+        }
+
         // Calculate the data size based on the original capture length, but use chunk length for
         // all other operations since that's the size of the buffer
         ssize_t datasize = chunk->length() - packinfo->header_offset;
@@ -3284,6 +3290,20 @@ void kis_80211_phy::check_ids_action(kis_packet *in_pack, const dot11_packinfo *
     const auto checks = dot11_ids::check_action_frame(f);
     const auto& r = checks.len;
 
+    if (checks.radar_report && alertracker->potential_alert(alert_radarreport_ref))
+        alertracker->raise_alert(alert_radarreport_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                censor::format("Station {} sent its access point {} an unprotected spectrum "
+                    "management measurement report saying it detected radar.  A forged report can "
+                    "make an access point on a DFS channel leave it and stay off it for 30 minutes, "
+                    "as the SAEnguine research describes for MediaTek's mt_wifi driver ({}).  "
+                    "Stations that detect radar may send this too, though few client devices do; DFS "
+                    "repeaters on a network without management frame protection send their reports "
+                    "unprotected. {}",
+                    packinfo->source_mac, packinfo->bssid_mac, dot11_ids::saenguine_url,
+                    ids_fcs_text(in_pack)));
+
     if (checks.unprot_robust) {
         raise_unprot_robust_action(in_pack, packinfo, category, action, r);
         return;
@@ -3586,6 +3606,100 @@ void kis_80211_phy::check_ids_fragment(kis_packet *in_pack, const dot11_packinfo
             censor::format("{} Fragments like this reach memory-safety bugs in MediaTek's mt_wifi "
                 "driver (SAEnguine, {}); likely an exploit attempt, not proven. {}",
                 what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+}
+
+void kis_80211_phy::check_ids_unprotected_data(dot11_packinfo *packinfo, std::string_view body,
+        const dot11_frame_control& fc) {
+    const auto& multicast = Globalreg::globalreg->multicast_mac;
+
+    dot11_ids::data_frame d;
+    d.body = body;
+    d.subtype = static_cast<uint8_t>(fc.subtype());
+    d.frag_number = packinfo->frag_number;
+    d.to_ds = fc.to_ds();
+    d.from_ds = fc.from_ds();
+    d.protected_frame = fc.wep();
+
+    if (packinfo->distrib == distrib_inter) {
+        // receive_mac is address 1, transmit_mac 2, dest_mac 3 and source_mac 4
+        d.a1_unicast = !packinfo->receive_mac.bitwise_and(multicast);
+        d.a2_is_a1 = packinfo->transmit_mac == packinfo->receive_mac;
+        d.a3_is_a1 = packinfo->dest_mac == packinfo->receive_mac;
+        d.a4_is_a2 = packinfo->source_mac == packinfo->transmit_mac;
+        d.a4_individual = packinfo->source_mac != Globalreg::globalreg->empty_mac &&
+            !packinfo->source_mac.bitwise_and(multicast);
+
+        // Whether address 4 is a client of address 1 is read under that device's lock
+        packinfo->ids_four_addr_eapol = dot11_ids::check_four_addr_eapol(d);
+        return;
+    }
+
+    if (!ids_unprot_data || packinfo->distrib != distrib_to)
+        return;
+
+    // To-DS: bssid_mac is address 1, source_mac 2
+    d.a1_unicast = !packinfo->bssid_mac.bitwise_and(multicast);
+    d.a2_is_a1 = packinfo->source_mac == packinfo->bssid_mac;
+
+    // UNPROTDATARSN also needs the BSS's last clean beacon, read under its device lock
+    packinfo->ids_unprot_ethertype = dot11_ids::unprot_data_ethertype(d);
+}
+
+void kis_80211_phy::raise_four_addr_eapol(kis_packet *in_pack, const dot11_packinfo *packinfo,
+        bool known_client) {
+    if (!alertracker->potential_alert(alert_fouraddreapol_ref))
+        return;
+
+    // The transmitter is the sender; the source it names goes in the other address
+    if (known_client) {
+        alertracker->raise_alert(alert_fouraddreapol_ref, in_pack,
+                packinfo->receive_mac, packinfo->transmit_mac, packinfo->dest_mac, packinfo->source_mac,
+                packinfo->channel,
+                censor::format("Station {} sent {} an unprotected 4-address EAPOL frame addressed to {} "
+                    "itself, naming {} as its source address; {} is a client Kismet has seen associated "
+                    "with {}.  WDS links, 4-address clients and mesh send their own EAPOL with "
+                    "themselves as the source.  The SAEnguine research sends this frame to make "
+                    "MediaTek's mt_wifi driver treat the named client as one behind the sender and "
+                    "remove it ({}).  Likely an attempt to remove client {}, not proven. {}",
+                    packinfo->transmit_mac, packinfo->receive_mac, packinfo->receive_mac,
+                    packinfo->source_mac, packinfo->source_mac, packinfo->receive_mac,
+                    dot11_ids::saenguine_url, packinfo->source_mac, ids_fcs_text(in_pack)));
+        return;
+    }
+
+    alertracker->raise_alert(alert_fouraddreapol_ref, in_pack,
+            packinfo->receive_mac, packinfo->transmit_mac, packinfo->dest_mac, packinfo->source_mac,
+            packinfo->channel,
+            censor::format("Station {} sent {} an unprotected 4-address EAPOL frame addressed to {} "
+                "itself, naming {} as its source address, an address Kismet hasn't seen associated "
+                "with {}.  A Wi-Fi 7 multi-link (MLO) station naming its MLD address while it sends "
+                "on one link, or a wired 802.1X supplicant behind a 4-address bridge, sends this "
+                "legitimately.  The SAEnguine research sends this frame to make MediaTek's mt_wifi "
+                "driver treat a client of the access point as one behind the sender and remove it "
+                "({}). {}",
+                packinfo->transmit_mac, packinfo->receive_mac, packinfo->receive_mac,
+                packinfo->source_mac, packinfo->receive_mac, dot11_ids::saenguine_url,
+                ids_fcs_text(in_pack)),
+            kis_alert_severity::low);
+}
+
+void kis_80211_phy::raise_unprot_data_rsn(kis_packet *in_pack, const dot11_packinfo *packinfo) {
+    if (!packinfo->ids_unprot_ethertype.has_value() || !alertracker->potential_alert(alert_unprotdatarsn_ref))
+        return;
+
+    alertracker->raise_alert(alert_unprotdatarsn_ref, in_pack,
+            packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+            packinfo->channel,
+            censor::format("Station {} sent its access point {} an unencrypted data frame (ethertype "
+                "{:#06x}) on a network whose last cleanly parsed beacon advertised RSN (WPA2 or "
+                "WPA3), where stations send only EAPOL, pre-authentication and TDLS setup frames "
+                "unencrypted.  MediaTek's mt_wifi driver delivers such frames before the 4-way "
+                "handshake completes (SAEnguine, CVE-2025-20674, {}).  A capture that reports "
+                "decrypted frames with the Protected bit cleared raises this too, as do stations "
+                "that send plaintext frames around a disconnect (Framing Frames, USENIX Security "
+                "2023) and a hidden open network sharing a BSSID that beacons RSN. {}",
+                packinfo->source_mac, packinfo->bssid_mac, *packinfo->ids_unprot_ethertype,
+                dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
 }
 
 void kis_80211_phy::check_eapol_sta_invalid(kis_packet *in_pack, const dot11_packinfo *packinfo) {

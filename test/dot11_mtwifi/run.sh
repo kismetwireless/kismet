@@ -2,7 +2,8 @@
 # Replay the mtwifi test pcaps through a Kismet build and check the alerts each raises:
 # NOCLIENTMFP and the client capabilities taken from (re)association requests, the SAEnguine
 # single-frame alerts (UNPROTROBUSTACTION among them), and the SAEnguine association request
-# alerts (WPSASSOCBYPASS, OWEASSOCCRASH, SAEASSOCNOMFP) and authentication alert (CLIENTREMOVAL).
+# alerts (WPSASSOCBYPASS, OWEASSOCCRASH, SAEASSOCNOMFP) and authentication alert (CLIENTREMOVAL),
+# and the data and spectrum management alerts (FOURADDREAPOL, UNPROTDATARSN, RADARREPORT).
 # Each scenario runs in its own Kismet instance; every JSON
 # reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
 #
@@ -30,6 +31,11 @@ if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT;
 
 AP=02:00:5E:10:00:01
 CLIENT=02:00:5E:10:00:10
+# The client PoC 08's 4-address frame names as its source
+VICTIM=02:00:5E:10:00:11
+# A multi-link station's MLD address, and a wired 802.1X supplicant behind a bridge
+STA_MLD=02:00:5E:10:00:23
+WIRED_PC=02:00:5E:10:00:25
 
 # Expected alerts per scenario as HEADER=count or HEADER=count/severity; every checked header
 # not listed must stay at 0.  tx=N checks the client's max_tx_power.
@@ -237,6 +243,65 @@ expect() {
         wps_self_addressed)         echo "WPSASSOCBYPASS=1/10" ;;
         owe_client_dh)              echo "" ;;
         owe_cut_nodh)               echo "" ;;
+
+        # FOURADDREAPOL
+        # High only when address 4 is a client Kismet has seen associated with address 1
+        fouraddr_eapol_spoof)       echo "FOURADDREAPOL=1/15 must=naming_${VICTIM}_as_its_source_address" \
+                                         "must=${VICTIM}_is_a_client_Kismet_has_seen_associated_with_$AP" \
+                                         "must=Likely_an_attempt_to_remove_client_$VICTIM" \
+                                         "other=$VICTIM" ;;  # PoC 08, the victim seen first
+        fouraddr_eapol_mlo)         echo "FOURADDREAPOL=1/5 must=naming_${STA_MLD}_as_its_source_address" \
+                                         "must=an_address_Kismet_hasn't_seen_associated_with_$AP" \
+                                         "must=Wi-Fi_7_multi-link_(MLO)_station" "other=$STA_MLD" ;;
+        fouraddr_eapol_wired_supplicant) echo "FOURADDREAPOL=1/5 must=wired_802.1X_supplicant" \
+                                         "other=$WIRED_PC" ;;
+        fouraddr_eapol_zero_a4)     echo "" ;;
+        fouraddr_eapol_group_a4)    echo "" ;;
+        # The frame-shape positives: no earlier frame from the victim
+        fouraddr_eapol_tail)        echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_cut_after_ethertype) echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_nonqos)      echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_htc)         echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_key_ack)     echo "FOURADDREAPOL=1/5" ;;  # EAPOLSTAINVALID looks at 3-address frames only
+        fouraddr_eapol_cut_in_ethertype) echo "" ;;
+        fouraddr_eapol_a4_eq_a2)    echo "" ;;     # WDS, 4-address client or mesh EAPOL
+        fouraddr_eapol_relay)       echo "" ;;     # 802.1X passthrough to the PAE group address
+        fouraddr_eapol_group_ra)    echo "" ;;
+        fouraddr_eapol_protected)   echo "" ;;     # 02 --four-address can't be told apart
+        fouraddr_eapol_pn_llc)      echo "" ;;
+        fouraddr_arp)               echo "" ;;
+        fouraddr_eapol_null)        echo "" ;;
+
+        # UNPROTDATARSN; run with dot11.ids.unprot_data=true except unprot_arp_rsn_off
+        unprot_arp_rsn)             echo "UNPROTDATARSN=1/10 must=data_frame_(ethertype_0x0806)" ;;  # PoC 04, 01 --arp
+        unprot_arp_tail)            echo "UNPROTDATARSN=1/10" ;;
+        unprot_arp_cut_after_ethertype) echo "UNPROTDATARSN=1/10" ;;
+        unprot_ipv4_qos)            echo "UNPROTDATARSN=1/10 must=data_frame_(ethertype_0x0800)" ;;
+        unprot_arp_forged_open_probe_resp) echo "UNPROTDATARSN=1/10" ;;
+        unprot_frag_7900)           echo "UNPROTDATARSN=1/10 MTWIFIFRAG=1/15" ;;  # two different tells
+        unprot_arp_rsn_off)         echo "" ;;     # off by default
+        unprot_arp_cut_in_ethertype) echo "" ;;
+        unprot_eapol)               echo "" ;;
+        unprot_preauth)             echo "" ;;
+        unprot_tdls)                echo "" ;;
+        unprot_null)                echo "" ;;
+        unprot_arp_open_bss)        echo "" ;;
+        unprot_arp_probe_resp_only) echo "" ;;     # needs a beacon
+        unprot_protected_arp)       echo "" ;;
+        unprot_from_ap)             echo "" ;;
+        unprot_later_fragment)      echo "" ;;
+
+        # RADARREPORT
+        radar_report)               echo "RADARREPORT=1/5 must=saying_it_detected_radar" ;;
+        radar_report_tail)          echo "RADARREPORT=1/5" ;;
+        radar_report_cut_after_map) echo "RADARREPORT=1/5" ;;
+        radar_report_cat80)         echo "UNPROTROBUSTACTION=1/10" ;;
+        radar_report_cut_before_map) echo "" ;;
+        radar_report_protected)     echo "" ;;
+        measurement_report_no_radar) echo "" ;;
+        radar_report_ap_to_sta)     echo "" ;;
+        radar_report_broadcast)     echo "" ;;
+        radar_tpc_report)           echo "" ;;
         *)                          echo "unknown" ;;
     esac
 }
@@ -283,11 +348,26 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        sae_assoc_caps0_sae_only_bss sae_assoc_caps0_sae_mfpc_bss psk_sae_assoc_caps0 psk_sae_assoc_caps0_no_beacon
        sae_assoc_caps0_cut sae_assoc_caps0_tail sae_reassoc_caps0 sae_assoc_caps0_forged_probe_resp
        sae_assoc_caps0_transition_bss sae_assoc_mfpc sae_assoc_caps_absent sae_owe_caps0 sae_assoc_caps0_no_beacon
-       sae_assoc_rsn_cut sae_assoc_caps0_not_to_bssid sae_owe_caps0_noowe sae_owe_caps0_owe_rl"
+       sae_assoc_rsn_cut sae_assoc_caps0_not_to_bssid sae_owe_caps0_noowe sae_owe_caps0_owe_rl
+       fouraddr_eapol_spoof fouraddr_eapol_tail fouraddr_eapol_cut_after_ethertype fouraddr_eapol_nonqos
+       fouraddr_eapol_htc fouraddr_eapol_key_ack fouraddr_eapol_cut_in_ethertype fouraddr_eapol_a4_eq_a2
+       fouraddr_eapol_relay fouraddr_eapol_group_ra fouraddr_eapol_protected fouraddr_eapol_pn_llc fouraddr_arp
+       fouraddr_eapol_null fouraddr_eapol_mlo fouraddr_eapol_wired_supplicant fouraddr_eapol_zero_a4
+       fouraddr_eapol_group_a4
+       unprot_arp_rsn unprot_arp_tail unprot_arp_cut_after_ethertype unprot_ipv4_qos
+       unprot_arp_forged_open_probe_resp unprot_frag_7900 unprot_arp_rsn_off unprot_arp_cut_in_ethertype
+       unprot_eapol unprot_preauth unprot_tdls unprot_null unprot_arp_open_bss unprot_arp_probe_resp_only
+       unprot_protected_arp unprot_from_ap unprot_later_fragment
+       radar_report radar_report_tail radar_report_cut_after_map radar_report_cat80 radar_report_cut_before_map
+       radar_report_protected measurement_report_no_radar radar_report_ap_to_sta radar_report_broadcast
+       radar_tpc_report"
 
 extra() {
     [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
     case "$1" in
+        unprot_arp_rsn_off) ;;
+        unprot_*)
+            printf "dot11.ids.unprot_data=true\n" ;;
         *_noalen)
             printf "alerts.rate.mtwifiactionlen.limit=0/min\n"
             printf "alerts.rate.mtwifiactionlen.burst=0/sec\n" ;;
@@ -314,6 +394,13 @@ for sc in ${@:-$ORDER}; do
         echo "FAIL $sc: unknown scenario"; fail=1; continue
     fi
 
+    # Frames keyed to different packet threads aren't ordered in a fast replay; these need an
+    # earlier frame (a client seen first) handled before the one they check
+    realtime=false
+    case "$sc" in
+        fouraddr_eapol_spoof|fouraddr_eapol_mlo) realtime=true ;;
+    esac
+
     mkdir -p "$WORK/$sc/home"
     python3 -I "$HERE/mtwifi_pcaps.py" "$sc" "$WORK/$sc" > /dev/null || { echo "FAIL $sc: no pcap"; fail=1; continue; }
 
@@ -324,7 +411,7 @@ for sc in ${@:-$ORDER}; do
 
     (cd "$K" && KISMET_LOCK_ORDER_ABORT=1 exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/$sc/home" \
         --confdir "$K/conf" --datadir "$K" --no-ncurses --override "$WORK/$sc/override.conf" \
-        -c "$WORK/$sc/$sc.pcap:type=pcapfile,realtime=false" > "$WORK/$sc/kismet.log" 2>&1 < /dev/null) &
+        -c "$WORK/$sc/$sc.pcap:type=pcapfile,realtime=$realtime" > "$WORK/$sc/kismet.log" 2>&1 < /dev/null) &
     pid=$!
 
     done_reading=0
@@ -355,15 +442,19 @@ def load(p):
 d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
            "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH",
-           "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP"]
+           "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
+           "RADARREPORT"]
 # Headers raised for the client's frames to the AP
 addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH",
-             "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP")
+             "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
+             "RADARREPORT")
 # Text every raise of the header carries
 texts = {"NOCLIENTMFP": "does not support management frame protection",
          "BADFIXLENIE": "HT Operation"}
 counts = {h: (0, None) for h in checked}
 tx_want = None
+# The other address every checked alert names
+other_want = None
 # Text some alert must carry, with _ for spaces
 musts = []
 # A pattern whose group every checked alert's text matches with a different value, so no frame
@@ -373,6 +464,8 @@ for w in want:
     k, v = w.split("=")
     if k == "tx":
         tx_want = int(v)
+    elif k == "other":
+        other_want = v
     elif k == "must":
         musts.append(v.replace("_", " "))
     elif k == "distinct":
@@ -395,6 +488,8 @@ for h in checked:
         if h in addressed and \
                 (a["kismet.alert.transmitter_mac"] != ap or a["kismet.alert.source_mac"] != client):
             bad.append("%s-addrs:%s,%s" % (h, a["kismet.alert.transmitter_mac"], a["kismet.alert.source_mac"]))
+        if other_want is not None and a["kismet.alert.other_mac"] != other_want:
+            bad.append("%s-other:%s" % (h, a["kismet.alert.other_mac"]))
 for m in musts:
     if not any(m in a["kismet.alert.text"] for a in alerts if a["kismet.alert.header"] in checked):
         bad.append("text-missing:" + m.replace(" ", "_"))

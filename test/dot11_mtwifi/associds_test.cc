@@ -1561,6 +1561,303 @@ static void test_fragments() {
     CHECK(check_fragment(p) == frag_fault::none);
 }
 
+// A measurement report body: category, action, dialog token, then a Measurement Report element
+// with a basic report (token, mode, type, channel 52, start time, duration, map)
+static std::string radar_element(int map = 0x08, int type = 0, int mode = 0, size_t extra = 0) {
+    return ie(39, bytes({1, mode, type, 52}) + std::string(8, '\x11') + bytes({0x10, 0x00, map}) +
+            std::string(extra, '\x22'));
+}
+
+static std::string radar_report(int category = 0, int action = 1) {
+    return bytes({category, action, 7}) + radar_element();
+}
+
+static void test_radar_report() {
+    auto frame = [](const std::string& body, bool uncut = true) {
+        action_frame f = act(body, uncut);
+        f.to_ap = true;
+        f.a1_unicast = true;
+        return f;
+    };
+    auto radar = [&](const std::string& body, bool uncut = true) {
+        return check_action_frame(frame(body, uncut)).radar_report;
+    };
+
+    const auto report = radar_report();
+    CHECK(report.size() == 20);
+    auto r = check_action_frame(frame(report));
+    CHECK(r.radar_report && r.len.fault == action_fault::none && !r.unprot_robust && !r.unprot_robust_len_fault);
+    CHECK(check_radar_report(frame(report)));
+    CHECK(measurement_report_radar(report));
+
+    // Direction and addressing
+    auto f = frame(report);
+    f.to_ap = false;
+    CHECK(!check_action_frame(f).radar_report);
+    f = frame(report);
+    f.a1_unicast = false;
+    CHECK(!check_action_frame(f).radar_report);
+
+    // The error-bit form is UNPROTROBUSTACTION's; other spectrum management actions and other
+    // categories never count
+    r = check_action_frame(frame(radar_report(0x80)));
+    CHECK(!r.radar_report && r.unprot_robust);
+    for (int a = 0; a < 256; a++)
+        CHECK(radar(radar_report(0, a)) == (a == 1));
+    for (int c = 1; c < 256; c++)
+        CHECK(!radar(radar_report(c, 1)));
+
+    // Every map value: only bit 3 counts; only basic reports (type 0) have the map there
+    for (int m = 0; m < 256; m++) {
+        const auto body = bytes({0, 1, 7}) + radar_element(m);
+        CHECK(radar(body) == ((m & 0x08) != 0));
+    }
+    for (int t = 1; t < 256; t++)
+        CHECK(!radar(bytes({0, 1, 7}) + radar_element(0xff, t)));
+
+    // The report mode isn't read: a refused report carries no map, so its element is 3 bytes
+    CHECK(radar(bytes({0, 1, 7}) + radar_element(0x08, 0, 0x04)));
+    CHECK(!radar(bytes({0, 1, 7}) + ie(39, bytes({1, 0x04, 0}))));
+
+    // An element one byte short of the map, followed by a byte with bit 3 set
+    const auto short_element = bytes({0, 1, 7}) + ie(39, bytes({1, 0, 0, 52}) + std::string(10, '\x11')) +
+        bytes({0x08, 0x08, 0x08});
+    CHECK(!radar(short_element));
+
+    // Longer elements, and a radar element after another element or a basic report without radar
+    CHECK(radar(bytes({0, 1, 7}) + radar_element(0x08, 0, 0, 1)));
+    CHECK(radar(bytes({0, 1, 7}) + radar_element(0x08, 0, 0, 200)));
+    CHECK(radar(bytes({0, 1, 7}) + ie(221, "vendor") + radar_element()));
+    CHECK(radar(bytes({0, 1, 7}) + radar_element(0x01) + radar_element(0x08)));
+    CHECK(!radar(bytes({0, 1, 7}) + radar_element(0x01) + radar_element(0x02)));
+
+    // A stray byte, a partial element or an overrunning one after the report doesn't hide it
+    CHECK(radar(report + "\xdd"));
+    CHECK(radar(report + bytes({0xdd, 0x04, 0x00})));
+    CHECK(radar(report + bytes({0x27, 0xff})));
+
+    // An element declaring more than the frame holds still counts when its map was captured
+    auto overrun = report;
+    overrun[4] = 40;
+    CHECK(radar(overrun));
+    CHECK(radar(overrun, false));
+
+    // A frame cut anywhere before the map isn't one; from the map on it is, cut or not
+    for (size_t n = 0; n <= report.size(); n++) {
+        const auto part = report.substr(0, n);
+        CHECK(radar(part, false) == (n == report.size()));
+        CHECK(radar(part, true) == (n == report.size()));
+    }
+
+    // A radar element whose element header is where the dialog token should be isn't read
+    CHECK(!radar(bytes({0, 1}) + radar_element()));
+}
+
+static_assert(measurement_report_radar(std::string_view("\x00\x01\x07\x27\x0f\x01\x00\x00\x34"
+                "\x11\x11\x11\x11\x11\x11\x11\x11\x10\x00\x08", 20)));
+static_assert(!measurement_report_radar(std::string_view("\x00\x01\x07\x27\x0f\x01\x00\x00\x34"
+                "\x11\x11\x11\x11\x11\x11\x11\x11\x10\x00\x07", 20)));
+
+static const std::string llc_eapol = bytes({0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e});
+
+static std::string snap(int ethertype, int oui_last = 0) {
+    return bytes({0xaa, 0xaa, 0x03, 0x00, 0x00, oui_last, (ethertype >> 8) & 0xff, ethertype & 0xff});
+}
+
+// PoC 08's body: EAPOL-Start, then 20 zero bytes and 88 8e
+static const std::string poc08_body = llc_eapol + bytes({1, 1, 0, 0}) + std::string(20, '\0') + bytes({0x88, 0x8e});
+
+static data_frame four_addr(const std::string& body) {
+    data_frame d;
+    d.body = body;
+    d.subtype = 8;
+    d.to_ds = true;
+    d.from_ds = true;
+    d.a1_unicast = true;
+    d.a3_is_a1 = true;
+    d.a4_is_a2 = false;
+    d.a4_individual = true;
+    return d;
+}
+
+static data_frame to_ap(const std::string& body) {
+    data_frame d;
+    d.body = body;
+    d.subtype = 0;
+    d.to_ds = true;
+    d.a1_unicast = true;
+    return d;
+}
+
+static void test_snap_ethertype() {
+    CHECK(snap_ethertype(snap(0x0806)) == uint16_t{0x0806});
+    CHECK(snap_ethertype(snap(0x888e, 0xf8)) == uint16_t{0x888e});
+    CHECK(snap_ethertype(llc_eapol) == ethertype_eapol);
+
+    for (int o = 0; o < 256; o++)
+        CHECK(snap_ethertype(snap(0x0800, o)).has_value() == (o == 0 || o == 0xf8));
+
+    // Each LLC byte changed in turn
+    for (size_t i = 0; i < 5; i++) {
+        auto s = snap(0x0800);
+        s[i] = static_cast<char>(s[i] ^ 0x01);
+        CHECK(!snap_ethertype(s).has_value());
+    }
+
+    for (size_t n = 0; n <= 8; n++)
+        CHECK(snap_ethertype(llc_eapol.substr(0, n)).has_value() == (n == 8));
+    CHECK(snap_ethertype(llc_eapol + "\x01") == ethertype_eapol);
+}
+
+static void test_four_addr_eapol() {
+    // PoC 08: QoS data, to-DS and from-DS, address 1 = 3 = BSSID, address 4 another client
+    const auto poc = four_addr(poc08_body);
+    CHECK(check_four_addr_eapol(poc));
+
+    // Legitimate WDS, 4-address client and mesh EAPOL: the source is the transmitter
+    auto d = poc;
+    d.a4_is_a2 = true;
+    CHECK(!check_four_addr_eapol(d));
+
+    // A relay toward another destination (802.1X passthrough over a WDS bridge), a group
+    // receiver, protected (02 --four-address), a later fragment
+    d = poc;
+    d.a3_is_a1 = false;
+    CHECK(!check_four_addr_eapol(d));
+    d = poc;
+    d.a1_unicast = false;
+    CHECK(!check_four_addr_eapol(d));
+    d = poc;
+    d.protected_frame = true;
+    CHECK(!check_four_addr_eapol(d));
+    d = poc;
+    d.frag_number = 1;
+    CHECK(!check_four_addr_eapol(d));
+
+    // A zero or group source names no client to remove
+    d = poc;
+    d.a4_individual = false;
+    CHECK(!check_four_addr_eapol(d));
+
+    // Only 4-address frames
+    for (int ds = 0; ds < 4; ds++) {
+        d = poc;
+        d.to_ds = ds & 1;
+        d.from_ds = ds & 2;
+        CHECK(check_four_addr_eapol(d) == (ds == 3));
+    }
+
+    // Every data subtype with a body; none of the null ones
+    for (int st = 0; st < 16; st++) {
+        d = poc;
+        d.subtype = static_cast<uint8_t>(st);
+        CHECK(check_four_addr_eapol(d) == ((st & 0x04) == 0));
+    }
+
+    // Other ethertypes; EAPOL in a bridge tunnel header; an EAPOL-Key frame with Key Ack
+    const auto arp = snap(0x0806) + std::string(28, '\0');
+    CHECK(!check_four_addr_eapol(four_addr(arp)));
+    const auto preauth = snap(0x88c7) + bytes({1, 1, 0, 0});
+    CHECK(!check_four_addr_eapol(four_addr(preauth)));
+    const auto tunnel = snap(0x888e, 0xf8) + bytes({1, 1, 0, 0});
+    CHECK(check_four_addr_eapol(four_addr(tunnel)));
+    const auto m3 = eapol(0x13ca);
+    CHECK(check_four_addr_eapol(four_addr(m3)));
+
+    // Judged on the LLC/SNAP header alone: cut anywhere from the ethertype on, a stray byte, no
+    // body after it
+    for (size_t n = 0; n <= poc08_body.size(); n++) {
+        const auto part = poc08_body.substr(0, n);
+        CHECK(check_four_addr_eapol(four_addr(part)) == (n >= 8));
+    }
+    const auto tail = poc08_body + "\xdd";
+    CHECK(check_four_addr_eapol(four_addr(tail)));
+}
+
+static void test_unprot_data() {
+    constexpr uint16_t rsn_bss = bss_flag::beaconed | bss_flag::rsn;
+
+    // PoC 04 / 01 --arp: ARP from a station to its AP, Protected clear
+    const auto arp = snap(0x0806) + std::string(28, '\0');
+    const auto d = to_ap(arp);
+    CHECK(unprot_data_ethertype(d) == uint16_t{0x0806});
+    CHECK(check_unprot_data(d, rsn_bss));
+
+    // The BSS: a clean beacon with RSN, whatever else it says; not an open network, not a
+    // profile from probe responses alone
+    CHECK(check_unprot_data(d, rsn_bss | bss_flag::akm_sae | bss_flag::mfpr));
+    CHECK(check_unprot_data(d, rsn_bss | bss_flag::akm_unread));
+    CHECK(check_unprot_data(d, rsn_bss | bss_flag::group_wep));
+    CHECK(!check_unprot_data(d, bss_flag::beaconed));
+    CHECK(!check_unprot_data(d, bss_flag::beaconed | bss_flag::wps | bss_flag::akm_ft));
+    CHECK(!check_unprot_data(d, bss_flag::rsn));
+    CHECK(!check_unprot_data(d, 0));
+    CHECK(check_unprot_data(d, merge_bss_profile(rsn_bss, bss_flag::beaconed, false)));
+
+    // What stations send unencrypted to an RSN network
+    for (int et : {0x888e, 0x88c7, 0x890d}) {
+        const auto body = snap(et) + bytes({1, 0, 0, 0});
+        CHECK(!unprot_data_ethertype(to_ap(body)).has_value());
+        CHECK(!check_unprot_data(to_ap(body), rsn_bss));
+    }
+    for (int et : {0x0800, 0x86dd, 0x88b4, 0x888f, 0x88c8, 0x890c, 0x890e, 0x0000, 0xffff}) {
+        const auto body = snap(et);
+        CHECK(unprot_data_ethertype(to_ap(body)) == static_cast<uint16_t>(et));
+    }
+
+    // Only unprotected to-DS frames from a station, with a body starting with LLC/SNAP
+    auto e = d;
+    e.protected_frame = true;
+    CHECK(!unprot_data_ethertype(e).has_value());
+    for (int ds = 0; ds < 4; ds++) {
+        e = d;
+        e.to_ds = ds & 1;
+        e.from_ds = ds & 2;
+        CHECK(unprot_data_ethertype(e).has_value() == (ds == 1));
+    }
+    e = d;
+    e.a2_is_a1 = true;
+    CHECK(!unprot_data_ethertype(e).has_value());
+    e = d;
+    e.a1_unicast = false;
+    CHECK(!unprot_data_ethertype(e).has_value());
+    e = d;
+    e.frag_number = 3;
+    CHECK(!unprot_data_ethertype(e).has_value());
+    for (int st = 0; st < 16; st++) {
+        e = d;
+        e.subtype = static_cast<uint8_t>(st);
+        CHECK(unprot_data_ethertype(e).has_value() == ((st & 0x04) == 0));
+    }
+    const std::string raw = "not an llc header";
+    CHECK(!unprot_data_ethertype(to_ap(raw)).has_value());
+
+    // Cut at each byte, and a stray byte after the header
+    for (size_t n = 0; n <= arp.size(); n++) {
+        const auto part = arp.substr(0, n);
+        CHECK(unprot_data_ethertype(to_ap(part)).has_value() == (n >= 8));
+    }
+    const auto tail = snap(0x0806) + "\xdd";
+    CHECK(check_unprot_data(to_ap(tail), rsn_bss));
+
+    // The 4-address check doesn't take to-DS frames, and this one doesn't take 4-address ones
+    CHECK(!check_four_addr_eapol(to_ap(llc_eapol)));
+    CHECK(!unprot_data_ethertype(four_addr(arp)).has_value());
+}
+
+static_assert(snap_ethertype(std::string_view("\xaa\xaa\x03\x00\x00\x00\x88\x8e", 8)) == ethertype_eapol);
+static_assert([] {
+    data_frame d;
+    d.body = std::string_view("\xaa\xaa\x03\x00\x00\x00\x88\x8e", 8);
+    d.subtype = 8;
+    d.to_ds = d.from_ds = d.a1_unicast = d.a3_is_a1 = d.a4_individual = true;
+    if (!check_four_addr_eapol(d) || unprot_data_ethertype(d).has_value())
+        return false;
+    d.a4_individual = false;
+    return !check_four_addr_eapol(d);
+}());
+static_assert(!unprot_data_bss(bss_flag::rsn) && unprot_data_bss(bss_flag::beaconed | bss_flag::rsn));
+
 int main() {
     test_measure_frame();
     test_robust_categories();
@@ -1586,6 +1883,10 @@ int main() {
     test_unclean_tail();
     test_eapol();
     test_fragments();
+    test_radar_report();
+    test_snap_ethertype();
+    test_four_addr_eapol();
+    test_unprot_data();
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

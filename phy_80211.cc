@@ -667,6 +667,49 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "forged with a client's address disconnects it.  A client with a stale profile for "
                 "the network sends these too.  Likely an attempt to remove the client, not proven.",
                 phyid);
+    alert_fouraddreapol_ref =
+        alertracker->activate_configured_alert("FOURADDREAPOL",
+                "EXPLOIT", kis_alert_severity::high,
+                "A station sent an unprotected 4-address data frame carrying EAPOL, addressed to "
+                "its receiver itself (address 3 is address 1), whose source address (address 4) "
+                "isn't the station's own (address 2).  WDS links, 4-address clients and mesh send "
+                "their own EAPOL with their own address as the source.  The SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html) sends this frame with another "
+                "client's address as the source, which MediaTek's proprietary mt_wifi access point "
+                "driver takes to mean that client now sits behind the sender, and removes it.  "
+                "Raised at high severity when the source is a client Kismet has seen associated "
+                "with the receiver, and at low severity otherwise: a Wi-Fi 7 multi-link (MLO) "
+                "station naming its MLD address, or a wired 802.1X supplicant behind a 4-address "
+                "bridge, sends this frame legitimately.  The protected form of the frame can't be "
+                "told apart and isn't reported.  Likely an attempt to remove the client, not "
+                "proven.",
+                phyid);
+    alert_unprotdatarsn_ref =
+        alertracker->activate_configured_alert("UNPROTDATARSN",
+                "EXPLOIT", kis_alert_severity::medium,
+                "A station sent its access point an unencrypted data frame other than EAPOL, RSN "
+                "pre-authentication or TDLS setup, on a network whose last cleanly parsed beacon "
+                "advertised RSN (WPA2 or WPA3).  MediaTek's proprietary mt_wifi access point driver "
+                "delivers such frames before the 4-way handshake completes, as published in the "
+                "SAEnguine research (https://subjective.work/blog/saenguine/en.html, "
+                "CVE-2025-20674).  Some captures report decrypted frames with the Protected bit "
+                "cleared, which raises this falsely, so it's only checked with "
+                "dot11.ids.unprot_data=true.  Stations that send plaintext frames around a "
+                "disconnect (Framing Frames, USENIX Security 2023) and a hidden open network "
+                "sharing a BSSID that beacons RSN raise it too.",
+                phyid);
+    alert_radarreport_ref =
+        alertracker->activate_configured_alert("RADARREPORT",
+                "DENIAL", kis_alert_severity::low,
+                "A station sent its access point an unprotected spectrum management measurement "
+                "report (category 0, action 1) carrying a basic report with the Radar bit set.  A "
+                "forged report can make an access point on a DFS channel leave it and stay off it "
+                "for 30 minutes, as the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html) describes for MediaTek's "
+                "proprietary mt_wifi access point driver.  802.11h stations that detect radar may "
+                "send this legitimately, though few client devices do, and DFS repeaters on a "
+                "network without management frame protection send their reports unprotected.",
+                phyid);
     alert_mbssid_ref =
         alertracker->activate_configured_alert("MBSSIDCORRUPT",
                 "EXPLOIT", kis_alert_severity::high,
@@ -997,6 +1040,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.track_control", true);
 
     dhcp_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.dhcp_names", true);
+
+    ids_unprot_data = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.ids.unprot_data", false);
 
     infer_clients = track_control &&
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.infer_clients.enabled", false);
@@ -2158,6 +2203,11 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             (dot11info->subtype == packet_sub_data || dot11info->subtype == packet_sub_data_qos_data);
         bool eapol_bssid_beacons = false;
         bool eapol_source_beacons = false;
+        // UNPROTDATARSN: the dissector set the ethertype when the frame alone qualifies; the BSS
+        // profile is read under the BSSID's lock, and the alert raised after it's released
+        bool unprot_data_bss = false;
+        // FOURADDREAPOL: whether address 4 is a client of address 1, read under address 1's lock
+        bool four_addr_known_client = false;
 
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
@@ -2251,6 +2301,9 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             if (eapol_sta_frame)
                 eapol_bssid_beacons =
                     dot11info->bssid_dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_BEACON_AP) != 0;
+
+            if (dot11info->ids_unprot_ethertype.has_value())
+                unprot_data_bss = dot11_ids::unprot_data_bss(dot11info->bssid_dot11->bss_sec);
         }
 
         dev_held.unlock();
@@ -2406,6 +2459,13 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->dest_dot11->inc_num_retries(1);
                 dot11info->dest_dot11->inc_datasize_retry(dot11info->datasize);
             }
+
+            // FOURADDREAPOL frames have address 3 = address 1, so this is the receiver (the
+            // receive device below is skipped for them)
+            if (dot11info->ids_four_addr_eapol && dot11info->dest_dot11->has_associated_client_map()) {
+                const auto clients = dot11info->dest_dot11->get_associated_client_map();
+                four_addr_known_client = clients->find(dot11info->source_mac) != clients->end();
+            }
         }
 
         dev_held.unlock();
@@ -2526,6 +2586,12 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         if (eapol_sta_frame && eapol_bssid_beacons && !eapol_source_beacons &&
                 dot11info->source_dev != nullptr)
             d11phy->check_eapol_sta_invalid(in_pack.get(), dot11info.get());
+
+        if (unprot_data_bss)
+            d11phy->raise_unprot_data_rsn(in_pack.get(), dot11info.get());
+
+        if (dot11info->ids_four_addr_eapol)
+            d11phy->raise_four_addr_eapol(in_pack.get(), dot11info.get(), four_addr_known_client);
 
         if (dot11info->bssid_dev != nullptr) {
             // Map clients

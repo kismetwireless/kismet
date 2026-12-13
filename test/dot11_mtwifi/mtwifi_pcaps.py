@@ -3,7 +3,8 @@
 # advertises MFP capable) and the SAEnguine single-frame checks (EAPOLSTAINVALID,
 # MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, UNPROTROBUSTACTION, and the BADFIXLENIE and LONGSSID
 # extensions), and the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH,
-# SAEASSOCNOMFP) and authentication check (CLIENTREMOVAL).
+# SAEASSOCNOMFP) and authentication check (CLIENTREMOVAL), and FOURADDREAPOL, UNPROTDATARSN and
+# RADARREPORT.
 # Raw 802.11 (DLT 105) without FCS, or radiotap (DLT 127) for the FCS scenarios.  Written
 # from the frame layouts in 802.11-2020, not from the published proof of concept (except
 # WPS_LONG, which keeps the published element's bytes).
@@ -604,6 +605,165 @@ def build_unprot_robust_action(name, t):
         return [action(t, NBR_REQ_85, a2=AP)]
     return None
 
+# Phase 5: FOURADDREAPOL, UNPROTDATARSN (run.sh turns dot11.ids.unprot_data on for unprot_*),
+# RADARREPORT
+VICTIM = dev(0x11)
+# A Wi-Fi 7 station's MLD address, and a wired 802.1X supplicant behind a 4-address bridge
+STA_MLD = dev(0x23)
+WIRED_PC = dev(0x25)
+# The IEEE 802.1X PAE group address, where wired supplicants send EAPOL
+PAE_GROUP = b"\x01\x80\xc2\x00\x00\x03"
+ORDER = 0x80
+
+def snap(ethertype, oui_last=0):
+    return b"\xaa\xaa\x03\x00\x00" + bytes([oui_last]) + struct.pack(">H", ethertype)
+
+# PoC 08's body: EAPOL-Start, then 20 zero bytes and 88 8e
+POC08_BODY = LLC_EAPOL + b"\x01\x01\x00\x00" + b"\x00" * 20 + b"\x88\x8e"
+ARP_BODY = snap(0x0806) + b"\x00\x01\x08\x00\x06\x04\x00\x01" + CLIENT + b"\xc0\x00\x02\x0a" + ZERO + b"\xc0\x00\x02\x01"
+IPV4_BODY = LLC_IP + b"\x45\x00\x00\x14" + b"\x00" * 16
+
+# A 4-address data frame: QoS data unless fc says otherwise; address 1 the AP, 2 the sender,
+# 3 the AP, 4 another client, as PoC 08 writes it (FC 88 03)
+def data4(t, body, fc=0x88, a1=AP, a2=CLIENT, a3=AP, a4=VICTIM, flags=0, htc=False):
+    qos = b"\x00\x00" if fc & 0x80 else b""
+    return (t, hdr(fc, a1, a2, a3, TO_DS | FROM_DS | flags | (ORDER if htc else 0)) + a4 + qos +
+            (b"\x00\x00\x00\x00" if htc else b"") + body)
+
+# A station's earlier protected data frame to its AP, which maps it as the AP's client
+def client_seen(t, src=VICTIM, bssid=AP):
+    return data_to_ap(t - 1_000 * MS, b"\x01\x00\x00\x20\x00\x00\x00\x00" + b"c" * 24, src=src, bssid=bssid,
+                      flags=PROTECTED)
+
+def qos_data_to_ap(t, body):
+    return (t, hdr(0x88, AP, CLIENT, BC, TO_DS) + b"\x00\x00" + body)
+
+# A measurement report: dialog token, then a Measurement Report element with a basic report
+# (token, mode, type, channel 52, start time, duration 16, map)
+def measurement_report(category=0, action_code=1, radar_map=0x08):
+    return bytes([category, action_code, 7]) + ie(39, bytes([1, 0, 0, 52]) + b"\x11" * 8 + b"\x10\x00" +
+                                                  bytes([radar_map]))
+
+def build_phase5(name, t):
+    b = beacons(SSID, 0)
+    # FOURADDREAPOL
+    if name == "fouraddr_eapol_spoof":
+        # the victim is the AP's client
+        return b + [client_seen(t), data4(t, POC08_BODY)]
+    if name == "fouraddr_eapol_mlo":
+        # a multi-link station on this link, naming its MLD address, which is mapped as a client
+        # of the other link's BSSID
+        return b + [client_seen(t, src=STA_MLD, bssid=AP2), data4(t, POC08_BODY, a4=STA_MLD)]
+    if name == "fouraddr_eapol_wired_supplicant":
+        # a bridge relaying a wired PC's EAPOL to an authenticator at the AP's own address
+        return b + [data4(t, POC08_BODY, a4=WIRED_PC)]
+    if name == "fouraddr_eapol_zero_a4":
+        return b + [data4(t, POC08_BODY, a4=ZERO)]
+    if name == "fouraddr_eapol_group_a4":
+        return b + [data4(t, POC08_BODY, a4=b"\x01\x00\x5e\x00\x00\x01")]
+    if name == "fouraddr_eapol_tail":
+        return b + [data4(t, POC08_BODY + b"\xdd")]
+    if name == "fouraddr_eapol_cut_after_ethertype":
+        return b + [cut(data4(t, POC08_BODY), len(POC08_BODY) - 8)]
+    if name == "fouraddr_eapol_cut_in_ethertype":
+        return b + [cut(data4(t, POC08_BODY), len(POC08_BODY) - 7)]
+    if name == "fouraddr_eapol_nonqos":
+        return b + [data4(t, POC08_BODY, fc=0x08)]
+    if name == "fouraddr_eapol_htc":
+        # +HTC: QoS Control, then 4 bytes of HT Control before the body
+        return b + [data4(t, POC08_BODY, htc=True)]
+    if name == "fouraddr_eapol_key_ack":
+        # the message 3 shape EAPOLSTAINVALID looks for, in a 4-address frame
+        return b + [data4(t, eapol_key(0x01ff, replay=0x10000, mic=b"\x00" * 16))]
+    if name == "fouraddr_eapol_a4_eq_a2":
+        # a WDS or 4-address client's own EAPOL
+        return b + [data4(t, POC08_BODY, a4=CLIENT)]
+    if name == "fouraddr_eapol_relay":
+        # 802.1X passthrough over a WDS bridge: a wired supplicant's EAPOL to the PAE group
+        return b + [data4(t, POC08_BODY, a3=PAE_GROUP)]
+    if name == "fouraddr_eapol_group_ra":
+        return b + [data4(t, POC08_BODY, a1=BC, a3=BC)]
+    if name == "fouraddr_eapol_protected":
+        # 02 --four-address: FC 88 43, a CCMP header, ciphertext that starts like EAPOL's LLC
+        return b + [data4(t, b"\x01\x00\x00\x20\x00\x00\x00\x00" + POC08_BODY, flags=PROTECTED)]
+    if name == "fouraddr_eapol_pn_llc":
+        # a CCMP header whose bytes read as EAPOL's LLC/SNAP header, Protected set
+        return b + [data4(t, LLC_EAPOL + b"c" * 24, flags=PROTECTED)]
+    if name == "fouraddr_arp":
+        return b + [data4(t, ARP_BODY)]
+    if name == "fouraddr_eapol_null":
+        # QoS null (subtype 12) carries no body
+        return b + [data4(t, POC08_BODY, fc=0xc8)]
+
+    # UNPROTDATARSN
+    if name in ("unprot_arp_rsn", "unprot_arp_rsn_off"):
+        return b + [data_to_ap(t, ARP_BODY)]
+    if name == "unprot_arp_tail":
+        return b + [data_to_ap(t, ARP_BODY + b"\xdd")]
+    if name == "unprot_arp_cut_after_ethertype":
+        return b + [cut(data_to_ap(t, ARP_BODY), len(ARP_BODY) - 8)]
+    if name == "unprot_arp_cut_in_ethertype":
+        return b + [cut(data_to_ap(t, ARP_BODY), len(ARP_BODY) - 7)]
+    if name == "unprot_ipv4_qos":
+        return b + [qos_data_to_ap(t, IPV4_BODY)]
+    if name == "unprot_eapol":
+        # EAPOL-Start
+        return b + [data_to_ap(t, LLC_EAPOL + b"\x01\x01\x00\x00")]
+    if name == "unprot_preauth":
+        return b + [data_to_ap(t, snap(0x88c7) + b"\x01\x01\x00\x00")]
+    if name == "unprot_tdls":
+        # 802.11 encapsulation, TDLS payload type, setup request
+        return b + [data_to_ap(t, snap(0x890d) + b"\x02\x0c\x00\x01")]
+    if name == "unprot_null":
+        # null data (subtype 4) with bytes after its header
+        return b + [(t, hdr(0x48, AP, CLIENT, AP, TO_DS) + ARP_BODY)]
+    if name == "unprot_arp_open_bss":
+        return adv_beacons(SSID, b"") + [data_to_ap(t, ARP_BODY)]
+    if name == "unprot_arp_probe_resp_only":
+        return [adv_probe_resp(t - 10 * MS, SSID, PSK_BSS), data_to_ap(t, ARP_BODY)]
+    if name == "unprot_arp_forged_open_probe_resp":
+        # a probe response after the beacons changes nothing
+        return b + [adv_probe_resp(t - 10 * MS, SSID, b""), data_to_ap(t, ARP_BODY)]
+    if name == "unprot_protected_arp":
+        # a CCMP header whose bytes read as an ARP LLC/SNAP header, Protected set
+        return b + [data_to_ap(t, snap(0x0806) + b"c" * 28, flags=PROTECTED)]
+    if name == "unprot_from_ap":
+        return b + [data_from_ap(t, ARP_BODY)]
+    if name == "unprot_later_fragment":
+        # fragment 1 of a frame, whose body continues the first fragment's payload
+        return b + [data_to_ap(t, ARP_BODY, frag=1)]
+    if name == "unprot_frag_7900":
+        # an unprotected first fragment over 7800 bytes: MTWIFIFRAG for its length too
+        return b + [data_to_ap(t, LLC_IP + b"d" * (7900 - 24 - 8), flags=MORE_FRAG)]
+
+    # RADARREPORT
+    report = measurement_report()
+    if name == "radar_report":
+        return b + [action(t, report)]
+    if name == "radar_report_tail":
+        return b + [action(t, report + b"\xdd")]
+    if name == "radar_report_cut_after_map":
+        # captured to the map, sent with another element after it
+        return b + [cut(action(t, report + ie(221, b"\x00\x11\x22\x33")), 6)]
+    if name == "radar_report_cut_before_map":
+        return b + [cut(action(t, report), 1)]
+    if name == "radar_report_protected":
+        # a CCMP header whose bytes read as a measurement report, Protected set
+        return b + [action(t, report + b"c" * 8, flags=PROTECTED)]
+    if name == "measurement_report_no_radar":
+        return b + [action(t, measurement_report(radar_map=0x01))]
+    if name == "radar_report_cat80":
+        # the error-bit form, UNPROTROBUSTACTION's
+        return b + [action(t, measurement_report(category=0x80))]
+    if name == "radar_report_ap_to_sta":
+        return b + [action(t, report, to_ap=False)]
+    if name == "radar_report_broadcast":
+        return b + [action(t, report, a1=BC, a3=BC)]
+    if name == "radar_tpc_report":
+        # the same element in a TPC report (action 3)
+        return b + [action(t, measurement_report(action_code=3))]
+    return None
+
 def build(name):
     t = 2_500 * MS
     if name == "assoc_mfpc_bss":
@@ -750,7 +910,7 @@ def build(name):
         return beacons(SSID, 0) + [data_to_ap(t, b"\x01\x00\x00\x20\x00\x00\x00\x00" + b"c" * 40,
                                               flags=MORE_FRAG | PROTECTED)]
 
-    for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp):
+    for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp, build_phase5):
         frames = builder(name, t)
         if frames is not None:
             return frames

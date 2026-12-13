@@ -100,6 +100,9 @@
 // Wep keys
 #define DOT11_WEPKEY_MAX		32
 
+// packet_ieee80211.h
+struct dot11_frame_control;
+
 class dot11_wep_key {
     public:
         mac_addr bssid;
@@ -284,6 +287,8 @@ class dot11_packinfo : public packet_component {
             ie_walk_clean = false;
             ids_elements = {};
             owe_assoc_reported = false;
+            ids_unprot_ethertype.reset();
+            ids_four_addr_eapol = false;
         }
 
         // Corrupt 802.11 frame
@@ -463,6 +468,11 @@ class dot11_packinfo : public packet_component {
         dot11_ids::element_summary ids_elements;
         // OWEASSOCCRASH was raised for this (re)association request, so SAEASSOCNOMFP needn't be
         bool owe_assoc_reported;
+        // The ethertype of an unprotected to-DS data frame UNPROTDATARSN looks at, when the
+        // frame alone qualifies
+        std::optional<uint16_t> ids_unprot_ethertype;
+        // The frame alone qualifies for FOURADDREAPOL; the classifier picks its severity
+        bool ids_four_addr_eapol = false;
 };
 
 class packet_filter_mac_addr;
@@ -941,6 +951,14 @@ protected:
     // EAPOLSTAINVALID, for an unprotected 3-address data frame to a beaconing BSSID from a
     // sender that doesn't beacon; called with no device lock held
     void check_eapol_sta_invalid(kis_packet *in_pack, const dot11_packinfo *packinfo);
+    // An unprotected data frame, body as captured: sets ids_four_addr_eapol for FOURADDREAPOL,
+    // and with dot11.ids.unprot_data ids_unprot_ethertype for UNPROTDATARSN; no device lock held
+    void check_ids_unprotected_data(dot11_packinfo *packinfo, std::string_view body,
+            const dot11_frame_control& fc);
+    // FOURADDREAPOL, high when address 4 is a known client of address 1; no device lock held
+    void raise_four_addr_eapol(kis_packet *in_pack, const dot11_packinfo *packinfo, bool known_client);
+    // UNPROTDATARSN, once the classifier found the BSS beacons RSN; no device lock held
+    void raise_unprot_data_rsn(kis_packet *in_pack, const dot11_packinfo *packinfo);
 
     // Whether the capture validated the frame's FCS, for the text of the alerts above
     static std::string_view ids_fcs_text(const kis_packet *in_pack);
@@ -1028,6 +1046,10 @@ protected:
     int alert_wpsassocbypass_ref, alert_oweassoccrash_ref, alert_saeassocnomfp_ref;
     // SAEnguine authentication alert
     int alert_clientremoval_ref;
+    // SAEnguine data and spectrum management alerts
+    int alert_fouraddreapol_ref, alert_unprotdatarsn_ref, alert_radarreport_ref;
+    // dot11.ids.unprot_data: UNPROTDATARSN, off by default
+    bool ids_unprot_data = false;
 
     // Map of wepkeys to BSSID (or bssid masks); filled at startup and read without locking
     // by packet threads, so it must not change once packets are being processed

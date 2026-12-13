@@ -2,9 +2,9 @@
  * and the error-bit robust action decision (against a reference table), the element walk with
  * its RSN count and OWE Diffie-Hellman checks, the RSN summary and the association request
  * decisions (SAEASSOCNOMFP and the AKM profile bits against a reference RSN reader),
- * CLIENTREMOVAL against a reference table, and the EAPOL-Key reader.  The first byte sets the frame
- * flags, the rest is the body, copied to a buffer of its exact size so any read past it is
- * caught.
+ * CLIENTREMOVAL against a reference table, the EAPOL-Key reader, and RADARREPORT, FOURADDREAPOL
+ * and UNPROTDATARSN against reference readers.  The first byte sets the frame flags, the rest is
+ * the body, copied to a buffer of its exact size so any read past it is caught.
  *
  *   unit.sh <tree> test/dot11_mtwifi/ids_fuzz.cc --flavor fuzz --time 60 -- -max_len=2048
  */
@@ -154,6 +154,31 @@ static client_removal_fault ref_client_removal(unsigned int alg, uint16_t bss) {
     static constexpr uint16_t needs[] = {0, 0, bss_flag::akm_ft, bss_flag::akm_sae, bss_flag::akm_fils,
         bss_flag::akm_fils, bss_flag::akm_fils};
     return (bss & needs[alg]) ? client_removal_fault::none : client_removal_fault::alg_not_offered;
+}
+
+// RADARREPORT from 802.11-2020 9.4.2.21.2, apart from the header's walk: after category, action
+// and dialog token, any Measurement Report element (39) holding at least 15 bytes whose type
+// (byte 2) is basic (0) and whose map (byte 14) has bit 3 set, with the map captured
+static bool ref_radar(std::string_view b) {
+    size_t i = 3;
+    while (i + 1 < b.size()) {
+        const size_t n = static_cast<uint8_t>(b[i + 1]);
+        if (static_cast<uint8_t>(b[i]) == 39 && n >= 15 && i + 16 < b.size() &&
+                static_cast<uint8_t>(b[i + 4]) == 0 && (static_cast<uint8_t>(b[i + 16]) & 0x08))
+            return true;
+        i += n + 2;
+    }
+    return false;
+}
+
+// The ethertype after AA AA 03 00 00 00 (RFC 1042) or AA AA 03 00 00 F8 (802.1H), or -1
+static long ref_snap(std::string_view b) {
+    if (b.size() < 8)
+        return -1;
+    const auto u = [&](size_t at) { return static_cast<unsigned int>(static_cast<uint8_t>(b[at])); };
+    if (u(0) != 0xaa || u(1) != 0xaa || u(2) != 3 || u(3) != 0 || u(4) != 0 || (u(5) != 0 && u(5) != 0xf8))
+        return -1;
+    return static_cast<long>((u(6) << 8) | u(7));
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -429,6 +454,59 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     d.body_captured = len;
     d.wire_len = len + 24;
     check_fragment(d);
+
+    // RADARREPORT against the reference; it never comes with a MTWIFIACTIONLEN fault or the
+    // error-bit alert
+    const bool radar_want = f.to_ap && f.a1_unicast && len >= 2 && data[1] == 0 && data[2] == 1 && ref_radar(body);
+    if (ac.radar_report != radar_want || check_radar_report(f) != radar_want ||
+            (ac.radar_report && (ac.len.fault != action_fault::none || ac.unprot_robust || ac.unprot_robust_len_fault)))
+        abort();
+
+    // FOURADDREAPOL and UNPROTDATARSN against the references: the body's last byte sets the
+    // frame's flags and addresses, the first byte's high nibble its subtype and its low nibble
+    // the fragment number and whether address 4 is individual, and the rest is the body in its
+    // own exact-size buffer
+    if (len >= 1) {
+        const uint8_t df = data[size - 1];
+        const size_t dlen = len - 1;
+        auto dbuf = std::make_unique<char[]>(dlen == 0 ? 1 : dlen);
+        for (size_t i = 0; i < dlen; i++)
+            dbuf[i] = static_cast<char>(data[i + 1]);
+
+        data_frame df_frame;
+        df_frame.body = std::string_view(dbuf.get(), dlen);
+        df_frame.subtype = static_cast<uint8_t>(flags >> 4);
+        df_frame.to_ds = df & 0x01;
+        df_frame.from_ds = df & 0x02;
+        df_frame.protected_frame = df & 0x04;
+        df_frame.a1_unicast = df & 0x08;
+        df_frame.a2_is_a1 = df & 0x10;
+        df_frame.a3_is_a1 = df & 0x20;
+        df_frame.a4_is_a2 = df & 0x40;
+        df_frame.frag_number = (df & 0x80) ? (flags & 0x07) + 1u : 0u;
+        df_frame.a4_individual = flags & 0x08;
+
+        const long et = ref_snap(df_frame.body);
+        const auto se = snap_ethertype(df_frame.body);
+        if (se.has_value() != (et >= 0) || (se.has_value() && *se != et))
+            abort();
+
+        const bool carries = !df_frame.protected_frame && !(df_frame.subtype & 0x04) && df_frame.frag_number == 0 && et >= 0;
+        const bool four_want = df_frame.to_ds && df_frame.from_ds && df_frame.a1_unicast && df_frame.a3_is_a1 &&
+            !df_frame.a4_is_a2 && df_frame.a4_individual && carries && et == 0x888e;
+        if (check_four_addr_eapol(df_frame) != four_want)
+            abort();
+
+        const bool unprot_want = df_frame.to_ds && !df_frame.from_ds && df_frame.a1_unicast && !df_frame.a2_is_a1 &&
+            carries && et != 0x888e && et != 0x88c7 && et != 0x890d;
+        const auto ue = unprot_data_ethertype(df_frame);
+        if (ue.has_value() != unprot_want || (ue.has_value() && *ue != et) || (four_want && ue.has_value()))
+            abort();
+        for (uint16_t b : {uint16_t{0}, bss_flag::beaconed, bss_flag::rsn,
+                    static_cast<uint16_t>(bss_flag::beaconed | bss_flag::rsn), bss, uint16_t{0xffff}})
+            if (check_unprot_data(df_frame, b) != (unprot_want && (b & bss_flag::beaconed) && (b & bss_flag::rsn)))
+                abort();
+    }
 
     return 0;
 }

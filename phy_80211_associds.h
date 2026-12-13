@@ -346,6 +346,47 @@ constexpr bool check_unprot_robust_action(uint8_t category, uint8_t action, bool
         sta_originated_action(static_cast<uint8_t>(category & ~category_error_bit), action);
 }
 
+// Spectrum management measurement reports (802.11-2020 9.6.2.3, 9.4.2.21): a Measurement Report
+// element holds the token, report mode and type, then for a basic report the channel, start time
+// (8), duration (2) and the map, whose bit 3 says radar was detected (9.4.2.21.2)
+inline constexpr uint8_t spectrum_action_measurement_report = 1;
+inline constexpr uint8_t element_measurement_report = 39;
+inline constexpr size_t measurement_report_type_pos = 2;
+inline constexpr uint8_t measurement_type_basic = 0;
+inline constexpr size_t basic_report_map_pos = 14;
+inline constexpr uint8_t basic_report_map_radar = 0x08;
+
+// A Measurement Report element in a measurement report body (category, action, dialog token,
+// then elements) that is a basic report with Radar set, its map read inside the element and
+// inside what was captured
+constexpr bool measurement_report_radar(std::string_view body) {
+    size_t pos = 3;
+
+    while (pos + 2 <= body.size()) {
+        const auto len = detail::u8(body, pos + 1);
+        const size_t map_pos = pos + 2 + basic_report_map_pos;
+
+        if (detail::u8(body, pos) == element_measurement_report && len > basic_report_map_pos &&
+                map_pos < body.size() &&
+                detail::u8(body, pos + 2 + measurement_report_type_pos) == measurement_type_basic &&
+                (detail::u8(body, map_pos) & basic_report_map_radar))
+            return true;
+
+        pos += 2 + len;
+    }
+
+    return false;
+}
+
+// RADARREPORT: an unprotected measurement report (category 0, so not the error-bit form
+// UNPROTROBUSTACTION reports) from a station to its AP saying it detected radar; a forged one
+// makes the AP leave its DFS channel and block it for 30 minutes (SAEnguine)
+constexpr bool check_radar_report(const action_frame& f) {
+    return f.to_ap && f.a1_unicast && f.body.size() >= 2 &&
+        detail::u8(f.body, 0) == category_spectrum_mgmt &&
+        detail::u8(f.body, 1) == spectrum_action_measurement_report && measurement_report_radar(f.body);
+}
+
 struct action_checks {
     // MTWIFIACTIONLEN
     action_result len;
@@ -354,11 +395,14 @@ struct action_checks {
     // The frame passes UNPROTROBUSTACTION's checks but len found a fault: raised only when
     // MTWIFIACTIONLEN can't raise (disabled or rate limited), so the frame isn't left silent
     bool unprot_robust_len_fault = false;
+    // RADARREPORT; category 0 has no MTWIFIACTIONLEN fault or error bit, so it stands alone
+    bool radar_report = false;
 };
 
 inline action_checks check_action_frame(const action_frame& f) {
     action_checks r;
     r.len = check_action(f);
+    r.radar_report = check_radar_report(f);
 
     // Positive evidence in the first two bytes, so judged on cut frames too
     if (f.body.size() < 2 || !check_unprot_robust_action(detail::u8(f.body, 0),
@@ -1356,6 +1400,106 @@ constexpr frag_fault check_fragment(const data_fragment& f) {
         return frag_fault::protected_fragment_short;
 
     return frag_fault::none;
+}
+
+// Ethertypes a station sends unencrypted to an RSN network: 802.1X (EAPOL), RSN
+// pre-authentication, and 802.11 encapsulation (TDLS setup)
+inline constexpr uint16_t ethertype_eapol = 0x888e;
+inline constexpr uint16_t ethertype_rsn_preauth = 0x88c7;
+inline constexpr uint16_t ethertype_80211_encap = 0x890d;
+
+// The ethertype after an LLC/SNAP header (RFC 1042, or 802.1H bridge tunnel) at the start of a
+// data frame body, when all 8 bytes were captured
+constexpr std::optional<uint16_t> snap_ethertype(std::string_view body) {
+    constexpr std::string_view snap{"\xaa\xaa\x03\x00\x00", 5};
+    constexpr uint8_t oui_rfc1042 = 0x00;
+    constexpr uint8_t oui_bridge_tunnel = 0xf8;
+    constexpr size_t ethertype_pos = 6;
+
+    if (body.size() < ethertype_pos + 2 || body.substr(0, snap.size()) != snap)
+        return std::nullopt;
+
+    const auto oui_last = detail::u8(body, snap.size());
+
+    if (oui_last != oui_rfc1042 && oui_last != oui_bridge_tunnel)
+        return std::nullopt;
+
+    return detail::be16(body, ethertype_pos);
+}
+
+// Data subtypes with bit 2 set (null, CF-Poll, CF-Ack+CF-Poll without data, and the QoS forms)
+// carry no frame body (802.11-2020 9.2.4.1.3)
+inline constexpr uint8_t data_subtype_no_body = 0x04;
+
+struct data_frame {
+    // The body after the 802.11 header, as captured; empty when the capture ends in the header
+    std::string_view body;
+    // Frame control subtype
+    uint8_t subtype = 0;
+    unsigned int frag_number = 0;
+    bool to_ds = false;
+    bool from_ds = false;
+    bool protected_frame = false;
+    // Address 1 is an individual address
+    bool a1_unicast = false;
+    // Address 2 (the transmitter) is address 1 (the receiver, or the BSSID to-DS)
+    bool a2_is_a1 = false;
+    // 4-address: address 3 (the destination) is address 1, and address 4 (the source) is
+    // address 2
+    bool a3_is_a1 = false;
+    bool a4_is_a2 = false;
+    // 4-address: address 4 is an individual address other than zero
+    bool a4_individual = false;
+};
+
+// An unprotected frame body that starts with an LLC/SNAP header: not a null subtype, not a
+// later fragment (which continues the first one's payload)
+constexpr std::optional<uint16_t> unprotected_ethertype(const data_frame& f) {
+    if (f.protected_frame || (f.subtype & data_subtype_no_body) || f.frag_number != 0)
+        return std::nullopt;
+
+    return snap_ethertype(f.body);
+}
+
+// FOURADDREAPOL: an unprotected 4-address frame carrying EAPOL, addressed to the receiver
+// itself (address 3 is address 1), from an individual source (address 4) other than its
+// transmitter (address 2).  WDS, 4-address clients and mesh send their own EAPOL with
+// themselves as the source.  SAEnguine's PoC sends it with the source of another client, which
+// MediaTek's mt_wifi then treats as sitting behind the sender and removes.  A Wi-Fi 7 MLO link
+// address naming its MLD address, or a bridged wired 802.1X supplicant, can match too; the
+// classifier tells them apart by whether address 4 is a known client of address 1.  A Mesh
+// Control field or an A-MSDU subframe header starting with an LLC/SNAP header for EAPOL is just
+// as crafted (reserved mesh flags; a destination of AA:AA:03:00:00:00), so those flags aren't
+// read
+constexpr bool check_four_addr_eapol(const data_frame& f) {
+    return f.to_ds && f.from_ds && f.a1_unicast && f.a3_is_a1 && !f.a4_is_a2 && f.a4_individual &&
+        unprotected_ethertype(f) == ethertype_eapol;
+}
+
+// What UNPROTDATARSN reads from the frame alone: an unprotected to-DS frame from a station to its
+// AP carrying something other than EAPOL, pre-authentication or TDLS setup, with its ethertype
+constexpr std::optional<uint16_t> unprot_data_ethertype(const data_frame& f) {
+    if (!f.to_ds || f.from_ds || !f.a1_unicast || f.a2_is_a1)
+        return std::nullopt;
+
+    const auto ethertype = unprotected_ethertype(f);
+
+    if (!ethertype.has_value() || *ethertype == ethertype_eapol || *ethertype == ethertype_rsn_preauth ||
+            *ethertype == ethertype_80211_encap)
+        return std::nullopt;
+
+    return ethertype;
+}
+
+// The BSS half: its last clean beacon advertised RSN; a probe response alone doesn't count
+constexpr bool unprot_data_bss(uint16_t bss) {
+    return (bss & bss_flag::beaconed) && (bss & bss_flag::rsn);
+}
+
+// UNPROTDATARSN: unencrypted data into a WPA2/WPA3 network, which mt_wifi delivers before the
+// 4-way handshake (SAEnguine, CVE-2025-20674)
+constexpr bool check_unprot_data(const data_frame& f, uint16_t bss) {
+    return unprot_data_bss(bss) && unprot_data_ethertype(f).has_value();
 }
 
 }
