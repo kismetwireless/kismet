@@ -65,6 +65,7 @@
 #include "kis_net_beast_httpd.h"
 #include "phy_80211_components.h"
 #include "phy_80211_directed_beacon.h"
+#include "phy_80211_pending_alert.h"
 #include "randomized_alias.h"
 #include "phy_80211_ssidtracker.h"
 #include "phy_80211_seqstream.h"
@@ -197,6 +198,8 @@ class dot11_packinfo : public packet_component {
             ietag_csum = 0;
             mbssid_csum = 0;
             ie_dissected = false;
+            ie_dissect_result.reset();
+            pending_alerts.clear();
 
             dot11d_country = "";
 
@@ -337,6 +340,12 @@ class dot11_packinfo : public packet_component {
         uint32_t mbssid_csum;
         // The full IE tag dissector ran for this frame
         bool ie_dissected;
+        // Its return value, for frames dissected through packet_dot11_ie_dissect_once; set
+        // before a parse can fail, ie_dissected can't say whether the parsed IEs are usable
+        std::optional<int> ie_dissect_result;
+
+        // Alerts decided under device locks, raised once they're released
+        dot11_pending_alert::queue pending_alerts;
 
         // Tupled hash map
         std::multimap<std::tuple<uint8_t, uint32_t, uint8_t>, size_t> ietag_hash_map;
@@ -555,6 +564,9 @@ public:
     // Expects an existing dot11 packet with the basic type intact, interprets
     // IE tags to the best of our ability
     int packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo* in_dot11info);
+    // The IE dissector at most once per frame, keeping its result in the packinfo; running
+    // it twice would raise its IE alerts twice
+    int packet_dot11_ie_dissect_once(kis_packet* in_pack, dot11_packinfo* in_dot11info);
 
     // Collect the multiple BSSID elements of a beacon or probe response into
     // packinfo->mbssid, parsing the IE tags if needed; returns the number of truncated
@@ -864,6 +876,15 @@ protected:
             const std::shared_ptr<kis_data_packinfo>& pack_datainfo,
             bool existing_only = false);
 
+    // Whether the BSS advertises MFP capable for the SSID a client asked for, from the
+    // advertised or responded SSID of that name, or else a hidden SSID's last beacon.
+    // The caller holds the BSSID's device lock.
+    bool bss_mfp_capable(const std::shared_ptr<dot11_tracked_device>& bssiddot11, uint32_t ssid_csum);
+
+    // Raises the alerts the packet's processing left in dot11info->pending_alerts; called
+    // with no device locks held
+    void raise_pending_alerts(const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo* dot11info);
+
     // A broadcast DHCP offer or ACK names its client only in chaddr
     void process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
             const std::shared_ptr<kis_data_packinfo>& pack_datainfo);
@@ -1083,6 +1104,12 @@ protected:
     std::atomic<bool> rate_history_refused_reclaim{false};
     time_t rate_history_last_cap_log = 0;
     std::atomic<uint64_t> rate_history_evicted{0};
+
+    // Pending alerts dropped on a full queue, counted by the packet path and logged from
+    // the timer (pending_alert_drops_logged is only touched there)
+    std::atomic<uint64_t> pending_alert_drops{0};
+    uint64_t pending_alert_drops_logged = 0;
+    int pending_alert_timer = -1;
 
     // Clients holding a history.  Lock order: device lock -> holders mutex (update_rate_history
     // adds under the device pair lock); the reclaim never holds both.

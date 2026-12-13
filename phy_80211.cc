@@ -585,7 +585,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     alert_noclientmfp_ref =
         alertracker->activate_configured_alert("NOCLIENTMFP",
                 "SPOOF", kis_alert_severity::low,
-                "Client does not support management frame protection (MFP); By spoofing "
+                "Client joining a network that supports management frame protection (MFP) "
+                "does not support it itself; By spoofing "
                 "disassociate or deauthenticate packets, an attacker may disconnect it "
                 "from a network. This can be used to cause a denial of service or to "
                 "disconnect it in an attempt to capture handshakes for attacking WPA.",
@@ -758,6 +759,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     } else {
         device_idle_timer = -1;
     }
+
+    pending_alert_timer = timetracker->register_timer(SERVER_TIMESLICES_SEC * 60, NULL, 1, this);
 
     ssidtracker = phy_80211_ssid_tracker::create_dot11_ssidtracker();
 
@@ -1298,6 +1301,7 @@ kis_80211_phy::~kis_80211_phy() {
 
     timetracker->remove_timer(device_idle_timer);
     timetracker->remove_timer(rate_history_timer);
+    timetracker->remove_timer(pending_alert_timer);
 }
 
 // Whether the packet's frequency should set the device channel: a valid one that differs
@@ -1822,6 +1826,12 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
         dev_held.unlock();
 
+        // process_client reads the client capabilities from the IE tags of (re)association
+        // requests; dissect them now, with no device locked, and handle_probed_ssid reuses this
+        if (dot11info->subtype == packet_sub_association_req ||
+                dot11info->subtype == packet_sub_reassociation_req)
+            d11phy->packet_dot11_ie_dissect_once(in_pack.get(), dot11info.get());
+
         // Safety check that our BSSID device exists
         if (dot11info->bssid_dev != nullptr) {
             // Perform multi-device correlation under devicelist lock
@@ -1849,6 +1859,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                             in_pack, dot11info, pack_datainfo, true);
                 }
             }
+
+            d11phy->raise_pending_alerts(in_pack, dot11info.get());
 
             // Look for DEAUTH floods
             if (dot11info->bssid_dot11 != NULL && (dot11info->subtype == packet_sub_disassociation ||
@@ -5796,8 +5808,8 @@ void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_
 
     std::shared_ptr<dot11_probed_ssid> probessid;
 
-    // Parse IE tags on probe req, assoc, reassoc
-    if (packet_dot11_ie_dissector(in_pack.get(), dot11info.get()) < 0) {
+    // Parse IE tags on probe req, assoc, reassoc; the classifier already did for (re)assoc
+    if (packet_dot11_ie_dissect_once(in_pack.get(), dot11info.get()) < 0) {
         return;
     }
 
@@ -6460,8 +6472,15 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
     clientdot11->set_last_bssid(bssiddev->get_macaddr());
 
     if (dot11info->type == packet_management) {
-        // Client-level assoc req advertisements
-        if (dot11info->subtype == packet_sub_association_req) {
+        // The client's own (re)association request, its IE tags dissected by the classifier;
+        // a failed dissection may have left them half parsed
+        const bool client_assoc_req =
+            (dot11info->subtype == packet_sub_association_req ||
+             dot11info->subtype == packet_sub_reassociation_req) &&
+            dot11info->source_mac == clientdev->get_macaddr() &&
+            dot11info->ie_dissect_result.value_or(0) > 0;
+
+        if (client_assoc_req) {
             if (dot11info->tx_power.parsed()) {
                 clientdot11->set_min_tx_power(dot11info->tx_power.min_power());
                 clientdot11->set_max_tx_power(dot11info->tx_power.max_power());
@@ -6475,18 +6494,13 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
                     clichannels->push_back(c);
             }
 
-            // TODO how often do we warn about MFP
-            if ((dot11info->rsn.parsed() && !dot11info->rsn.rsn_capability_mfp_supported()) &&
-                    alertracker->potential_alert(alert_noclientmfp_ref)) {
-                auto al = censor::format("IEEE80211 network BSSID {} client {} does not support "
-                    "management frame protection (MFP) which may ease client disassocation or "
-                    "deauthentication", client_record->get_bssid(), clientdev->get_macaddr());
-
-                alertracker->raise_alert(alert_noclientmfp_ref, in_pack,
-                        dot11info->bssid_mac, dot11info->source_mac,
-                        dot11info->dest_mac, dot11info->other_mac,
-                        dot11info->channel, al);
-            }
+            // A client without an RSN element, or a BSS without MFP, says nothing about MFP
+            if (dot11info->rsn.parsed() && !dot11info->rsn.rsn_capability_mfp_supported() &&
+                    alertracker->potential_alert(alert_noclientmfp_ref) &&
+                    bss_mfp_capable(bssiddot11, dot11info->ssid_csum) &&
+                    !dot11info->pending_alerts.push({dot11_pending_alert::kind::noclientmfp,
+                        bssiddev->get_macaddr(), clientdev->get_macaddr()}))
+                pending_alert_drops.fetch_add(1, std::memory_order_relaxed);
         }
 
     } else if (dot11info->type == packet_data) {
@@ -6625,6 +6639,59 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
         bssiddot11->get_associated_client_map()->insert(clientdev->get_macaddr(),
                 clientdev->get_tracker_key());
     }
+}
+
+bool kis_80211_phy::bss_mfp_capable(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
+        uint32_t ssid_csum) {
+    // The has_ checks keep a client-only device from growing empty maps
+    if (bssiddot11->has_advertised_ssid_map()) {
+        const auto adv_map = bssiddot11->get_advertised_ssid_map();
+        const auto i = adv_map->find(ssid_csum);
+        if (i != adv_map->end() && i->second != nullptr)
+            return std::static_pointer_cast<dot11_advertised_ssid>(i->second)->get_wpa_mfp_supported();
+    }
+
+    if (bssiddot11->has_responded_ssid_map()) {
+        const auto resp_map = bssiddot11->get_responded_ssid_map();
+        const auto i = resp_map->find(ssid_csum);
+        if (i != resp_map->end() && i->second != nullptr)
+            return std::static_pointer_cast<dot11_advertised_ssid>(i->second)->get_wpa_mfp_supported();
+    }
+
+    // A hidden BSS never names the SSID in its beacons.  The record is also set from probe
+    // responses, so it only stands for the BSS when it holds a hidden beacon; otherwise it's
+    // some other SSID's
+    if (bssiddot11->has_last_beaconed_ssid_record()) {
+        const auto last = bssiddot11->get_last_beaconed_ssid_record()->get_as<dot11_advertised_ssid>();
+        if (last != nullptr && last->get_ssid_cloaked())
+            return last->get_wpa_mfp_supported();
+    }
+
+    return false;
+}
+
+void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_pack,
+        dot11_packinfo* dot11info) {
+    for (const auto& a : dot11info->pending_alerts) {
+        switch (a.what) {
+            case dot11_pending_alert::kind::noclientmfp: {
+                if (!alertracker->potential_alert(alert_noclientmfp_ref))
+                    break;
+
+                auto al = censor::format("IEEE80211 network BSSID {} client {} does not support "
+                    "management frame protection (MFP), which the network supports; this may ease "
+                    "client disassociation or deauthentication", a.bssid, a.client);
+
+                alertracker->raise_alert(alert_noclientmfp_ref, in_pack,
+                        dot11info->bssid_mac, dot11info->source_mac,
+                        dot11info->dest_mac, dot11info->other_mac,
+                        dot11info->channel, al);
+                break;
+            }
+        }
+    }
+
+    dot11info->pending_alerts.clear();
 }
 
 // Lock order: device pair lock (held by process_client) -> holders mutex, taken only when a
@@ -7755,6 +7822,17 @@ int kis_80211_phy::timetracker_event(int eventid) {
             _MSG_INFO("Wi-Fi rate history (dot11.rate_history.enabled) reached its maximum of {} clients; "
                     "expiring the histories of the least recently active clients so new clients "
                     "get one.  Raise dot11.rate_history.max_clients to keep more.", rate_history_max_clients);
+        }
+    }
+
+    if (eventid == pending_alert_timer) {
+        const auto drops = pending_alert_drops.load(std::memory_order_relaxed);
+
+        if (drops != pending_alert_drops_logged) {
+            _MSG_ERROR("Wi-Fi dropped {} alerts because more were decided on one packet than "
+                    "its queue of {} holds.",
+                    drops - pending_alert_drops_logged, dot11_pending_alert::max_entries);
+            pending_alert_drops_logged = drops;
         }
     }
 

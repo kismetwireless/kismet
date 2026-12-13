@@ -3111,6 +3111,13 @@ int kis_80211_phy::packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo
     return 1;
 }
 
+int kis_80211_phy::packet_dot11_ie_dissect_once(kis_packet* in_pack, dot11_packinfo* packinfo) {
+    if (!packinfo->ie_dissect_result.has_value())
+        packinfo->ie_dissect_result = packet_dot11_ie_dissector(in_pack, packinfo);
+
+    return *packinfo->ie_dissect_result;
+}
+
 std::shared_ptr<kis_datachunk> kis_80211_phy::DecryptWEP(const std::shared_ptr<dot11_packinfo>& in_packinfo,
         const std::shared_ptr<kis_datachunk>& in_chunk,
         unsigned char *in_key, int in_key_len,
