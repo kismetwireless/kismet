@@ -566,7 +566,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "Association or authentication elements shaped to reach memory-safety bugs in "
                 "MediaTek's proprietary mt_wifi access point driver, as published in the "
                 "SAEnguine research (https://subjective.work/blog/saenguine/en.html): RSN "
-                "elements whose cipher, AKM or PMKID counts exceed the element, and OWE "
+                "elements whose cipher, AKM or PMKID counts exceed the element, (re)association "
+                "requests with more than one RSN element, and OWE "
                 "Diffie-Hellman elements whose key doesn't match its group.  Likely an exploit "
                 "attempt, not proven.",
                 phyid);
@@ -592,15 +593,19 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     alert_wpsassocbypass_ref =
         alertracker->activate_configured_alert("WPSASSOCBYPASS",
                 "EXPLOIT", kis_alert_severity::high,
-                "A station asked to join an RSN (WPA2/WPA3) network with a WPS element in its "
-                "association or reassociation request, where the network expects no WPS "
-                "enrollment: its last cleanly parsed beacon carried no WPS element, it allows only SAE or "
-                "OWE, or it requires management frame protection.  MediaTek's "
-                "proprietary mt_wifi access point driver skips its RSN checks for such requests and "
-                "admits the station without the network's security, as published in the SAEnguine "
-                "research (https://subjective.work/blog/saenguine/en.html).  Raised at medium "
-                "severity when the network's last beacon did carry WPS (some clients add a WPS element "
-                "next to their RSN element).  Likely an exploit attempt, not proven.",
+                "A station sent an association or reassociation request with a WPS element no WPS "
+                "enrollee sends, or to a network that expects no WPS enrollment.  High severity: a "
+                "WPS element without the Version or Request Type attribute or with an all-zero "
+                "UUID-E; WPS with an RSN element naming SAE or OWE or requiring management frame "
+                "protection; WPS with any RSN element, or WPS alone, to a network that allows only "
+                "SAE or OWE or requires management frame protection.  Medium severity: WPS with a "
+                "WPA2 RSN element (some clients add one); WPS alone to an RSN network whose last "
+                "cleanly parsed beacon carried no WPS element; WPS alone to a WPA3-only network "
+                "whose beacons do carry WPS.  MediaTek's proprietary mt_wifi access point driver "
+                "skips its RSN checks for requests with a WPS element and admits the station "
+                "without the network's security, as published in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html).  Likely an exploit attempt, "
+                "not proven.",
                 phyid);
     alert_oweassoccrash_ref =
         alertracker->activate_configured_alert("OWEASSOCCRASH",
@@ -6793,8 +6798,8 @@ void kis_80211_phy::check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_de
 
     const auto& req = dot11info->ids_elements;
     const auto bss = bssiddot11->bss_sec;
-    // Missing elements only count in an uncut request; an AP that stops at the first
-    // overrunning element sees just the elements before it, as the walk does
+    // Missing elements and attributes only count in an uncut request; an AP that stops at the
+    // first overrunning element sees just the elements before it, as the walk does
     const auto w = dot11_ids::check_wps_assoc(req, dot11info->frame_uncut, bss);
 
     if (w.fault == dot11_ids::wps_assoc_fault::none)
@@ -6835,27 +6840,40 @@ void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_p
                 if (!alertracker->potential_alert(alert_wpsassocbypass_ref))
                     break;
 
-                const auto fault = static_cast<wps_assoc_fault>(a.reason);
-                const bool bss_wps = a.flags & pending_bss_wps;
-                const std::string_view beacons = bss_wps ? "  Its last beacon carried a WPS element anyway." :
+                constexpr std::string_view wpa3_bss = "The network allows only SAE or OWE, or requires "
+                    "management frame protection, where WPS isn't allowed.";
+
+                // An unclean beacon can set the WPS flag, and only a clean one clears it
+                const std::string_view beacons = (a.flags & pending_bss_wps) ?
+                    "  A beacon carried a WPS element anyway." :
                     "  Its last cleanly parsed beacon carried no WPS element.";
 
                 std::string why;
-                switch (fault) {
-                    case wps_assoc_fault::wps_not_advertised:
-                        why = "The network uses RSN and its last cleanly parsed beacon carried no WPS element.";
+                switch (static_cast<wps_assoc_fault>(a.reason)) {
+                    case wps_assoc_fault::malformed_wps:
+                        why = "Its WPS element is malformed: WPS enrollees carry the Version and "
+                            "Request Type attributes, and none sends an all-zero UUID-E.";
                         break;
-                    case wps_assoc_fault::sae_owe_only:
-                        why = fmt::format("The network allows only SAE or OWE, where WPS isn't "
-                                "allowed.{}", beacons);
+                    case wps_assoc_fault::wps_with_wpa3_rsn:
+                        if (a.weaker)
+                            why = "Its RSN element names SAE, and WPS doesn't go with SAE; the network allows "
+                                "PSK too and advertises WPS, and some transition-mode clients add a WPS "
+                                "element next to their RSN element.";
+                        else
+                            why = "An RSN element in it names SAE or OWE, or requires management frame "
+                                "protection, and WPS goes with neither.";
                         break;
-                    case wps_assoc_fault::mfp_required:
-                        why = fmt::format("The network requires management frame protection, where "
-                                "WPS isn't allowed.{}", beacons);
+                    case wps_assoc_fault::wps_to_wpa3_bss:
+                        why = fmt::format("{}{}", wpa3_bss, beacons);
                         break;
                     case wps_assoc_fault::wps_with_rsn:
-                        why = "The network advertises WPS, but WPS enrollees send no RSN element; "
-                            "some clients add a WPS element anyway.";
+                        if (a.weaker)
+                            why = "WPS enrollees send no RSN element; some clients add a WPS element next to theirs.";
+                        else
+                            why = fmt::format("WPS enrollees send no RSN element.  {}", wpa3_bss);
+                        break;
+                    case wps_assoc_fault::wps_to_rsn_bss_without_wps:
+                        why = "The network uses RSN and its last cleanly parsed beacon carried no WPS element.";
                         break;
                     case wps_assoc_fault::none:
                         break;

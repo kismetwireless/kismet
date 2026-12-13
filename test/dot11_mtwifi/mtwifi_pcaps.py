@@ -4,7 +4,8 @@
 # MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, and the BADFIXLENIE and LONGSSID extensions), and
 # the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH).
 # Raw 802.11 (DLT 105) without FCS, or radiotap (DLT 127) for the FCS scenarios.  Written
-# from the frame layouts in 802.11-2020, not from the published proof of concept.
+# from the frame layouts in 802.11-2020, not from the published proof of concept (except
+# WPS_LONG, which keeps the published element's bytes).
 # Usage: mtwifi_pcaps.py <scenario> <outdir>
 # Locally administered MACs and the SSID "test-net" only.
 import struct, sys
@@ -166,6 +167,15 @@ def rsn_akms(akms, caps):
 # WPS with no attributes, and with version 1.0 and request type 1 (enrollee)
 WPS_MIN = ie(221, b"\x00\x50\xf2\x04")
 WPS_SHORT = ie(221, b"\x00\x50\xf2\x04\x10\x4a\x00\x01\x10\x10\x3a\x00\x01\x01")
+# Version of length 0, then request type 1
+WPS_ZERO_LEN_VERSION = ie(221, b"\x00\x50\xf2\x04\x10\x4a\x00\x00\x10\x3a\x00\x01\x01")
+# What wpa_supplicant sends: version 1.0, request type 1, WFA vendor extension with Version2 2.0
+WPS_SUPPLICANT = ie(221, b"\x00\x50\xf2\x04\x10\x4a\x00\x01\x10\x10\x3a\x00\x01\x01" +
+                    b"\x10\x49\x00\x06\x00\x37\x2a\x00\x01\x20")
+# Version, request type 0, config methods and an all-zero UUID-E, as the published element
+# writes it: its length of 29 ends 5 bytes into the UUID, and the other 11 zero bytes follow it
+WPS_LONG = bytes([0xdd, 0x1d]) + b"\x00\x50\xf2\x04\x10\x4a\x00\x01\x10\x10\x3a\x00\x01\x00" + \
+    b"\x10\x08\x00\x02\x31\x48\x10\x47\x00\x10" + b"\x00" * 16
 # P2P with a P2P capability attribute
 P2P_IE = ie(221, b"\x50\x6f\x9a\x09\x02\x02\x00\x25\x00")
 OWE_DH = owe_dh(19, 32)
@@ -198,6 +208,7 @@ SAE_BSS = rsn_akms([AKM_SAE], MFPC | MFPR)
 OWE_BSS = rsn_akms([AKM_OWE], MFPC)
 PSK_REQ = rsn_akms([AKM_PSK], MFPC)
 SAE_REQ = rsn_akms([AKM_SAE], MFPC | MFPR)
+TRANS_BSS = rsn_akms([AKM_PSK, AKM_SAE], MFPC)
 
 # Partial elements at the end of an uncut request (dd04: a vendor element 2 bytes short), and a
 # vendor element whose length runs past the end, swallowing the whole elements after it
@@ -271,6 +282,54 @@ def build_assoc_checks(name, t):
         return [adv_probe_resp(t - 10 * MS, SSID, PSK_BSS), assoc_with(t, WPS_SHORT)]
     if name == "wps_hidden":
         return adv_beacons(b"", PSK_BSS) + [assoc_with(t, WPS_SHORT)]
+    if name == "wps_long_sae_mfpr":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, SAE_REQ + WPS_LONG)]
+    if name == "wps_short_sae":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, SAE_REQ + WPS_SHORT)]
+    if name == "wps_short_psk_rsn_sae_only_bss":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, PSK_REQ + WPS_SHORT)]
+    if name == "wps_short_no_rsn_sae_only_bss":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, WPS_SHORT)]
+    if name == "wps_short_sae_cut_after_rsn_and_wps":
+        return adv_beacons(SSID, SAE_BSS) + [cut(assoc_with(t, SAE_REQ + WPS_SHORT + EXT_CAPS), 4)]
+    if name == "wps_zero_len_version":
+        return adv_beacons(SSID, PSK_BSS, WPS_SHORT) + [assoc_with(t, WPS_ZERO_LEN_VERSION)]
+    if name == "wps_enrollee_wpa2":
+        return adv_beacons(SSID, PSK_BSS, WPS_SHORT) + [assoc_with(t, WPS_SUPPLICANT)]
+    if name == "wps_min_cut":
+        return adv_beacons(SSID, PSK_BSS) + [cut(assoc_with(t, WPS_MIN), 2)]
+    if name == "wps_min_open_bss":
+        return adv_beacons(SSID, b"") + [assoc_with(t, WPS_MIN)]
+    # A forged probe response from the BSSID just before the request changes nothing the
+    # beacons said about RSN or P2P
+    if name == "wps_forged_open_probe_resp":
+        return adv_beacons(SSID, SAE_BSS) + [adv_probe_resp(t - 10 * MS, SSID, b""),
+                                            assoc_with(t, SAE_REQ + WPS_MIN)]
+    if name == "wps_forged_p2p_probe_resp":
+        return adv_beacons(SSID, PSK_BSS) + [adv_probe_resp(t - 10 * MS, SSID, PSK_BSS, P2P_IE),
+                                            assoc_with(t, PSK_REQ + WPS_SHORT + P2P_IE)]
+    # Nor one adding PSK to an SAE-only BSS without MFPR, which would make it look like transition mode
+    if name == "wps_forged_psk_probe_resp_sae_bss":
+        return adv_beacons(SSID, rsn_akms([AKM_SAE], MFPC)) + [adv_probe_resp(t - 10 * MS, SSID, TRANS_BSS),
+                                                               assoc_with(t, WPS_SHORT)]
+    # A harmless RSN element first doesn't hide the SAE one after it
+    if name == "wps_decoy_psk_rsn_then_sae":
+        return adv_beacons(SSID, PSK_BSS, WPS_SHORT) + [assoc_with(t, PSK_REQ + SAE_REQ + WPS_SHORT)]
+    # Wi-Fi Direct R2: WPS provisioning to a group owner requiring SAE and MFP, then its SAE join
+    if name == "wps_p2p_sae_go":
+        return adv_beacons(SSID, SAE_BSS, P2P_IE) + [assoc_with(t, WPS_SUPPLICANT + P2P_IE),
+                                                    assoc_with(t + 1_100 * MS, SAE_REQ + WPS_SUPPLICANT + P2P_IE)]
+    # A transition-mode client joining with SAE that adds an enrollee's WPS element
+    if name == "wps_sae_transition_wps_bss":
+        return adv_beacons(SSID, TRANS_BSS, WPS_SHORT) + [assoc_with(t, rsn_akms([AKM_SAE], MFPC) + WPS_SUPPLICANT)]
+    if name == "wps_rsn_beacons_cut":
+        return [cut(b, 3) for b in adv_beacons(SSID, PSK_BSS)] + [assoc_with(t, PSK_REQ + WPS_SHORT)]
+
+    # Duplicate RSN elements (MTWIFIIELEN), a harmless one first
+    if name == "rsn_dup_assoc":
+        return adv_beacons(SSID, PSK_BSS) + [assoc_with(t, PSK_REQ + PSK_REQ)]
+    if name == "rsn_dup_decoy_sae_caps0":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, PSK_REQ + rsn_akms([AKM_SAE], 0))]
 
     # OWEASSOCCRASH
     if name == "owe_psk_owe":
@@ -283,6 +342,8 @@ def build_assoc_checks(name, t):
     if name == "owe_sae_owe_then_wps":
         return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, rsn_akms([AKM_SAE, AKM_OWE], MFPC | MFPR)),
                                             assoc_with(t + 1_100 * MS, SAE_REQ + WPS_MIN)]
+    if name == "owe_sae_owe_wps_one_frame":
+        return adv_beacons(SSID, SAE_BSS) + [assoc_with(t, rsn_akms([AKM_SAE, AKM_OWE], MFPC | MFPR) + WPS_SHORT)]
     if name == "owe_client_dh":
         return adv_beacons(SSID, OWE_BSS) + [assoc_with(t, rsn_akms([AKM_OWE], MFPC) + OWE_DH)]
     if name == "owe_cut_nodh":

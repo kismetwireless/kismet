@@ -21,9 +21,11 @@
 
 #include "config.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #include "wire_order.h"
@@ -45,8 +47,10 @@ namespace detail {
         return kismet::load_le<uint16_t>(reinterpret_cast<const uint8_t *>(v.data()) + pos);
     }
 
-    inline uint16_t be16(std::string_view v, size_t pos) {
-        return kismet::load_be<uint16_t>(reinterpret_cast<const uint8_t *>(v.data()) + pos);
+    // Byte by byte, so it's usable in constant expressions
+    constexpr uint16_t be16(std::string_view v, size_t pos) {
+        const std::array<uint8_t, 2> b{u8(v, pos), u8(v, pos + 1)};
+        return kismet::load_be<uint16_t>(std::span<const uint8_t, 2>{b});
     }
 }
 
@@ -286,9 +290,56 @@ constexpr bool vendor_element_is(uint8_t tag, std::string_view body, std::string
         body.substr(0, oui_type.size()) == oui_type;
 }
 
+// WPS attributes (WSC 2.0 12: big-endian type, length, value) across a frame's WPS elements
+inline constexpr uint16_t wps_attr_version = 0x104a;
+inline constexpr uint16_t wps_attr_request_type = 0x103a;
+inline constexpr uint16_t wps_attr_uuid_e = 0x1047;
+inline constexpr size_t wps_uuid_len = 16;
+
+struct wps_attr_summary {
+    // A whole Version and Request Type attribute, of length 1 or more
+    bool version = false;
+    bool request_type = false;
+    // A whole UUID-E of 16 zero bytes
+    bool zero_uuid = false;
+};
+
+// body: a WPS element body after its OUI and type.  An attribute running past the element ends
+// the element's walk; the next WPS element starts a fresh one
+constexpr void note_wps_attrs(wps_attr_summary& s, std::string_view body) {
+    constexpr size_t attr_hdr_len = 4;
+    size_t pos = 0;
+
+    while (body.size() - pos >= attr_hdr_len) {
+        const uint16_t type = detail::be16(body, pos);
+        const size_t len = detail::be16(body, pos + 2);
+        pos += attr_hdr_len;
+
+        if (body.size() - pos < len)
+            return;
+
+        const auto value = body.substr(pos, len);
+        if (type == wps_attr_version && len >= 1)
+            s.version = true;
+        else if (type == wps_attr_request_type && len >= 1)
+            s.request_type = true;
+        else if (type == wps_attr_uuid_e && len == wps_uuid_len &&
+                value.find_first_not_of('\0') == std::string_view::npos)
+            s.zero_uuid = true;
+
+        pos += len;
+    }
+}
+
+constexpr bool wps_attrs_malformed(const wps_attr_summary& s) {
+    return !s.version || !s.request_type || s.zero_uuid;
+}
+
 // Elements the association checks look for anywhere in a frame
 struct element_presence {
     bool wps = false;
+    // Only walk_ies reads the attributes
+    wps_attr_summary wps_attrs;
     bool p2p = false;
     bool ssid_seen = false;
     // The first SSID element is empty or all NUL
@@ -341,6 +392,11 @@ enum class ie_walk_end : uint8_t {
     fils_session,
 };
 
+inline constexpr size_t rsn_version_len = 2;
+
+// Defined after summarize_rsn
+inline bool rsn_names_wpa3(std::string_view rsn);
+
 // What one walk over a frame's elements found; the views point into the walked bytes, so the
 // caller keeps those alive
 struct ie_walk {
@@ -350,6 +406,11 @@ struct ie_walk {
     // The bodies of the first RSN element and the first OWE Diffie-Hellman parameter element
     // (from its extension id on), when they were captured whole
     std::optional<std::string_view> rsn;
+    // Whole RSN elements, saturating; after the first, only those with a version field, so a
+    // stray FCS read as elements rarely counts
+    uint8_t rsn_count = 0;
+    // A whole RSN element after the first names SAE or OWE or requires MFP
+    bool later_rsn_wpa3 = false;
     std::optional<std::string_view> owe_dh;
     // The length of the first HT Operation element that isn't 22 bytes
     std::optional<uint8_t> bad_ht_op_len;
@@ -371,7 +432,12 @@ inline ie_walk walk_ies(std::string_view ies, ie_walk_end end = ie_walk_end::bod
 
         const auto body = ies.substr(pos + 2, len);
 
-        if (tag == element_rsn && !r.rsn.has_value()) {
+        if (tag == element_rsn && r.rsn_count < UINT8_MAX && (r.rsn_count == 0 || len >= rsn_version_len))
+            r.rsn_count++;
+
+        if (tag == element_rsn && r.rsn.has_value()) {
+            r.later_rsn_wpa3 = r.later_rsn_wpa3 || rsn_names_wpa3(body);
+        } else if (tag == element_rsn) {
             r.rsn = body;
             fils = end == ie_walk_end::fils_session && rsn_has_fils_akm(body);
         } else if (tag == element_extension && len >= 1 && detail::u8(body, 0) == extension_owe_dh &&
@@ -381,6 +447,8 @@ inline ie_walk walk_ies(std::string_view ies, ie_walk_end end = ie_walk_end::bod
             r.bad_ht_op_len = len;
 
         note_presence(r.presence, tag, body);
+        if (vendor_element_is(tag, body, wps_oui_type))
+            note_wps_attrs(r.presence.wps_attrs, body.substr(wps_oui_type.size()));
 
         pos += 2 + len;
 
@@ -553,11 +621,23 @@ inline rsn_summary summarize_rsn(std::string_view rsn) {
     return r;
 }
 
+// SAE or OWE among the AKMs, or MFP required: WPS goes with neither
+constexpr bool rsn_names_wpa3(const rsn_summary& r) {
+    return (r.akms_read && (r.akms & (akm_flag::sae | akm_flag::ft_sae | akm_flag::owe))) ||
+        (r.capabilities.value_or(0) & rsn_cap_mfpr);
+}
+
+inline bool rsn_names_wpa3(std::string_view rsn) {
+    return rsn_names_wpa3(summarize_rsn(rsn));
+}
+
 // What the association checks use from one frame's elements
 struct element_summary {
     element_presence presence;
     bool rsn_present = false;
+    // The first RSN element
     rsn_summary rsn;
+    bool later_rsn_wpa3 = false;
     bool owe_dh = false;
 };
 
@@ -567,6 +647,7 @@ inline element_summary summarize_elements(const ie_walk& w) {
     s.rsn_present = w.rsn.has_value();
     if (w.rsn.has_value())
         s.rsn = summarize_rsn(*w.rsn);
+    s.later_rsn_wpa3 = w.later_rsn_wpa3;
     s.owe_dh = w.owe_dh.has_value();
     return s;
 }
@@ -582,13 +663,14 @@ namespace bss_flag {
     inline constexpr uint16_t group_wep = 0x0040;
     inline constexpr uint16_t mfpc = 0x0080;
     inline constexpr uint16_t mfpr = 0x0100;
-    inline constexpr uint16_t p2p = 0x0200;
+    inline constexpr uint16_t rsn_bits = rsn | akm_psk | akm_sae | akm_owe | akm_other | group_wep | mfpc | mfpr;
     // Only beacons set these: a beacon was seen, the SSID is hidden (a probe response names
-    // it), and WPS, which is judged from beacons
+    // it), and WPS and P2P, which are judged from beacons
     inline constexpr uint16_t beaconed = 0x0001;
+    inline constexpr uint16_t p2p = 0x0200;
     inline constexpr uint16_t hidden = 0x0400;
     inline constexpr uint16_t wps = 0x0800;
-    inline constexpr uint16_t beacon_only = beaconed | hidden | wps;
+    inline constexpr uint16_t beacon_only = beaconed | p2p | hidden | wps;
 }
 
 constexpr uint16_t bss_profile_flags(const element_summary& e, bool beacon) {
@@ -613,11 +695,10 @@ constexpr uint16_t bss_profile_flags(const element_summary& e, bool beacon) {
             f |= bss_flag::mfpr;
     }
 
-    if (e.presence.p2p)
-        f |= bss_flag::p2p;
-
     if (beacon) {
         f |= bss_flag::beaconed;
+        if (e.presence.p2p)
+            f |= bss_flag::p2p;
         if (e.presence.hidden_ssid)
             f |= bss_flag::hidden;
         if (e.presence.wps)
@@ -627,10 +708,15 @@ constexpr uint16_t bss_profile_flags(const element_summary& e, bool beacon) {
     return f;
 }
 
-// A probe response keeps what only beacons say
+// A probe response keeps what only beacons say, and after a beacon changes nothing: anyone can
+// send one from the BSSID, and an open, non-P2P or transition-mode profile would quiet the WPS
+// checks.  Before any beacon, the last probe response sets the RSN bits
 constexpr uint16_t merge_bss_profile(uint16_t old_flags, uint16_t new_flags, bool beacon) {
     if (beacon)
         return new_flags;
+
+    if (old_flags & bss_flag::beaconed)
+        return old_flags;
 
     return static_cast<uint16_t>((new_flags & ~bss_flag::beacon_only) | (old_flags & bss_flag::beacon_only));
 }
@@ -651,18 +737,22 @@ constexpr uint16_t next_bss_profile(uint16_t old_flags, const element_summary& e
     return old_flags;
 }
 
-// WPSASSOCBYPASS: a (re)association request with a WPS element to a BSS that expects none;
-// mt_wifi skips its RSN checks for such requests (SAEnguine 3.1.1)
+// WPSASSOCBYPASS: a (re)association request with a WPS element that no WPS enrollee sends, or
+// to a BSS that expects none; mt_wifi skips its RSN checks for such requests (SAEnguine 3.1.1).
+// Checked in this order, one fault per request
 enum class wps_assoc_fault : uint8_t {
     none,
-    // The BSS uses RSN and its last clean beacon carried no WPS element
-    wps_not_advertised,
-    // The BSS allows only SAE and OWE, where WPS isn't allowed (WPS 2.0)
-    sae_owe_only,
-    // The BSS requires management frame protection, where WPS isn't allowed
-    mfp_required,
-    // The BSS advertises WPS, but the request carries an RSN element too
+    // (a) Without a whole Version or Request Type attribute, or with an all-zero UUID-E
+    malformed_wps,
+    // (b) With an RSN element naming SAE or OWE or requiring MFP, where WPS isn't allowed;
+    // medium for a transition-mode client's SAE join with an enrollee's WPS element
+    wps_with_wpa3_rsn,
+    // (d) Without RSN, to a BSS that allows only SAE and OWE or requires MFP
+    wps_to_wpa3_bss,
+    // (c) With any other RSN element; WPS enrollees send none
     wps_with_rsn,
+    // (e) Without RSN, to an RSN BSS whose last clean beacon carried no WPS element
+    wps_to_rsn_bss_without_wps,
 };
 
 struct wps_assoc_check {
@@ -671,33 +761,58 @@ struct wps_assoc_check {
     bool high = false;
 };
 
-// judged: the request was uncut, so elements missing before any bad length are missing; bss:
-// the profile from the BSS's last clean beacon, which says whether that beacon carried WPS
-constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool judged, uint16_t bss) {
-    if (!judged || !req.presence.wps)
+// A transition-mode client joining with SAE: one RSN element naming SAE without OWE or MFPR, an
+// enrollee's WPS attributes, to a BSS beaconing PSK, SAE and WPS
+constexpr bool wps_sae_transition_join(const element_summary& req, uint16_t bss) {
+    constexpr uint16_t transition_wps = bss_flag::beaconed | bss_flag::akm_psk | bss_flag::akm_sae | bss_flag::wps;
+
+    return req.rsn_present && !req.later_rsn_wpa3 && req.rsn.akms_read &&
+        (req.rsn.akms & (akm_flag::sae | akm_flag::ft_sae)) && !(req.rsn.akms & akm_flag::owe) &&
+        !(req.rsn.capabilities.value_or(0) & rsn_cap_mfpr) && !wps_attrs_malformed(req.presence.wps_attrs) &&
+        (bss & transition_wps) == transition_wps;
+}
+
+// uncut: elements and attributes missing before any bad length are missing, as for an AP that
+// stops there; what two whole elements show counts in a cut request too.  bss: the profile from
+// the BSS's last clean beacon.  (a) and (b) are judged on the request alone, so no frame sent
+// from the BSSID can quiet them, except a P2P group owner's beacons for (b)
+constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool uncut, uint16_t bss) {
+    using enum wps_assoc_fault;
+
+    if (!req.presence.wps)
         return {};
 
-    if (!(bss & bss_flag::beaconed) || !(bss & bss_flag::rsn))
-        return {};
+    if (uncut && wps_attrs_malformed(req.presence.wps_attrs))
+        return {malformed_wps, true};
 
-    // Wi-Fi Direct joins use WPS
+    // Wi-Fi Direct provisioning and joins use WPS, to a group owner whose beacons say P2P
     if (req.presence.p2p && (bss & bss_flag::p2p))
         return {};
 
-    const bool sae_owe_only = (bss & (bss_flag::akm_sae | bss_flag::akm_owe)) &&
-        !(bss & (bss_flag::akm_psk | bss_flag::akm_other));
-    const bool mfpr = bss & bss_flag::mfpr;
+    if ((req.rsn_present && rsn_names_wpa3(req.rsn)) || req.later_rsn_wpa3)
+        return {wps_with_wpa3_rsn, !wps_sae_transition_join(req, bss)};
+
+    const bool beaconed = bss & bss_flag::beaconed;
+
+    // The rest needs a clean beacon; an open or WEP network has no RSN checks to bypass
+    if (!beaconed || !(bss & bss_flag::rsn))
+        return {};
+
+    const bool bss_wpa3 =
+        ((bss & (bss_flag::akm_sae | bss_flag::akm_owe)) && !(bss & (bss_flag::akm_psk | bss_flag::akm_other))) ||
+        (bss & bss_flag::mfpr);
     const bool bss_wps = bss & bss_flag::wps;
 
-    const auto fault =
-        sae_owe_only ? wps_assoc_fault::sae_owe_only :
-        mfpr ? wps_assoc_fault::mfp_required :
-        !bss_wps ? wps_assoc_fault::wps_not_advertised :
-        req.rsn_present ? wps_assoc_fault::wps_with_rsn :
-        wps_assoc_fault::none;
+    if (uncut && !req.rsn_present && bss_wpa3)
+        return {wps_to_wpa3_bss, !bss_wps};
 
-    // Never high when the beacon carried WPS
-    return {fault, fault != wps_assoc_fault::none && !bss_wps};
+    if (req.rsn_present)
+        return {wps_with_rsn, bss_wpa3};
+
+    if (uncut && !bss_wps)
+        return {wps_to_rsn_bss_without_wps, false};
+
+    return {};
 }
 
 // OWEASSOCCRASH: a (re)association request listing OWE (00-0F-AC:18) among several AKMs (the

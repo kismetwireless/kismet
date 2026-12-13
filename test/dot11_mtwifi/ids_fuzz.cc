@@ -68,6 +68,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (w.bad_ht_op_len == ht_operation_len)
         abort();
 
+    // Every counted RSN element is a whole one: 2 bytes at least
+    if (w.rsn.has_value() != (w.rsn_count > 0) || static_cast<size_t>(w.rsn_count) * 2 > len)
+        abort();
+
+    // The body as a WPS element's attributes: each one found is whole and at least 1 byte long
+    wps_attr_summary wps_attrs;
+    note_wps_attrs(wps_attrs, body);
+    if ((wps_attrs.version || wps_attrs.request_type) && len < 5)
+        abort();
+    if (wps_attrs.zero_uuid && len < 4 + wps_uuid_len)
+        abort();
+
     // Stopping at a FILS session only drops what came after it, and only after a FILS AKM
     const auto wf = walk_ies(body, ie_walk_end::fils_session);
     const bool same = wf.clean == w.clean && wf.owe_dh == w.owe_dh && wf.bad_ht_op_len == w.bad_ht_op_len;
@@ -101,6 +113,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             static_cast<uint16_t>(len > 1 ? (data[1] << 8) | data[len] : 0), flags & 4);
     if ((bss_profile_flags(req, false) & bss_flag::beacon_only) != 0)
         abort();
+    // A probe response never changes what only beacons say, and after a beacon leaves the RSN
+    // bits as they were; before one it sets them
+    const uint16_t probed = merge_bss_profile(bss, bss_profile_flags(req, false), false);
+    if ((probed & bss_flag::beacon_only) != (bss & bss_flag::beacon_only))
+        abort();
+    if ((bss & bss_flag::beaconed) ? (probed != bss) :
+            ((probed & bss_flag::rsn_bits) != (bss_profile_flags(req, false) & bss_flag::rsn_bits)))
+        abort();
+    if (next_bss_profile(bss, req, false, true, true) != probed)
+        abort();
+    if (w.later_rsn_wpa3 && w.rsn_count < 2)
+        abort();
 
     // A cut frame changes nothing, and one without a clean walk adds at most the WPS flag
     if (next_bss_profile(bss, req, flags & 2, false, flags & 8) != bss)
@@ -113,12 +137,62 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             merge_bss_profile(bss, bss_profile_flags(req, flags & 2), flags & 2))
         abort();
 
-    // The BSS profile says whether its last clean beacon carried WPS
+    // The WPS tiers: what each needs from the request and the BSS
     const auto wa = check_wps_assoc(req, judged, bss);
-    if (wa.fault != wps_assoc_fault::none &&
-            (!judged || !req.presence.wps || !(bss & bss_flag::rsn) || !(bss & bss_flag::beaconed)))
+    const bool beaconed = bss & bss_flag::beaconed;
+    // Only a P2P group owner's beacons exempt a request; (a) and (b) need nothing else from the
+    // BSS, the others a beaconed RSN BSS
+    const bool p2p_excluded = req.presence.p2p && (bss & bss_flag::p2p);
+    const bool rsn_bss = beaconed && (bss & bss_flag::rsn);
+    const bool req_wpa3 = (req.rsn_present && rsn_names_wpa3(req.rsn)) || req.later_rsn_wpa3;
+    const bool malformed = judged && wps_attrs_malformed(req.presence.wps_attrs);
+    if (wa.fault != wps_assoc_fault::none && !req.presence.wps)
         abort();
-    if (wa.high && (bss & bss_flag::wps))
+    if (req.later_rsn_wpa3 && !req.rsn_present)
+        abort();
+    switch (wa.fault) {
+        case wps_assoc_fault::malformed_wps:
+            if (!malformed || !wa.high)
+                abort();
+            break;
+        case wps_assoc_fault::wps_with_wpa3_rsn:
+            if (!req_wpa3 || malformed || p2p_excluded || wa.high == wps_sae_transition_join(req, bss))
+                abort();
+            // Medium only with a whole MFPR-free SAE element and valid attributes, to a beaconed
+            // BSS saying PSK, SAE and WPS
+            if (!wa.high && (req.later_rsn_wpa3 || (req.rsn.capabilities.value_or(0) & rsn_cap_mfpr) ||
+                        wps_attrs_malformed(req.presence.wps_attrs) || !beaconed || !(bss & bss_flag::wps) ||
+                        !(bss & bss_flag::akm_psk)))
+                abort();
+            break;
+        case wps_assoc_fault::wps_to_wpa3_bss:
+            if (!judged || req.rsn_present || !rsn_bss || p2p_excluded || req_wpa3 ||
+                    wa.high == static_cast<bool>(bss & bss_flag::wps))
+                abort();
+            break;
+        case wps_assoc_fault::wps_with_rsn:
+            if (!req.rsn_present || req_wpa3 || p2p_excluded || !rsn_bss)
+                abort();
+            break;
+        case wps_assoc_fault::wps_to_rsn_bss_without_wps:
+            if (!judged || req.rsn_present || !rsn_bss || (bss & bss_flag::wps) || p2p_excluded || wa.high)
+                abort();
+            break;
+        case wps_assoc_fault::none:
+            // Quiet only without WPS, for a P2P join, or for an enrollee of valid attributes
+            // and no RSN element; any RSN element to a beaconed RSN BSS is judged
+            if (req.presence.wps && (malformed ||
+                        (!p2p_excluded && (req_wpa3 || (req.rsn_present && rsn_bss)))))
+                abort();
+            break;
+    }
+    // A cut request only loses what absence decides
+    const auto wc = check_wps_assoc(req, false, bss);
+    if (wc.fault != wps_assoc_fault::none && wc.fault != wps_assoc_fault::wps_with_wpa3_rsn &&
+            wc.fault != wps_assoc_fault::wps_with_rsn)
+        abort();
+    if (req.presence.wps && wc.fault == wps_assoc_fault::none && !p2p_excluded &&
+            (req_wpa3 || (req.rsn_present && rsn_bss)))
         abort();
 
     const auto oa = check_owe_assoc(req, flags & 1);

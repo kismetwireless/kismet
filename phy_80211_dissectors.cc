@@ -3375,6 +3375,17 @@ void kis_80211_phy::check_ids_elements(kis_packet *in_pack, const dot11_packinfo
                     what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
     };
 
+    // A station sends one RSN element; the checks read the first, and an AP may act on another.
+    // Whole elements only, so a cut request counts too
+    const bool dup_rsn = kind == ids_ie_frame::assoc_request && walk.rsn_count > 1 &&
+        alertracker->potential_alert(alert_mtwifi_ielen_ref);
+    const auto dup_rsn_text = [&]() {
+        return censor::format("carries {}{} RSN elements, where a station sends one.",
+                static_cast<unsigned int>(walk.rsn_count),
+                walk.rsn_count == UINT8_MAX ? " or more" : "");
+    };
+    bool dup_rsn_raised = false;
+
     if (walk.rsn.has_value()) {
         const auto c = dot11_ids::check_rsn_counts(*walk.rsn);
 
@@ -3387,11 +3398,17 @@ void kis_80211_phy::check_ids_elements(kis_packet *in_pack, const dot11_packinfo
                 c.fault == rsn_count_fault::akm ? "AKM suite" : "PMKID";
 
             raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an RSN element of {} bytes "
-                        "whose {} count of {} doesn't fit in the {} bytes left in it.", frame_name,
+                        "whose {} count of {} doesn't fit in the {} bytes left in it.{}{}", frame_name,
                         packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
-                        walk.rsn->size(), list, c.count, c.room));
+                        walk.rsn->size(), list, c.count, c.room, dup_rsn ? "  It " : "",
+                        dup_rsn ? dup_rsn_text() : censor::marked_string{}));
+            dup_rsn_raised = dup_rsn;
         }
     }
+
+    if (dup_rsn && !dup_rsn_raised)
+        raise_ielen(censor::format("{} from {} to {} (BSSID {}) {}", frame_name,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, dup_rsn_text()));
 
     if (kind != ids_ie_frame::assoc_request)
         return;

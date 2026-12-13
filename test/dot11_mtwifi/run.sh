@@ -90,36 +90,55 @@ expect() {
         frag_protected_short)       echo "MTWIFIFRAG=1/15" ;;
         frag_protected_ok)          echo "" ;;
 
-        wps_nowps_bss)              echo "WPSASSOCBYPASS=1/15 must=last_cleanly_parsed_beacon_carried_no_WPS" ;;
-        wps_rsn_nowps_bss)          echo "WPSASSOCBYPASS=1/15 must=and_an_RSN" ;;
-        wps_reassoc_nowps_bss)      echo "WPSASSOCBYPASS=1/15 must=a_reassociation_request" ;;
-        wps_sae_only)               echo "WPSASSOCBYPASS=1/15 must=only_SAE_or_OWE" ;;
-        wps_sae_only_wps_beacons)   echo "WPSASSOCBYPASS=1/10 must=last_beacon_carried_a_WPS_element_anyway" ;;
-        wps_mfpr_wps_beacons)       echo "WPSASSOCBYPASS=1/10 must=requires_management_frame" ;;
-        wps_rsn_wps_bss)            echo "WPSASSOCBYPASS=1/10 must=advertises_WPS" ;;
+        wps_nowps_bss)              echo "WPSASSOCBYPASS=1/10 must=last_cleanly_parsed_beacon_carried_no_WPS" ;;  # (e)
+        wps_rsn_nowps_bss)          echo "WPSASSOCBYPASS=1/10 must=and_an_RSN must=WPS_enrollees_send_no_RSN_element" ;;  # (c)
+        wps_reassoc_nowps_bss)      echo "WPSASSOCBYPASS=1/15 must=a_reassociation_request must=WPS_element_is_malformed" ;;  # (a)
+        wps_sae_only)               echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;
+        wps_sae_only_wps_beacons)   echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;  # (a) ignores beacon WPS
+        wps_mfpr_wps_beacons)       echo "WPSASSOCBYPASS=1/10 must=but_no_RSN must=A_beacon_carried_a_WPS_element" ;;  # (d)
+        wps_rsn_wps_bss)            echo "WPSASSOCBYPASS=1/10 must=WPS_enrollees_send_no_RSN_element" ;;  # (c)
         wps_enrollee)               echo "" ;;     # WPS enrollee to a BSS advertising WPS
-        wps_left_beacons)           echo "WPSASSOCBYPASS=1/15 must=last_cleanly_parsed_beacon_carried_no_WPS" ;;  # the last beacon decides
+        wps_left_beacons)           echo "WPSASSOCBYPASS=1/10 must=last_cleanly_parsed_beacon_carried_no_WPS" ;;  # the last beacon decides
         wps_unclean_wps_beacons)    echo "" ;;     # WPS in the newest uncut beacon, partial element after it
         wps_p2p_join)               echo "" ;;     # Wi-Fi Direct join
-        wps_p2p_nonp2p_bss)         echo "WPSASSOCBYPASS=1/15" ;;
+        wps_p2p_nonp2p_bss)         echo "WPSASSOCBYPASS=1/10" ;;
         wps_cut)                    echo "" ;;
         wps_no_beacons)             echo "" ;;
         wps_open_bss)               echo "" ;;
         wps_beacons_cut)            echo "" ;;     # no profile from cut beacons
         wps_beacons_unclean)        echo "" ;;     # or from beacons with a partial element
         wps_probe_resp_only)        echo "" ;;     # or from probe responses alone
-        wps_hidden)                 echo "WPSASSOCBYPASS=1/15 must=hides_its_SSID" ;;
+        wps_hidden)                 echo "WPSASSOCBYPASS=1/10 must=hides_its_SSID" ;;
+        wps_long_sae_mfpr)          echo "WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;  # (b): the UUID-E runs past the element
+        wps_short_sae)              echo "WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;  # (b)
+        wps_short_psk_rsn_sae_only_bss) echo "WPSASSOCBYPASS=1/15 must=WPS_enrollees_send_no_RSN_element must=where_WPS_isn't_allowed" ;;  # (c) high
+        wps_short_no_rsn_sae_only_bss)  echo "WPSASSOCBYPASS=1/15 must=but_no_RSN must=where_WPS_isn't_allowed" ;;  # (d) high
+        wps_short_sae_cut_after_rsn_and_wps) echo "WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;  # (b) on a cut frame
+        wps_zero_len_version)       echo "WPSASSOCBYPASS=1/15 must=carry_the_Version_and_Request_Type" ;;  # (a)
+        wps_enrollee_wpa2)          echo "" ;;     # wpa_supplicant's element
+        wps_min_cut)                echo "" ;;     # the WPS element is where the capture cut
+        wps_min_open_bss)           echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;  # (a) ignores the BSS profile
+        wps_forged_open_probe_resp) echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;  # (a), PoC 05
+        wps_forged_p2p_probe_resp)  echo "WPSASSOCBYPASS=1/10 must=WPS_enrollees_send_no_RSN_element" ;;  # (c), 01-B
+        wps_forged_psk_probe_resp_sae_bss) echo "WPSASSOCBYPASS=1/15 must=but_no_RSN must=where_WPS_isn't_allowed" ;;  # (d) high
+        wps_decoy_psk_rsn_then_sae) echo "WPSASSOCBYPASS=1/15 MTWIFIIELEN=1/15 must=WPS_goes_with_neither" ;;  # (b)
+        wps_p2p_sae_go)             echo "" ;;     # Wi-Fi Direct R2 provisioning and join
+        wps_sae_transition_wps_bss) echo "WPSASSOCBYPASS=1/10 must=some_transition-mode_clients" ;;  # (b) medium
+        wps_rsn_beacons_cut)        echo "" ;;     # (c) needs a clean beacon
+        rsn_dup_assoc)              echo "MTWIFIIELEN=1/15 must=carries_2_RSN_elements" ;;
+        rsn_dup_decoy_sae_caps0)    echo "MTWIFIIELEN=1/15 NOCLIENTMFP=1 must=carries_2_RSN_elements" ;;  # the IE dissector keeps the last RSN
 
         owe_psk_owe)                echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
         owe_psk_owe_cut)            echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
         owe_nodh)                   echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
         owe_sae_owe_then_wps)       echo "OWEASSOCCRASH=1/20 WPSASSOCBYPASS=1/15" ;;
+        owe_sae_owe_wps_one_frame)  echo "OWEASSOCCRASH=1/20 WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;
         wps_tail_dd|wps_tail_30|wps_tail_ff05|wps_tail_dd04|wps_swallowed)
-                                    echo "WPSASSOCBYPASS=1/15 must=only_SAE_or_OWE" ;;
+                                    echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;
         owe_nodh_tail_dd|owe_nodh_tail_30|owe_nodh_tail_ff05|owe_nodh_tail_dd04|owe_nodh_swallowed)
                                     echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
         auth_protected)             echo "" ;;     # a protected authentication's body isn't read
-        wps_self_addressed)         echo "WPSASSOCBYPASS=1/15" ;;
+        wps_self_addressed)         echo "WPSASSOCBYPASS=1/10" ;;
         owe_client_dh)              echo "" ;;
         owe_cut_nodh)               echo "" ;;
         *)                          echo "unknown" ;;
@@ -140,6 +159,12 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        wps_mfpr_wps_beacons wps_rsn_wps_bss wps_enrollee wps_left_beacons wps_unclean_wps_beacons wps_p2p_join
        wps_p2p_nonp2p_bss wps_cut wps_no_beacons wps_open_bss wps_beacons_cut wps_beacons_unclean
        wps_probe_resp_only wps_hidden
+       wps_long_sae_mfpr wps_short_sae wps_short_psk_rsn_sae_only_bss wps_short_no_rsn_sae_only_bss
+       wps_short_sae_cut_after_rsn_and_wps wps_zero_len_version wps_enrollee_wpa2 wps_min_cut wps_min_open_bss
+       rsn_dup_assoc rsn_dup_decoy_sae_caps0 owe_sae_owe_wps_one_frame
+       wps_forged_open_probe_resp wps_forged_p2p_probe_resp wps_forged_psk_probe_resp_sae_bss
+       wps_decoy_psk_rsn_then_sae wps_p2p_sae_go
+       wps_sae_transition_wps_bss wps_rsn_beacons_cut
        wps_tail_dd wps_tail_30 wps_tail_ff05 owe_nodh_tail_dd owe_nodh_tail_30 owe_nodh_tail_ff05
        wps_swallowed owe_nodh_swallowed wps_tail_dd04 owe_nodh_tail_dd04
        auth_protected wps_self_addressed
