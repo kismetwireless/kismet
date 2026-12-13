@@ -560,6 +560,23 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "frames sent the wrong way or with the wrong length.  Likely an exploit attempt, "
                 "not proven.",
                 phyid);
+    alert_unprotrobustaction_ref =
+        alertracker->activate_configured_alert("UNPROTROBUSTACTION",
+                "EXPLOIT", kis_alert_severity::medium,
+                "A station sent its access point an unprotected action frame whose category is a "
+                "robust (management frame protection) category with the error bit (bit 7) set, "
+                "carrying a request or report a station sends.  Stations set the error bit on "
+                "frames they return unrecognized, which copy the access point's action; an access "
+                "point sends these report actions only in answer to that station's own request, "
+                "which the station handles, so such a frame isn't a return.  MediaTek's "
+                "proprietary mt_wifi access point driver handles action frames by the low 7 bits "
+                "of the category and skips management frame protection for these, as published "
+                "in the SAEnguine research (https://subjective.work/blog/saenguine/en.html).  "
+                "Error-bit frames carrying actions an access point starts raise nothing, and "
+                "frames MTWIFIACTIONLEN raises for are raised here only when MTWIFIACTIONLEN is "
+                "disabled or rate limited.  Likely an attempt to bypass management frame "
+                "protection, not proven.",
+                phyid);
     alert_mtwifi_ielen_ref =
         alertracker->activate_configured_alert("MTWIFIIELEN",
                 "EXPLOIT", kis_alert_severity::high,
@@ -597,10 +614,14 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "enrollee sends, or to a network that expects no WPS enrollment.  High severity: a "
                 "WPS element without the Version or Request Type attribute or with an all-zero "
                 "UUID-E; WPS with an RSN element naming SAE or OWE or requiring management frame "
-                "protection; WPS with any RSN element, or WPS alone, to a network that allows only "
+                "protection (except the transition-mode case below); WPS with any RSN element, or "
+                "WPS alone, to a network that allows only "
                 "SAE or OWE or requires management frame protection.  Medium severity: WPS with a "
-                "WPA2 RSN element (some clients add one); WPS alone to an RSN network whose last "
-                "cleanly parsed beacon carried no WPS element; WPS alone to a WPA3-only network "
+                "WPA2 RSN element (some clients add one); WPS with an RSN element naming SAE, "
+                "without OWE or required management frame protection, to a transition-mode network "
+                "(PSK and SAE) whose beacons carry WPS (some transition-mode clients add one); WPS "
+                "alone to an RSN network whose last cleanly parsed beacon carried no WPS element; "
+                "WPS alone to a WPA3-only network "
                 "whose beacons do carry WPS.  MediaTek's proprietary mt_wifi access point driver "
                 "skips its RSN checks for requests with a WPS element and admits the station "
                 "without the network's security, as published in the SAEnguine research "

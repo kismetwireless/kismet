@@ -3264,6 +3264,7 @@ void kis_80211_phy::check_ids_action(kis_packet *in_pack, const dot11_packinfo *
     f.body_wire_len = frame.wire - (frame.captured - body.size());
     f.uncut = frame.uncut;
     f.to_ap = packinfo->dest_mac == packinfo->bssid_mac && packinfo->source_mac != packinfo->bssid_mac;
+    f.a1_unicast = !packinfo->dest_mac.bitwise_and(Globalreg::globalreg->multicast_mac);
     f.a3_zero = packinfo->bssid_mac.longmac == 0;
 
     const auto category = static_cast<uint8_t>(body[0]);
@@ -3284,10 +3285,23 @@ void kis_80211_phy::check_ids_action(kis_packet *in_pack, const dot11_packinfo *
                         dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
     }
 
-    const auto r = dot11_ids::check_action(f);
+    const auto checks = dot11_ids::check_action_frame(f);
+    const auto& r = checks.len;
+
+    if (checks.unprot_robust) {
+        raise_unprot_robust_action(in_pack, packinfo, category, action, r);
+        return;
+    }
 
     if (r.fault == action_fault::none)
         return;
+
+    if (!alertracker->potential_alert(alert_mtwifi_actionlen_ref)) {
+        // MTWIFIACTIONLEN is disabled or rate limited; don't leave a bit-7 frame silent too
+        if (checks.unprot_robust_len_fault)
+            raise_unprot_robust_action(in_pack, packinfo, category, action, r);
+        return;
+    }
 
     const auto category_hex = fmt::format("{:#04x}", category);
     censor::marked_string what;
@@ -3342,12 +3356,79 @@ void kis_80211_phy::check_ids_action(kis_packet *in_pack, const dot11_packinfo *
             return;
     }
 
-    alertracker->raise_alert(alert_mtwifi_actionlen_ref, in_pack,
+    const std::string_view error_bit = dot11_ids::error_bit_robust_category(category) ?
+        " The category has bit 7 set, which also takes it past management frame protection on "
+        "mt_wifi." : "";
+
+    // Another packet thread can take MTWIFIACTIONLEN's last slot after the check above
+    if (alertracker->raise_alert(alert_mtwifi_actionlen_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                censor::format("{} Frames like this reach memory-safety bugs in MediaTek's mt_wifi "
+                    "driver (SAEnguine, {}); likely an exploit attempt, not proven.{} {}",
+                    what, dot11_ids::saenguine_url, error_bit, ids_fcs_text(in_pack))) != 1 &&
+            checks.unprot_robust_len_fault)
+        raise_unprot_robust_action(in_pack, packinfo, category, action, r);
+}
+
+// The MTWIFIACTIONLEN fault named when UNPROTROBUSTACTION raises in its place
+static std::string action_len_fault_text(const dot11_ids::action_result& r) {
+    using dot11_ids::action_fault;
+
+    switch (r.fault) {
+        case action_fault::ft_long:
+            return fmt::format("an FT frame of {} bytes, 1000 or more", r.value);
+        case action_fault::wnm_notify_short:
+            return fmt::format("a WNM notification request of {} bytes, under 4", r.value);
+        case action_fault::btm_query_short:
+            return fmt::format("a BSS transition management query of {} bytes, under 4", r.value);
+        case action_fault::gas_query_len:
+            return fmt::format("a GAS query length of {}", r.value);
+        case action_fault::nbr_ssid_long:
+            return fmt::format("an SSID of {} bytes, more than 32", r.value);
+        case action_fault::wnm_notify_zero_a3:
+            return "address 3 all zero";
+        case action_fault::vht_gid_to_ap:
+            return "VHT group ID management sent to an access point";
+        case action_fault::vht_gid_len:
+            return fmt::format("a VHT group ID management frame of {} bytes, not 26", r.value);
+        case action_fault::none:
+            break;
+    }
+
+    return "";
+}
+
+void kis_80211_phy::raise_unprot_robust_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
+        uint8_t category, uint8_t action, const dot11_ids::action_result& len_fault) {
+    if (!alertracker->potential_alert(alert_unprotrobustaction_ref))
+        return;
+
+    const auto low_category = static_cast<uint8_t>(category & ~dot11_ids::category_error_bit);
+    const std::string_view sa_query = low_category == dot11_ids::category_sa_query ?
+        " mt_wifi's SA Query handler drops this frame on a check of its own, but the frame still "
+        "probes for the bypass." : "";
+    std::string fallback;
+
+    if (len_fault.fault != dot11_ids::action_fault::none)
+        fallback = fmt::format(" The frame also has a fault MTWIFIACTIONLEN reports ({}); it is "
+                "raised here because MTWIFIACTIONLEN is disabled or rate limited.",
+                action_len_fault_text(len_fault));
+
+    // to_ap: the destination is the BSSID
+    alertracker->raise_alert(alert_unprotrobustaction_ref, in_pack,
             packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
             packinfo->channel,
-            censor::format("{} Frames like this reach memory-safety bugs in MediaTek's mt_wifi "
-                "driver (SAEnguine, {}); likely an exploit attempt, not proven. {}",
-                what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+            censor::format("Unprotected action frame from {} to its access point {} with category "
+                "{:#04x}, robust category {} with the error bit (bit 7) set, and action {}. "
+                "Stations set the error bit on frames they return unrecognized, but this action is "
+                "a request or report a station sends, and an access point sends such reports only "
+                "in answer to the station's own request, so it isn't a returned frame. MediaTek's "
+                "proprietary mt_wifi access point driver handles such frames by the low 7 bits of "
+                "the category without management frame protection (SAEnguine, {}); likely an "
+                "attempt to bypass management frame protection, not proven.{}{} {}",
+                packinfo->source_mac, packinfo->bssid_mac, category, low_category, action,
+                dot11_ids::saenguine_url, sa_query, fallback, ids_fcs_text(in_pack)));
 }
 
 void kis_80211_phy::check_ids_elements(kis_packet *in_pack, const dot11_packinfo *packinfo,

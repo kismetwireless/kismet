@@ -923,6 +923,9 @@ protected:
     // body: the unprotected action frame body, from the category on
     void check_ids_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
             std::string_view body, const dot11_ids::frame_lengths& frame);
+    // len_fault: MTWIFIACTIONLEN's fault, named when this raises in its place
+    void raise_unprot_robust_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
+            uint8_t category, uint8_t action, const dot11_ids::action_result& len_fault);
     // walk: the frame's elements, whose views point into the packet
     void check_ids_elements(kis_packet *in_pack, const dot11_packinfo *packinfo,
             const dot11_ids::ie_walk& walk, ids_ie_frame kind);
@@ -1011,7 +1014,7 @@ protected:
 
     // SAEnguine mt_wifi frame shape alerts
     int alert_mtwifi_actionlen_ref, alert_mtwifi_ielen_ref, alert_mtwifi_frag_ref,
-        alert_eapolstainvalid_ref;
+        alert_eapolstainvalid_ref, alert_unprotrobustaction_ref;
     // SAEnguine association request alerts
     int alert_wpsassocbypass_ref, alert_oweassoccrash_ref;
 

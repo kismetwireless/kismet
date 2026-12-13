@@ -1,8 +1,8 @@
 # Test pcaps for the 802.11 association request checks (client capabilities taken from
 # (re)association requests, and NOCLIENTMFP for a client without MFP joining a BSS that
 # advertises MFP capable) and the SAEnguine single-frame checks (EAPOLSTAINVALID,
-# MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, and the BADFIXLENIE and LONGSSID extensions), and
-# the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH).
+# MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, UNPROTROBUSTACTION, and the BADFIXLENIE and LONGSSID
+# extensions), and the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH).
 # Raw 802.11 (DLT 105) without FCS, or radiotap (DLT 127) for the FCS scenarios.  Written
 # from the frame layouts in 802.11-2020, not from the published proof of concept (except
 # WPS_LONG, which keeps the published element's bytes).
@@ -94,9 +94,10 @@ def beacons(ssid, caps, count=20, start=0, src=AP):
 BAD_MOBILITY = ie(54, b"\x01")
 
 # Action frames: a station to its AP (address 1 and 3 the BSSID), or the AP to the station
-def action(t, body, to_ap=True, a3=None, flags=0):
-    a1, a2 = (AP, CLIENT) if to_ap else (CLIENT, AP)
-    return (t, hdr(0xd0, a1, a2, AP if a3 is None else a3, flags) + body)
+def action(t, body, to_ap=True, a3=None, flags=0, a1=None, a2=None):
+    d1, d2 = (AP, CLIENT) if to_ap else (CLIENT, AP)
+    return (t, hdr(0xd0, d1 if a1 is None else a1, d2 if a2 is None else a2,
+                   AP if a3 is None else a3, flags) + body)
 
 # Category, action, dialog token, then a neighbor report request's SSID element
 def nbr_request(category, ssid_len):
@@ -354,6 +355,80 @@ def build_assoc_checks(name, t):
 # The scenarios whose frames get a radiotap header, and its flags (0x40: failed FCS check)
 RADIOTAP_FLAGS = {"wnm_26_badfcs": 0x40, "wnm_26_radiotap": 0x00}
 
+# UNPROTROBUSTACTION: robust categories with the error bit (bit 7) set.  The neighbor report
+# request is the layout PoC 09 sends: category, action 4, dialog token, the network's SSID element
+NBR_REQ_85 = bytes([0x85, 4, 0x40]) + ie(0, SSID)
+
+def build_unprot_robust_action(name, t):
+    if name == "cat85_nbr_req_ssid8":
+        return [action(t, NBR_REQ_85)]
+    if name == "cat85_nbr_req_tail":
+        # a stray byte after the SSID element
+        return [action(t, NBR_REQ_85 + b"\xdd")]
+    if name == "cat85_nbr_req_ssid_overrun":
+        # an SSID element declaring 20 bytes with 8 left in the frame
+        return [action(t, bytes([0x85, 4, 0x40, 0, 20]) + SSID)]
+    if name == "cat85_nbr_req_bad_ssid_len":
+        # an SSID element declaring 34 bytes with 8 left: MTWIFIACTIONLEN's long SSID
+        return [action(t, bytes([0x85, 4, 0x40, 0, 34]) + SSID)]
+    if name == "cat85_cut_after_action":
+        # captured to the action code, sent whole
+        return [cut(action(t, NBR_REQ_85), len(NBR_REQ_85) - 2)]
+    if name == "cat85_cut_after_category":
+        return [cut(action(t, NBR_REQ_85), len(NBR_REQ_85) - 1)]
+    if name == "cat88_sa_query":
+        # SA Query request, transaction identifier
+        return [action(t, bytes([0x88, 0, 0x12, 0x34]))]
+    if name == "cat86_ft_request":
+        # FT request: STA address, target AP address, then elements
+        return [action(t, bytes([0x86, 1]) + CLIENT + AP2 + rsn_ie(MFPC))]
+    if name == "cat86_ft_1100":
+        return [action(t, bytes([0x86, 1]) + b"f" * 1098)]
+    if name == "cat8a_btm_query":
+        # BSS transition management query: dialog token, reason
+        return [action(t, bytes([0x8a, 6, 1, 0]))]
+    if name == "cat8a_wnm_sleep":
+        # WNM sleep mode request: dialog token, WNM sleep mode element (enter, interval 10)
+        return [action(t, bytes([0x8a, 16, 1]) + ie(93, bytes([0, 0, 10, 0])))]
+    if name == "cat85_ssid34_noalen":
+        # MTWIFIACTIONLEN's long SSID, with MTWIFIACTIONLEN disabled by run.sh
+        return [action(t, nbr_request(0x85, 34))]
+    if name == "cat85_ssid_rl":
+        # MTWIFIACTIONLEN's long SSID six times (33 to 38 bytes), with MTWIFIACTIONLEN limited to
+        # 2 by run.sh: each frame raises one alert or the other
+        return [action(t + i * MS, nbr_request(0x85, 33 + i)) for i in range(6)]
+    if name == "cat8a_passpoint_return":
+        # a station returning its Passpoint AP's WNM notification request: dialog token, type 1
+        # (vendor specific), a WFA subscription remediation subelement (server URL, method)
+        url = b"http://example.invalid/r"
+        hs20 = b"\x50\x6f\x9a\x00" + bytes([len(url)]) + url + b"\x01"
+        return [action(t, bytes([0x8a, 26, 1, 1]) + ie(221, hs20))]
+    if name in ("cat8a_wnm_notify_short", "cat8a_wnm_notify_short_noalen"):
+        return [action(t, bytes([0x8a, 26, 1]))]
+    if name == "cat85_rm_request_return":
+        # a station returning its AP's radio measurement request (beacon report, 802.11-2020
+        # 9.6.6.2): dialog token, repetitions, measurement request element
+        return [action(t, bytes([0x85, 0, 1, 0, 0]) + ie(38, bytes([1, 0, 5]) + b"\x00" * 13))]
+    if name == "cat83_addba":
+        # ADDBA request: dialog token, parameters, timeout, starting sequence
+        return [action(t, bytes([0x83, 0, 1, 0x02, 0x10, 0, 0, 0, 0]))]
+    if name == "cat05_nbr_req":
+        return [action(t, bytes([5, 4, 0x40]) + ie(0, SSID))]
+    if name == "cat85_protected":
+        # a CCMP header whose PN0 and PN1 read as category 0x85, action 4
+        return [action(t, b"\x85\x04\x00\x20\x00\x00\x00\x00" + b"c" * 24, flags=PROTECTED)]
+    if name == "cat85_ap_to_sta":
+        return [action(t, NBR_REQ_85, to_ap=False)]
+    if name == "cat84_public":
+        return [action(t, bytes([0x84, 4, 0x40]) + ie(0, SSID))]
+    if name == "cat85_broadcast":
+        # address 1 and 3 broadcast
+        return [action(t, NBR_REQ_85, a1=BC, a3=BC)]
+    if name == "cat85_from_bssid":
+        # sent by the BSSID to itself
+        return [action(t, NBR_REQ_85, a2=AP)]
+    return None
+
 def build(name):
     t = 2_500 * MS
     if name == "assoc_mfpc_bss":
@@ -445,6 +520,10 @@ def build(name):
         # and as a category 0x85 neighbor report request with a long SSID
         return beacons(SSID, 0) + [action(t, b"\x15\x01\x00\x20\x00\x00\x00\x00" + b"c" * 16, flags=PROTECTED),
                                    action(t + MS, b"\x85\x04\x01\x00\x22" + b"c" * 34, flags=PROTECTED)]
+
+    frames = build_unprot_robust_action(name, t)
+    if frames is not None:
+        return beacons(SSID, 0) + frames
 
     # MTWIFIIELEN
     if name == "rsn_counts_assoc":

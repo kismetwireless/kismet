@@ -1,8 +1,8 @@
 #!/bin/bash
 # Replay the mtwifi test pcaps through a Kismet build and check the alerts each raises:
 # NOCLIENTMFP and the client capabilities taken from (re)association requests, the SAEnguine
-# single-frame alerts, and the SAEnguine association request alerts (WPSASSOCBYPASS,
-# OWEASSOCCRASH).  Each scenario runs in its own Kismet instance; every JSON
+# single-frame alerts (UNPROTROBUSTACTION among them), and the SAEnguine association request
+# alerts (WPSASSOCBYPASS, OWEASSOCCRASH).  Each scenario runs in its own Kismet instance; every JSON
 # reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
 #
 # Usage: test/dot11_mtwifi/run.sh [kismet build dir] [scenario...]
@@ -66,12 +66,44 @@ expect() {
         gas_ff00)                   echo "MTWIFIACTIONLEN=1/15" ;;
         gas_ok)                     echo "" ;;
         nbr_ssid_34_cat5)           echo "LONGSSID=1/20" ;;
-        nbr_ssid_34_cat85)          echo "MTWIFIACTIONLEN=1/15" ;;
-        nbr_ssid_32_cat85)          echo "" ;;
+        nbr_ssid_34_cat85)          echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        nbr_ssid_32_cat85)          echo "UNPROTROBUSTACTION=1/10" ;;
         wnm_zero_addr3)             echo "MTWIFIACTIONLEN=1/15" ;;
         vht_gid_wrong_dir)          echo "MTWIFIACTIONLEN=1/15" ;;
         vht_gid_ok)                 echo "" ;;
         protected_action_pn)        echo "" ;;     # protected bodies are never read
+
+        cat85_nbr_req_ssid8)        # PoC 09
+                                    echo "UNPROTROBUSTACTION=1/10" \
+                                         "must=category_0x85,_robust_category_5 must=and_action_4." \
+                                         "must=a_request_or_report_a_station_sends" ;;
+        cat85_nbr_req_tail)         echo "UNPROTROBUSTACTION=1/10" ;;
+        cat85_nbr_req_ssid_overrun) echo "UNPROTROBUSTACTION=1/10" ;;
+        cat85_nbr_req_bad_ssid_len) echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        cat85_cut_after_action)     echo "UNPROTROBUSTACTION=1/10" ;;  # to the action code
+        cat85_cut_after_category)   echo "" ;;
+        cat88_sa_query)             echo "UNPROTROBUSTACTION=1/10 must=SA_Query_handler" ;;
+        cat86_ft_request)           echo "UNPROTROBUSTACTION=1/10" ;;
+        cat86_ft_1100)              echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        cat8a_btm_query)            echo "UNPROTROBUSTACTION=1/10" ;;
+        cat8a_wnm_sleep)            echo "UNPROTROBUSTACTION=1/10 must=and_action_16." ;;
+        cat85_ssid34_noalen)        # MTWIFIACTIONLEN disabled
+                                    echo "UNPROTROBUSTACTION=1/10 must=an_SSID_of_34_bytes" \
+                                         "must=disabled_or_rate_limited" ;;
+        cat85_ssid_rl)              # MTWIFIACTIONLEN limited to 2: the other four fall back
+                                    echo "MTWIFIACTIONLEN=2/15 UNPROTROBUSTACTION=4/10" \
+                                         "distinct=SSID_of_([0-9]+)_bytes" ;;
+        cat8a_passpoint_return)     echo "" ;;     # a Passpoint AP's WNM notification returned
+        cat8a_wnm_notify_short)     echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        cat8a_wnm_notify_short_noalen) echo "" ;;  # 10/26 isn't a station's action: no fallback
+        cat85_rm_request_return)    echo "" ;;     # an AP's request returned by its station
+        cat83_addba)                echo "" ;;     # block ack goes both ways
+        cat05_nbr_req)              echo "" ;;     # no error bit
+        cat85_protected)            echo "" ;;
+        cat85_ap_to_sta)            echo "" ;;
+        cat84_public)               echo "" ;;     # public isn't robust
+        cat85_broadcast)            echo "" ;;
+        cat85_from_bssid)           echo "" ;;
 
         rsn_counts_assoc)           echo "MTWIFIIELEN=1/15" ;;
         rsn_counts_auth)            echo "MTWIFIIELEN=1/15" ;;
@@ -151,6 +183,11 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        ft_1100 ft_400 wnm_26 wnm_27 wnm_26_cut wnm_26_radiotap wnm_26_badfcs btm_short gas_ff00 gas_ok
        nbr_ssid_34_cat5 nbr_ssid_34_cat85 nbr_ssid_32_cat85 wnm_zero_addr3 vht_gid_wrong_dir vht_gid_ok
        protected_action_pn
+       cat85_nbr_req_ssid8 cat85_nbr_req_tail cat85_nbr_req_ssid_overrun cat85_nbr_req_bad_ssid_len
+       cat85_cut_after_action cat85_cut_after_category cat88_sa_query cat86_ft_request cat86_ft_1100
+       cat8a_btm_query cat8a_wnm_sleep cat85_ssid34_noalen cat85_ssid_rl cat8a_passpoint_return
+       cat8a_wnm_notify_short cat8a_wnm_notify_short_noalen cat85_rm_request_return cat83_addba
+       cat05_nbr_req cat85_protected cat85_ap_to_sta cat84_public cat85_broadcast cat85_from_bssid
        rsn_counts_assoc rsn_counts_auth owe_dh_200 owe_dh_ok owe_dh_cut fils_auth fils_assoc sae_auth
        fils_session_first
        htop_23
@@ -172,6 +209,16 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
 
 extra() {
     [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
+    case "$1" in
+        *_noalen)
+            printf "alerts.rate.mtwifiactionlen.limit=0/min\n"
+            printf "alerts.rate.mtwifiactionlen.burst=0/sec\n" ;;
+        *_rl)
+            printf "alerts.rate.mtwifiactionlen.limit=2/min\n"
+            printf "alerts.rate.mtwifiactionlen.burst=10/sec\n"
+            printf "alerts.rate.unprotrobustaction.limit=100/min\n"
+            printf "alerts.rate.unprotrobustaction.burst=100/sec\n" ;;
+    esac
 }
 
 fail=0
@@ -214,16 +261,18 @@ for sc in ${@:-$ORDER}; do
     kill $pid; wait $pid 2>/dev/null
 
     got=$(python3 -I - "$WORK/$sc" "$AP" "$CLIENT" "$want" <<'EOF'
-import json, sys
+import json, re, sys
 def load(p):
     with open(p, "rb") as f:
         return json.loads(f.read().decode("utf-8", "strict"),
                 parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
 d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
-           "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH"]
+           "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH",
+           "UNPROTROBUSTACTION"]
 # Headers raised for the client's frames to the AP
-addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH")
+addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH",
+             "UNPROTROBUSTACTION")
 # Text every raise of the header carries
 texts = {"NOCLIENTMFP": "does not support management frame protection",
          "BADFIXLENIE": "HT Operation"}
@@ -231,12 +280,17 @@ counts = {h: (0, None) for h in checked}
 tx_want = None
 # Text some alert must carry, with _ for spaces
 musts = []
+# A pattern whose group every checked alert's text matches with a different value, so no frame
+# raises two of them
+distinct = None
 for w in want:
     k, v = w.split("=")
     if k == "tx":
         tx_want = int(v)
     elif k == "must":
         musts.append(v.replace("_", " "))
+    elif k == "distinct":
+        distinct = re.compile(v.replace("_", " "))
     else:
         n, _, sev = v.partition("/")
         counts[k] = (int(n), int(sev) if sev else None)
@@ -258,6 +312,18 @@ for h in checked:
 for m in musts:
     if not any(m in a["kismet.alert.text"] for a in alerts if a["kismet.alert.header"] in checked):
         bad.append("text-missing:" + m.replace(" ", "_"))
+if distinct is not None:
+    seen = []
+    for a in alerts:
+        if a["kismet.alert.header"] not in checked:
+            continue
+        found = distinct.search(a["kismet.alert.text"])
+        if found is None:
+            bad.append("distinct-missing:" + a["kismet.alert.header"])
+        else:
+            seen.append(found.group(1))
+    if len(seen) != len(set(seen)):
+        bad.append("distinct-repeated:" + "/".join(sorted(seen)))
 if tx_want is not None:
     devs = load(d + "/client.json")
     if len(devs) != 1:

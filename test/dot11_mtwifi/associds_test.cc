@@ -226,6 +226,166 @@ static void test_protected_body_shapes() {
     CHECK(check_action(act(bytes({10}))).fault == action_fault::none);
 }
 
+static void test_unprot_robust_action() {
+    // Written out from 802.11-2020 9.6, apart from the header's table
+    auto sta_sends = [](int c, int a) {
+        switch (c) {
+            case 0: return a == 1 || a == 3;
+            case 1: return a == 0;
+            case 5: return a == 1 || a == 3 || a == 4;
+            case 6: return a == 1 || a == 3;
+            case 8: return a == 0 || a == 1;
+            case 9: return a == 10 || a == 12;
+            case 10: return a == 6 || a == 8 || a == 9 || a == 13 || a == 16 || a == 18 || a == 23;
+            default: return false;
+        }
+    };
+
+    int alerting = 0;
+    for (int c = 0; c < 256; c++) {
+        for (int a = 0; a < 256; a++) {
+            const auto cat = static_cast<uint8_t>(c);
+            const auto act_code = static_cast<uint8_t>(a);
+            const bool want = (c & 0x80) && robust_category(static_cast<uint8_t>(c & 0x7f)) &&
+                sta_sends(c & 0x7f, a);
+            CHECK(check_unprot_robust_action(cat, act_code, true) == want);
+            CHECK(!check_unprot_robust_action(cat, act_code, false));
+            CHECK(sta_originated_action(static_cast<uint8_t>(c & 0x7f), act_code) ==
+                    sta_sends(c & 0x7f, a));
+            alerting += want;
+        }
+    }
+    CHECK(alerting == 19);
+    CHECK(sta_originated_actions.size() == 19);
+
+    // PoC 09, the SA query and the WNM sleep mode request; AP-originated robust actions, the
+    // DLS request an AP relays, the WNM notification request Passpoint APs send, no error bit,
+    // public, the error-bit public and reserved categories
+    CHECK(check_unprot_robust_action(0x85, 4, true));
+    CHECK(check_unprot_robust_action(0x88, 0, true));
+    CHECK(check_unprot_robust_action(0x8a, 16, true));
+    CHECK(!check_unprot_robust_action(0x8a, 17, true));
+    CHECK(!check_unprot_robust_action(0x82, 0, true));
+    CHECK(!check_unprot_robust_action(0x8a, 26, true));
+    CHECK(!check_unprot_robust_action(0x85, 0, true));
+    CHECK(!check_unprot_robust_action(0x85, 5, true));
+    CHECK(!check_unprot_robust_action(0x83, 0, true));
+    CHECK(!check_unprot_robust_action(0x8a, 7, true));
+    CHECK(!check_unprot_robust_action(0x05, 4, true));
+    CHECK(!check_unprot_robust_action(0x84, 10, true));
+    CHECK(!check_unprot_robust_action(0xff, 4, true));
+
+    auto frame = [](const std::string& body, bool uncut = true) {
+        action_frame f = act(body, uncut);
+        f.to_ap = true;
+        f.a1_unicast = true;
+        return f;
+    };
+
+    // PoC 09: category 0x85, action 4, dialog token, the network's SSID
+    const std::string poc09 = bytes({0x85, 4, 0x40}) + ie(0, "test-net");
+    auto r = check_action_frame(frame(poc09));
+    CHECK(r.unprot_robust && r.len.fault == action_fault::none);
+
+    auto f = frame(poc09);
+    f.a1_unicast = false;
+    CHECK(!check_action_frame(f).unprot_robust);
+    f = frame(poc09);
+    f.to_ap = false;
+    CHECK(!check_action_frame(f).unprot_robust);
+
+    // Positive evidence is the first two bytes: a stray byte after it, an SSID running past the
+    // end, a cut frame, and every cut from 2 bytes on
+    const auto tail = poc09 + "\xdd";
+    CHECK(check_action_frame(frame(tail)).unprot_robust);
+    const auto overrun = bytes({0x85, 4, 0x40, 0, 20}) + "test-net";
+    CHECK(check_action_frame(frame(overrun)).unprot_robust);
+    for (size_t n = 0; n <= poc09.size(); n++) {
+        const auto part = poc09.substr(0, n);
+        auto c = frame(part, false);
+        c.body_wire_len = poc09.size();
+        CHECK(check_action_frame(c).unprot_robust == (n >= 2));
+        CHECK(check_action_frame(frame(part)).unprot_robust == (n >= 2));
+    }
+
+    // A frame MTWIFIACTIONLEN raises for never raises this too; it's marked for the fallback
+    // used when MTWIFIACTIONLEN can't raise
+    auto len_fault_only = [](const action_checks& c, action_fault fault) {
+        return c.len.fault == fault && !c.unprot_robust && c.unprot_robust_len_fault;
+    };
+    const auto long_ssid = bytes({0x85, 4, 0x40}) + ie(0, std::string(33, 's'));
+    CHECK(len_fault_only(check_action_frame(frame(long_ssid)), action_fault::nbr_ssid_long));
+    const auto ssid34 = bytes({0x85, 4, 0x40}) + ie(0, std::string(34, 's'));
+    CHECK(len_fault_only(check_action_frame(frame(ssid34)), action_fault::nbr_ssid_long));
+    const auto bad_len = bytes({0x85, 4, 0x40, 0, 34}) + "test-net";
+    CHECK(len_fault_only(check_action_frame(frame(bad_len)), action_fault::nbr_ssid_long));
+    const auto ft_long = bytes({0x86, 1}) + std::string(1098, 'f');
+    CHECK(len_fault_only(check_action_frame(frame(ft_long)), action_fault::ft_long));
+    r = check_action_frame(frame(bytes({0x86, 1}) + std::string(398, 'f')));
+    CHECK(r.unprot_robust && !r.unprot_robust_len_fault);
+    CHECK(len_fault_only(check_action_frame(frame(bytes({0x8a, 6, 1}))),
+                action_fault::btm_query_short));
+    CHECK(check_action_frame(frame(bytes({0x8a, 6, 1, 0}))).unprot_robust);
+    // Cut short BTM queries aren't judged short, so the error bit decides
+    CHECK(check_action_frame(frame(bytes({0x8a, 6}), false)).unprot_robust);
+
+    // WNM notification requests with the error bit, which a station returns to its Passpoint AP:
+    // MTWIFIACTIONLEN's faults only, never this alert or its fallback
+    auto len_fault_unmarked = [](const action_checks& c, action_fault fault) {
+        return c.len.fault == fault && !c.unprot_robust && !c.unprot_robust_len_fault;
+    };
+    CHECK(len_fault_unmarked(check_action_frame(frame(bytes({0x8a, 26}))),
+                action_fault::wnm_notify_short));
+    CHECK(len_fault_unmarked(check_action_frame(frame(bytes({0x8a, 26, 1}))),
+                action_fault::wnm_notify_short));
+    const auto wnm = bytes({0x8a, 26, 1, 0});
+    f = frame(wnm);
+    f.a3_zero = true;
+    CHECK(len_fault_unmarked(check_action_frame(f), action_fault::wnm_notify_zero_a3));
+    // Dialog token, type 1 (vendor specific), a WFA subscription remediation subelement
+    const auto hs20 = bytes({0x8a, 26, 1, 1}) +
+        ie(221, bytes({0x50, 0x6f, 0x9a, 0x00, 4}) + "http" + bytes({1}));
+    CHECK(len_fault_unmarked(check_action_frame(frame(hs20)), action_fault::none));
+    CHECK(len_fault_unmarked(check_action_frame(frame(hs20 + "\xdd")), action_fault::none));
+    for (size_t n = 0; n <= hs20.size(); n++) {
+        const auto part = hs20.substr(0, n);
+        auto c = frame(part, false);
+        c.body_wire_len = hs20.size();
+        r = check_action_frame(c);
+        CHECK(!r.unprot_robust && !r.unprot_robust_len_fault);
+    }
+
+    // The fallback keeps the direction and table checks: a length fault alone, or one on a
+    // frame the AP sent, on a broadcast, or on an action the AP starts, isn't marked
+    const auto cat05_ssid34 = bytes({0x05, 4, 0x40}) + ie(0, std::string(34, 's'));
+    CHECK(!check_action_frame(frame(cat05_ssid34)).unprot_robust_len_fault);
+    const auto gas84_ff00 = bytes({0x84, 10, 1}) + ie(108, std::string(2, '\0')) + le16(0xff00);
+    CHECK(!check_action_frame(frame(gas84_ff00)).unprot_robust_len_fault);
+    f = frame(ssid34);
+    f.to_ap = false;
+    CHECK(!check_action_frame(f).unprot_robust_len_fault);
+    f = frame(ssid34);
+    f.a1_unicast = false;
+    CHECK(!check_action_frame(f).unprot_robust_len_fault);
+    r = check_action_frame(frame(bytes({0x86, 2}) + std::string(1098, 'f')));
+    CHECK(r.len.fault == action_fault::ft_long && !r.unprot_robust && !r.unprot_robust_len_fault);
+
+    // WNM sleep mode request: action, dialog token, WNM sleep mode element
+    r = check_action_frame(frame(bytes({0x8a, 16, 1}) + ie(93, bytes({0, 0, 10, 0}))));
+    CHECK(r.unprot_robust && r.len.fault == action_fault::none);
+    // Each cut shorter than the category and action raises nothing; no flag is ever set twice
+    for (size_t n = 0; n <= ssid34.size(); n++) {
+        const auto part = ssid34.substr(0, n);
+        auto c = frame(part, n == ssid34.size());
+        c.body_wire_len = ssid34.size();
+        r = check_action_frame(c);
+        CHECK(!(r.unprot_robust && r.unprot_robust_len_fault));
+        CHECK((r.unprot_robust || r.unprot_robust_len_fault) == (n >= 2));
+    }
+    const auto gas89 = bytes({0x89, 10, 1}) + ie(108, std::string(2, '\0')) + le16(4) + "qqqq";
+    CHECK(check_action_frame(frame(gas89)).unprot_robust);
+}
+
 static std::string rsn_body(int pairwise_count, int pairwise_entries, int akm_count = -1, int akm_entries = 0,
         bool caps = false, int pmkid_count = -1, int pmkid_entries = 0) {
     std::string r = le16(1) + bytes({0, 0x0f, 0xac, 4});
@@ -1037,6 +1197,7 @@ int main() {
     test_nbr_request();
     test_vht_gid();
     test_protected_body_shapes();
+    test_unprot_robust_action();
     test_rsn_counts();
     test_owe_dh();
     test_walk_ies();

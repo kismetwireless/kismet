@@ -1,6 +1,7 @@
-/* libFuzzer harness for the SAEnguine parsers (phy_80211_associds.h): the action body checks,
- * the element walk with its RSN count and OWE Diffie-Hellman checks, the RSN summary and the
- * association request decisions, and the EAPOL-Key reader.  The first byte sets the frame
+/* libFuzzer harness for the SAEnguine parsers (phy_80211_associds.h): the action body checks
+ * and the error-bit robust action decision (against a reference table), the element walk with
+ * its RSN count and OWE Diffie-Hellman checks, the RSN summary and the association request
+ * decisions, and the EAPOL-Key reader.  The first byte sets the frame
  * flags, the rest is the body, copied to a buffer of its exact size so any read past it is
  * caught.
  *
@@ -17,6 +18,31 @@
 #include "phy_80211_associds.h"
 
 using namespace dot11_ids;
+
+// UNPROTROBUSTACTION's decision written out from 802.11-2020 9.4.1.11 and 9.6, apart from the
+// header's tables: a robust category with the error bit, carrying a station's request or report
+// (not DLS request 2/0 or WNM notification request 10/26)
+static bool ref_unprot_robust(uint8_t category, uint8_t action) {
+    static constexpr uint8_t robust[] = {0, 1, 2, 3, 5, 6, 8, 9, 10, 13, 14, 16, 18, 19, 23, 24, 25,
+        27, 28, 29, 31, 126};
+    static constexpr uint8_t sta_sends[][2] = {{0, 1}, {0, 3}, {1, 0}, {5, 1}, {5, 3}, {5, 4},
+        {6, 1}, {6, 3}, {8, 0}, {8, 1}, {9, 10}, {9, 12}, {10, 6}, {10, 8}, {10, 9}, {10, 13},
+        {10, 16}, {10, 18}, {10, 23}};
+
+    if (!(category & 0x80))
+        return false;
+
+    const auto low = static_cast<uint8_t>(category & 0x7f);
+    bool is_robust = false;
+    for (auto c : robust)
+        is_robust |= c == low;
+
+    bool listed = false;
+    for (const auto& e : sta_sends)
+        listed |= e[0] == low && e[1] == action;
+
+    return is_robust && listed;
+}
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 1)
@@ -36,14 +62,30 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     f.uncut = flags & 1;
     f.to_ap = flags & 2;
     f.a3_zero = flags & 4;
-    // A cut frame was longer as sent
-    f.body_wire_len = len + (f.uncut ? 0 : static_cast<uint64_t>(flags >> 3) * 100);
+    f.a1_unicast = flags & 0x80;
+    // A cut frame was longer as sent, by flag bits 3-6
+    f.body_wire_len = len + (f.uncut ? 0 : static_cast<uint64_t>((flags >> 3) & 0x0f) * 100);
 
     const auto a = check_action(f);
     if (a.fault == action_fault::nbr_ssid_long && a.value <= ssid_len_max)
         abort();
     if ((a.fault == action_fault::wnm_notify_short || a.fault == action_fault::btm_query_short) &&
             (!f.uncut || a.value >= wnm_body_min))
+        abort();
+
+    // UNPROTROBUSTACTION against the reference: on a unicast frame to the AP whose category and
+    // action were captured, raised without a MTWIFIACTIONLEN fault, marked for the fallback
+    // with one
+    const auto ac = check_action_frame(f);
+    if (ac.len.fault != a.fault || ac.len.value != a.value)
+        abort();
+    const bool want = body.size() >= 2 && f.to_ap && f.a1_unicast &&
+        ref_unprot_robust(static_cast<uint8_t>(body[0]), static_cast<uint8_t>(body[1]));
+    if (ac.unprot_robust != (want && a.fault == action_fault::none) ||
+            ac.unprot_robust_len_fault != (want && a.fault != action_fault::none))
+        abort();
+    if (body.size() >= 2 && check_unprot_robust_action(static_cast<uint8_t>(body[0]),
+                static_cast<uint8_t>(body[1]), f.to_ap && f.a1_unicast) != want)
         abort();
 
     nbr_request_ssid_len(body);

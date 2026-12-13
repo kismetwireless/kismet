@@ -103,9 +103,13 @@ constexpr bool error_bit_robust_category(uint8_t category) {
 }
 
 // Action frame categories and codes the checks look at (802.11-2020 9.6)
+inline constexpr uint8_t category_spectrum_mgmt = 0;
+inline constexpr uint8_t category_qos = 1;
 inline constexpr uint8_t category_public = 4;
 inline constexpr uint8_t category_radio_measurement = 5;
 inline constexpr uint8_t category_ft = 6;
+inline constexpr uint8_t category_sa_query = 8;
+inline constexpr uint8_t category_protected_dual_public = 9;
 inline constexpr uint8_t category_wnm = 10;
 inline constexpr uint8_t category_vht = 21;
 
@@ -114,6 +118,7 @@ inline constexpr uint8_t ft_action_response = 2;
 inline constexpr uint8_t public_action_gas_initial_request = 10;
 inline constexpr uint8_t rm_action_neighbor_request = 4;
 inline constexpr uint8_t wnm_action_btm_query = 6;
+inline constexpr uint8_t wnm_action_sleep_mode_request = 16;
 inline constexpr uint8_t wnm_action_notification_request = 26;
 inline constexpr uint8_t vht_action_group_id_management = 1;
 
@@ -157,6 +162,8 @@ struct action_frame {
     bool uncut = false;
     // Address 1 is address 3 (the BSSID) and address 2 isn't: a station sending to its AP
     bool to_ap = false;
+    // Address 1 is an individual address
+    bool a1_unicast = false;
     bool a3_zero = false;
 };
 
@@ -268,6 +275,102 @@ inline action_result check_action(const action_frame& f) {
     }
 
     return {};
+}
+
+struct category_action {
+    uint8_t category = 0;
+    uint8_t action = 0;
+};
+
+// Robust requests and reports a station sends its AP (802.11-2020 9.6).  An AP sends the report
+// actions only in answer to that station's own request, which the station handles, so a station
+// returning an AP's frame with the error bit set doesn't carry one of these.  Robust actions an
+// AP starts aren't listed, so error-bit frames carrying them raise nothing.  Not listed either:
+// DLS request (2/0), which the AP relays to the peer station, and WNM notification request
+// (10/26), which Passpoint APs send
+inline constexpr auto sta_originated_actions = std::to_array<category_action>({
+    {category_spectrum_mgmt, 1},                            // measurement report
+    {category_spectrum_mgmt, 3},                            // TPC report
+    {category_qos, 0},                                      // ADDTS request
+    {category_radio_measurement, 1},                        // radio measurement report
+    {category_radio_measurement, 3},                        // link measurement report
+    {category_radio_measurement, rm_action_neighbor_request},
+    {category_ft, ft_action_request},
+    {category_ft, 3},                                       // FT confirm
+    // An AP sends SA queries only to PMF clients, which handle them and never return them
+    {category_sa_query, 0},                                 // SA query request
+    {category_sa_query, 1},                                 // SA query response
+    {category_protected_dual_public, public_action_gas_initial_request},
+    {category_protected_dual_public, 12},                   // GAS comeback request
+    {category_wnm, wnm_action_btm_query},
+    {category_wnm, 8},                                      // BSS transition management response
+    {category_wnm, 9},                                      // FMS request
+    {category_wnm, 13},                                     // TFS request
+    {category_wnm, wnm_action_sleep_mode_request},
+    {category_wnm, 18},                                     // TIM broadcast request
+    {category_wnm, 23},                                     // DMS request
+});
+
+constexpr bool sta_originated_action(uint8_t low_category, uint8_t action) {
+    for (const auto& a : sta_originated_actions)
+        if (a.category == low_category && a.action == action)
+            return true;
+
+    return false;
+}
+
+// Every entry robust, and none listed twice
+constexpr bool sta_originated_actions_valid() {
+    for (size_t i = 0; i < sta_originated_actions.size(); i++) {
+        const auto& a = sta_originated_actions[i];
+
+        if (!robust_category(a.category))
+            return false;
+
+        for (size_t j = i + 1; j < sta_originated_actions.size(); j++)
+            if (sta_originated_actions[j].category == a.category &&
+                    sta_originated_actions[j].action == a.action)
+                return false;
+    }
+
+    return true;
+}
+
+static_assert(sta_originated_actions_valid());
+
+// UNPROTROBUSTACTION: an unprotected robust action with the error bit set, which mt_wifi
+// handles by its low 7 bits without PMF (SAEnguine 3.5), that a station sent to its AP
+// (unicast), carrying a request or report a station sends
+constexpr bool check_unprot_robust_action(uint8_t category, uint8_t action, bool sta_to_ap) {
+    return sta_to_ap && error_bit_robust_category(category) &&
+        sta_originated_action(static_cast<uint8_t>(category & ~category_error_bit), action);
+}
+
+struct action_checks {
+    // MTWIFIACTIONLEN
+    action_result len;
+    // UNPROTROBUSTACTION, only when len found no fault, so one frame raises one of the two
+    bool unprot_robust = false;
+    // The frame passes UNPROTROBUSTACTION's checks but len found a fault: raised only when
+    // MTWIFIACTIONLEN can't raise (disabled or rate limited), so the frame isn't left silent
+    bool unprot_robust_len_fault = false;
+};
+
+inline action_checks check_action_frame(const action_frame& f) {
+    action_checks r;
+    r.len = check_action(f);
+
+    // Positive evidence in the first two bytes, so judged on cut frames too
+    if (f.body.size() < 2 || !check_unprot_robust_action(detail::u8(f.body, 0),
+                detail::u8(f.body, 1), f.to_ap && f.a1_unicast))
+        return r;
+
+    if (r.len.fault == action_fault::none)
+        r.unprot_robust = true;
+    else
+        r.unprot_robust_len_fault = true;
+
+    return r;
 }
 
 inline constexpr uint8_t element_ssid = 0;
