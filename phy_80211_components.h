@@ -2552,6 +2552,11 @@ protected:
     std::shared_ptr<dot11_tracked_karma> karma;
 
     std::shared_ptr<dot11_tracked_rate_summary> rate_summary;
+
+    // What the BSS advertises (dot11_ids::bss_flag), from its last uncut beacon or probe response
+    // with a clean element walk (dot11_ids::next_bss_profile); kis_80211_phy::update_bss_profile
+    // sets it under the device lock
+    uint16_t bss_sec = 0;
 };
 
 #endif

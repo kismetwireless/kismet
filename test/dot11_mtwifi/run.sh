@@ -1,0 +1,527 @@
+#!/bin/bash
+# Replay the mtwifi test pcaps through a Kismet build and check the alerts each raises:
+# NOCLIENTMFP and the client capabilities taken from (re)association requests, the SAEnguine
+# single-frame alerts (UNPROTROBUSTACTION among them), and the SAEnguine association request
+# alerts (WPSASSOCBYPASS, OWEASSOCCRASH, SAEASSOCNOMFP) and authentication alert (CLIENTREMOVAL),
+# and the data and spectrum management alerts (FOURADDREAPOL, UNPROTDATARSN, RADARREPORT).
+# Each scenario runs in its own Kismet instance; every JSON
+# reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
+#
+# Usage: test/dot11_mtwifi/run.sh [kismet build dir] [scenario...]
+# Needs python3, curl and ss; uses port $MTWIFI_TEST_PORT (2675 by default) on 127.0.0.1, and
+# no remote capture port or log files, so it can run next to a Kismet server.  GLOBAL_LOCK=1
+# runs with dot11.global_device_lock=true.  Work files go under $TMPDIR; set KEEP=1 to keep them.
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+K=$(cd "${1:-$HERE/../..}" && pwd) || exit 1
+shift
+PORT=${MTWIFI_TEST_PORT:-2675}
+
+port_busy() {
+    ss -ltn 2>/dev/null | grep -q "[:.]$PORT " || curl -s -o /dev/null "http://127.0.0.1:$PORT/"
+}
+
+if port_busy; then
+    echo "port $PORT is already in use; set MTWIFI_TEST_PORT to a free port"
+    exit 1
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/mtwifi-test.XXXXXX") || exit 1
+if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT; fi
+
+AP=02:00:5E:10:00:01
+CLIENT=02:00:5E:10:00:10
+# The client PoC 08's 4-address frame names as its source
+VICTIM=02:00:5E:10:00:11
+# A multi-link station's MLD address, and a wired 802.1X supplicant behind a bridge
+STA_MLD=02:00:5E:10:00:23
+WIRED_PC=02:00:5E:10:00:25
+
+# Expected alerts per scenario as HEADER=count or HEADER=count/severity; every checked header
+# not listed must stay at 0.  tx=N checks the client's max_tx_power.
+expect() {
+    case "$1" in
+        assoc_mfpc_bss)     echo "NOCLIENTMFP=1 tx=20" ;;  # client without MFP, BSS MFP capable
+        reassoc_mfpc_bss)   echo "NOCLIENTMFP=1 tx=20" ;;  # the same as a reassociation request
+        assoc_mfpr_bss)     echo "NOCLIENTMFP=1 tx=20" ;;  # BSS requires MFP
+        hidden_probe_resp)  echo "NOCLIENTMFP=1 tx=20" ;;  # hidden BSS; its probe response for the name has MFPC
+        hidden_beacon)      echo "NOCLIENTMFP=1 tx=20" ;;  # hidden BSS; only its beacons have MFPC
+        assoc_nomfp_bss)    echo "tx=20" ;;                # BSS without MFP
+        reassoc_nomfp_bss)  echo "tx=20" ;;
+        assoc_client_mfpc)  echo "tx=20" ;;                # client supports MFP
+        assoc_unknown_bss)  echo "tx=20" ;;                # nothing heard from the BSS
+        assoc_other_ssid)   echo "tx=20" ;;                # only another SSID of the BSS has MFPC
+        assoc_no_ssid)      echo "tx=20" ;;                # the same, request without an SSID element
+        assoc_bad_ie)       echo "tx=0" ;;                 # IE dissection fails after the RSN element
+
+        eapol_01ff_to_ap)           echo "EAPOLSTAINVALID=1/20" ;;  # the message 3 sent to the AP
+        eapol_request_nomic)        echo "EAPOLSTAINVALID=1/15" ;;
+        eapol_m2_normal)            echo "" ;;
+        eapol_ack_from_ap)          echo "" ;;
+        eapol_ack_beaconing_sender) echo "" ;;
+        eapol_ack_no_beacons)       echo "" ;;
+        eapol_protected)            echo "" ;;
+
+        ft_1100)                    echo "MTWIFIACTIONLEN=1/15" ;;
+        ft_400)                     echo "" ;;
+        wnm_26)                     echo "MTWIFIACTIONLEN=1/15" ;;
+        wnm_27)                     echo "MTWIFIACTIONLEN=1/15" ;;
+        wnm_26_cut)                 echo "" ;;     # captured short, sent long
+        wnm_26_radiotap)            echo "MTWIFIACTIONLEN=1/15" ;;
+        wnm_26_badfcs)              echo "" ;;     # failed FCS check
+        btm_short)                  echo "MTWIFIACTIONLEN=1/15" ;;
+        gas_ff00)                   echo "MTWIFIACTIONLEN=1/15" ;;
+        gas_ok)                     echo "" ;;
+        nbr_ssid_34_cat5)           echo "LONGSSID=1/20" ;;
+        nbr_ssid_34_cat85)          echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        nbr_ssid_32_cat85)          echo "UNPROTROBUSTACTION=1/10" ;;
+        wnm_zero_addr3)             echo "MTWIFIACTIONLEN=1/15" ;;
+        vht_gid_wrong_dir)          echo "MTWIFIACTIONLEN=1/15" ;;
+        vht_gid_ok)                 echo "" ;;
+        protected_action_pn)        echo "" ;;     # protected bodies are never read
+
+        cat85_nbr_req_ssid8)        # PoC 09
+                                    echo "UNPROTROBUSTACTION=1/10" \
+                                         "must=category_0x85,_robust_category_5 must=and_action_4." \
+                                         "must=a_request_or_report_a_station_sends" ;;
+        cat85_nbr_req_tail)         echo "UNPROTROBUSTACTION=1/10" ;;
+        cat85_nbr_req_ssid_overrun) echo "UNPROTROBUSTACTION=1/10" ;;
+        cat85_nbr_req_bad_ssid_len) echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        cat85_cut_after_action)     echo "UNPROTROBUSTACTION=1/10" ;;  # to the action code
+        cat85_cut_after_category)   echo "" ;;
+        cat88_sa_query)             echo "UNPROTROBUSTACTION=1/10 must=SA_Query_handler" ;;
+        cat86_ft_request)           echo "UNPROTROBUSTACTION=1/10" ;;
+        cat86_ft_1100)              echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        cat8a_btm_query)            echo "UNPROTROBUSTACTION=1/10" ;;
+        cat8a_wnm_sleep)            echo "UNPROTROBUSTACTION=1/10 must=and_action_16." ;;
+        cat85_ssid34_noalen)        # MTWIFIACTIONLEN disabled
+                                    echo "UNPROTROBUSTACTION=1/10 must=an_SSID_of_34_bytes" \
+                                         "must=disabled_or_rate_limited" ;;
+        cat85_ssid_rl)              # MTWIFIACTIONLEN limited to 2: the other four fall back
+                                    echo "MTWIFIACTIONLEN=2/15 UNPROTROBUSTACTION=4/10" \
+                                         "distinct=SSID_of_([0-9]+)_bytes" ;;
+        cat8a_passpoint_return)     echo "" ;;     # a Passpoint AP's WNM notification returned
+        cat8a_wnm_notify_short)     echo "MTWIFIACTIONLEN=1/15 must=The_category_has_bit_7_set" ;;
+        cat8a_wnm_notify_short_noalen) echo "" ;;  # 10/26 isn't a station's action: no fallback
+        cat85_rm_request_return)    echo "" ;;     # an AP's request returned by its station
+        cat83_addba)                echo "" ;;     # block ack goes both ways
+        cat05_nbr_req)              echo "" ;;     # no error bit
+        cat85_protected)            echo "" ;;
+        cat85_ap_to_sta)            echo "" ;;
+        cat84_public)               echo "" ;;     # public isn't robust
+        cat85_broadcast)            echo "" ;;
+        cat85_from_bssid)           echo "" ;;
+
+        rsn_counts_assoc)           echo "MTWIFIIELEN=1/15" ;;
+        rsn_counts_auth)            echo "MTWIFIIELEN=1/15 CLIENTREMOVAL=1/10" ;;  # FT to a network without FT
+        owe_dh_200)                 echo "MTWIFIIELEN=1/15" ;;
+        owe_dh_ok)                  echo "" ;;
+        owe_dh_cut)                 echo "" ;;
+        fils_auth)                  echo "" ;;     # group and key fields, ciphertext after the session; FILS offered
+        fils_assoc)                 echo "" ;;     # ciphertext after the FILS Session element
+        sae_auth)                   echo "" ;;     # SAE commit/confirm and PASN aren't walked; SAE offered
+        fils_session_first)         echo "MTWIFIIELEN=1/15" ;;  # a FILS Session element hides nothing
+
+        htop_23)                    echo "BADFIXLENIE=1/15" ;;
+
+        frag_7900)                  echo "MTWIFIFRAG=1/15" ;;
+        frag_7800)                  echo "" ;;
+        frag_protected_short)       echo "MTWIFIFRAG=1/15" ;;
+        frag_protected_ok)          echo "" ;;
+
+        wps_nowps_bss)              echo "WPSASSOCBYPASS=1/10 must=last_cleanly_parsed_beacon_carried_no_WPS" ;;  # (e)
+        wps_rsn_nowps_bss)          echo "WPSASSOCBYPASS=1/10 must=and_an_RSN must=WPS_enrollees_send_no_RSN_element" ;;  # (c)
+        wps_reassoc_nowps_bss)      echo "WPSASSOCBYPASS=1/15 must=a_reassociation_request must=WPS_element_is_malformed" ;;  # (a)
+        wps_sae_only)               echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;
+        wps_sae_only_wps_beacons)   echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;  # (a) ignores beacon WPS
+        wps_mfpr_wps_beacons)       echo "WPSASSOCBYPASS=1/10 must=but_no_RSN must=A_beacon_carried_a_WPS_element" ;;  # (d)
+        wps_rsn_wps_bss)            echo "WPSASSOCBYPASS=1/10 must=WPS_enrollees_send_no_RSN_element" ;;  # (c)
+        wps_enrollee)               echo "" ;;     # WPS enrollee to a BSS advertising WPS
+        wps_left_beacons)           echo "WPSASSOCBYPASS=1/10 must=last_cleanly_parsed_beacon_carried_no_WPS" ;;  # the last beacon decides
+        wps_unclean_wps_beacons)    echo "" ;;     # WPS in the newest uncut beacon, partial element after it
+        wps_p2p_join)               echo "" ;;     # Wi-Fi Direct join
+        wps_p2p_nonp2p_bss)         echo "WPSASSOCBYPASS=1/10" ;;
+        wps_cut)                    echo "" ;;
+        wps_no_beacons)             echo "" ;;
+        wps_open_bss)               echo "" ;;
+        wps_beacons_cut)            echo "" ;;     # no profile from cut beacons
+        wps_beacons_unclean)        echo "" ;;     # or from beacons with a partial element
+        wps_probe_resp_only)        echo "" ;;     # or from probe responses alone
+        wps_hidden)                 echo "WPSASSOCBYPASS=1/10 must=hides_its_SSID" ;;
+        wps_long_sae_mfpr)          echo "WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;  # (b): the UUID-E runs past the element
+        wps_short_sae)              echo "WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;  # (b)
+        wps_short_psk_rsn_sae_only_bss) echo "WPSASSOCBYPASS=1/15 must=WPS_enrollees_send_no_RSN_element must=where_WPS_isn't_allowed" ;;  # (c) high
+        wps_short_no_rsn_sae_only_bss)  echo "WPSASSOCBYPASS=1/15 must=but_no_RSN must=where_WPS_isn't_allowed" ;;  # (d) high
+        wps_short_sae_cut_after_rsn_and_wps) echo "WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;  # (b) on a cut frame
+        wps_zero_len_version)       echo "WPSASSOCBYPASS=1/15 must=carry_the_Version_and_Request_Type" ;;  # (a)
+        wps_enrollee_wpa2)          echo "" ;;     # wpa_supplicant's element
+        wps_min_cut)                echo "" ;;     # the WPS element is where the capture cut
+        wps_min_open_bss)           echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;  # (a) ignores the BSS profile
+        wps_forged_open_probe_resp) echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;  # (a), PoC 05
+        wps_forged_p2p_probe_resp)  echo "WPSASSOCBYPASS=1/10 must=WPS_enrollees_send_no_RSN_element" ;;  # (c), 01-B
+        wps_forged_psk_probe_resp_sae_bss) echo "WPSASSOCBYPASS=1/15 must=but_no_RSN must=where_WPS_isn't_allowed" ;;  # (d) high
+        wps_decoy_psk_rsn_then_sae) echo "WPSASSOCBYPASS=1/15 MTWIFIIELEN=1/15 must=WPS_goes_with_neither" ;;  # (b)
+        wps_p2p_sae_go)             echo "" ;;     # Wi-Fi Direct R2 provisioning and join
+        wps_sae_transition_wps_bss) echo "WPSASSOCBYPASS=1/10 must=some_transition-mode_clients" ;;  # (b) medium
+        wps_rsn_beacons_cut)        echo "" ;;     # (c) needs a clean beacon
+        rsn_dup_assoc)              echo "MTWIFIIELEN=1/15 must=carries_2_RSN_elements" ;;
+        rsn_dup_decoy_sae_caps0)    echo "MTWIFIIELEN=1/15 NOCLIENTMFP=1 must=carries_2_RSN_elements" ;;  # the IE dissector keeps the last RSN
+
+        owe_psk_owe)                echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
+        owe_psk_owe_cut)            echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
+        owe_nodh)                   echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
+        owe_sae_owe_then_wps)       echo "OWEASSOCCRASH=1/20 WPSASSOCBYPASS=1/15" ;;
+        owe_sae_owe_wps_one_frame)  echo "OWEASSOCCRASH=1/20 WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;
+        wps_tail_dd|wps_tail_30|wps_tail_ff05|wps_tail_dd04|wps_swallowed)
+                                    echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;
+        owe_nodh_tail_dd|owe_nodh_tail_30|owe_nodh_tail_ff05|owe_nodh_tail_dd04|owe_nodh_swallowed)
+                                    echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
+        auth_protected)             echo "CLIENTREMOVAL=1/10 must=has_the_Protected_bit_set" ;;  # body not read
+
+        # CLIENTREMOVAL
+        auth_alg1_rsn)              echo "CLIENTREMOVAL=1/10 must=names_shared_key_authentication" \
+                                         "must=Likely_an_attempt_to_remove_client_$CLIENT" ;;  # PoC 07
+        auth_alg1_seq3_rsn)         echo "CLIENTREMOVAL=1/10 must=names_shared_key_authentication" ;;
+        auth_alg3_psk_bss)          echo "CLIENTREMOVAL=1/10 must=names_SAE_authentication_(algorithm_3)" ;;
+        auth_alg2_no_ft_bss)        echo "CLIENTREMOVAL=1/10 must=names_FT_authentication_(algorithm_2)" ;;
+        auth_alg4_no_fils_bss)      echo "CLIENTREMOVAL=1/10 must=names_FILS_shared_key_authentication" ;;
+        auth_alg6_open_bss)         echo "CLIENTREMOVAL=1/10 must=names_FILS_public_key_authentication" ;;
+        auth_alg_reserved|auth_alg_reserved_no_beacon)
+                                    echo "CLIENTREMOVAL=1/10 must=names_authentication_algorithm_4660,_an_unassigned_number." ;;
+        auth_alg10_unassigned)      echo "CLIENTREMOVAL=1/10 must=names_authentication_algorithm_10,_an_unassigned_number." ;;
+        auth_alg1_rsno_bss)         echo "CLIENTREMOVAL=1/10 must=names_shared_key_authentication" ;;  # override elements don't hide 1
+        auth_alg3_rsno_probe_resp_psk_bss) echo "CLIENTREMOVAL=1/10 must=names_SAE_authentication" ;;
+        auth_protected_iv_alg1)     echo "CLIENTREMOVAL=1/10 must=has_the_Protected_bit_set" ;;
+        auth_alg1_tail)             echo "CLIENTREMOVAL=1/10" ;;
+        auth_alg1_cut_after_status) echo "CLIENTREMOVAL=1/10" ;;
+        auth_alg3_forged_sae_probe_resp) echo "CLIENTREMOVAL=1/10 must=names_SAE_authentication" ;;
+        auth_alg1_wep_bss)          echo "" ;;
+        auth_alg1_rsn_wep_group)    echo "" ;;
+        auth_alg1_no_beacon)        echo "" ;;
+        auth_alg1_protected_seq3_wep_bss) echo "" ;;
+        auth_alg0_rsn)              echo "" ;;
+        auth_alg7_pasn)             echo "" ;;
+        auth_alg_vendor)            echo "" ;;
+        auth_alg8_1x)               echo "" ;;     # 802.11bi assigns 8 and 9
+        auth_alg9_eppke)            echo "" ;;
+        auth_alg3_rsno_bss)         echo "" ;;     # WPA3 compatibility mode: SAE in the RSN Override element
+        auth_alg2_rsno_bss)         echo "" ;;
+        auth_alg3_psk_probe_resp_rsno_bss) echo "" ;;
+        auth_alg3_sae_bss)          echo "" ;;
+        auth_alg3_ft_sae_bss)       echo "" ;;
+        auth_alg2_ft_bss)           echo "" ;;
+        auth_alg3_unknown_akm_bss)  echo "" ;;     # a suite of unknown use may authenticate with SAE
+        auth_alg3_probe_resp_only)  echo "" ;;     # no beacon
+        auth_alg1_cut_in_status)    echo "" ;;     # the algorithm isn't read from a frame cut before it ends
+        auth_alg1_from_ap)          echo "" ;;
+        auth_alg1_not_to_bssid)     echo "" ;;
+        auth_alg2_open_bss)         echo "CLIENTREMOVAL=1/10 must=using_it_and_has_no_Mobility_Domain_element." ;;
+        auth_alg2_open_mde_probe_resp) echo "CLIENTREMOVAL=1/10 must=using_it_and_has_no_Mobility_Domain_element." ;;
+        auth_alg2_open_mde_bss)     echo "" ;;     # a Mobility Domain element offers FT without RSN
+
+        # SAEASSOCNOMFP
+        sae_assoc_caps0_sae_only_bss)  echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" \
+                                            "must=selecting_SAE_without_management_frame_protection" \
+                                            "must=beacon_says_it_requires_management_frame_protection" ;;  # PoC 02
+        sae_assoc_caps0_sae_mfpc_bss)  echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" \
+                                            "must=says_it_allows_only_SAE_and_OWE,_and_WPA3_requires_SAE_clients_to_use" ;;
+        psk_sae_assoc_caps0)           echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;  # PoC 02
+        psk_sae_assoc_caps0_no_beacon) echo "SAEASSOCNOMFP=1/10 must=listing_2_AKM_suites" ;;
+        sae_assoc_caps0_cut)           echo "SAEASSOCNOMFP=1/10" ;;  # NOCLIENTMFP needs whole tags
+        sae_assoc_caps0_tail)          echo "SAEASSOCNOMFP=1/10" ;;
+        sae_reassoc_caps0)             echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=a_reassociation_request" ;;
+        sae_assoc_caps0_forged_probe_resp) echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" ;;
+        sae_assoc_caps0_transition_bss) echo "NOCLIENTMFP=1" ;;  # SAE clients without MFP may join
+        sae_assoc_mfpc)                echo "" ;;
+        sae_assoc_caps_absent)         echo "" ;;
+        sae_owe_caps0)                 echo "OWEASSOCCRASH=1/20 NOCLIENTMFP=1" ;;
+        sae_owe_caps0_noowe)           echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;  # OWEASSOCCRASH disabled
+        sae_owe_caps0_owe_rl)          echo "OWEASSOCCRASH=1/20 SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;
+        sae_assoc_caps0_no_beacon)     echo "" ;;
+        sae_assoc_rsn_cut)             echo "" ;;
+        sae_assoc_caps0_not_to_bssid)  echo "NOCLIENTMFP=1" ;;  # NOCLIENTMFP doesn't check the receiver
+        wps_self_addressed)         echo "WPSASSOCBYPASS=1/10" ;;
+        owe_client_dh)              echo "" ;;
+        owe_cut_nodh)               echo "" ;;
+
+        # FOURADDREAPOL
+        # High only when address 4 is a client Kismet has seen associated with address 1
+        fouraddr_eapol_spoof)       echo "FOURADDREAPOL=1/15 must=naming_${VICTIM}_as_its_source_address" \
+                                         "must=${VICTIM}_is_a_client_Kismet_has_seen_associated_with_$AP" \
+                                         "must=Likely_an_attempt_to_remove_client_$VICTIM" \
+                                         "other=$VICTIM" ;;  # PoC 08, the victim seen first
+        fouraddr_eapol_mlo)         echo "FOURADDREAPOL=1/5 must=naming_${STA_MLD}_as_its_source_address" \
+                                         "must=an_address_Kismet_hasn't_seen_associated_with_$AP" \
+                                         "must=Wi-Fi_7_multi-link_(MLO)_station" "other=$STA_MLD" ;;
+        fouraddr_eapol_wired_supplicant) echo "FOURADDREAPOL=1/5 must=wired_802.1X_supplicant" \
+                                         "other=$WIRED_PC" ;;
+        fouraddr_eapol_zero_a4)     echo "" ;;
+        fouraddr_eapol_group_a4)    echo "" ;;
+        # The frame-shape positives: no earlier frame from the victim
+        fouraddr_eapol_tail)        echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_cut_after_ethertype) echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_nonqos)      echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_htc)         echo "FOURADDREAPOL=1/5" ;;
+        fouraddr_eapol_key_ack)     echo "FOURADDREAPOL=1/5" ;;  # EAPOLSTAINVALID looks at 3-address frames only
+        fouraddr_eapol_cut_in_ethertype) echo "" ;;
+        fouraddr_eapol_a4_eq_a2)    echo "" ;;     # WDS, 4-address client or mesh EAPOL
+        fouraddr_eapol_relay)       echo "" ;;     # 802.1X passthrough to the PAE group address
+        fouraddr_eapol_group_ra)    echo "" ;;
+        fouraddr_eapol_protected)   echo "" ;;     # 02 --four-address can't be told apart
+        fouraddr_eapol_pn_llc)      echo "" ;;
+        fouraddr_arp)               echo "" ;;
+        fouraddr_eapol_null)        echo "" ;;
+
+        # UNPROTDATARSN; run with dot11.ids.unprot_data=true except unprot_arp_rsn_off
+        unprot_arp_rsn)             echo "UNPROTDATARSN=1/10 must=data_frame_(ethertype_0x0806)" ;;  # PoC 04, 01 --arp
+        unprot_arp_tail)            echo "UNPROTDATARSN=1/10" ;;
+        unprot_arp_cut_after_ethertype) echo "UNPROTDATARSN=1/10" ;;
+        unprot_ipv4_qos)            echo "UNPROTDATARSN=1/10 must=data_frame_(ethertype_0x0800)" ;;
+        unprot_arp_forged_open_probe_resp) echo "UNPROTDATARSN=1/10" ;;
+        unprot_frag_7900)           echo "UNPROTDATARSN=1/10 MTWIFIFRAG=1/15" ;;  # two different tells
+        unprot_arp_rsn_off)         echo "" ;;     # off by default
+        unprot_arp_cut_in_ethertype) echo "" ;;
+        unprot_eapol)               echo "" ;;
+        unprot_preauth)             echo "" ;;
+        unprot_tdls)                echo "" ;;
+        unprot_null)                echo "" ;;
+        unprot_arp_open_bss)        echo "" ;;
+        unprot_arp_probe_resp_only) echo "" ;;     # needs a beacon
+        unprot_protected_arp)       echo "" ;;
+        unprot_from_ap)             echo "" ;;
+        unprot_later_fragment)      echo "" ;;
+
+        # RADARREPORT
+        radar_report)               echo "RADARREPORT=1/5 must=saying_it_detected_radar" ;;
+        radar_report_tail)          echo "RADARREPORT=1/5" ;;
+        radar_report_cut_after_map) echo "RADARREPORT=1/5" ;;
+        radar_report_cat80)         echo "UNPROTROBUSTACTION=1/10" ;;
+        radar_report_cut_before_map) echo "" ;;
+        radar_report_protected)     echo "" ;;
+        measurement_report_no_radar) echo "" ;;
+        radar_report_ap_to_sta)     echo "" ;;
+        radar_report_broadcast)     echo "" ;;
+        radar_tpc_report)           echo "" ;;
+        *)                          echo "unknown" ;;
+    esac
+}
+ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_beacon assoc_nomfp_bss
+       reassoc_nomfp_bss assoc_client_mfpc assoc_unknown_bss assoc_other_ssid assoc_no_ssid assoc_bad_ie
+       eapol_01ff_to_ap eapol_request_nomic eapol_m2_normal eapol_ack_from_ap eapol_ack_beaconing_sender
+       eapol_ack_no_beacons eapol_protected
+       ft_1100 ft_400 wnm_26 wnm_27 wnm_26_cut wnm_26_radiotap wnm_26_badfcs btm_short gas_ff00 gas_ok
+       nbr_ssid_34_cat5 nbr_ssid_34_cat85 nbr_ssid_32_cat85 wnm_zero_addr3 vht_gid_wrong_dir vht_gid_ok
+       protected_action_pn
+       cat85_nbr_req_ssid8 cat85_nbr_req_tail cat85_nbr_req_ssid_overrun cat85_nbr_req_bad_ssid_len
+       cat85_cut_after_action cat85_cut_after_category cat88_sa_query cat86_ft_request cat86_ft_1100
+       cat8a_btm_query cat8a_wnm_sleep cat85_ssid34_noalen cat85_ssid_rl cat8a_passpoint_return
+       cat8a_wnm_notify_short cat8a_wnm_notify_short_noalen cat85_rm_request_return cat83_addba
+       cat05_nbr_req cat85_protected cat85_ap_to_sta cat84_public cat85_broadcast cat85_from_bssid
+       rsn_counts_assoc rsn_counts_auth owe_dh_200 owe_dh_ok owe_dh_cut fils_auth fils_assoc sae_auth
+       fils_session_first
+       htop_23
+       frag_7900 frag_7800 frag_protected_short frag_protected_ok
+       wps_nowps_bss wps_rsn_nowps_bss wps_reassoc_nowps_bss wps_sae_only wps_sae_only_wps_beacons
+       wps_mfpr_wps_beacons wps_rsn_wps_bss wps_enrollee wps_left_beacons wps_unclean_wps_beacons wps_p2p_join
+       wps_p2p_nonp2p_bss wps_cut wps_no_beacons wps_open_bss wps_beacons_cut wps_beacons_unclean
+       wps_probe_resp_only wps_hidden
+       wps_long_sae_mfpr wps_short_sae wps_short_psk_rsn_sae_only_bss wps_short_no_rsn_sae_only_bss
+       wps_short_sae_cut_after_rsn_and_wps wps_zero_len_version wps_enrollee_wpa2 wps_min_cut wps_min_open_bss
+       rsn_dup_assoc rsn_dup_decoy_sae_caps0 owe_sae_owe_wps_one_frame
+       wps_forged_open_probe_resp wps_forged_p2p_probe_resp wps_forged_psk_probe_resp_sae_bss
+       wps_decoy_psk_rsn_then_sae wps_p2p_sae_go
+       wps_sae_transition_wps_bss wps_rsn_beacons_cut
+       wps_tail_dd wps_tail_30 wps_tail_ff05 owe_nodh_tail_dd owe_nodh_tail_30 owe_nodh_tail_ff05
+       wps_swallowed owe_nodh_swallowed wps_tail_dd04 owe_nodh_tail_dd04
+       auth_protected wps_self_addressed
+       owe_psk_owe owe_psk_owe_cut owe_nodh owe_sae_owe_then_wps owe_client_dh owe_cut_nodh
+       auth_alg1_rsn auth_alg1_seq3_rsn auth_alg3_psk_bss auth_alg2_no_ft_bss auth_alg4_no_fils_bss
+       auth_alg6_open_bss auth_alg_reserved auth_alg_reserved_no_beacon auth_protected_iv_alg1 auth_alg1_tail
+       auth_alg1_cut_after_status auth_alg3_forged_sae_probe_resp
+       auth_alg1_wep_bss auth_alg1_rsn_wep_group auth_alg1_no_beacon auth_alg1_protected_seq3_wep_bss
+       auth_alg0_rsn auth_alg7_pasn auth_alg_vendor auth_alg3_sae_bss auth_alg3_ft_sae_bss auth_alg2_ft_bss
+       auth_alg3_unknown_akm_bss auth_alg3_probe_resp_only auth_alg1_cut_in_status auth_alg1_from_ap
+       auth_alg1_not_to_bssid
+       auth_alg10_unassigned auth_alg1_rsno_bss auth_alg3_rsno_probe_resp_psk_bss auth_alg8_1x auth_alg9_eppke
+       auth_alg3_rsno_bss auth_alg2_rsno_bss auth_alg3_psk_probe_resp_rsno_bss
+       auth_alg2_open_bss auth_alg2_open_mde_bss auth_alg2_open_mde_probe_resp
+       sae_assoc_caps0_sae_only_bss sae_assoc_caps0_sae_mfpc_bss psk_sae_assoc_caps0 psk_sae_assoc_caps0_no_beacon
+       sae_assoc_caps0_cut sae_assoc_caps0_tail sae_reassoc_caps0 sae_assoc_caps0_forged_probe_resp
+       sae_assoc_caps0_transition_bss sae_assoc_mfpc sae_assoc_caps_absent sae_owe_caps0 sae_assoc_caps0_no_beacon
+       sae_assoc_rsn_cut sae_assoc_caps0_not_to_bssid sae_owe_caps0_noowe sae_owe_caps0_owe_rl
+       fouraddr_eapol_spoof fouraddr_eapol_tail fouraddr_eapol_cut_after_ethertype fouraddr_eapol_nonqos
+       fouraddr_eapol_htc fouraddr_eapol_key_ack fouraddr_eapol_cut_in_ethertype fouraddr_eapol_a4_eq_a2
+       fouraddr_eapol_relay fouraddr_eapol_group_ra fouraddr_eapol_protected fouraddr_eapol_pn_llc fouraddr_arp
+       fouraddr_eapol_null fouraddr_eapol_mlo fouraddr_eapol_wired_supplicant fouraddr_eapol_zero_a4
+       fouraddr_eapol_group_a4
+       unprot_arp_rsn unprot_arp_tail unprot_arp_cut_after_ethertype unprot_ipv4_qos
+       unprot_arp_forged_open_probe_resp unprot_frag_7900 unprot_arp_rsn_off unprot_arp_cut_in_ethertype
+       unprot_eapol unprot_preauth unprot_tdls unprot_null unprot_arp_open_bss unprot_arp_probe_resp_only
+       unprot_protected_arp unprot_from_ap unprot_later_fragment
+       radar_report radar_report_tail radar_report_cut_after_map radar_report_cat80 radar_report_cut_before_map
+       radar_report_protected measurement_report_no_radar radar_report_ap_to_sta radar_report_broadcast
+       radar_tpc_report"
+
+extra() {
+    [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
+    case "$1" in
+        unprot_arp_rsn_off) ;;
+        unprot_*)
+            printf "dot11.ids.unprot_data=true\n" ;;
+        *_noalen)
+            printf "alerts.rate.mtwifiactionlen.limit=0/min\n"
+            printf "alerts.rate.mtwifiactionlen.burst=0/sec\n" ;;
+        *_rl)
+            printf "alerts.rate.mtwifiactionlen.limit=2/min\n"
+            printf "alerts.rate.mtwifiactionlen.burst=10/sec\n"
+            printf "alerts.rate.unprotrobustaction.limit=100/min\n"
+            printf "alerts.rate.unprotrobustaction.burst=100/sec\n" ;;
+        *_noowe)
+            printf "alerts.rate.oweassoccrash.limit=0/min\n"
+            printf "alerts.rate.oweassoccrash.burst=0/sec\n" ;;
+        *_owe_rl)
+            printf "alerts.rate.oweassoccrash.limit=1/min\n"
+            printf "alerts.rate.oweassoccrash.burst=10/sec\n"
+            printf "alerts.rate.saeassocnomfp.limit=100/min\n"
+            printf "alerts.rate.saeassocnomfp.burst=100/sec\n" ;;
+    esac
+}
+
+fail=0
+for sc in ${@:-$ORDER}; do
+    want=$(expect "$sc")
+    if [ "$want" = "unknown" ]; then
+        echo "FAIL $sc: unknown scenario"; fail=1; continue
+    fi
+
+    # Frames keyed to different packet threads aren't ordered in a fast replay; these need an
+    # earlier frame (a client seen first) handled before the one they check
+    realtime=false
+    case "$sc" in
+        fouraddr_eapol_spoof|fouraddr_eapol_mlo) realtime=true ;;
+    esac
+
+    mkdir -p "$WORK/$sc/home"
+    python3 -I "$HERE/mtwifi_pcaps.py" "$sc" "$WORK/$sc" > /dev/null || { echo "FAIL $sc: no pcap"; fail=1; continue; }
+
+    # Scenario lines first: the first copy of a key in an override file wins
+    { extra "$sc"
+      printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=mttest\nhttpd.password=mttest\nkismet.helpers.path=%s\n" \
+        "$PORT" "$K"; } > "$WORK/$sc/override.conf"
+
+    (cd "$K" && KISMET_LOCK_ORDER_ABORT=1 exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/$sc/home" \
+        --confdir "$K/conf" --datadir "$K" --no-ncurses --override "$WORK/$sc/override.conf" \
+        -c "$WORK/$sc/$sc.pcap:type=pcapfile,realtime=$realtime" > "$WORK/$sc/kismet.log" 2>&1 < /dev/null) &
+    pid=$!
+
+    done_reading=0
+    for i in $(seq 1 240); do
+        kill -0 $pid 2>/dev/null || break
+        if grep -q "end of pcapfile reached" "$WORK/$sc/kismet.log"; then
+            done_reading=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [ $done_reading = 0 ] || ! kill -0 $pid 2>/dev/null || ! curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then
+        echo "FAIL $sc: Kismet did not start or read its source:"; tail -5 "$WORK/$sc/kismet.log"
+        kill $pid 2>/dev/null; wait $pid 2>/dev/null; fail=1; continue
+    fi
+    sleep 2
+
+    curl -s -u mttest:mttest -o "$WORK/$sc/alerts.json" http://127.0.0.1:$PORT/alerts/all_alerts.json
+    curl -s -u mttest:mttest -o "$WORK/$sc/client.json" "http://127.0.0.1:$PORT/devices/by-mac/$CLIENT/devices.json"
+    kill $pid; wait $pid 2>/dev/null
+
+    got=$(python3 -I - "$WORK/$sc" "$AP" "$CLIENT" "$want" <<'EOF'
+import json, re, sys
+def load(p):
+    with open(p, "rb") as f:
+        return json.loads(f.read().decode("utf-8", "strict"),
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
+checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
+           "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH",
+           "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
+           "RADARREPORT"]
+# Headers raised for the client's frames to the AP
+addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH",
+             "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
+             "RADARREPORT")
+# Text every raise of the header carries
+texts = {"NOCLIENTMFP": "does not support management frame protection",
+         "BADFIXLENIE": "HT Operation"}
+counts = {h: (0, None) for h in checked}
+tx_want = None
+# The other address every checked alert names
+other_want = None
+# Text some alert must carry, with _ for spaces
+musts = []
+# A pattern whose group every checked alert's text matches with a different value, so no frame
+# raises two of them
+distinct = None
+for w in want:
+    k, v = w.split("=")
+    if k == "tx":
+        tx_want = int(v)
+    elif k == "other":
+        other_want = v
+    elif k == "must":
+        musts.append(v.replace("_", " "))
+    elif k == "distinct":
+        distinct = re.compile(v.replace("_", " "))
+    else:
+        n, _, sev = v.partition("/")
+        counts[k] = (int(n), int(sev) if sev else None)
+alerts = load(d + "/alerts.json")
+bad = []
+for h in checked:
+    mine = [a for a in alerts if a["kismet.alert.header"] == h]
+    n, sev = counts[h]
+    if len(mine) != n:
+        bad.append("%s:%d" % (h, len(mine)))
+    for a in mine:
+        if sev is not None and a["kismet.alert.severity"] != sev:
+            bad.append("%s-severity:%d" % (h, a["kismet.alert.severity"]))
+        if texts.get(h, "SAEnguine") not in a["kismet.alert.text"]:
+            bad.append("%s-text" % h)
+        if h in addressed and \
+                (a["kismet.alert.transmitter_mac"] != ap or a["kismet.alert.source_mac"] != client):
+            bad.append("%s-addrs:%s,%s" % (h, a["kismet.alert.transmitter_mac"], a["kismet.alert.source_mac"]))
+        if other_want is not None and a["kismet.alert.other_mac"] != other_want:
+            bad.append("%s-other:%s" % (h, a["kismet.alert.other_mac"]))
+for m in musts:
+    if not any(m in a["kismet.alert.text"] for a in alerts if a["kismet.alert.header"] in checked):
+        bad.append("text-missing:" + m.replace(" ", "_"))
+if distinct is not None:
+    seen = []
+    for a in alerts:
+        if a["kismet.alert.header"] not in checked:
+            continue
+        found = distinct.search(a["kismet.alert.text"])
+        if found is None:
+            bad.append("distinct-missing:" + a["kismet.alert.header"])
+        else:
+            seen.append(found.group(1))
+    if len(seen) != len(set(seen)):
+        bad.append("distinct-repeated:" + "/".join(sorted(seen)))
+if tx_want is not None:
+    devs = load(d + "/client.json")
+    if len(devs) != 1:
+        bad.append("devices:%d" % len(devs))
+    elif devs[0]["dot11.device"]["dot11.device.max_tx_power"] != tx_want:
+        bad.append("max_tx_power:%d" % devs[0]["dot11.device"]["dot11.device.max_tx_power"])
+print("%d %s" % (len(alerts), ",".join(bad) or "-"))
+EOF
+)
+    [ -n "$got" ] || got="- invalid-json-or-check-error"
+    read -r na problems <<< "$got"
+    if [ "$problems" = "-" ]; then
+        echo "ok   $sc: $na alerts (${want:-none expected})"
+    else
+        echo "FAIL $sc: $na alerts, $problems; expected ${want:-none}"
+        fail=1
+    fi
+done
+
+exit $fail

@@ -550,6 +550,168 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "Specific attacks have their own alerts; this indicates a general, but "
                 "otherwise unknown, malformed tag.",
                 phyid);
+    alert_mtwifi_actionlen_ref =
+        alertracker->activate_configured_alert("MTWIFIACTIONLEN",
+                "EXPLOIT", kis_alert_severity::high,
+                "Unprotected action frames shaped to reach memory-safety bugs in MediaTek's "
+                "proprietary mt_wifi access point driver, as published in the SAEnguine "
+                "research (https://subjective.work/blog/saenguine/en.html): oversized Fast BSS "
+                "Transition frames, short WNM notification and BSS transition queries, GAS "
+                "query lengths past the frame, neighbor report requests with long SSIDs under "
+                "category 0x85, WNM notifications with an all-zero BSSID, and VHT group ID "
+                "frames sent the wrong way or with the wrong length.  Likely an exploit attempt, "
+                "not proven.",
+                phyid);
+    alert_unprotrobustaction_ref =
+        alertracker->activate_configured_alert("UNPROTROBUSTACTION",
+                "EXPLOIT", kis_alert_severity::medium,
+                "A station sent its access point an unprotected action frame whose category is a "
+                "robust (management frame protection) category with the error bit (bit 7) set, "
+                "carrying a request or report a station sends.  Stations set the error bit on "
+                "frames they return unrecognized, which copy the access point's action; an access "
+                "point sends these report actions only in answer to that station's own request, "
+                "which the station handles, so such a frame isn't a return.  MediaTek's "
+                "proprietary mt_wifi access point driver handles action frames by the low 7 bits "
+                "of the category and skips management frame protection for these, as published "
+                "in the SAEnguine research (https://subjective.work/blog/saenguine/en.html).  "
+                "Error-bit frames carrying actions an access point starts raise nothing, and "
+                "frames MTWIFIACTIONLEN raises for are raised here only when MTWIFIACTIONLEN is "
+                "disabled or rate limited.  Likely an attempt to bypass management frame "
+                "protection, not proven.",
+                phyid);
+    alert_mtwifi_ielen_ref =
+        alertracker->activate_configured_alert("MTWIFIIELEN",
+                "EXPLOIT", kis_alert_severity::high,
+                "Association or authentication elements shaped to reach memory-safety bugs in "
+                "MediaTek's proprietary mt_wifi access point driver, as published in the "
+                "SAEnguine research (https://subjective.work/blog/saenguine/en.html): RSN "
+                "elements whose cipher, AKM or PMKID counts exceed the element, (re)association "
+                "requests with more than one RSN element, and OWE "
+                "Diffie-Hellman elements whose key doesn't match its group.  Likely an exploit "
+                "attempt, not proven.",
+                phyid);
+    alert_mtwifi_frag_ref =
+        alertracker->activate_configured_alert("MTWIFIFRAG",
+                "EXPLOIT", kis_alert_severity::high,
+                "Data fragments shaped to reach memory-safety bugs in the reassembly of "
+                "MediaTek's proprietary mt_wifi access point driver, as published in the "
+                "SAEnguine research (https://subjective.work/blog/saenguine/en.html): first "
+                "fragments over 7800 bytes, and protected fragments shorter than their "
+                "encryption header.  Likely an exploit attempt, not proven.",
+                phyid);
+    alert_eapolstainvalid_ref =
+        alertracker->activate_configured_alert("EAPOLSTAINVALID",
+                "EXPLOIT", kis_alert_severity::critical,
+                "A station sent its access point an EAPOL-Key frame no supplicant sends.  With "
+                "Key Ack set (critical) it is the message 3 sent to the access point that crashes "
+                "MediaTek's proprietary mt_wifi driver, as published in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html); reserved descriptor versions "
+                "or key information bits, an all-zero MIC, or a request without a MIC are raised "
+                "at high severity.  Likely an exploit attempt, not proven.",
+                phyid);
+    alert_wpsassocbypass_ref =
+        alertracker->activate_configured_alert("WPSASSOCBYPASS",
+                "EXPLOIT", kis_alert_severity::high,
+                "A station sent an association or reassociation request with a WPS element no WPS "
+                "enrollee sends, or to a network that expects no WPS enrollment.  High severity: a "
+                "WPS element without the Version or Request Type attribute or with an all-zero "
+                "UUID-E; WPS with an RSN element naming SAE or OWE or requiring management frame "
+                "protection (except the transition-mode case below); WPS with any RSN element, or "
+                "WPS alone, to a network that allows only "
+                "SAE or OWE or requires management frame protection.  Medium severity: WPS with a "
+                "WPA2 RSN element (some clients add one); WPS with an RSN element naming SAE, "
+                "without OWE or required management frame protection, to a transition-mode network "
+                "(PSK and SAE) whose beacons carry WPS (some transition-mode clients add one); WPS "
+                "alone to an RSN network whose last cleanly parsed beacon carried no WPS element; "
+                "WPS alone to a WPA3-only network "
+                "whose beacons do carry WPS.  MediaTek's proprietary mt_wifi access point driver "
+                "skips its RSN checks for requests with a WPS element and admits the station "
+                "without the network's security, as published in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html).  Likely an exploit attempt, "
+                "not proven.",
+                phyid);
+    alert_oweassoccrash_ref =
+        alertracker->activate_configured_alert("OWEASSOCCRASH",
+                "EXPLOIT", kis_alert_severity::critical,
+                "A station sent an association or reassociation request selecting OWE without the "
+                "OWE Diffie-Hellman parameter element OWE requires, or listing OWE among several "
+                "AKMs.  Such requests make MediaTek's proprietary mt_wifi access point driver "
+                "dereference a NULL key and crash, as published in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html).  Likely an exploit attempt, not "
+                "proven.",
+                phyid);
+    alert_saeassocnomfp_ref =
+        alertracker->activate_configured_alert("SAEASSOCNOMFP",
+                "EXPLOIT", kis_alert_severity::medium,
+                "A station sent an association or reassociation request selecting SAE without "
+                "management frame protection capability: one SAE AKM to a network that requires "
+                "management frame protection, or that allows only SAE and OWE, where WPA3 requires "
+                "SAE clients to use it; or several AKMs including SAE to any network, where a "
+                "station selects one.  MediaTek's proprietary mt_wifi access point driver refuses such a "
+                "request but keeps SAE on the station's record, the first step of the published "
+                "zero-PMK attack in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html).  SAE clients without "
+                "management frame protection joining such a network send it too.  Likely an "
+                "attack, not proven.",
+                phyid);
+    alert_clientremoval_ref =
+        alertracker->activate_configured_alert("CLIENTREMOVAL",
+                "EXPLOIT", kis_alert_severity::medium,
+                "A station sent its access point an authentication frame naming an algorithm the "
+                "network doesn't support: an unassigned algorithm number; shared key to a network "
+                "using RSN without a WEP group cipher; FT, SAE or FILS to a network whose last "
+                "cleanly parsed beacon lists no AKM suite using it (for FT, and has no Mobility "
+                "Domain element); or a protected authentication "
+                "frame to a network using RSN without a WEP group cipher.  MediaTek's proprietary "
+                "mt_wifi access point driver deletes the record of an associated station named in "
+                "such a frame, even one using management frame protection, as published in the "
+                "SAEnguine research (https://subjective.work/blog/saenguine/en.html), so a frame "
+                "forged with a client's address disconnects it.  A client with a stale profile for "
+                "the network sends these too.  Likely an attempt to remove the client, not proven.",
+                phyid);
+    alert_fouraddreapol_ref =
+        alertracker->activate_configured_alert("FOURADDREAPOL",
+                "EXPLOIT", kis_alert_severity::high,
+                "A station sent an unprotected 4-address data frame carrying EAPOL, addressed to "
+                "its receiver itself (address 3 is address 1), whose source address (address 4) "
+                "isn't the station's own (address 2).  WDS links, 4-address clients and mesh send "
+                "their own EAPOL with their own address as the source.  The SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html) sends this frame with another "
+                "client's address as the source, which MediaTek's proprietary mt_wifi access point "
+                "driver takes to mean that client now sits behind the sender, and removes it.  "
+                "Raised at high severity when the source is a client Kismet has seen associated "
+                "with the receiver, and at low severity otherwise: a Wi-Fi 7 multi-link (MLO) "
+                "station naming its MLD address, or a wired 802.1X supplicant behind a 4-address "
+                "bridge, sends this frame legitimately.  The protected form of the frame can't be "
+                "told apart and isn't reported.  Likely an attempt to remove the client, not "
+                "proven.",
+                phyid);
+    alert_unprotdatarsn_ref =
+        alertracker->activate_configured_alert("UNPROTDATARSN",
+                "EXPLOIT", kis_alert_severity::medium,
+                "A station sent its access point an unencrypted data frame other than EAPOL, RSN "
+                "pre-authentication or TDLS setup, on a network whose last cleanly parsed beacon "
+                "advertised RSN (WPA2 or WPA3).  MediaTek's proprietary mt_wifi access point driver "
+                "delivers such frames before the 4-way handshake completes, as published in the "
+                "SAEnguine research (https://subjective.work/blog/saenguine/en.html, "
+                "CVE-2025-20674).  Some captures report decrypted frames with the Protected bit "
+                "cleared, which raises this falsely, so it's only checked with "
+                "dot11.ids.unprot_data=true.  Stations that send plaintext frames around a "
+                "disconnect (Framing Frames, USENIX Security 2023) and a hidden open network "
+                "sharing a BSSID that beacons RSN raise it too.",
+                phyid);
+    alert_radarreport_ref =
+        alertracker->activate_configured_alert("RADARREPORT",
+                "DENIAL", kis_alert_severity::low,
+                "A station sent its access point an unprotected spectrum management measurement "
+                "report (category 0, action 1) carrying a basic report with the Radar bit set.  A "
+                "forged report can make an access point on a DFS channel leave it and stay off it "
+                "for 30 minutes, as the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html) describes for MediaTek's "
+                "proprietary mt_wifi access point driver.  802.11h stations that detect radar may "
+                "send this legitimately, though few client devices do, and DFS repeaters on a "
+                "network without management frame protection send their reports unprotected.",
+                phyid);
     alert_mbssid_ref =
         alertracker->activate_configured_alert("MBSSIDCORRUPT",
                 "EXPLOIT", kis_alert_severity::high,
@@ -587,7 +749,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     alert_noclientmfp_ref =
         alertracker->activate_configured_alert("NOCLIENTMFP",
                 "SPOOF", kis_alert_severity::low,
-                "Client does not support management frame protection (MFP); By spoofing "
+                "Client joining a network that supports management frame protection (MFP) "
+                "does not support it itself; By spoofing "
                 "disassociate or deauthenticate packets, an attacker may disconnect it "
                 "from a network. This can be used to cause a denial of service or to "
                 "disconnect it in an attempt to capture handshakes for attacking WPA.",
@@ -761,6 +924,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         device_idle_timer = -1;
     }
 
+    pending_alert_timer = timetracker->register_timer(SERVER_TIMESLICES_SEC * 60, NULL, 1, this);
+
     ssidtracker = phy_80211_ssid_tracker::create_dot11_ssidtracker();
 
     // APSPOOF rules, one-line and grouped.  A group line that can't be read is fatal (reported by
@@ -877,6 +1042,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.track_control", true);
 
     dhcp_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.dhcp_names", true);
+
+    ids_unprot_data = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.ids.unprot_data", false);
 
     infer_clients = track_control &&
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.infer_clients.enabled", false);
@@ -1300,6 +1467,7 @@ kis_80211_phy::~kis_80211_phy() {
 
     timetracker->remove_timer(device_idle_timer);
     timetracker->remove_timer(rate_history_timer);
+    timetracker->remove_timer(pending_alert_timer);
 }
 
 // Whether the packet's frequency should set the device channel: a valid one that differs
@@ -1824,6 +1992,12 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
         dev_held.unlock();
 
+        // process_client reads the client capabilities from the IE tags of (re)association
+        // requests; dissect them now, with no device locked, and handle_probed_ssid reuses this
+        if (dot11info->subtype == packet_sub_association_req ||
+                dot11info->subtype == packet_sub_reassociation_req)
+            d11phy->packet_dot11_ie_dissect_once(in_pack.get(), dot11info.get());
+
         // Safety check that our BSSID device exists
         if (dot11info->bssid_dev != nullptr) {
             // Perform multi-device correlation under devicelist lock
@@ -1851,6 +2025,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                             in_pack, dot11info, pack_datainfo, true);
                 }
             }
+
+            d11phy->raise_pending_alerts(in_pack, dot11info.get());
 
             // Look for DEAUTH floods
             if (dot11info->bssid_dot11 != NULL && (dot11info->subtype == packet_sub_disassociation ||
@@ -2023,6 +2199,18 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         // below, and is released before the next device is locked
         kis_device_lock dev_held;
 
+        // EAPOLSTAINVALID looks at unprotected 3-address frames from a station to a BSSID;
+        // whether each side beacons is read under its lock, the frame after they're released
+        const bool eapol_sta_frame = dot11info->distrib == distrib_to && dot11info->cryptset == 0 &&
+            (dot11info->subtype == packet_sub_data || dot11info->subtype == packet_sub_data_qos_data);
+        bool eapol_bssid_beacons = false;
+        bool eapol_source_beacons = false;
+        // UNPROTDATARSN: the dissector set the ethertype when the frame alone qualifies; the BSS
+        // profile is read under the BSSID's lock, and the alert raised after it's released
+        bool unprot_data_bss = false;
+        // FOURADDREAPOL: whether address 4 is a client of address 1, read under address 1's lock
+        bool four_addr_known_client = false;
+
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
 
@@ -2111,6 +2299,13 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             if (dot11info->source_mac == dot11info->bssid_mac)
                 wps_flood(dot11info->bssid_dot11);
+
+            if (eapol_sta_frame)
+                eapol_bssid_beacons =
+                    dot11info->bssid_dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_BEACON_AP) != 0;
+
+            if (dot11info->ids_unprot_ethertype.has_value())
+                unprot_data_bss = dot11_ids::unprot_data_bss(dot11info->bssid_dot11->bss_sec);
         }
 
         dev_held.unlock();
@@ -2205,6 +2400,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
 
             wps_flood(dot11info->source_dot11);
+
+            if (eapol_sta_frame)
+                eapol_source_beacons =
+                    dot11info->source_dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_BEACON_AP) != 0;
         }
 
         dev_held.unlock();
@@ -2261,6 +2460,13 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             if (dot11info->retry) {
                 dot11info->dest_dot11->inc_num_retries(1);
                 dot11info->dest_dot11->inc_datasize_retry(dot11info->datasize);
+            }
+
+            // FOURADDREAPOL frames have address 3 = address 1, so this is the receiver (the
+            // receive device below is skipped for them)
+            if (dot11info->ids_four_addr_eapol && dot11info->dest_dot11->has_associated_client_map()) {
+                const auto clients = dot11info->dest_dot11->get_associated_client_map();
+                four_addr_known_client = clients->find(dot11info->source_mac) != clients->end();
             }
         }
 
@@ -2378,6 +2584,16 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         }
 
         dev_held.unlock();
+
+        if (eapol_sta_frame && eapol_bssid_beacons && !eapol_source_beacons &&
+                dot11info->source_dev != nullptr)
+            d11phy->check_eapol_sta_invalid(in_pack.get(), dot11info.get());
+
+        if (unprot_data_bss)
+            d11phy->raise_unprot_data_rsn(in_pack.get(), dot11info.get());
+
+        if (dot11info->ids_four_addr_eapol)
+            d11phy->raise_four_addr_eapol(in_pack.get(), dot11info.get(), four_addr_known_client);
 
         if (dot11info->bssid_dev != nullptr) {
             // Map clients
@@ -4344,6 +4560,9 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         return;
     }
 
+    // Every frame, before repeated tags are skipped
+    update_bss_profile(dot11dev, dot11info.get());
+
     // If we've processed an identical set of beacon IE tags, don't waste time parsing again,
     // just update the last-seen time and the number of beacons seen this second.  Beacons and
     // probe responses go in different lists, and each has its own cached tags.
@@ -5842,8 +6061,8 @@ void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_
 
     std::shared_ptr<dot11_probed_ssid> probessid;
 
-    // Parse IE tags on probe req, assoc, reassoc
-    if (packet_dot11_ie_dissector(in_pack.get(), dot11info.get()) < 0) {
+    // Parse IE tags on probe req, assoc, reassoc; the classifier already did for (re)assoc
+    if (packet_dot11_ie_dissect_once(in_pack.get(), dot11info.get()) < 0) {
         return;
     }
 
@@ -6506,8 +6725,20 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
     clientdot11->set_last_bssid(bssiddev->get_macaddr());
 
     if (dot11info->type == packet_management) {
-        // Client-level assoc req advertisements
-        if (dot11info->subtype == packet_sub_association_req) {
+        // Only on the source pass, so a frame addressed to its own sender is checked once
+        if (!existing_only && dot11info->source_mac == clientdev->get_macaddr() &&
+                dot11info->source_mac != bssiddev->get_macaddr())
+            check_ids_client_mgmt(bssiddot11, dot11info.get());
+
+        // The client's own (re)association request, its IE tags dissected by the classifier;
+        // a failed dissection may have left them half parsed
+        const bool client_assoc_req =
+            (dot11info->subtype == packet_sub_association_req ||
+             dot11info->subtype == packet_sub_reassociation_req) &&
+            dot11info->source_mac == clientdev->get_macaddr() &&
+            dot11info->ie_dissect_result.value_or(0) > 0;
+
+        if (client_assoc_req) {
             if (dot11info->tx_power.parsed()) {
                 clientdot11->set_min_tx_power(dot11info->tx_power.min_power());
                 clientdot11->set_max_tx_power(dot11info->tx_power.max_power());
@@ -6521,18 +6752,13 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
                     clichannels->push_back(c);
             }
 
-            // TODO how often do we warn about MFP
-            if ((dot11info->rsn.parsed() && !dot11info->rsn.rsn_capability_mfp_supported()) &&
-                    alertracker->potential_alert(alert_noclientmfp_ref)) {
-                auto al = censor::format("IEEE80211 network BSSID {} client {} does not support "
-                    "management frame protection (MFP) which may ease client disassocation or "
-                    "deauthentication", client_record->get_bssid(), clientdev->get_macaddr());
-
-                alertracker->raise_alert(alert_noclientmfp_ref, in_pack,
-                        dot11info->bssid_mac, dot11info->source_mac,
-                        dot11info->dest_mac, dot11info->other_mac,
-                        dot11info->channel, al);
-            }
+            // A client without an RSN element, or a BSS without MFP, says nothing about MFP
+            if (dot11info->rsn.parsed() && !dot11info->rsn.rsn_capability_mfp_supported() &&
+                    alertracker->potential_alert(alert_noclientmfp_ref) &&
+                    bss_mfp_capable(bssiddot11, dot11info->ssid_csum) &&
+                    !dot11info->pending_alerts.push({dot11_pending_alert::kind::noclientmfp,
+                        bssiddev->get_macaddr(), clientdev->get_macaddr()}))
+                pending_alert_drops.fetch_add(1, std::memory_order_relaxed);
         }
 
     } else if (dot11info->type == packet_data) {
@@ -6671,6 +6897,324 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
         bssiddot11->get_associated_client_map()->insert(clientdev->get_macaddr(),
                 clientdev->get_tracker_key());
     }
+}
+
+bool kis_80211_phy::bss_mfp_capable(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
+        uint32_t ssid_csum) {
+    // The has_ checks keep a client-only device from growing empty maps
+    if (bssiddot11->has_advertised_ssid_map()) {
+        const auto adv_map = bssiddot11->get_advertised_ssid_map();
+        const auto i = adv_map->find(ssid_csum);
+        if (i != adv_map->end() && i->second != nullptr)
+            return std::static_pointer_cast<dot11_advertised_ssid>(i->second)->get_wpa_mfp_supported();
+    }
+
+    if (bssiddot11->has_responded_ssid_map()) {
+        const auto resp_map = bssiddot11->get_responded_ssid_map();
+        const auto i = resp_map->find(ssid_csum);
+        if (i != resp_map->end() && i->second != nullptr)
+            return std::static_pointer_cast<dot11_advertised_ssid>(i->second)->get_wpa_mfp_supported();
+    }
+
+    // A hidden BSS never names the SSID in its beacons.  The record is also set from probe
+    // responses, so it only stands for the BSS when it holds a hidden beacon; otherwise it's
+    // some other SSID's
+    if (bssiddot11->has_last_beaconed_ssid_record()) {
+        const auto last = bssiddot11->get_last_beaconed_ssid_record()->get_as<dot11_advertised_ssid>();
+        if (last != nullptr && last->get_ssid_cloaked())
+            return last->get_wpa_mfp_supported();
+    }
+
+    return false;
+}
+
+void kis_80211_phy::update_bss_profile(const std::shared_ptr<dot11_tracked_device>& dot11dev,
+        const dot11_packinfo *dot11info) {
+    dot11dev->bss_sec = dot11_ids::next_bss_profile(dot11dev->bss_sec, dot11info->ids_elements,
+            dot11info->subtype == packet_sub_beacon, dot11info->frame_uncut, dot11info->ie_walk_clean);
+}
+
+// What the text of a queued WPSASSOCBYPASS or SAEASSOCNOMFP says about the request and BSS
+namespace {
+    constexpr uint8_t pending_reassoc = 0x01;
+    constexpr uint8_t pending_hidden = 0x02;
+    constexpr uint8_t pending_request_rsn = 0x04;
+    constexpr uint8_t pending_bss_wps = 0x08;
+    constexpr uint8_t pending_bss_mfpr = 0x10;
+}
+
+void kis_80211_phy::queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e) {
+    if (!dot11info->pending_alerts.push(e))
+        pending_alert_drops.fetch_add(1, std::memory_order_relaxed);
+}
+
+void kis_80211_phy::check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
+        dot11_packinfo *dot11info) {
+    switch (dot11info->subtype) {
+        case packet_sub_authentication:
+            check_ids_client_auth(bssiddot11->bss_sec, dot11info);
+            break;
+        case packet_sub_association_req:
+        case packet_sub_reassociation_req:
+            check_ids_wps_assoc(bssiddot11->bss_sec, dot11info);
+            check_ids_sae_assoc(bssiddot11->bss_sec, dot11info);
+            break;
+        default:
+            break;
+    }
+}
+
+void kis_80211_phy::check_ids_client_auth(uint16_t bss, dot11_packinfo *dot11info) {
+    using dot11_ids::client_removal_fault;
+
+    // Only a frame addressed to the BSSID reaches the AP's authentication handler
+    if (dot11info->dest_mac != dot11info->bssid_mac || !alertracker->potential_alert(alert_clientremoval_ref))
+        return;
+
+    auto fault = client_removal_fault::none;
+
+    if (dot11info->mgmt_protected)
+        fault = dot11_ids::client_removal_protected(bss);
+    else if (dot11info->auth_parsed)
+        fault = dot11_ids::client_removal_auth(dot11info->auth_alg, bss);
+
+    if (fault == client_removal_fault::none)
+        return;
+
+    queue_pending_alert(dot11info, {dot11_pending_alert::kind::client_removal, dot11info->bssid_mac,
+            dot11info->source_mac, static_cast<uint8_t>(fault), 0, false, dot11info->auth_alg});
+}
+
+void kis_80211_phy::check_ids_sae_assoc(uint16_t bss, dot11_packinfo *dot11info) {
+    using dot11_ids::sae_nomfp_fault;
+
+    if (dot11info->dest_mac != dot11info->bssid_mac || !alertracker->potential_alert(alert_saeassocnomfp_ref))
+        return;
+
+    const auto& req = dot11info->ids_elements;
+    const auto fault = dot11_ids::sae_assoc_without_mfpc(req, dot11info->frame_uncut, bss,
+            dot11info->owe_assoc_reported);
+
+    if (fault == sae_nomfp_fault::none)
+        return;
+
+    const uint8_t flags =
+        (dot11info->subtype == packet_sub_reassociation_req ? pending_reassoc : 0) |
+        ((bss & dot11_ids::bss_flag::mfpr) ? pending_bss_mfpr : 0);
+
+    queue_pending_alert(dot11info, {dot11_pending_alert::kind::sae_assoc_nomfp, dot11info->bssid_mac,
+            dot11info->source_mac, static_cast<uint8_t>(fault), flags, false, req.rsn.akm_count});
+}
+
+void kis_80211_phy::check_ids_wps_assoc(uint16_t bss, dot11_packinfo *dot11info) {
+    using dot11_pending_alert::kind;
+
+    if (!alertracker->potential_alert(alert_wpsassocbypass_ref))
+        return;
+
+    const auto& req = dot11info->ids_elements;
+    // Missing elements and attributes only count in an uncut request; an AP that stops at the
+    // first overrunning element sees just the elements before it, as the walk does
+    const auto w = dot11_ids::check_wps_assoc(req, dot11info->frame_uncut, bss);
+
+    if (w.fault == dot11_ids::wps_assoc_fault::none)
+        return;
+
+    const uint8_t flags =
+        (dot11info->subtype == packet_sub_reassociation_req ? pending_reassoc : 0) |
+        ((bss & dot11_ids::bss_flag::hidden) ? pending_hidden : 0) |
+        (req.rsn_present ? pending_request_rsn : 0) |
+        ((bss & dot11_ids::bss_flag::wps) ? pending_bss_wps : 0);
+
+    queue_pending_alert(dot11info, {kind::wps_assoc_bypass, dot11info->bssid_mac,
+            dot11info->source_mac, static_cast<uint8_t>(w.fault), flags, !w.high});
+}
+
+void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_pack,
+        dot11_packinfo* dot11info) {
+    for (const auto& a : dot11info->pending_alerts) {
+        switch (a.what) {
+            case dot11_pending_alert::kind::noclientmfp: {
+                if (!alertracker->potential_alert(alert_noclientmfp_ref))
+                    break;
+
+                auto al = censor::format("IEEE80211 network BSSID {} client {} does not support "
+                    "management frame protection (MFP), which the network supports; this may ease "
+                    "client disassociation or deauthentication", a.bssid, a.client);
+
+                alertracker->raise_alert(alert_noclientmfp_ref, in_pack,
+                        dot11info->bssid_mac, dot11info->source_mac,
+                        dot11info->dest_mac, dot11info->other_mac,
+                        dot11info->channel, al);
+                break;
+            }
+
+            case dot11_pending_alert::kind::wps_assoc_bypass: {
+                using dot11_ids::wps_assoc_fault;
+
+                if (!alertracker->potential_alert(alert_wpsassocbypass_ref))
+                    break;
+
+                constexpr std::string_view wpa3_bss = "The network allows only SAE or OWE, or requires "
+                    "management frame protection, where WPS isn't allowed.";
+
+                // An unclean beacon can set the WPS flag, and only a clean one clears it
+                const std::string_view beacons = (a.flags & pending_bss_wps) ?
+                    "  A beacon carried a WPS element anyway." :
+                    "  Its last cleanly parsed beacon carried no WPS element.";
+
+                std::string why;
+                switch (static_cast<wps_assoc_fault>(a.reason)) {
+                    case wps_assoc_fault::malformed_wps:
+                        why = "Its WPS element is malformed: WPS enrollees carry the Version and "
+                            "Request Type attributes, and none sends an all-zero UUID-E.";
+                        break;
+                    case wps_assoc_fault::wps_with_wpa3_rsn:
+                        if (a.weaker)
+                            why = "Its RSN element names SAE, and WPS doesn't go with SAE; the network allows "
+                                "PSK too and advertises WPS, and some transition-mode clients add a WPS "
+                                "element next to their RSN element.";
+                        else
+                            why = "An RSN element in it names SAE or OWE, or requires management frame "
+                                "protection, and WPS goes with neither.";
+                        break;
+                    case wps_assoc_fault::wps_to_wpa3_bss:
+                        why = fmt::format("{}{}", wpa3_bss, beacons);
+                        break;
+                    case wps_assoc_fault::wps_with_rsn:
+                        if (a.weaker)
+                            why = "WPS enrollees send no RSN element; some clients add a WPS element next to theirs.";
+                        else
+                            why = fmt::format("WPS enrollees send no RSN element.  {}", wpa3_bss);
+                        break;
+                    case wps_assoc_fault::wps_to_rsn_bss_without_wps:
+                        why = "The network uses RSN and its last cleanly parsed beacon carried no WPS element.";
+                        break;
+                    case wps_assoc_fault::none:
+                        break;
+                }
+
+                if (why.empty())
+                    break;
+
+                const std::string_view verdict = (a.flags & pending_hidden) ?
+                    "The network hides its SSID, which the research reports isn't affected, so this is "
+                    "an attempt, not proven to work." : "Likely an exploit attempt, not proven.";
+
+                auto al = censor::format("Station {} sent network {} {} request with a WPS element {} "
+                        "RSN element.  {}  MediaTek's mt_wifi driver skips its RSN checks for "
+                        "requests with a WPS element and admits the station without the network's "
+                        "security (SAEnguine, {}).  {} {}", a.client, a.bssid,
+                        (a.flags & pending_reassoc) ? "a reassociation" : "an association",
+                        (a.flags & pending_request_rsn) ? "and an" : "but no", why,
+                        dot11_ids::saenguine_url, verdict, ids_fcs_text(in_pack.get()));
+
+                alertracker->raise_alert(alert_wpsassocbypass_ref, in_pack.get(),
+                        dot11info->bssid_mac, dot11info->source_mac,
+                        dot11info->dest_mac, dot11info->other_mac,
+                        dot11info->channel, al,
+                        a.weaker ? kis_alert_severity::medium : kis_alert_severity::high);
+                break;
+            }
+
+            case dot11_pending_alert::kind::client_removal:
+                raise_client_removal(in_pack, dot11info, a);
+                break;
+
+            case dot11_pending_alert::kind::sae_assoc_nomfp:
+                raise_sae_assoc_nomfp(in_pack, dot11info, a);
+                break;
+        }
+    }
+
+    dot11info->pending_alerts.clear();
+}
+
+void kis_80211_phy::raise_client_removal(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info, const dot11_pending_alert::entry& a) {
+    using dot11_ids::client_removal_fault;
+
+    if (!alertracker->potential_alert(alert_clientremoval_ref))
+        return;
+
+    constexpr std::string_view rsn_no_wep = "the network uses RSN without a WEP group cipher";
+
+    std::string why;
+    switch (static_cast<client_removal_fault>(a.reason)) {
+        case client_removal_fault::unassigned_alg:
+            why = fmt::format("names authentication algorithm {}, an unassigned number.", a.number);
+            break;
+        case client_removal_fault::shared_key:
+            why = fmt::format("names shared key authentication (algorithm 1), and {}.", rsn_no_wep);
+            break;
+        case client_removal_fault::alg_not_offered:
+            why = fmt::format("names {} authentication (algorithm {}), and the network's last cleanly parsed "
+                    "beacon lists no AKM suite using it{}.", dot11_ids::auth_alg_name(a.number), a.number,
+                    a.number == dot11_ids::auth_alg_ft ? " and has no Mobility Domain element" : "");
+            break;
+        case client_removal_fault::protected_auth:
+            why = fmt::format("has the Protected bit set, which only the third frame of WEP shared key "
+                    "authentication uses, and {}; a driver that reads the body anyway takes the "
+                    "algorithm from the encryption header.", rsn_no_wep);
+            break;
+        case client_removal_fault::none:
+            break;
+    }
+
+    if (why.empty())
+        return;
+
+    auto al = censor::format("Authentication frame from {} to network {} {}  MediaTek's mt_wifi driver "
+            "deletes the record of an associated station named in an authentication frame with an "
+            "algorithm the network doesn't support, even one using management frame protection, so a "
+            "frame forged with a client's address disconnects it (SAEnguine, {}).  A client with a "
+            "stale profile for the network sends these too.  Likely an attempt to remove client {}, "
+            "not proven. {}", a.client, a.bssid, why, dot11_ids::saenguine_url, a.client,
+            ids_fcs_text(in_pack.get()));
+
+    alertracker->raise_alert(alert_clientremoval_ref, in_pack.get(),
+            dot11info->bssid_mac, dot11info->source_mac,
+            dot11info->dest_mac, dot11info->other_mac,
+            dot11info->channel, al);
+}
+
+void kis_80211_phy::raise_sae_assoc_nomfp(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info, const dot11_pending_alert::entry& a) {
+    using dot11_ids::sae_nomfp_fault;
+
+    if (!alertracker->potential_alert(alert_saeassocnomfp_ref))
+        return;
+
+    std::string what;
+    switch (static_cast<sae_nomfp_fault>(a.reason)) {
+        case sae_nomfp_fault::one_akm:
+            what = fmt::format("selecting SAE without management frame protection capability (MFPC "
+                    "clear), and the network's last cleanly parsed beacon says it {}.", (a.flags & pending_bss_mfpr) ?
+                    "requires management frame protection, so no client may join without it" :
+                    "allows only SAE and OWE, and WPA3 requires SAE clients to use management frame protection");
+            break;
+        case sae_nomfp_fault::several_akms:
+            what = fmt::format("listing {} AKM suites, SAE among them, without management frame "
+                    "protection capability (MFPC clear), where a station selects one.", a.number);
+            break;
+        case sae_nomfp_fault::none:
+            break;
+    }
+
+    if (what.empty())
+        return;
+
+    auto al = censor::format("Station {} sent network {} {} request {}  A non-compliant request like "
+            "this is the first step of the published zero-PMK attack: MediaTek's mt_wifi driver "
+            "refuses it but keeps SAE on the station's record (SAEnguine, {}).  Likely an attack, "
+            "not proven. {}", a.client, a.bssid,
+            (a.flags & pending_reassoc) ? "a reassociation" : "an association", what,
+            dot11_ids::saenguine_url, ids_fcs_text(in_pack.get()));
+
+    alertracker->raise_alert(alert_saeassocnomfp_ref, in_pack.get(),
+            dot11info->bssid_mac, dot11info->source_mac,
+            dot11info->dest_mac, dot11info->other_mac,
+            dot11info->channel, al);
 }
 
 // Lock order: device pair lock (held by process_client) -> holders mutex, taken only when a
@@ -7801,6 +8345,17 @@ int kis_80211_phy::timetracker_event(int eventid) {
             _MSG_INFO("Wi-Fi rate history (dot11.rate_history.enabled) reached its maximum of {} clients; "
                     "expiring the histories of the least recently active clients so new clients "
                     "get one.  Raise dot11.rate_history.max_clients to keep more.", rate_history_max_clients);
+        }
+    }
+
+    if (eventid == pending_alert_timer) {
+        const auto drops = pending_alert_drops.load(std::memory_order_relaxed);
+
+        if (drops != pending_alert_drops_logged) {
+            _MSG_ERROR("Wi-Fi dropped {} alerts because more were decided on one packet than "
+                    "its queue of {} holds.",
+                    drops - pending_alert_drops_logged, dot11_pending_alert::max_entries);
+            pending_alert_drops_logged = drops;
         }
     }
 

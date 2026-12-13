@@ -65,6 +65,8 @@
 #include "kis_net_beast_httpd.h"
 #include "phy_80211_components.h"
 #include "phy_80211_directed_beacon.h"
+#include "phy_80211_associds.h"
+#include "phy_80211_pending_alert.h"
 #include "randomized_alias.h"
 #include "phy_80211_ssidtracker.h"
 #include "phy_80211_seqstream.h"
@@ -97,6 +99,9 @@
 
 // Wep keys
 #define DOT11_WEPKEY_MAX		32
+
+// packet_ieee80211.h
+struct dot11_frame_control;
 
 class dot11_wep_key {
     public:
@@ -198,6 +203,8 @@ class dot11_packinfo : public packet_component {
             ietag_csum = 0;
             mbssid_csum = 0;
             ie_dissected = false;
+            ie_dissect_result.reset();
+            pending_alerts.clear();
 
             dot11d_country = "";
 
@@ -270,6 +277,19 @@ class dot11_packinfo : public packet_component {
             dest_dot11.reset();
             receive_dot11.reset();
             transmit_dot11.reset();
+
+            frame_uncut = false;
+            mgmt_protected = false;
+            action_parsed = false;
+            action_category = 0;
+            action_code = 0;
+            auth_parsed = false;
+            auth_alg = 0;
+            ie_walk_clean = false;
+            ids_elements = {};
+            owe_assoc_reported = false;
+            ids_unprot_ethertype.reset();
+            ids_four_addr_eapol = false;
         }
 
         // Corrupt 802.11 frame
@@ -340,6 +360,12 @@ class dot11_packinfo : public packet_component {
         uint32_t mbssid_csum;
         // The full IE tag dissector ran for this frame
         bool ie_dissected;
+        // Its return value, for frames dissected through packet_dot11_ie_dissect_once; set
+        // before a parse can fail, ie_dissected can't say whether the parsed IEs are usable
+        std::optional<int> ie_dissect_result;
+
+        // Alerts decided under device locks, raised once they're released
+        dot11_pending_alert::queue pending_alerts;
 
         // Tupled hash map
         std::multimap<std::tuple<uint8_t, uint32_t, uint8_t>, size_t> ietag_hash_map;
@@ -425,6 +451,31 @@ class dot11_packinfo : public packet_component {
         std::shared_ptr<dot11_tracked_device> bssid_dot11;
         std::shared_ptr<dot11_tracked_device> receive_dot11;
         std::shared_ptr<dot11_tracked_device> transmit_dot11;
+
+        // The frame was captured as long as it was sent
+        bool frame_uncut;
+        // A management frame with Protected set; its body is ciphertext and never read
+        bool mgmt_protected;
+        // Category and action code of an unprotected action frame
+        bool action_parsed;
+        uint8_t action_category;
+        uint8_t action_code;
+        // Algorithm of an unprotected authentication frame, for the element walk gate and
+        // CLIENTREMOVAL
+        bool auth_parsed;
+        uint16_t auth_alg;
+        // The elements of the frame were walked and fill its body exactly, with no partial
+        // element at the end and no parse error
+        bool ie_walk_clean;
+        // What the element walk of a (re)association request, beacon or probe response found
+        dot11_ids::element_summary ids_elements;
+        // OWEASSOCCRASH was raised for this (re)association request, so SAEASSOCNOMFP needn't be
+        bool owe_assoc_reported;
+        // The ethertype of an unprotected to-DS data frame UNPROTDATARSN looks at, when the
+        // frame alone qualifies
+        std::optional<uint16_t> ids_unprot_ethertype;
+        // The frame alone qualifies for FOURADDREAPOL; the classifier picks its severity
+        bool ids_four_addr_eapol = false;
 };
 
 class packet_filter_mac_addr;
@@ -558,6 +609,9 @@ public:
     // Expects an existing dot11 packet with the basic type intact, interprets
     // IE tags to the best of our ability
     int packet_dot11_ie_dissector(kis_packet* in_pack, dot11_packinfo* in_dot11info);
+    // The IE dissector at most once per frame, keeping its result in the packinfo; running
+    // it twice would raise its IE alerts twice
+    int packet_dot11_ie_dissect_once(kis_packet* in_pack, dot11_packinfo* in_dot11info);
 
     // Collect the multiple BSSID elements of a beacon or probe response into
     // packinfo->mbssid, parsing the IE tags if needed; returns the number of truncated
@@ -873,6 +927,65 @@ protected:
             const std::shared_ptr<kis_data_packinfo>& pack_datainfo,
             bool existing_only = false);
 
+    // Whether the BSS advertises MFP capable for the SSID a client asked for, from the
+    // advertised or responded SSID of that name, or else a hidden SSID's last beacon.
+    // The caller holds the BSSID's device lock.
+    bool bss_mfp_capable(const std::shared_ptr<dot11_tracked_device>& bssiddot11, uint32_t ssid_csum);
+
+    // Raises the alerts the packet's processing left in dot11info->pending_alerts; called
+    // with no device locks held
+    void raise_pending_alerts(const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo* dot11info);
+    void raise_client_removal(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
+    void raise_sae_assoc_nomfp(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
+
+    // SAEnguine single-frame checks (phy_80211_associds.h).  The dissector runs them with no
+    // device lock held, on frames whose FCS isn't known to be bad.
+    enum class ids_ie_frame : uint8_t { assoc_request, authentication, assoc_response };
+
+    // body: the unprotected action frame body, from the category on
+    void check_ids_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
+            std::string_view body, const dot11_ids::frame_lengths& frame);
+    // len_fault: MTWIFIACTIONLEN's fault, named when this raises in its place
+    void raise_unprot_robust_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
+            uint8_t category, uint8_t action, const dot11_ids::action_result& len_fault);
+    // walk: the frame's elements, whose views point into the packet; sets owe_assoc_reported
+    void check_ids_elements(kis_packet *in_pack, dot11_packinfo *packinfo,
+            const dot11_ids::ie_walk& walk, ids_ie_frame kind);
+    void check_ids_fragment(kis_packet *in_pack, const dot11_packinfo *packinfo,
+            const dot11_ids::data_fragment& frag);
+    // BADFIXLENIE for an HT Operation element that isn't 22 bytes
+    void raise_bad_ht_op_len(kis_packet *in_pack, const dot11_packinfo *packinfo, uint8_t len);
+    // EAPOLSTAINVALID, for an unprotected 3-address data frame to a beaconing BSSID from a
+    // sender that doesn't beacon; called with no device lock held
+    void check_eapol_sta_invalid(kis_packet *in_pack, const dot11_packinfo *packinfo);
+    // An unprotected data frame, body as captured: sets ids_four_addr_eapol for FOURADDREAPOL,
+    // and with dot11.ids.unprot_data ids_unprot_ethertype for UNPROTDATARSN; no device lock held
+    void check_ids_unprotected_data(dot11_packinfo *packinfo, std::string_view body,
+            const dot11_frame_control& fc);
+    // FOURADDREAPOL, high when address 4 is a known client of address 1; no device lock held
+    void raise_four_addr_eapol(kis_packet *in_pack, const dot11_packinfo *packinfo, bool known_client);
+    // UNPROTDATARSN, once the classifier found the BSS beacons RSN; no device lock held
+    void raise_unprot_data_rsn(kis_packet *in_pack, const dot11_packinfo *packinfo);
+
+    // Whether the capture validated the frame's FCS, for the text of the alerts above
+    static std::string_view ids_fcs_text(const kis_packet *in_pack);
+
+    // What the BSS advertises (bss_sec), from an uncut beacon or probe response with a clean
+    // element walk; caller holds the BSSID's device lock
+    void update_bss_profile(const std::shared_ptr<dot11_tracked_device>& dot11dev,
+            const dot11_packinfo *dot11info);
+    // CLIENTREMOVAL for a client's own authentication frame, WPSASSOCBYPASS and SAEASSOCNOMFP
+    // for its (re)association request; called by process_client under the BSSID and client
+    // pair lock, and queues the alerts on dot11info.  bss is the BSSID's bss_sec
+    void check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
+            dot11_packinfo *dot11info);
+    void check_ids_client_auth(uint16_t bss, dot11_packinfo *dot11info);
+    void check_ids_wps_assoc(uint16_t bss, dot11_packinfo *dot11info);
+    void check_ids_sae_assoc(uint16_t bss, dot11_packinfo *dot11info);
+    void queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
+
     // A broadcast DHCP offer or ACK names its client only in chaddr
     void process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
             const std::shared_ptr<kis_data_packinfo>& pack_datainfo);
@@ -934,6 +1047,18 @@ protected:
         alert_rtlwifi_p2p_ref, alert_deauthflood_ref, alert_noclientmfp_ref,
         alert_rtl8195_vdoo_ref, alert_vdoo_2020_27301_ref, alert_vdoo_2020_27302_ref,
         alert_dot11_csa_ch14_ref;
+
+    // SAEnguine mt_wifi frame shape alerts
+    int alert_mtwifi_actionlen_ref, alert_mtwifi_ielen_ref, alert_mtwifi_frag_ref,
+        alert_eapolstainvalid_ref, alert_unprotrobustaction_ref;
+    // SAEnguine association request alerts
+    int alert_wpsassocbypass_ref, alert_oweassoccrash_ref, alert_saeassocnomfp_ref;
+    // SAEnguine authentication alert
+    int alert_clientremoval_ref;
+    // SAEnguine data and spectrum management alerts
+    int alert_fouraddreapol_ref, alert_unprotdatarsn_ref, alert_radarreport_ref;
+    // dot11.ids.unprot_data: UNPROTDATARSN, off by default
+    bool ids_unprot_data = false;
 
     // Map of wepkeys to BSSID (or bssid masks); filled at startup and read without locking
     // by packet threads, so it must not change once packets are being processed
@@ -1092,6 +1217,12 @@ protected:
     std::atomic<bool> rate_history_refused_reclaim{false};
     time_t rate_history_last_cap_log = 0;
     std::atomic<uint64_t> rate_history_evicted{0};
+
+    // Pending alerts dropped on a full queue, counted by the packet path and logged from
+    // the timer (pending_alert_drops_logged is only touched there)
+    std::atomic<uint64_t> pending_alert_drops{0};
+    uint64_t pending_alert_drops_logged = 0;
+    int pending_alert_timer = -1;
 
     // Clients holding a history.  Lock order: device lock -> holders mutex (update_rate_history
     // adds under the device pair lock); the reclaim never holds both.
