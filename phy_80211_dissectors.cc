@@ -1580,11 +1580,6 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     packinfo->auth_parsed = true;
                     packinfo->auth_alg = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
                     packinfo->auth_seq = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 2);
-                    packinfo->auth_status = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 4);
-                    packinfo->auth_sae_commit = dot11_ids::sae_commit_plausible(packinfo->auth_alg,
-                            packinfo->auth_seq, packinfo->auth_status,
-                            std::string_view{reinterpret_cast<const char *>(mgmt_data + mgmt_hdr + 6),
-                                chunk->length() - (mgmt_hdr + 6)}, packinfo->frame_uncut);
 
                     if (packinfo->auth_alg <= auth_alg_ft || packinfo->auth_alg == auth_alg_fils_sk)
                         walk_elements(mgmt_hdr + 6, ids_ie_frame::authentication);

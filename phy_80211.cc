@@ -594,25 +594,13 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "EXPLOIT", kis_alert_severity::high,
                 "A station asked to join an RSN (WPA2/WPA3) network with a WPS element in its "
                 "association or reassociation request, where the network expects no WPS "
-                "enrollment: its beacons carried no WPS element in the last 10 minutes, it allows "
-                "only SAE or OWE, or it requires management frame protection.  MediaTek's "
+                "enrollment: its last cleanly parsed beacon carried no WPS element, it allows only SAE or "
+                "OWE, or it requires management frame protection.  MediaTek's "
                 "proprietary mt_wifi access point driver skips its RSN checks for such requests and "
                 "admits the station without the network's security, as published in the SAEnguine "
                 "research (https://subjective.work/blog/saenguine/en.html).  Raised at medium "
-                "severity when the network's beacons do carry WPS (some clients add a WPS element "
+                "severity when the network's last beacon did carry WPS (some clients add a WPS element "
                 "next to their RSN element).  Likely an exploit attempt, not proven.",
-                phyid);
-    alert_saestateabuse_ref =
-        alertracker->activate_configured_alert("SAESTATEABUSE",
-                "EXPLOIT", kis_alert_severity::high,
-                "A station sent an open system authentication and then, within 10 seconds, an "
-                "association or reassociation request with an SAE AKM and no PMKID, with no SAE "
-                "commit between them.  Without a "
-                "cached PMKSA (named by a PMKID) an SAE association must follow SAE authentication; "
-                "MediaTek's proprietary mt_wifi access point driver instead reuses a stale SAE "
-                "record, which can admit the station with an all-zero key, as published in the "
-                "SAEnguine research (https://subjective.work/blog/saenguine/en.html).  Likely an "
-                "exploit attempt, not proven.",
                 phyid);
     alert_oweassoccrash_ref =
         alertracker->activate_configured_alert("OWEASSOCCRASH",
@@ -4402,7 +4390,7 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
     }
 
     // Every frame, before repeated tags are skipped
-    update_bss_profile(dot11dev, in_pack.get(), dot11info.get());
+    update_bss_profile(dot11dev, dot11info.get());
 
     // If we've processed an identical set of beacon IE tags, don't waste time parsing again,
     // just update the last-seen time and the number of beacons seen this second.  Beacons and
@@ -6573,7 +6561,7 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
         // Only on the source pass, so a frame addressed to its own sender is checked once
         if (!existing_only && dot11info->source_mac == clientdev->get_macaddr() &&
                 dot11info->source_mac != bssiddev->get_macaddr())
-            check_ids_client_mgmt(bssiddot11, client_record, in_pack.get(), dot11info.get());
+            check_ids_client_mgmt(bssiddot11, dot11info.get());
 
         // The client's own (re)association request, its IE tags dissected by the classifier;
         // a failed dissection may have left them half parsed
@@ -6774,34 +6762,17 @@ bool kis_80211_phy::bss_mfp_capable(const std::shared_ptr<dot11_tracked_device>&
 }
 
 void kis_80211_phy::update_bss_profile(const std::shared_ptr<dot11_tracked_device>& dot11dev,
-        const kis_packet *in_pack, const dot11_packinfo *dot11info) {
-    // A WPS element seen is seen; what's missing only counts in a clean walk
-    if (!dot11info->frame_uncut)
-        return;
-
-    const bool beacon = dot11info->subtype == packet_sub_beacon;
-
-    if (beacon && dot11info->ids_elements.presence.wps) {
-        const auto us = dot11_seqstream::capture_us(in_pack->ts.tv_sec, in_pack->ts.tv_usec);
-        if (us > dot11dev->wps_adv_us)
-            dot11dev->wps_adv_us = us;
-    }
-
-    if (!dot11info->ie_walk_clean)
-        return;
-
-    dot11dev->bss_sec = dot11_ids::merge_bss_profile(dot11dev->bss_sec,
-            dot11_ids::bss_profile_flags(dot11info->ids_elements, beacon), beacon);
+        const dot11_packinfo *dot11info) {
+    dot11dev->bss_sec = dot11_ids::next_bss_profile(dot11dev->bss_sec, dot11info->ids_elements,
+            dot11info->subtype == packet_sub_beacon, dot11info->frame_uncut, dot11info->ie_walk_clean);
 }
 
-// What the text of a queued WPSASSOCBYPASS or SAESTATEABUSE says about the request and BSS
+// What the text of a queued WPSASSOCBYPASS says about the request and BSS
 namespace {
     constexpr uint8_t pending_reassoc = 0x01;
     constexpr uint8_t pending_hidden = 0x02;
     constexpr uint8_t pending_request_rsn = 0x04;
     constexpr uint8_t pending_bss_wps = 0x08;
-    // SAESTATEABUSE completed by an authentication that arrived after its request
-    constexpr uint8_t pending_on_auth = 0x10;
 }
 
 void kis_80211_phy::queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e) {
@@ -6810,66 +6781,33 @@ void kis_80211_phy::queue_pending_alert(dot11_packinfo *dot11info, const dot11_p
 }
 
 void kis_80211_phy::check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
-        const std::shared_ptr<dot11_client>& client_record, const kis_packet *in_pack,
         dot11_packinfo *dot11info) {
     using dot11_pending_alert::kind;
 
-    const bool assoc_req = dot11info->subtype == packet_sub_association_req ||
-        dot11info->subtype == packet_sub_reassociation_req;
-    // The station's first frame of an open system authentication
-    const bool open_auth = dot11info->subtype == packet_sub_authentication && dot11info->auth_parsed &&
-        dot11info->auth_alg == 0 && dot11info->auth_seq == 1;
-
-    // A plausible SAE commit from the station: a real SAE login
-    const bool sae_commit = dot11info->subtype == packet_sub_authentication && dot11info->auth_parsed &&
-        dot11info->auth_sae_commit;
-
-    if (!assoc_req && !open_auth && !sae_commit)
+    if (dot11info->subtype != packet_sub_association_req &&
+            dot11info->subtype != packet_sub_reassociation_req)
         return;
 
-    const auto now_us = dot11_seqstream::capture_us(in_pack->ts.tv_sec, in_pack->ts.tv_usec);
-
-    if (sae_commit) {
-        dot11_ids::note_sae_commit(client_record->assoc_ids(), now_us);
+    if (!alertracker->potential_alert(alert_wpsassocbypass_ref))
         return;
-    }
 
-    const uint8_t reassoc = dot11info->subtype == packet_sub_reassociation_req ? pending_reassoc : 0;
+    const auto& req = dot11info->ids_elements;
+    const auto bss = bssiddot11->bss_sec;
+    // Missing elements only count in an uncut request; an AP that stops at the first
+    // overrunning element sees just the elements before it, as the walk does
+    const auto w = dot11_ids::check_wps_assoc(req, dot11info->frame_uncut, bss);
 
-    std::optional<int64_t> sae_gap;
+    if (w.fault == dot11_ids::wps_assoc_fault::none)
+        return;
 
-    if (open_auth) {
-        sae_gap = dot11_ids::note_open_auth(client_record->assoc_ids(), now_us);
-    } else {
-        const auto& req = dot11info->ids_elements;
-        // Missing elements only count in an uncut request; an AP that stops at the first
-        // overrunning element sees just the elements before it, as the walk does
-        const bool judged = dot11info->frame_uncut;
+    const uint8_t flags =
+        (dot11info->subtype == packet_sub_reassociation_req ? pending_reassoc : 0) |
+        ((bss & dot11_ids::bss_flag::hidden) ? pending_hidden : 0) |
+        (req.rsn_present ? pending_request_rsn : 0) |
+        ((bss & dot11_ids::bss_flag::wps) ? pending_bss_wps : 0);
 
-        if (alertracker->potential_alert(alert_wpsassocbypass_ref)) {
-            const auto bss = bssiddot11->bss_sec;
-            const bool bss_wps = dot11_ids::wps_advertised(bss, bssiddot11->wps_adv_us, now_us);
-            const auto w = dot11_ids::check_wps_assoc(req, judged, bss, bss_wps);
-
-            if (w.fault != dot11_ids::wps_assoc_fault::none) {
-                const uint8_t flags = reassoc |
-                    ((bss & dot11_ids::bss_flag::hidden) ? pending_hidden : 0) |
-                    (req.rsn_present ? pending_request_rsn : 0) |
-                    (bss_wps ? pending_bss_wps : 0);
-
-                queue_pending_alert(dot11info, {kind::wps_assoc_bypass, dot11info->bssid_mac,
-                        dot11info->source_mac, static_cast<uint8_t>(w.fault), flags, !w.high, 0});
-            }
-        }
-
-        if (dot11_ids::sae_without_pmkid(req, dot11info->frame_uncut))
-            sae_gap = dot11_ids::note_sae_assoc_without_pmkid(client_record->assoc_ids(), now_us);
-    }
-
-    if (sae_gap.has_value() && alertracker->potential_alert(alert_saestateabuse_ref))
-        queue_pending_alert(dot11info, {kind::sae_state_abuse, dot11info->bssid_mac,
-                dot11info->source_mac, 0, static_cast<uint8_t>(open_auth ? pending_on_auth : reassoc),
-                false, *sae_gap});
+    queue_pending_alert(dot11info, {kind::wps_assoc_bypass, dot11info->bssid_mac,
+            dot11info->source_mac, static_cast<uint8_t>(w.fault), flags, !w.high});
 }
 
 void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_pack,
@@ -6899,14 +6837,13 @@ void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_p
 
                 const auto fault = static_cast<wps_assoc_fault>(a.reason);
                 const bool bss_wps = a.flags & pending_bss_wps;
-                const std::string_view beacons = bss_wps ? "  Its beacons carry a WPS element anyway." :
-                    "  Its beacons carried no WPS element in the last 10 minutes.";
+                const std::string_view beacons = bss_wps ? "  Its last beacon carried a WPS element anyway." :
+                    "  Its last cleanly parsed beacon carried no WPS element.";
 
                 std::string why;
                 switch (fault) {
                     case wps_assoc_fault::wps_not_advertised:
-                        why = "The network uses RSN and its beacons carried no WPS element in the last "
-                            "10 minutes.";
+                        why = "The network uses RSN and its last cleanly parsed beacon carried no WPS element.";
                         break;
                     case wps_assoc_fault::sae_owe_only:
                         why = fmt::format("The network allows only SAE or OWE, where WPS isn't "
@@ -6944,29 +6881,6 @@ void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_p
                         dot11info->dest_mac, dot11info->other_mac,
                         dot11info->channel, al,
                         a.weaker ? kis_alert_severity::medium : kis_alert_severity::high);
-                break;
-            }
-
-            case dot11_pending_alert::kind::sae_state_abuse: {
-                if (!alertracker->potential_alert(alert_saestateabuse_ref))
-                    break;
-
-                const std::string_view request =
-                    (a.flags & pending_on_auth) ? "an association or reassociation" :
-                    (a.flags & pending_reassoc) ? "a reassociation" : "an association";
-
-                auto al = censor::format("Station {} sent network {} an open system authentication "
-                        "and, {} ms later, {} request with an SAE AKM and no PMKID.  Without a cached "
-                        "PMKSA an SAE association must follow SAE authentication; MediaTek's mt_wifi "
-                        "driver instead reuses a stale SAE record, which can admit the station with an "
-                        "all-zero key (SAEnguine, {}); likely an exploit attempt, not proven. {}",
-                        a.client, a.bssid, a.value / 1000, request, dot11_ids::saenguine_url,
-                        ids_fcs_text(in_pack.get()));
-
-                alertracker->raise_alert(alert_saestateabuse_ref, in_pack,
-                        dot11info->bssid_mac, dot11info->source_mac,
-                        dot11info->dest_mac, dot11info->other_mac,
-                        dot11info->channel, al);
                 break;
             }
         }

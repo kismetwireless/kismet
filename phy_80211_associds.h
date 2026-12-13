@@ -21,7 +21,6 @@
 
 #include "config.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -490,8 +489,6 @@ inline constexpr uint16_t rsn_cap_mfpc = 0x0080;
 
 // What the association checks read from an RSN element body
 struct rsn_summary {
-    // Every field present is whole and its list fits; the element may end after any field
-    bool well_formed = false;
     // The AKM list was read whole
     bool akms_read = false;
     uint16_t akm_count = 0;
@@ -500,14 +497,11 @@ struct rsn_summary {
     // WEP-40 or WEP-104 group cipher
     bool group_wep = false;
     std::optional<uint16_t> capabilities;
-    // 0 when the element ends before the PMKID count; only meaningful when well formed
-    uint16_t pmkid_count = 0;
 };
 
-// The same layout check_rsn_counts reads; never reads past the body
+// The same layout check_rsn_counts reads, up to the capabilities; never reads past the body
 inline rsn_summary summarize_rsn(std::string_view rsn) {
     constexpr size_t suite_len = 4;
-    constexpr size_t pmkid_len = 16;
     constexpr std::string_view ieee_oui{"\x00\x0f\xac", 3};
 
     rsn_summary r;
@@ -553,21 +547,9 @@ inline rsn_summary summarize_rsn(std::string_view rsn) {
             r.akms |= classify_akm(rsn.substr(akm_pos + i * suite_len, suite_len));
     }
 
-    if (!ends()) {
-        if (!room(2))
-            return r;
+    if (!ends() && room(2))
         r.capabilities = detail::le16(rsn, pos);
-        pos += 2;
-    }
 
-    if (!ends() && !list(pmkid_len, r.pmkid_count))
-        return r;
-
-    // The group management cipher; anything after it is left for future fields
-    if (!ends() && !room(suite_len))
-        return r;
-
-    r.well_formed = true;
     return r;
 }
 
@@ -653,24 +635,27 @@ constexpr uint16_t merge_bss_profile(uint16_t old_flags, uint16_t new_flags, boo
     return static_cast<uint16_t>((new_flags & ~bss_flag::beacon_only) | (old_flags & bss_flag::beacon_only));
 }
 
-// A BSS that stops putting a WPS element in its beacons still counts as advertising WPS for
-// 10 minutes, so one odd beacon can't make WPS enrollees look unexpected
-inline constexpr int64_t wps_advertised_window_us = 600'000'000;
+// The profile after one beacon or probe response.  What's missing only counts in an uncut frame
+// with a clean walk; a WPS element the walk reached in an uncut beacon counts whatever follows it
+constexpr uint16_t next_bss_profile(uint16_t old_flags, const element_summary& e, bool beacon, bool uncut,
+        bool walk_clean) {
+    if (!uncut)
+        return old_flags;
 
-// wps_adv_us: capture time of the newest uncut beacon with a WPS element (0 for none); now_us:
-// the request's capture time, which may be older after reordering
-constexpr bool wps_advertised(uint16_t bss_flags, int64_t wps_adv_us, int64_t now_us) {
-    if (bss_flags & bss_flag::wps)
-        return true;
+    if (walk_clean)
+        return merge_bss_profile(old_flags, bss_profile_flags(e, beacon), beacon);
 
-    return wps_adv_us != 0 && (now_us <= wps_adv_us || now_us - wps_adv_us <= wps_advertised_window_us);
+    if (beacon && e.presence.wps)
+        return static_cast<uint16_t>(old_flags | bss_flag::wps);
+
+    return old_flags;
 }
 
 // WPSASSOCBYPASS: a (re)association request with a WPS element to a BSS that expects none;
 // mt_wifi skips its RSN checks for such requests (SAEnguine 3.1.1)
 enum class wps_assoc_fault : uint8_t {
     none,
-    // The BSS uses RSN and its beacons carried no WPS element in the window
+    // The BSS uses RSN and its last clean beacon carried no WPS element
     wps_not_advertised,
     // The BSS allows only SAE and OWE, where WPS isn't allowed (WPS 2.0)
     sae_owe_only,
@@ -686,8 +671,9 @@ struct wps_assoc_check {
     bool high = false;
 };
 
-// judged: the request was uncut, so elements missing before any bad length are missing
-constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool judged, uint16_t bss, bool bss_wps) {
+// judged: the request was uncut, so elements missing before any bad length are missing; bss:
+// the profile from the BSS's last clean beacon, which says whether that beacon carried WPS
+constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool judged, uint16_t bss) {
     if (!judged || !req.presence.wps)
         return {};
 
@@ -701,6 +687,7 @@ constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool judge
     const bool sae_owe_only = (bss & (bss_flag::akm_sae | bss_flag::akm_owe)) &&
         !(bss & (bss_flag::akm_psk | bss_flag::akm_other));
     const bool mfpr = bss & bss_flag::mfpr;
+    const bool bss_wps = bss & bss_flag::wps;
 
     const auto fault =
         sae_owe_only ? wps_assoc_fault::sae_owe_only :
@@ -709,142 +696,8 @@ constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool judge
         req.rsn_present ? wps_assoc_fault::wps_with_rsn :
         wps_assoc_fault::none;
 
-    // Never high when the beacons carried WPS
+    // Never high when the beacon carried WPS
     return {fault, fault != wps_assoc_fault::none && !bss_wps};
-}
-
-// SAESTATEABUSE (a): an open system authentication, then within 10 s a (re)association request
-// with an SAE AKM and no PMKID from the same station.  Without PMKSA caching (a PMKID) an SAE
-// association must follow SAE authentication; mt_wifi instead reuses a stale SAE record
-// (SAEnguine 3.1.3).  FT over SAE authenticates with algorithm 2 and isn't counted; an SAE
-// commit (algorithm 3, sequence 1) between the two means a real SAE login, so no alert.
-inline constexpr int64_t sae_stale_window_us = 10'000'000;
-
-// The PMKID list can only be in the RSN element, so a well-formed one in an uncut request is
-// enough, whatever follows it
-constexpr bool sae_without_pmkid(const element_summary& req, bool uncut) {
-    return uncut && req.rsn_present && req.rsn.well_formed && req.rsn.akms_read &&
-        (req.rsn.akms & akm_flag::sae) && req.rsn.pmkid_count == 0;
-}
-
-inline constexpr uint16_t auth_alg_sae = 3;
-inline constexpr uint16_t auth_status_success = 0;
-// SAE_HASH_TO_ELEMENT and SAE_PK: commits using hash-to-element, and SAE-PK, which also uses it
-// (802.11-2020 9.4.1.9; WLAN_STATUS_SAE_HASH_TO_ELEMENT / WLAN_STATUS_SAE_PK in Linux ieee80211.h)
-inline constexpr uint16_t auth_status_sae_h2e = 126;
-inline constexpr uint16_t auth_status_sae_pk = 127;
-
-// Prime (and order) length in bytes of the ECC groups WPA3 uses: P-256, P-384 and P-521; 0 for
-// any other group
-constexpr size_t sae_group_prime_len(uint16_t group) {
-    switch (group) {
-        case 19: return 32;
-        case 20: return 48;
-        case 21: return 66;
-        default: return 0;
-    }
-}
-
-// An SAE commit (sequence 1, success, hash-to-element or SAE-PK) whose captured body, after the
-// algorithm, sequence and status, holds a known group and at least a scalar and an element
-// (x, y).  An anti-clogging token or a password identifier may also be there, so only a
-// minimum length is checked.  A frame cut by the capture (snaplen, a cut remote capture) can't
-// show the scalar and element, so it counts on the group alone; it doesn't count if the cut
-// is before the group
-constexpr bool sae_commit_plausible(uint16_t alg, uint16_t seq, uint16_t status, std::string_view body, bool uncut) {
-    if (alg != auth_alg_sae || seq != 1 ||
-            (status != auth_status_success && status != auth_status_sae_h2e && status != auth_status_sae_pk))
-        return false;
-
-    if (body.size() < 2)
-        return false;
-
-    const auto group = static_cast<uint16_t>(detail::u8(body, 0) | (detail::u8(body, 1) << 8));
-    const size_t prime_len = sae_group_prime_len(group);
-
-    if (prime_len == 0)
-        return false;
-
-    return !uncut || body.size() - 2 >= 3 * prime_len;
-}
-
-// Association state of one client and BSSID, kept on the client record under the pair lock;
-// capture times in us.  Frames from several sources can arrive out of order: the open
-// authentication and request keep the newest seen, which can only miss a pair (a retry still
-// pairs) and keeps each alerted authentication from coming back; commits keep several, so a
-// later commit delivered first can't hide the one between the authentication and the request
-struct assoc_ids {
-    static constexpr size_t sae_commits_kept = 4;
-
-    std::optional<int64_t> open_auth_us;
-    // The newest SAE (re)association request without a PMKID
-    std::optional<int64_t> sae_assoc_us;
-    // The open authentication last alerted on, so each is reported once
-    std::optional<int64_t> sae_alerted_auth_us;
-    // The newest distinct SAE commit times the station sent, unordered
-    std::array<int64_t, sae_commits_kept> sae_commit_us{};
-    uint8_t sae_commit_count = 0;
-};
-
-namespace detail {
-    inline void note_newest(std::optional<int64_t>& t, int64_t us) {
-        if (!t.has_value() || us > *t)
-            t = us;
-    }
-
-    constexpr bool sae_commit_between(const assoc_ids& ids, int64_t from_us, int64_t to_us) {
-        for (size_t i = 0; i < ids.sae_commit_count && i < assoc_ids::sae_commits_kept; i++)
-            if (ids.sae_commit_us[i] >= from_us && ids.sae_commit_us[i] <= to_us)
-                return true;
-        return false;
-    }
-}
-
-// The gap between the authentication and the request, when they newly make the pattern;
-// either may arrive first
-inline std::optional<int64_t> sae_stale_pair(assoc_ids& ids) {
-    if (!ids.open_auth_us.has_value() || !ids.sae_assoc_us.has_value() ||
-            *ids.sae_assoc_us < *ids.open_auth_us)
-        return std::nullopt;
-
-    const int64_t gap = *ids.sae_assoc_us - *ids.open_auth_us;
-
-    if (gap > sae_stale_window_us || ids.sae_alerted_auth_us == ids.open_auth_us)
-        return std::nullopt;
-
-    if (detail::sae_commit_between(ids, *ids.open_auth_us, *ids.sae_assoc_us))
-        return std::nullopt;
-
-    ids.sae_alerted_auth_us = ids.open_auth_us;
-    return gap;
-}
-
-inline std::optional<int64_t> note_open_auth(assoc_ids& ids, int64_t us) {
-    detail::note_newest(ids.open_auth_us, us);
-    return sae_stale_pair(ids);
-}
-
-// Replaces the oldest kept commit once all slots are used; a commit older than all of them is dropped
-constexpr void note_sae_commit(assoc_ids& ids, int64_t us) {
-    size_t oldest = 0;
-
-    for (size_t i = 0; i < ids.sae_commit_count && i < assoc_ids::sae_commits_kept; i++) {
-        if (ids.sae_commit_us[i] == us)
-            return;
-        if (ids.sae_commit_us[i] < ids.sae_commit_us[oldest])
-            oldest = i;
-    }
-
-    if (ids.sae_commit_count < assoc_ids::sae_commits_kept) {
-        ids.sae_commit_us[ids.sae_commit_count++] = us;
-    } else if (us > ids.sae_commit_us[oldest]) {
-        ids.sae_commit_us[oldest] = us;
-    }
-}
-
-inline std::optional<int64_t> note_sae_assoc_without_pmkid(assoc_ids& ids, int64_t us) {
-    detail::note_newest(ids.sae_assoc_us, us);
-    return sae_stale_pair(ids);
 }
 
 // OWEASSOCCRASH: a (re)association request listing OWE (00-0F-AC:18) among several AKMs (the

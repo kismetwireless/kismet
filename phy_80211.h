@@ -282,8 +282,6 @@ class dot11_packinfo : public packet_component {
             auth_parsed = false;
             auth_alg = 0;
             auth_seq = 0;
-            auth_status = 0;
-            auth_sae_commit = false;
             ie_walk_clean = false;
             ids_elements = {};
         }
@@ -454,14 +452,11 @@ class dot11_packinfo : public packet_component {
         bool action_parsed;
         uint8_t action_category;
         uint8_t action_code;
-        // Algorithm, transaction sequence number and status of an unprotected authentication frame
+        // Algorithm and transaction sequence number of an unprotected authentication frame; the
+        // element walk gate reads auth_alg, and the Phase 4b CLIENTREMOVAL check reads all three
         bool auth_parsed;
         uint16_t auth_alg;
         uint16_t auth_seq;
-        uint16_t auth_status;
-        // It is an SAE commit with a plausible group, scalar and element (the group alone when
-        // the capture cut the frame)
-        bool auth_sae_commit;
         // The elements of the frame were walked and fill its body exactly, with no partial
         // element at the end and no parse error
         bool ie_walk_clean;
@@ -942,15 +937,13 @@ protected:
     // Whether the capture validated the frame's FCS, for the text of the alerts above
     static std::string_view ids_fcs_text(const kis_packet *in_pack);
 
-    // What the BSS advertises (bss_sec) and when its beacons last carried WPS, from an uncut
-    // beacon or probe response with a clean element walk; caller holds the BSSID's device lock
+    // What the BSS advertises (bss_sec), from an uncut beacon or probe response with a clean
+    // element walk; caller holds the BSSID's device lock
     void update_bss_profile(const std::shared_ptr<dot11_tracked_device>& dot11dev,
-            const kis_packet *in_pack, const dot11_packinfo *dot11info);
-    // WPSASSOCBYPASS and SAESTATEABUSE for a client's own authentication or (re)association
-    // request; called by process_client under the BSSID and client pair lock, and queues the
-    // alerts on dot11info
+            const dot11_packinfo *dot11info);
+    // WPSASSOCBYPASS for a client's own (re)association request; called by process_client under
+    // the BSSID and client pair lock, and queues the alert on dot11info
     void check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
-            const std::shared_ptr<dot11_client>& client_record, const kis_packet *in_pack,
             dot11_packinfo *dot11info);
     void queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
 
@@ -1020,7 +1013,7 @@ protected:
     int alert_mtwifi_actionlen_ref, alert_mtwifi_ielen_ref, alert_mtwifi_frag_ref,
         alert_eapolstainvalid_ref;
     // SAEnguine association request alerts
-    int alert_wpsassocbypass_ref, alert_saestateabuse_ref, alert_oweassoccrash_ref;
+    int alert_wpsassocbypass_ref, alert_oweassoccrash_ref;
 
     // Map of wepkeys to BSSID (or bssid masks); filled at startup and read without locking
     // by packet threads, so it must not change once packets are being processed

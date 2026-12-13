@@ -46,7 +46,6 @@
 #include "devicetracker_component.h"
 #include "dot11_rate_history.h"
 #include "phy_80211_karma.h"
-#include "phy_80211_associds.h"
 #include "entrytracker.h"
 #include "globalregistry.h"
 #include "trackedcomponent.h"
@@ -1217,17 +1216,6 @@ protected:
     std::shared_ptr<tracker_element_uint64> num_retries;
 
     uint16_t location_id;
-
-    std::unique_ptr<dot11_ids::assoc_ids> assoc_ids_;
-
-public:
-    // Association state for the IDS checks, allocated with the first authentication or
-    // (re)association request the client sends; caller holds the client and BSSID pair lock
-    dot11_ids::assoc_ids& assoc_ids() {
-        if (assoc_ids_ == nullptr)
-            assoc_ids_ = std::make_unique<dot11_ids::assoc_ids>();
-        return *assoc_ids_;
-    }
 };
 
 // Control frames naming a known device; added on the first one, so devices never
@@ -2561,11 +2549,10 @@ protected:
 
     std::shared_ptr<dot11_tracked_rate_summary> rate_summary;
 
-    // What the BSS advertises (dot11_ids::bss_flag), and the capture time in us of its newest
-    // uncut beacon with a WPS element; kis_80211_phy::update_bss_profile sets them under the
-    // device lock
+    // What the BSS advertises (dot11_ids::bss_flag), from its last uncut beacon or probe response
+    // with a clean element walk (dot11_ids::next_bss_profile); kis_80211_phy::update_bss_profile
+    // sets it under the device lock
     uint16_t bss_sec = 0;
-    int64_t wps_adv_us = 0;
 };
 
 #endif

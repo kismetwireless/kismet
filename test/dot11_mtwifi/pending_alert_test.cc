@@ -67,10 +67,10 @@ static void test_queue() {
     CHECK(q.begin()->client == m("02:00:5e:10:00:30"));
 
     // Entries given only the addresses carry no details; the details survive the queue
-    CHECK(q.begin()->reason == 0 && q.begin()->flags == 0 && !q.begin()->weaker && q.begin()->value == 0);
-    CHECK(q.push(entry{kind::sae_state_abuse, bssid, m("02:00:5e:10:00:31"), 3, 0x15, true, -7}));
+    CHECK(q.begin()->reason == 0 && q.begin()->flags == 0 && !q.begin()->weaker);
+    CHECK(q.push(entry{kind::wps_assoc_bypass, bssid, m("02:00:5e:10:00:31"), 3, 0x0d, true}));
     const auto& e = *(q.begin() + 1);
-    CHECK(e.what == kind::sae_state_abuse && e.reason == 3 && e.flags == 0x15 && e.weaker && e.value == -7);
+    CHECK(e.what == kind::wps_assoc_bypass && e.reason == 3 && e.flags == 0x0d && e.weaker);
 }
 
 int main() {
