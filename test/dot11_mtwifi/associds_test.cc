@@ -609,6 +609,34 @@ static void test_presence() {
     // Nothing after a partial element is seen
     p = walk_ies(ie(0, "x") + bytes({48, 30, 1, 0}) + wps_min).presence;
     CHECK(!p.wps);
+
+    // Mobility Domain: only the valid length, anywhere, and not one running past the end
+    for (size_t n = 0; n <= 5; n++)
+        CHECK(walk_ies(ie(54, std::string(n, '\x01'))).presence.mobility_domain == (n == 3));
+    CHECK(walk_ies(ie(54, bytes({1})) + ie(54, bytes({1, 2, 3}))).presence.mobility_domain);
+    CHECK(!walk_ies(ie(0, "x") + bytes({54, 3, 1, 2})).presence.mobility_domain);
+    CHECK(!walk_ies(ie(221, bytes({0x50, 0x6f, 0x9a, 54, 3, 1, 2, 3}))).presence.mobility_domain);
+
+    // Every element number, vendor OUI and type byte against the per-element predicates
+    for (int tag : {0, 48, 54, 220, 221, 222}) {
+        for (int type = 0; type <= 255; type++) {
+            for (std::string_view oui : {std::string_view("\x50\x6f\x9a", 3), std::string_view("\x00\x50\xf2", 3),
+                    std::string_view("\x50\x6f\x9b", 3)}) {
+                for (size_t n = 0; n <= 5; n++) {
+                    const auto body = (std::string(oui) + static_cast<char>(type) + "\x01").substr(0, n);
+                    element_presence q;
+                    note_presence(q, static_cast<uint8_t>(tag), body);
+                    const bool wfa = tag == 221 && n >= 4 && oui[0] == '\x50' && oui[2] == '\x9a';
+                    const bool ms = tag == 221 && n >= 4 && oui[0] == '\x00';
+                    CHECK(q.wps == (ms && type == 4));
+                    CHECK(q.p2p == (wfa && type == 9));
+                    CHECK(q.rsn_override == (wfa && type >= 0x29 && type <= 0x2b));
+                    CHECK(q.mobility_domain == (tag == 54 && n == 3));
+                    CHECK(q.ssid_seen == (tag == 0));
+                }
+            }
+        }
+    }
 }
 
 static void test_rsn_summary() {
@@ -700,7 +728,7 @@ static void test_bss_profile() {
 
     CHECK(bss_profile_flags(elements(ie(0, "open")), true) == beaconed);
     CHECK(bss_profile_flags(elements(ie(0, "x") + ie(48, rsn_akms({2, 9, 18, 1}, 0x0080, -1, 1))), true) ==
-            (beaconed | rsn | akm_psk | akm_sae | akm_owe | akm_other | group_wep | mfpc));
+            (beaconed | rsn | akm_psk | akm_sae | akm_owe | akm_other | akm_ft | group_wep | mfpc));
     CHECK(bss_profile_flags(elements(ie(0, "x") + p2p_ie), true) == (beaconed | p2p));
     CHECK(bss_profile_flags(elements(ie(0, "x") + p2p_ie), false) == 0);
 
@@ -1016,6 +1044,21 @@ static_assert([] {
     note_presence(p, element_ssid, std::string_view("\0\0", 2));
     return p.wps && p.hidden_ssid && !p.p2p;
 }());
+// RSN Override elements of the three types, however short, and nothing else from WFA
+static_assert([] {
+    bool all = true;
+    for (char type : {'\x29', '\x2a', '\x2b'}) {
+        element_presence p;
+        const char body[4] = {'\x50', '\x6f', '\x9a', type};
+        note_presence(p, element_vendor, std::string_view(body, 4));
+        all = all && p.rsn_override && !p.wps && !p.p2p;
+    }
+    element_presence q;
+    note_presence(q, element_vendor, std::string_view("\x50\x6f\x9a\x2c\x01", 5));
+    note_presence(q, element_vendor, std::string_view("\x50\x6f\x9a", 3));
+    note_presence(q, element_rsn, std::string_view("\x50\x6f\x9a\x29", 4));
+    return all && !q.rsn_override;
+}());
 // Beacons and probe responses don't read WPS attributes; only walk_ies does
 static_assert([] {
     element_presence p;
@@ -1073,6 +1116,336 @@ static void test_owe_assoc() {
     over[12] = 3;
     CHECK(check_owe_assoc(elements(ie(48, over)), true) == owe_assoc_fault::none);
 }
+
+static void test_akm_auth_classes() {
+    using namespace bss_flag;
+
+    // Every IEEE suite: FT, FILS, both, known with neither, or unknown
+    for (int t = 0; t < 256; t++) {
+        const bool ft = t == 3 || t == 4 || t == 9 || t == 13 || t == 16 || t == 17 || t == 19 || t == 22 || t == 25;
+        const bool fils = t >= 14 && t <= 17;
+        const bool unknown = t == 0 || t > 25;
+        const auto c = classify_akm_auth(bytes({0, 0x0f, 0xac, t}));
+        CHECK(!!(c & akm_auth_flag::ft) == ft);
+        CHECK(!!(c & akm_auth_flag::fils) == fils);
+        CHECK(!!(c & akm_auth_flag::unknown) == unknown);
+
+        // One switch gives both classes
+        const uint8_t akm = (t == 2 || t == 4 || t == 6 || t == 19 || t == 20) ? akm_flag::psk :
+            (t == 8 || t == 24) ? akm_flag::sae : (t == 9 || t == 25) ? akm_flag::ft_sae :
+            t == 18 ? akm_flag::owe : akm_flag::other;
+        const auto both = classify_akm_suite(bytes({0, 0x0f, 0xac, t}));
+        CHECK(both.akm == akm && both.auth == c && classify_akm(bytes({0, 0x0f, 0xac, t})) == akm);
+    }
+    CHECK(classify_akm_suite(bytes({0x50, 0x6f, 0x9a, 2})).akm == akm_flag::other);
+    CHECK(classify_akm_suite(bytes({0x00, 0x40, 0x96, 0})).akm == akm_flag::other);
+    // DPP is known and uses open system; other vendor suites and short suites aren't known
+    CHECK(classify_akm_auth(bytes({0x50, 0x6f, 0x9a, 2})) == 0);
+    CHECK(classify_akm_auth(bytes({0x50, 0x6f, 0x9a, 1})) == akm_auth_flag::unknown);
+    CHECK(classify_akm_auth(bytes({0x00, 0x40, 0x96, 0})) == akm_auth_flag::unknown);
+    CHECK(classify_akm_auth(bytes({0, 0x0f, 0xac})) == akm_auth_flag::unknown);
+    CHECK(classify_akm_auth(bytes({0, 0x0f, 0xac, 4, 0})) == akm_auth_flag::unknown);
+
+    // The existing classes are unchanged beside the new ones
+    auto r = summarize_rsn(rsn_akms({4}, 0x80));
+    CHECK(r.akms == akm_flag::psk && r.auth_akms == akm_auth_flag::ft);
+    r = summarize_rsn(rsn_akms({16}, 0x80));
+    CHECK(r.akms == akm_flag::other && r.auth_akms == (akm_auth_flag::ft | akm_auth_flag::fils));
+    r = summarize_rsn(rsn_akms({2, 25}, 0x80));
+    CHECK(r.akms == (akm_flag::psk | akm_flag::ft_sae) && r.auth_akms == akm_auth_flag::ft);
+    // An AKM list the element can't hold isn't classed
+    auto over = rsn_akms({4});
+    over[12] = 2;
+    CHECK(summarize_rsn(over).auth_akms == 0);
+
+    // BSS profiles: FT, FILS and unknown suites, an unread AKM list
+    const auto beacon = [](const std::string& rsn_ie_body) {
+        return bss_profile_flags(elements(ie(0, "x") + ie(48, rsn_ie_body)), true);
+    };
+    CHECK(beacon(rsn_akms({2, 4}, 0x80)) == (beaconed | rsn | akm_psk | akm_ft | mfpc));
+    CHECK(beacon(rsn_akms({14}, 0)) == (beaconed | rsn | akm_other | akm_fils));
+    CHECK(beacon(rsn_akms({17}, 0)) == (beaconed | rsn | akm_other | akm_fils | akm_ft));
+    CHECK(beacon(rsn_akms({8, 30}, 0xc0)) == (beaconed | rsn | akm_sae | akm_other | akm_unknown | mfpc | mfpr));
+    CHECK(beacon(over) == (beaconed | rsn | akm_unread));
+    CHECK(beacon(le16(1)) == (beaconed | rsn | akm_unread));
+    // A probe response sets them before a beacon and never after one
+    const auto probed = bss_profile_flags(elements(ie(0, "x") + ie(48, rsn_akms({8, 4}, 0xc0))), false);
+    CHECK(probed == (rsn | akm_sae | akm_psk | akm_ft | mfpc | mfpr));
+    CHECK(merge_bss_profile(beaconed | rsn | akm_psk, probed, false) == (beaconed | rsn | akm_psk));
+    CHECK(merge_bss_profile(0, probed, false) == probed);
+}
+
+// Algorithms to check, and the BSSs as the profile path builds them
+static constexpr uint16_t test_algs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x1234, 0xfffe, 0xffff};
+
+// A WFA RSN Override element (50-6F-9A:type) whose body is an RSN element's after the version,
+// as hostapd writes it; only its presence is read
+static std::string rsno(int type, std::initializer_list<int> akms, int caps) {
+    return ie(221, bytes({0x50, 0x6f, 0x9a, type}) + rsn_akms(akms, caps).substr(2));
+}
+
+static void test_client_removal() {
+    using namespace bss_flag;
+
+    const auto beacon = [](const std::string& ies) { return bss_profile_flags(elements(ie(0, "x") + ies), true); };
+    const auto rsn_beacon = [&](const std::string& rsn_ie_body) { return beacon(ie(48, rsn_ie_body)); };
+    // An AKM count of 2 with one suite
+    auto over = rsn_akms({8}, 0xc0);
+    over[12] = 2;
+    // SAE and DPP (50-6F-9A:2)
+    const auto sae_dpp = le16(1) + bytes({0, 0x0f, 0xac, 4}) + le16(1) + bytes({0, 0x0f, 0xac, 4}) + le16(2) +
+        bytes({0, 0x0f, 0xac, 8, 0x50, 0x6f, 0x9a, 2}) + le16(0xc0);
+
+    // WPA3 compatibility mode: PSK in the RSN element, SAE and SAE-EXT (or FT-SAE) in the override
+    // elements; an RSNXE override (0x2b) alone counts too
+    const auto psk_rsn = ie(48, rsn_akms({2}, 0x80));
+    const auto compat = psk_rsn + rsno(0x29, {8}, 0xc0) + rsno(0x2a, {24}, 0xc0);
+    const auto rsnxo = ie(221, bytes({0x50, 0x6f, 0x9a, 0x2b, 0x20}));
+    // Mobility Domain: MDID, FT capability and policy
+    const auto mde = ie(54, bytes({0x34, 0x12, 0x01}));
+
+    // The algorithms 1-6 that alert, per BSS; unassigned ones (10-0xfffe) alert everywhere, 0,
+    // 7, 8, 9 and 0xffff nowhere
+    const struct {
+        const char *name;
+        uint16_t bss;
+        std::string_view alerting;
+    } cases[] = {
+        // A Mobility Domain element offers FT, with or without RSN
+        {"open-no-mde", beacon(""), "23456"},
+        {"open-mde", beacon(mde), "3456"},
+        {"open-bad-mde-then-mde", beacon(ie(54, bytes({1})) + mde), "3456"},
+        {"psk-mde", beacon(psk_rsn + mde), "13456"},
+        {"sae-mde", beacon(ie(48, rsn_akms({8}, 0xc0)) + mde), "1456"},
+        // Near misses: short, long, running past the end
+        {"open-mde-short", beacon(ie(54, bytes({1, 2}))), "23456"},
+        {"open-mde-long", beacon(ie(54, bytes({1, 2, 3, 4}))), "23456"},
+        {"open-mde-overrun", beacon(bytes({54, 3, 1, 2})), "23456"},
+        {"rsn-wep-group", rsn_beacon(rsn_akms({2}, 0, -1, 1)), "23456"},
+        {"rsn-wep104-group", rsn_beacon(rsn_akms({2}, 0, -1, 5)), "23456"},
+        {"psk", rsn_beacon(rsn_akms({2}, 0x80)), "123456"},
+        {"psk-ft", rsn_beacon(rsn_akms({2, 4}, 0x80)), "13456"},
+        {"dot1x", rsn_beacon(rsn_akms({1}, 0)), "123456"},
+        {"dot1x-ft-sha384", rsn_beacon(rsn_akms({22}, 0)), "13456"},
+        {"sae", rsn_beacon(rsn_akms({8}, 0xc0)), "12456"},
+        {"sae-ext", rsn_beacon(rsn_akms({24}, 0xc0)), "12456"},
+        {"ft-sae", rsn_beacon(rsn_akms({9}, 0xc0)), "1456"},
+        {"transition", rsn_beacon(rsn_akms({2, 8}, 0x80)), "12456"},
+        {"owe", rsn_beacon(rsn_akms({18}, 0x80)), "123456"},
+        {"fils", rsn_beacon(rsn_akms({14}, 0)), "123"},
+        {"ft-fils", rsn_beacon(rsn_akms({16}, 0)), "13"},
+        {"sae-dpp", rsn_beacon(sae_dpp), "12456"},
+        // Unknown suites may use any algorithm; an unread list says neither AKMs nor cipher
+        {"psk-unknown", rsn_beacon(rsn_akms({2, 26}, 0x80)), "1"},
+        {"vendor-akm", rsn_beacon(le16(1) + bytes({0, 0x0f, 0xac, 4}) + le16(1) + bytes({0, 0x0f, 0xac, 4}) +
+                le16(1) + bytes({0x00, 0x40, 0x96, 0}) + le16(0)), "1"},
+        {"akm-unread", rsn_beacon(over), ""},
+        {"rsn-version-only", rsn_beacon(le16(1)), ""},
+        // RSN Override elements carry AKMs the RSN element doesn't list; their bodies aren't read
+        {"compat-rsno", beacon(compat), "1"},
+        {"compat-rsno-ft", beacon(ie(48, rsn_akms({2, 4}, 0x80)) + rsno(0x29, {8, 9}, 0xc0)), "1"},
+        {"compat-rsno2-only", beacon(psk_rsn + rsno(0x2a, {24}, 0xc0)), "1"},
+        {"compat-rsnxo", beacon(psk_rsn + rsnxo), "1"},
+        {"compat-rsno-empty", beacon(psk_rsn + ie(221, bytes({0x50, 0x6f, 0x9a, 0x29}))), "1"},
+        {"rsno-before-rsn", beacon(rsno(0x29, {8}, 0xc0) + psk_rsn), "1"},
+        {"rsno-no-rsn", beacon(rsno(0x29, {8}, 0xc0)), ""},
+        // Near misses: another WFA type, a short vendor element, another OUI
+        {"psk-wfa-0x28", beacon(psk_rsn + ie(221, bytes({0x50, 0x6f, 0x9a, 0x28, 1, 0}))), "123456"},
+        {"psk-wfa-0x2c", beacon(psk_rsn + ie(221, bytes({0x50, 0x6f, 0x9a, 0x2c, 1, 0}))), "123456"},
+        {"psk-wfa-short", beacon(psk_rsn + ie(221, bytes({0x50, 0x6f, 0x9a}))), "123456"},
+        {"psk-other-oui", beacon(psk_rsn + ie(221, bytes({0x00, 0x50, 0xf2, 0x29, 1, 0}))), "123456"},
+        // No beacon: only unassigned numbers
+        {"probe-resp-only", bss_profile_flags(elements(ie(0, "x") + ie(48, rsn_akms({2}, 0x80))), false), ""},
+        {"nothing", 0, ""},
+    };
+
+    for (const auto& c : cases) {
+        for (auto alg : test_algs) {
+            const auto f = client_removal_auth(alg, c.bss);
+            client_removal_fault want = client_removal_fault::none;
+            if (alg >= 10 && alg <= 0xfffe)
+                want = client_removal_fault::unassigned_alg;
+            else if (alg >= 1 && alg <= 6 && c.alerting.find(static_cast<char>('0' + alg)) != std::string_view::npos)
+                want = alg == 1 ? client_removal_fault::shared_key : client_removal_fault::alg_not_offered;
+            if (f != want)
+                fprintf(stderr, "client_removal_auth(%u) to %s: %d, want %d\n", static_cast<unsigned int>(alg), c.name,
+                        static_cast<int>(f), static_cast<int>(want));
+            CHECK(f == want);
+        }
+
+        // Protected: an RSN network with a known, non-WEP group cipher
+        const bool rsn_no_wep = c.alerting.find('1') != std::string_view::npos;
+        CHECK((client_removal_protected(c.bss) == client_removal_fault::protected_auth) == rsn_no_wep);
+    }
+
+    // The BSS's profile, not a forged probe response after its beacon, decides
+    const auto psk_bss = rsn_beacon(rsn_akms({2}, 0x80));
+    const auto forged = elements(ie(0, "x") + ie(48, rsn_akms({8, 4, 14}, 0xc0)));
+    CHECK(client_removal_auth(auth_alg_sae, next_bss_profile(psk_bss, forged, false, true, true)) ==
+            client_removal_fault::alg_not_offered);
+    CHECK(client_removal_auth(auth_alg_sae, next_bss_profile(psk_bss, forged, true, true, true)) ==
+            client_removal_fault::none);
+
+    // Compatibility mode: the override marks the AKMs unknown, so 2 and 3 are quiet and 1 alerts
+    const auto compat_bss = beacon(compat);
+    CHECK(compat_bss == (beaconed | rsn | akm_psk | mfpc | akm_unknown));
+    CHECK(client_removal_auth(auth_alg_ft, compat_bss) == client_removal_fault::none);
+    CHECK(client_removal_auth(auth_alg_sae, compat_bss) == client_removal_fault::none);
+    CHECK(client_removal_auth(auth_alg_shared_key, compat_bss) == client_removal_fault::shared_key);
+    CHECK(client_removal_protected(compat_bss) == client_removal_fault::protected_auth);
+    // A probe response neither adds the override to a beaconed BSS nor takes it away; before a
+    // beacon it sets it, and the next beacon replaces it
+    const auto probe = [](const std::string& ies) { return elements(ie(0, "x") + ies); };
+    CHECK(next_bss_profile(psk_bss, probe(compat), false, true, true) == psk_bss);
+    CHECK(client_removal_auth(auth_alg_sae, next_bss_profile(psk_bss, probe(compat), false, true, true)) ==
+            client_removal_fault::alg_not_offered);
+    CHECK(next_bss_profile(compat_bss, probe(psk_rsn), false, true, true) == compat_bss);
+    CHECK(next_bss_profile(0, probe(compat), false, true, true) == (rsn | akm_psk | mfpc | akm_unknown));
+    CHECK(client_removal_auth(auth_alg_sae, next_bss_profile(0, probe(compat), false, true, true)) ==
+            client_removal_fault::none);
+    CHECK(client_removal_auth(auth_alg_sae, next_bss_profile(compat_bss, probe(psk_rsn), true, true, true)) ==
+            client_removal_fault::alg_not_offered);
+    // A cut beacon or one without a clean walk changes nothing
+    CHECK(next_bss_profile(psk_bss, probe(compat), true, false, true) == psk_bss);
+    CHECK(next_bss_profile(psk_bss, probe(compat), true, true, false) == psk_bss);
+
+    // FT on an open network: the Mobility Domain element is beacon-only like the AKMs
+    const auto open_bss = beacon("");
+    const auto open_mde_bss = beacon(mde);
+    CHECK(open_mde_bss == (beaconed | akm_ft));
+    CHECK(bss_profile_flags(probe(mde), false) == akm_ft);
+    CHECK(next_bss_profile(open_bss, probe(mde), false, true, true) == open_bss);
+    CHECK(client_removal_auth(auth_alg_ft, next_bss_profile(open_bss, probe(mde), false, true, true)) ==
+            client_removal_fault::alg_not_offered);
+    CHECK(next_bss_profile(open_mde_bss, probe(""), false, true, true) == open_mde_bss);
+    CHECK(client_removal_auth(auth_alg_ft, next_bss_profile(open_mde_bss, probe(""), true, true, true)) ==
+            client_removal_fault::alg_not_offered);
+    CHECK(next_bss_profile(0, probe(mde), false, true, true) == akm_ft);
+    CHECK(client_removal_auth(auth_alg_ft, next_bss_profile(open_bss, probe(mde), true, true, true)) ==
+            client_removal_fault::none);
+    CHECK(client_removal_protected(open_mde_bss) == client_removal_fault::none);
+
+    CHECK(auth_alg_name(auth_alg_fils_sk_pfs) == "FILS shared key with PFS");
+    CHECK(auth_alg_name(auth_alg_8021x_auth_frames) == "802.1X over authentication frames");
+    CHECK(auth_alg_name(auth_alg_eppke) == "EPPKE");
+    CHECK(auth_alg_name(10) == "unassigned");
+    CHECK(auth_alg_name(0x1234) == "unassigned");
+}
+
+static_assert(client_removal_auth(auth_alg_shared_key, bss_flag::beaconed | bss_flag::rsn) == client_removal_fault::shared_key);
+static_assert(client_removal_auth(auth_alg_sae, 0) == client_removal_fault::none);
+static_assert(client_removal_auth(auth_alg_8021x_auth_frames, 0) == client_removal_fault::none);
+static_assert(client_removal_auth(auth_alg_eppke, bss_flag::beaconed | bss_flag::rsn) == client_removal_fault::none);
+static_assert(client_removal_auth(0x000a, 0) == client_removal_fault::unassigned_alg);
+static_assert(client_removal_protected(bss_flag::rsn) == client_removal_fault::none);
+
+static void test_sae_nomfp() {
+    using namespace bss_flag;
+
+    const auto bss_of = [](const std::string& rsn_ie_body) {
+        return bss_profile_flags(elements(ie(0, "x") + ie(48, rsn_ie_body)), true);
+    };
+    const uint16_t sae_only = bss_of(rsn_akms({8}, 0xc0));
+    const uint16_t sae_only_mfpc = bss_of(rsn_akms({8}, 0x80));
+    const uint16_t owe_only = bss_of(rsn_akms({18}, 0x80));
+    const uint16_t psk_mfpr = bss_of(rsn_akms({2}, 0xc0));
+    const uint16_t transition = bss_of(rsn_akms({2, 8}, 0x80));
+    const uint16_t psk = bss_of(rsn_akms({2}, 0x80));
+    const uint16_t open = bss_profile_flags(elements(ie(0, "x")), true);
+    const uint16_t probed_sae = bss_profile_flags(elements(ie(0, "x") + ie(48, rsn_akms({8}, 0xc0))), false);
+
+    // AKM lists by whether they select SAE alone, list SAE among several, or neither
+    enum class shape { one_sae, several_sae, no_sae, owe };
+    const struct {
+        std::initializer_list<int> akms;
+        shape s;
+    } lists[] = {
+        {{8}, shape::one_sae}, {{9}, shape::one_sae}, {{24}, shape::one_sae}, {{25}, shape::one_sae},
+        {{2, 8}, shape::several_sae}, {{8, 24}, shape::several_sae}, {{2, 9}, shape::several_sae},
+        {{8, 2, 1}, shape::several_sae},
+        {{2}, shape::no_sae}, {{18}, shape::no_sae}, {{1, 4}, shape::no_sae},
+        {{8, 18}, shape::owe}, {{18, 9}, shape::owe},
+    };
+    const struct {
+        uint16_t bss;
+        bool one_alerts;
+    } bsss[] = {
+        {sae_only, true}, {sae_only_mfpc, true}, {owe_only, true}, {psk_mfpr, true},
+        {transition, false}, {psk, false}, {open, false}, {probed_sae, false}, {0, false},
+    };
+
+    for (const auto& l : lists) {
+        for (int caps : {-1, 0, 0x80, 0xc0, 0x40, 0x3f}) {
+            for (const auto& b : bsss) {
+                for (bool uncut : {true, false}) {
+                    for (bool owe_reported : {true, false}) {
+                        const auto f = sae_assoc_without_mfpc(elements(ie(48, rsn_akms(l.akms, caps))), uncut, b.bss,
+                                owe_reported);
+                        auto want = sae_nomfp_fault::none;
+                        // MFPC known and clear; OWE among several AKMs only when OWEASSOCCRASH wasn't raised
+                        if (caps >= 0 && !(caps & 0x80)) {
+                            if (l.s == shape::several_sae || (l.s == shape::owe && !owe_reported))
+                                want = sae_nomfp_fault::several_akms;
+                            else if (l.s == shape::one_sae && b.one_alerts)
+                                want = sae_nomfp_fault::one_akm;
+                        }
+                        CHECK(f == want);
+                    }
+                }
+            }
+        }
+    }
+
+    const auto sae0 = ie(48, rsn_akms({8}, 0));
+    CHECK(sae_assoc_without_mfpc(elements(sae0), true, sae_only, true) == sae_nomfp_fault::one_akm);
+
+    // A partial capability field, an AKM list the element can't hold, and an RSN element cut
+    // at each byte (not whole, so not seen) say nothing
+    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({8}) + bytes({0}))), true, sae_only, true) == sae_nomfp_fault::none);
+    auto over = rsn_akms({8, 2}, 0);
+    over[12] = 3;
+    CHECK(sae_assoc_without_mfpc(elements(ie(48, over)), true, sae_only, true) == sae_nomfp_fault::none);
+    for (size_t n = 0; n < sae0.size(); n++)
+        CHECK(sae_assoc_without_mfpc(elements(sae0.substr(0, n)), false, sae_only, true) == sae_nomfp_fault::none);
+
+    // A stray byte, a partial element or a cut after the whole RSN element doesn't hide it
+    for (const auto& tail : {bytes({0xdd}), bytes({0x30}), bytes({0xff, 0x05}), bytes({0xdd, 0x04, 0, 0}),
+            bytes({0xdd, 0x60}) + ie(127, bytes({4, 0, 8}))}) {
+        for (bool uncut : {true, false}) {
+            CHECK(sae_assoc_without_mfpc(elements(sae0 + tail), uncut, sae_only, true) == sae_nomfp_fault::one_akm);
+            CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2, 8}, 0)) + tail), uncut, 0, true) ==
+                    sae_nomfp_fault::several_akms);
+        }
+    }
+
+    // Only the first RSN element counts: a second one with SAE and MFPC clear is MTWIFIIELEN's
+    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2}, 0x80)) + sae0), true, sae_only, true) == sae_nomfp_fault::none);
+    CHECK(sae_assoc_without_mfpc(elements(sae0 + ie(48, rsn_akms({2}, 0x80))), true, sae_only, true) == sae_nomfp_fault::one_akm);
+    // No RSN element
+    CHECK(sae_assoc_without_mfpc(elements(ie(0, "x")), true, sae_only, true) == sae_nomfp_fault::none);
+
+    // OWEASSOCCRASH's requests: several AKMs with OWE, cut or not, reported here only when
+    // OWEASSOCCRASH wasn't raised for them
+    for (bool uncut : {true, false}) {
+        const auto req = elements(ie(48, rsn_akms({8, 18}, 0)));
+        CHECK(check_owe_assoc(req, uncut) == owe_assoc_fault::several_akms);
+        CHECK(sae_assoc_without_mfpc(req, uncut, sae_only, true) == sae_nomfp_fault::none);
+        CHECK(sae_assoc_without_mfpc(req, uncut, sae_only, false) == sae_nomfp_fault::several_akms);
+        CHECK(sae_assoc_without_mfpc(req, uncut, 0, false) == sae_nomfp_fault::several_akms);
+    }
+    // owe_reported doesn't quiet a request OWEASSOCCRASH doesn't judge
+    CHECK(sae_assoc_without_mfpc(elements(sae0), true, sae_only, true) == sae_nomfp_fault::one_akm);
+    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2, 8}, 0))), true, 0, true) == sae_nomfp_fault::several_akms);
+
+    // A forged transition-mode probe response after an SAE-only beacon changes nothing
+    const auto forged = elements(ie(0, "x") + ie(48, rsn_akms({2, 8}, 0x80)));
+    CHECK(sae_assoc_without_mfpc(elements(sae0), true, next_bss_profile(sae_only, forged, false, true, true), true) ==
+            sae_nomfp_fault::one_akm);
+    CHECK(bss_wpa3_only(sae_only) && bss_wpa3_only(psk_mfpr) && !bss_wpa3_only(transition) && !bss_wpa3_only(open));
+}
+
+static_assert(sae_assoc_without_mfpc(element_summary{}, true, bss_flag::beaconed | bss_flag::mfpr, false) ==
+        sae_nomfp_fault::none);
 
 static std::string eapol(unsigned int key_info, int desc = 2, bool mic_zero = false, size_t trim = 0) {
     std::string r = bytes({0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e});
@@ -1207,6 +1580,9 @@ int main() {
     test_bss_profile();
     test_wps_assoc();
     test_owe_assoc();
+    test_akm_auth_classes();
+    test_client_removal();
+    test_sae_nomfp();
     test_unclean_tail();
     test_eapol();
     test_fragments();

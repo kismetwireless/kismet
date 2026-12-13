@@ -2,7 +2,8 @@
 # Replay the mtwifi test pcaps through a Kismet build and check the alerts each raises:
 # NOCLIENTMFP and the client capabilities taken from (re)association requests, the SAEnguine
 # single-frame alerts (UNPROTROBUSTACTION among them), and the SAEnguine association request
-# alerts (WPSASSOCBYPASS, OWEASSOCCRASH).  Each scenario runs in its own Kismet instance; every JSON
+# alerts (WPSASSOCBYPASS, OWEASSOCCRASH, SAEASSOCNOMFP) and authentication alert (CLIENTREMOVAL).
+# Each scenario runs in its own Kismet instance; every JSON
 # reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
 #
 # Usage: test/dot11_mtwifi/run.sh [kismet build dir] [scenario...]
@@ -106,13 +107,13 @@ expect() {
         cat85_from_bssid)           echo "" ;;
 
         rsn_counts_assoc)           echo "MTWIFIIELEN=1/15" ;;
-        rsn_counts_auth)            echo "MTWIFIIELEN=1/15" ;;
+        rsn_counts_auth)            echo "MTWIFIIELEN=1/15 CLIENTREMOVAL=1/10" ;;  # FT to a network without FT
         owe_dh_200)                 echo "MTWIFIIELEN=1/15" ;;
         owe_dh_ok)                  echo "" ;;
         owe_dh_cut)                 echo "" ;;
-        fils_auth)                  echo "" ;;     # group and key fields, ciphertext after the session
+        fils_auth)                  echo "" ;;     # group and key fields, ciphertext after the session; FILS offered
         fils_assoc)                 echo "" ;;     # ciphertext after the FILS Session element
-        sae_auth)                   echo "" ;;     # SAE commit/confirm and PASN aren't walked
+        sae_auth)                   echo "" ;;     # SAE commit/confirm and PASN aren't walked; SAE offered
         fils_session_first)         echo "MTWIFIIELEN=1/15" ;;  # a FILS Session element hides nothing
 
         htop_23)                    echo "BADFIXLENIE=1/15" ;;
@@ -169,7 +170,70 @@ expect() {
                                     echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;
         owe_nodh_tail_dd|owe_nodh_tail_30|owe_nodh_tail_ff05|owe_nodh_tail_dd04|owe_nodh_swallowed)
                                     echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
-        auth_protected)             echo "" ;;     # a protected authentication's body isn't read
+        auth_protected)             echo "CLIENTREMOVAL=1/10 must=has_the_Protected_bit_set" ;;  # body not read
+
+        # CLIENTREMOVAL
+        auth_alg1_rsn)              echo "CLIENTREMOVAL=1/10 must=names_shared_key_authentication" \
+                                         "must=Likely_an_attempt_to_remove_client_$CLIENT" ;;  # PoC 07
+        auth_alg1_seq3_rsn)         echo "CLIENTREMOVAL=1/10 must=names_shared_key_authentication" ;;
+        auth_alg3_psk_bss)          echo "CLIENTREMOVAL=1/10 must=names_SAE_authentication_(algorithm_3)" ;;
+        auth_alg2_no_ft_bss)        echo "CLIENTREMOVAL=1/10 must=names_FT_authentication_(algorithm_2)" ;;
+        auth_alg4_no_fils_bss)      echo "CLIENTREMOVAL=1/10 must=names_FILS_shared_key_authentication" ;;
+        auth_alg6_open_bss)         echo "CLIENTREMOVAL=1/10 must=names_FILS_public_key_authentication" ;;
+        auth_alg_reserved|auth_alg_reserved_no_beacon)
+                                    echo "CLIENTREMOVAL=1/10 must=names_authentication_algorithm_4660,_an_unassigned_number." ;;
+        auth_alg10_unassigned)      echo "CLIENTREMOVAL=1/10 must=names_authentication_algorithm_10,_an_unassigned_number." ;;
+        auth_alg1_rsno_bss)         echo "CLIENTREMOVAL=1/10 must=names_shared_key_authentication" ;;  # override elements don't hide 1
+        auth_alg3_rsno_probe_resp_psk_bss) echo "CLIENTREMOVAL=1/10 must=names_SAE_authentication" ;;
+        auth_protected_iv_alg1)     echo "CLIENTREMOVAL=1/10 must=has_the_Protected_bit_set" ;;
+        auth_alg1_tail)             echo "CLIENTREMOVAL=1/10" ;;
+        auth_alg1_cut_after_status) echo "CLIENTREMOVAL=1/10" ;;
+        auth_alg3_forged_sae_probe_resp) echo "CLIENTREMOVAL=1/10 must=names_SAE_authentication" ;;
+        auth_alg1_wep_bss)          echo "" ;;
+        auth_alg1_rsn_wep_group)    echo "" ;;
+        auth_alg1_no_beacon)        echo "" ;;
+        auth_alg1_protected_seq3_wep_bss) echo "" ;;
+        auth_alg0_rsn)              echo "" ;;
+        auth_alg7_pasn)             echo "" ;;
+        auth_alg_vendor)            echo "" ;;
+        auth_alg8_1x)               echo "" ;;     # 802.11bi assigns 8 and 9
+        auth_alg9_eppke)            echo "" ;;
+        auth_alg3_rsno_bss)         echo "" ;;     # WPA3 compatibility mode: SAE in the RSN Override element
+        auth_alg2_rsno_bss)         echo "" ;;
+        auth_alg3_psk_probe_resp_rsno_bss) echo "" ;;
+        auth_alg3_sae_bss)          echo "" ;;
+        auth_alg3_ft_sae_bss)       echo "" ;;
+        auth_alg2_ft_bss)           echo "" ;;
+        auth_alg3_unknown_akm_bss)  echo "" ;;     # a suite of unknown use may authenticate with SAE
+        auth_alg3_probe_resp_only)  echo "" ;;     # no beacon
+        auth_alg1_cut_in_status)    echo "" ;;     # the algorithm isn't read from a frame cut before it ends
+        auth_alg1_from_ap)          echo "" ;;
+        auth_alg1_not_to_bssid)     echo "" ;;
+        auth_alg2_open_bss)         echo "CLIENTREMOVAL=1/10 must=using_it_and_has_no_Mobility_Domain_element." ;;
+        auth_alg2_open_mde_probe_resp) echo "CLIENTREMOVAL=1/10 must=using_it_and_has_no_Mobility_Domain_element." ;;
+        auth_alg2_open_mde_bss)     echo "" ;;     # a Mobility Domain element offers FT without RSN
+
+        # SAEASSOCNOMFP
+        sae_assoc_caps0_sae_only_bss)  echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" \
+                                            "must=selecting_SAE_without_management_frame_protection" \
+                                            "must=beacon_says_it_requires_management_frame_protection" ;;  # PoC 02
+        sae_assoc_caps0_sae_mfpc_bss)  echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" \
+                                            "must=says_it_allows_only_SAE_and_OWE,_and_WPA3_requires_SAE_clients_to_use" ;;
+        psk_sae_assoc_caps0)           echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;  # PoC 02
+        psk_sae_assoc_caps0_no_beacon) echo "SAEASSOCNOMFP=1/10 must=listing_2_AKM_suites" ;;
+        sae_assoc_caps0_cut)           echo "SAEASSOCNOMFP=1/10" ;;  # NOCLIENTMFP needs whole tags
+        sae_assoc_caps0_tail)          echo "SAEASSOCNOMFP=1/10" ;;
+        sae_reassoc_caps0)             echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=a_reassociation_request" ;;
+        sae_assoc_caps0_forged_probe_resp) echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" ;;
+        sae_assoc_caps0_transition_bss) echo "NOCLIENTMFP=1" ;;  # SAE clients without MFP may join
+        sae_assoc_mfpc)                echo "" ;;
+        sae_assoc_caps_absent)         echo "" ;;
+        sae_owe_caps0)                 echo "OWEASSOCCRASH=1/20 NOCLIENTMFP=1" ;;
+        sae_owe_caps0_noowe)           echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;  # OWEASSOCCRASH disabled
+        sae_owe_caps0_owe_rl)          echo "OWEASSOCCRASH=1/20 SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;
+        sae_assoc_caps0_no_beacon)     echo "" ;;
+        sae_assoc_rsn_cut)             echo "" ;;
+        sae_assoc_caps0_not_to_bssid)  echo "NOCLIENTMFP=1" ;;  # NOCLIENTMFP doesn't check the receiver
         wps_self_addressed)         echo "WPSASSOCBYPASS=1/10" ;;
         owe_client_dh)              echo "" ;;
         owe_cut_nodh)               echo "" ;;
@@ -205,7 +269,21 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        wps_tail_dd wps_tail_30 wps_tail_ff05 owe_nodh_tail_dd owe_nodh_tail_30 owe_nodh_tail_ff05
        wps_swallowed owe_nodh_swallowed wps_tail_dd04 owe_nodh_tail_dd04
        auth_protected wps_self_addressed
-       owe_psk_owe owe_psk_owe_cut owe_nodh owe_sae_owe_then_wps owe_client_dh owe_cut_nodh"
+       owe_psk_owe owe_psk_owe_cut owe_nodh owe_sae_owe_then_wps owe_client_dh owe_cut_nodh
+       auth_alg1_rsn auth_alg1_seq3_rsn auth_alg3_psk_bss auth_alg2_no_ft_bss auth_alg4_no_fils_bss
+       auth_alg6_open_bss auth_alg_reserved auth_alg_reserved_no_beacon auth_protected_iv_alg1 auth_alg1_tail
+       auth_alg1_cut_after_status auth_alg3_forged_sae_probe_resp
+       auth_alg1_wep_bss auth_alg1_rsn_wep_group auth_alg1_no_beacon auth_alg1_protected_seq3_wep_bss
+       auth_alg0_rsn auth_alg7_pasn auth_alg_vendor auth_alg3_sae_bss auth_alg3_ft_sae_bss auth_alg2_ft_bss
+       auth_alg3_unknown_akm_bss auth_alg3_probe_resp_only auth_alg1_cut_in_status auth_alg1_from_ap
+       auth_alg1_not_to_bssid
+       auth_alg10_unassigned auth_alg1_rsno_bss auth_alg3_rsno_probe_resp_psk_bss auth_alg8_1x auth_alg9_eppke
+       auth_alg3_rsno_bss auth_alg2_rsno_bss auth_alg3_psk_probe_resp_rsno_bss
+       auth_alg2_open_bss auth_alg2_open_mde_bss auth_alg2_open_mde_probe_resp
+       sae_assoc_caps0_sae_only_bss sae_assoc_caps0_sae_mfpc_bss psk_sae_assoc_caps0 psk_sae_assoc_caps0_no_beacon
+       sae_assoc_caps0_cut sae_assoc_caps0_tail sae_reassoc_caps0 sae_assoc_caps0_forged_probe_resp
+       sae_assoc_caps0_transition_bss sae_assoc_mfpc sae_assoc_caps_absent sae_owe_caps0 sae_assoc_caps0_no_beacon
+       sae_assoc_rsn_cut sae_assoc_caps0_not_to_bssid sae_owe_caps0_noowe sae_owe_caps0_owe_rl"
 
 extra() {
     [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
@@ -218,6 +296,14 @@ extra() {
             printf "alerts.rate.mtwifiactionlen.burst=10/sec\n"
             printf "alerts.rate.unprotrobustaction.limit=100/min\n"
             printf "alerts.rate.unprotrobustaction.burst=100/sec\n" ;;
+        *_noowe)
+            printf "alerts.rate.oweassoccrash.limit=0/min\n"
+            printf "alerts.rate.oweassoccrash.burst=0/sec\n" ;;
+        *_owe_rl)
+            printf "alerts.rate.oweassoccrash.limit=1/min\n"
+            printf "alerts.rate.oweassoccrash.burst=10/sec\n"
+            printf "alerts.rate.saeassocnomfp.limit=100/min\n"
+            printf "alerts.rate.saeassocnomfp.burst=100/sec\n" ;;
     esac
 }
 
@@ -269,10 +355,10 @@ def load(p):
 d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
            "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH",
-           "UNPROTROBUSTACTION"]
+           "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP"]
 # Headers raised for the client's frames to the AP
 addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH",
-             "UNPROTROBUSTACTION")
+             "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP")
 # Text every raise of the header carries
 texts = {"NOCLIENTMFP": "does not support management frame protection",
          "BADFIXLENIE": "HT Operation"}

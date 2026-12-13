@@ -67,10 +67,18 @@ static void test_queue() {
     CHECK(q.begin()->client == m("02:00:5e:10:00:30"));
 
     // Entries given only the addresses carry no details; the details survive the queue
-    CHECK(q.begin()->reason == 0 && q.begin()->flags == 0 && !q.begin()->weaker);
+    CHECK(q.begin()->reason == 0 && q.begin()->flags == 0 && !q.begin()->weaker && q.begin()->number == 0);
     CHECK(q.push(entry{kind::wps_assoc_bypass, bssid, m("02:00:5e:10:00:31"), 3, 0x0d, true}));
     const auto& e = *(q.begin() + 1);
-    CHECK(e.what == kind::wps_assoc_bypass && e.reason == 3 && e.flags == 0x0d && e.weaker);
+    CHECK(e.what == kind::wps_assoc_bypass && e.reason == 3 && e.flags == 0x0d && e.weaker && e.number == 0);
+
+    // The 16-bit number keeps every value
+    CHECK(q.push(entry{kind::client_removal, bssid, m("02:00:5e:10:00:32"), 1, 0, false, 0xfffe}));
+    CHECK(q.push(entry{kind::sae_assoc_nomfp, bssid, m("02:00:5e:10:00:33"), 2, 0x01, false, 0xffff}));
+    CHECK(q.size() == max_entries);
+    CHECK((q.begin() + 2)->what == kind::client_removal && (q.begin() + 2)->number == 0xfffe);
+    CHECK((q.begin() + 3)->what == kind::sae_assoc_nomfp && (q.begin() + 3)->number == 0xffff &&
+            (q.begin() + 3)->flags == 0x01);
 }
 
 int main() {

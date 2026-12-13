@@ -281,9 +281,9 @@ class dot11_packinfo : public packet_component {
             action_code = 0;
             auth_parsed = false;
             auth_alg = 0;
-            auth_seq = 0;
             ie_walk_clean = false;
             ids_elements = {};
+            owe_assoc_reported = false;
         }
 
         // Corrupt 802.11 frame
@@ -452,16 +452,17 @@ class dot11_packinfo : public packet_component {
         bool action_parsed;
         uint8_t action_category;
         uint8_t action_code;
-        // Algorithm and transaction sequence number of an unprotected authentication frame; the
-        // element walk gate reads auth_alg, and the Phase 4b CLIENTREMOVAL check reads all three
+        // Algorithm of an unprotected authentication frame, for the element walk gate and
+        // CLIENTREMOVAL
         bool auth_parsed;
         uint16_t auth_alg;
-        uint16_t auth_seq;
         // The elements of the frame were walked and fill its body exactly, with no partial
         // element at the end and no parse error
         bool ie_walk_clean;
         // What the element walk of a (re)association request, beacon or probe response found
         dot11_ids::element_summary ids_elements;
+        // OWEASSOCCRASH was raised for this (re)association request, so SAEASSOCNOMFP needn't be
+        bool owe_assoc_reported;
 };
 
 class packet_filter_mac_addr;
@@ -915,6 +916,10 @@ protected:
     // Raises the alerts the packet's processing left in dot11info->pending_alerts; called
     // with no device locks held
     void raise_pending_alerts(const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo* dot11info);
+    void raise_client_removal(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
+    void raise_sae_assoc_nomfp(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
 
     // SAEnguine single-frame checks (phy_80211_associds.h).  The dissector runs them with no
     // device lock held, on frames whose FCS isn't known to be bad.
@@ -926,8 +931,8 @@ protected:
     // len_fault: MTWIFIACTIONLEN's fault, named when this raises in its place
     void raise_unprot_robust_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
             uint8_t category, uint8_t action, const dot11_ids::action_result& len_fault);
-    // walk: the frame's elements, whose views point into the packet
-    void check_ids_elements(kis_packet *in_pack, const dot11_packinfo *packinfo,
+    // walk: the frame's elements, whose views point into the packet; sets owe_assoc_reported
+    void check_ids_elements(kis_packet *in_pack, dot11_packinfo *packinfo,
             const dot11_ids::ie_walk& walk, ids_ie_frame kind);
     void check_ids_fragment(kis_packet *in_pack, const dot11_packinfo *packinfo,
             const dot11_ids::data_fragment& frag);
@@ -944,10 +949,14 @@ protected:
     // element walk; caller holds the BSSID's device lock
     void update_bss_profile(const std::shared_ptr<dot11_tracked_device>& dot11dev,
             const dot11_packinfo *dot11info);
-    // WPSASSOCBYPASS for a client's own (re)association request; called by process_client under
-    // the BSSID and client pair lock, and queues the alert on dot11info
+    // CLIENTREMOVAL for a client's own authentication frame, WPSASSOCBYPASS and SAEASSOCNOMFP
+    // for its (re)association request; called by process_client under the BSSID and client
+    // pair lock, and queues the alerts on dot11info.  bss is the BSSID's bss_sec
     void check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
             dot11_packinfo *dot11info);
+    void check_ids_client_auth(uint16_t bss, dot11_packinfo *dot11info);
+    void check_ids_wps_assoc(uint16_t bss, dot11_packinfo *dot11info);
+    void check_ids_sae_assoc(uint16_t bss, dot11_packinfo *dot11info);
     void queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
 
     // A broadcast DHCP offer or ACK names its client only in chaddr
@@ -1016,7 +1025,9 @@ protected:
     int alert_mtwifi_actionlen_ref, alert_mtwifi_ielen_ref, alert_mtwifi_frag_ref,
         alert_eapolstainvalid_ref, alert_unprotrobustaction_ref;
     // SAEnguine association request alerts
-    int alert_wpsassocbypass_ref, alert_oweassoccrash_ref;
+    int alert_wpsassocbypass_ref, alert_oweassoccrash_ref, alert_saeassocnomfp_ref;
+    // SAEnguine authentication alert
+    int alert_clientremoval_ref;
 
     // Map of wepkeys to BSSID (or bssid masks); filled at startup and read without locking
     // by packet threads, so it must not change once packets are being processed

@@ -34,6 +34,8 @@ namespace dot11_pending_alert {
 enum class kind : uint8_t {
     noclientmfp,
     wps_assoc_bypass,
+    client_removal,
+    sae_assoc_nomfp,
 };
 
 struct entry {
@@ -45,6 +47,8 @@ struct entry {
     uint8_t flags = 0;
     // Raised below the alert's own severity
     bool weaker = false;
+    // The authentication algorithm (client_removal) or the AKM count (sae_assoc_nomfp)
+    uint16_t number = 0;
 };
 
 // A packet decides only a few alerts; a full queue drops the new one, and the caller counts it

@@ -375,6 +375,9 @@ inline action_checks check_action_frame(const action_frame& f) {
 
 inline constexpr uint8_t element_ssid = 0;
 inline constexpr uint8_t element_rsn = 48;
+// 802.11-2020 9.4.2.46: MDID and FT capability and policy
+inline constexpr uint8_t element_mobility_domain = 54;
+inline constexpr uint8_t mobility_domain_len = 3;
 inline constexpr uint8_t element_ht_operation = 61;
 inline constexpr uint8_t element_extension = 255;
 inline constexpr uint8_t extension_owe_dh = 32;
@@ -386,6 +389,25 @@ inline constexpr uint8_t element_vendor = 221;
 // 50:6F:9A type 9)
 inline constexpr std::string_view wps_oui_type{"\x00\x50\xf2\x04", 4};
 inline constexpr std::string_view p2p_oui_type{"\x50\x6f\x9a\x09", 4};
+// WFA RSN Override elements (WPA3 compatibility mode, Wi-Fi 7): RSNE override 1 and 2 carry the
+// SAE, SAE-EXT and FT AKMs the RSN element leaves out for older clients; the RSNXE override
+// comes with them
+inline constexpr std::string_view rsne_override_oui_type{"\x50\x6f\x9a\x29", 4};
+inline constexpr std::string_view rsne_override_2_oui_type{"\x50\x6f\x9a\x2a", 4};
+inline constexpr std::string_view rsnxe_override_oui_type{"\x50\x6f\x9a\x2b", 4};
+// The WFA OUI the last four share, and their type bytes
+inline constexpr std::string_view wfa_oui{"\x50\x6f\x9a", 3};
+inline constexpr uint8_t wfa_type_p2p = 0x09;
+inline constexpr uint8_t wfa_type_rsne_override = 0x29;
+inline constexpr uint8_t wfa_type_rsne_override_2 = 0x2a;
+inline constexpr uint8_t wfa_type_rsnxe_override = 0x2b;
+static_assert(p2p_oui_type.substr(0, 3) == wfa_oui && static_cast<uint8_t>(p2p_oui_type[3]) == wfa_type_p2p);
+static_assert(rsne_override_oui_type.substr(0, 3) == wfa_oui &&
+        static_cast<uint8_t>(rsne_override_oui_type[3]) == wfa_type_rsne_override);
+static_assert(rsne_override_2_oui_type.substr(0, 3) == wfa_oui &&
+        static_cast<uint8_t>(rsne_override_2_oui_type[3]) == wfa_type_rsne_override_2);
+static_assert(rsnxe_override_oui_type.substr(0, 3) == wfa_oui &&
+        static_cast<uint8_t>(rsnxe_override_oui_type[3]) == wfa_type_rsnxe_override);
 
 // A vendor element of oui_type, however short its body; dd 04 00 50 f2 04 is a WPS element
 constexpr bool vendor_element_is(uint8_t tag, std::string_view body, std::string_view oui_type) {
@@ -447,16 +469,36 @@ struct element_presence {
     bool ssid_seen = false;
     // The first SSID element is empty or all NUL
     bool hidden_ssid = false;
+    // An RSN Override element of any type; its body isn't read
+    bool rsn_override = false;
+    // A Mobility Domain element of the valid length: the BSS offers FT, with or without RSN
+    bool mobility_domain = false;
 };
 
 constexpr void note_presence(element_presence& p, uint8_t tag, std::string_view body) {
-    if (tag == element_ssid && !p.ssid_seen) {
-        p.ssid_seen = true;
-        p.hidden_ssid = body.find_first_not_of('\0') == std::string_view::npos;
+    if (tag == element_ssid) {
+        if (!p.ssid_seen) {
+            p.ssid_seen = true;
+            p.hidden_ssid = body.find_first_not_of('\0') == std::string_view::npos;
+        }
+    } else if (tag == element_mobility_domain) {
+        if (body.size() == mobility_domain_len)
+            p.mobility_domain = true;
     } else if (vendor_element_is(tag, body, wps_oui_type)) {
         p.wps = true;
-    } else if (vendor_element_is(tag, body, p2p_oui_type)) {
-        p.p2p = true;
+    } else if (tag == element_vendor && body.size() > wfa_oui.size() && body.substr(0, wfa_oui.size()) == wfa_oui) {
+        switch (static_cast<uint8_t>(body[wfa_oui.size()])) {
+            case wfa_type_p2p:
+                p.p2p = true;
+                break;
+            case wfa_type_rsne_override:
+            case wfa_type_rsne_override_2:
+            case wfa_type_rsnxe_override:
+                p.rsn_override = true;
+                break;
+            default:
+                break;
+        }
     }
 }
 
@@ -637,22 +679,69 @@ namespace akm_flag {
     inline constexpr uint8_t other = 0x10;
 }
 
-constexpr uint8_t classify_akm(std::string_view suite) {
-    if (suite.size() != 4 || suite.substr(0, 3) != std::string_view("\x00\x0f\xac", 3))
-        return akm_flag::other;
+// AKM suites by the authentication algorithm they use, beside akm_flag's classes
+namespace akm_auth_flag {
+    // FT-802.1X (3), FT-PSK (4), FT-SAE (9), FT-802.1X-SHA384 (13, 22), FT-FILS (16, 17),
+    // FT-PSK-SHA384 (19) and FT-SAE with extended key (25): FT authentication (algorithm 2)
+    inline constexpr uint8_t ft = 0x01;
+    // FILS-SHA256 (14), FILS-SHA384 (15) and FT-FILS (16, 17): FILS authentication (4-6)
+    inline constexpr uint8_t fils = 0x02;
+    // Neither an IEEE suite 1-25 nor Wi-Fi Easy Connect (DPP, 50-6F-9A:2, which uses open
+    // system): a later or vendor suite, which may authenticate with any algorithm
+    inline constexpr uint8_t unknown = 0x04;
+}
 
-    switch (detail::u8(suite, 3)) {
-        case 2: case 4: case 6: case 19: case 20:
-            return akm_flag::psk;
+// A suite's akm_flag class and akm_auth_flag bits, from one read of its type
+struct akm_classes {
+    uint8_t akm = akm_flag::other;
+    uint8_t auth = 0;
+};
+
+constexpr akm_classes classify_akm_suite(std::string_view suite) {
+    constexpr uint8_t ieee_suite_max = 25;
+    constexpr std::string_view dpp{"\x50\x6f\x9a\x02", 4};
+    constexpr uint8_t ft = akm_auth_flag::ft;
+    constexpr uint8_t fils = akm_auth_flag::fils;
+    constexpr uint8_t unknown = akm_auth_flag::unknown;
+
+    if (suite == dpp)
+        return {};
+
+    if (suite.size() != 4 || suite.substr(0, 3) != std::string_view("\x00\x0f\xac", 3))
+        return {akm_flag::other, unknown};
+
+    const uint8_t type = detail::u8(suite, 3);
+
+    switch (type) {
+        case 2: case 6: case 20:
+            return {akm_flag::psk, 0};
+        case 4: case 19:
+            return {akm_flag::psk, ft};
         case 8: case 24:
-            return akm_flag::sae;
+            return {akm_flag::sae, 0};
         case 9: case 25:
-            return akm_flag::ft_sae;
+            return {akm_flag::ft_sae, ft};
         case 18:
-            return akm_flag::owe;
+            return {akm_flag::owe, 0};
+        case 3: case 13: case 22:
+            return {akm_flag::other, ft};
+        case 14: case 15:
+            return {akm_flag::other, fils};
+        case 16: case 17:
+            return {akm_flag::other, ft | fils};
+        case 0:
+            return {akm_flag::other, unknown};
         default:
-            return akm_flag::other;
+            return {akm_flag::other, type > ieee_suite_max ? unknown : uint8_t{0}};
     }
+}
+
+constexpr uint8_t classify_akm(std::string_view suite) {
+    return classify_akm_suite(suite).akm;
+}
+
+constexpr uint8_t classify_akm_auth(std::string_view suite) {
+    return classify_akm_suite(suite).auth;
 }
 
 inline constexpr uint16_t rsn_cap_mfpr = 0x0040;
@@ -665,6 +754,8 @@ struct rsn_summary {
     uint16_t akm_count = 0;
     // akm_flag bits of the listed suites
     uint8_t akms = 0;
+    // akm_auth_flag bits of the listed suites
+    uint8_t auth_akms = 0;
     // WEP-40 or WEP-104 group cipher
     bool group_wep = false;
     std::optional<uint16_t> capabilities;
@@ -714,8 +805,11 @@ inline rsn_summary summarize_rsn(std::string_view rsn) {
         if (!list(suite_len, r.akm_count))
             return r;
         r.akms_read = true;
-        for (size_t i = 0; i < r.akm_count; i++)
-            r.akms |= classify_akm(rsn.substr(akm_pos + i * suite_len, suite_len));
+        for (size_t i = 0; i < r.akm_count; i++) {
+            const auto c = classify_akm_suite(rsn.substr(akm_pos + i * suite_len, suite_len));
+            r.akms |= c.akm;
+            r.auth_akms |= c.auth;
+        }
     }
 
     if (!ends() && room(2))
@@ -766,7 +860,16 @@ namespace bss_flag {
     inline constexpr uint16_t group_wep = 0x0040;
     inline constexpr uint16_t mfpc = 0x0080;
     inline constexpr uint16_t mfpr = 0x0100;
-    inline constexpr uint16_t rsn_bits = rsn | akm_psk | akm_sae | akm_owe | akm_other | group_wep | mfpc | mfpr;
+    // akm_auth_flag classes: FT, FILS, and suites that may use any algorithm, which an RSN
+    // Override element also stands for, since its AKMs aren't read.  A Mobility Domain element
+    // also sets akm_ft: FT works on open networks too
+    inline constexpr uint16_t akm_ft = 0x1000;
+    inline constexpr uint16_t akm_fils = 0x2000;
+    inline constexpr uint16_t akm_unknown = 0x8000;
+    // The RSN element's AKM list wasn't read whole: neither the AKMs nor the group cipher are known
+    inline constexpr uint16_t akm_unread = 0x4000;
+    inline constexpr uint16_t rsn_bits = rsn | akm_psk | akm_sae | akm_owe | akm_other | group_wep | mfpc | mfpr |
+        akm_ft | akm_fils | akm_unknown | akm_unread;
     // Only beacons set these: a beacon was seen, the SSID is hidden (a probe response names
     // it), and WPS and P2P, which are judged from beacons
     inline constexpr uint16_t beaconed = 0x0001;
@@ -790,6 +893,14 @@ constexpr uint16_t bss_profile_flags(const element_summary& e, bool beacon) {
             f |= bss_flag::akm_owe;
         if (e.rsn.akms & akm_flag::other)
             f |= bss_flag::akm_other;
+        if (e.rsn.auth_akms & akm_auth_flag::ft)
+            f |= bss_flag::akm_ft;
+        if (e.rsn.auth_akms & akm_auth_flag::fils)
+            f |= bss_flag::akm_fils;
+        if (e.rsn.auth_akms & akm_auth_flag::unknown)
+            f |= bss_flag::akm_unknown;
+        if (!e.rsn.akms_read)
+            f |= bss_flag::akm_unread;
         if (e.rsn.group_wep)
             f |= bss_flag::group_wep;
         if (e.rsn.capabilities.value_or(0) & rsn_cap_mfpc)
@@ -797,6 +908,11 @@ constexpr uint16_t bss_profile_flags(const element_summary& e, bool beacon) {
         if (e.rsn.capabilities.value_or(0) & rsn_cap_mfpr)
             f |= bss_flag::mfpr;
     }
+
+    if (e.presence.rsn_override)
+        f |= bss_flag::akm_unknown;
+    if (e.presence.mobility_domain)
+        f |= bss_flag::akm_ft;
 
     if (beacon) {
         f |= bss_flag::beaconed;
@@ -875,6 +991,12 @@ constexpr bool wps_sae_transition_join(const element_summary& req, uint16_t bss)
         (bss & transition_wps) == transition_wps;
 }
 
+// The BSS requires MFP, or allows only SAE and OWE, where WPA3 requires SAE clients to use MFP
+constexpr bool bss_wpa3_only(uint16_t bss) {
+    return ((bss & (bss_flag::akm_sae | bss_flag::akm_owe)) && !(bss & (bss_flag::akm_psk | bss_flag::akm_other))) ||
+        (bss & bss_flag::mfpr);
+}
+
 // uncut: elements and attributes missing before any bad length are missing, as for an AP that
 // stops there; what two whole elements show counts in a cut request too.  bss: the profile from
 // the BSS's last clean beacon.  (a) and (b) are judged on the request alone, so no frame sent
@@ -901,9 +1023,7 @@ constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool uncut
     if (!beaconed || !(bss & bss_flag::rsn))
         return {};
 
-    const bool bss_wpa3 =
-        ((bss & (bss_flag::akm_sae | bss_flag::akm_owe)) && !(bss & (bss_flag::akm_psk | bss_flag::akm_other))) ||
-        (bss & bss_flag::mfpr);
+    const bool bss_wpa3 = bss_wpa3_only(bss);
     const bool bss_wps = bss & bss_flag::wps;
 
     if (uncut && !req.rsn_present && bss_wpa3)
@@ -935,6 +1055,122 @@ constexpr owe_assoc_fault check_owe_assoc(const element_summary& req, bool uncut
         return owe_assoc_fault::no_dh;
 
     return owe_assoc_fault::none;
+}
+
+// SAEASSOCNOMFP: a (re)association request selecting SAE without MFP capability, refused by
+// the AP but leaving SAE set on mt_wifi's station record, the first step of the published
+// zero-PMK attack (SAEnguine).  Legitimate SAE clients without MFP exist, so a single AKM is
+// judged only against a network that requires MFP, or allows only SAE and OWE, where WPA3
+// requires SAE clients to use MFP
+enum class sae_nomfp_fault : uint8_t {
+    none,
+    // One AKM, SAE or FT over SAE, to a network that allows only SAE and OWE or requires MFP
+    one_akm,
+    // Several AKMs, one of them SAE or FT over SAE, where a station selects one
+    several_akms,
+};
+
+// The AKM list read whole and the capabilities present, so a cut request counts.  bss: the
+// profile from the last clean beacon.  owe_reported: OWEASSOCCRASH was raised for this request,
+// which then isn't reported here too; when it's disabled or rate limited this one stands in
+constexpr sae_nomfp_fault sae_assoc_without_mfpc(const element_summary& req, bool uncut, uint16_t bss,
+        bool owe_reported) {
+    if (!req.rsn_present || !req.rsn.akms_read || !(req.rsn.akms & (akm_flag::sae | akm_flag::ft_sae)) ||
+            !req.rsn.capabilities.has_value() || (*req.rsn.capabilities & rsn_cap_mfpc))
+        return sae_nomfp_fault::none;
+
+    if (owe_reported && check_owe_assoc(req, uncut) != owe_assoc_fault::none)
+        return sae_nomfp_fault::none;
+
+    if (req.rsn.akm_count > 1)
+        return sae_nomfp_fault::several_akms;
+
+    if ((bss & bss_flag::beaconed) && bss_wpa3_only(bss))
+        return sae_nomfp_fault::one_akm;
+
+    return sae_nomfp_fault::none;
+}
+
+// Authentication algorithm numbers (802.11-2020 9.4.1.1)
+inline constexpr uint16_t auth_alg_open = 0;
+inline constexpr uint16_t auth_alg_shared_key = 1;
+inline constexpr uint16_t auth_alg_ft = 2;
+inline constexpr uint16_t auth_alg_sae = 3;
+inline constexpr uint16_t auth_alg_fils_sk = 4;
+inline constexpr uint16_t auth_alg_fils_sk_pfs = 5;
+inline constexpr uint16_t auth_alg_fils_pk = 6;
+inline constexpr uint16_t auth_alg_pasn = 7;
+// 802.11bi (D2.0): 802.1X over authentication frames, and EPPKE
+inline constexpr uint16_t auth_alg_8021x_auth_frames = 8;
+inline constexpr uint16_t auth_alg_eppke = 9;
+inline constexpr uint16_t auth_alg_vendor = 0xffff;
+
+constexpr std::string_view auth_alg_name(uint16_t alg) {
+    switch (alg) {
+        case auth_alg_open: return "open system";
+        case auth_alg_shared_key: return "shared key";
+        case auth_alg_ft: return "FT";
+        case auth_alg_sae: return "SAE";
+        case auth_alg_fils_sk: return "FILS shared key";
+        case auth_alg_fils_sk_pfs: return "FILS shared key with PFS";
+        case auth_alg_fils_pk: return "FILS public key";
+        case auth_alg_pasn: return "PASN";
+        case auth_alg_8021x_auth_frames: return "802.1X over authentication frames";
+        case auth_alg_eppke: return "EPPKE";
+        case auth_alg_vendor: return "vendor specific";
+        default: return "unassigned";
+    }
+}
+
+// CLIENTREMOVAL: an authentication frame from a station naming an algorithm its network
+// doesn't support; mt_wifi deletes the station's record for it, MFP or not (SAEnguine)
+enum class client_removal_fault : uint8_t {
+    none,
+    // 10 to 0xfffe, unassigned
+    unassigned_alg,
+    // Shared key (1) to an RSN network without a WEP group cipher
+    shared_key,
+    // FT (2), SAE (3) or FILS (4-6) to a network whose AKMs include no suite that uses it; for
+    // FT, without a Mobility Domain element either
+    alg_not_offered,
+    // Protected set, to an RSN network without a WEP group cipher; only shared key's third
+    // frame is protected
+    protected_auth,
+};
+
+// A beaconed RSN network whose group cipher is known and isn't WEP
+constexpr bool bss_rsn_without_wep(uint16_t bss) {
+    return (bss & bss_flag::beaconed) && (bss & bss_flag::rsn) && !(bss & (bss_flag::group_wep | bss_flag::akm_unread));
+}
+
+// alg: from an unprotected frame, any transaction sequence number; bss: the profile from the
+// last clean beacon.  Open system, PASN, 802.11bi's 8 and 9, and vendor algorithms never count
+constexpr client_removal_fault client_removal_auth(uint16_t alg, uint16_t bss) {
+    using enum client_removal_fault;
+
+    if (alg == auth_alg_open || (alg >= auth_alg_pasn && alg <= auth_alg_eppke) || alg == auth_alg_vendor)
+        return none;
+
+    if (alg > auth_alg_eppke)
+        return unassigned_alg;
+
+    if (alg == auth_alg_shared_key)
+        return bss_rsn_without_wep(bss) ? shared_key : none;
+
+    // The rest needs a clean beacon whose AKMs were read whole, none of unknown use; a network
+    // without RSN lists none, and offers only FT, with a Mobility Domain element
+    if (!(bss & bss_flag::beaconed) || (bss & (bss_flag::akm_unread | bss_flag::akm_unknown)))
+        return none;
+
+    const uint16_t offered = alg == auth_alg_ft ? bss_flag::akm_ft :
+        alg == auth_alg_sae ? bss_flag::akm_sae : bss_flag::akm_fils;
+
+    return (bss & offered) ? none : alg_not_offered;
+}
+
+// A protected authentication frame; its body is ciphertext and isn't read
+constexpr client_removal_fault client_removal_protected(uint16_t bss) {
+    return bss_rsn_without_wep(bss) ? client_removal_fault::protected_auth : client_removal_fault::none;
 }
 
 // OWE Diffie-Hellman parameter elements (RFC 8110 4.3) mt_wifi copies without checking

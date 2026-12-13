@@ -1574,14 +1574,10 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 // and vendor algorithms aren't walked.  A protected body (shared key, sequence 3)
                 // is encrypted and not read at all
                 if (!fc.wep() && chunk->length() >= mgmt_hdr + 6) {
-                    constexpr uint16_t auth_alg_ft = 2;
-                    constexpr uint16_t auth_alg_fils_sk = 4;
-
                     packinfo->auth_parsed = true;
                     packinfo->auth_alg = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
-                    packinfo->auth_seq = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 2);
 
-                    if (packinfo->auth_alg <= auth_alg_ft || packinfo->auth_alg == auth_alg_fils_sk)
+                    if (packinfo->auth_alg <= dot11_ids::auth_alg_ft || packinfo->auth_alg == dot11_ids::auth_alg_fils_sk)
                         walk_elements(mgmt_hdr + 6, ids_ie_frame::authentication);
                 }
 
@@ -3431,7 +3427,7 @@ void kis_80211_phy::raise_unprot_robust_action(kis_packet *in_pack, const dot11_
                 dot11_ids::saenguine_url, sa_query, fallback, ids_fcs_text(in_pack)));
 }
 
-void kis_80211_phy::check_ids_elements(kis_packet *in_pack, const dot11_packinfo *packinfo,
+void kis_80211_phy::check_ids_elements(kis_packet *in_pack, dot11_packinfo *packinfo,
         const dot11_ids::ie_walk& walk, ids_ie_frame kind) {
     using dot11_ids::rsn_count_fault;
     using dot11_ids::owe_dh_fault;
@@ -3508,12 +3504,14 @@ void kis_80211_phy::check_ids_elements(kis_packet *in_pack, const dot11_packinfo
                     "parameter element, which OWE requires.", frame_name,
                     packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac);
 
-        alertracker->raise_alert(alert_oweassoccrash_ref, in_pack,
+        // Another packet thread can take the last slot after potential_alert; SAEASSOCNOMFP
+        // then reports a request that also selects SAE
+        packinfo->owe_assoc_reported = alertracker->raise_alert(alert_oweassoccrash_ref, in_pack,
                 packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
                 packinfo->channel,
                 censor::format("{}  Requests like this make MediaTek's mt_wifi driver dereference a "
                     "NULL OWE key and crash, taking the access point down (SAEnguine, {}); likely an "
-                    "exploit attempt, not proven. {}", what, dot11_ids::saenguine_url, ids_fcs_text(in_pack)));
+                    "exploit attempt, not proven. {}", what, dot11_ids::saenguine_url, ids_fcs_text(in_pack))) == 1;
     }
 
     if (!walk.owe_dh.has_value())

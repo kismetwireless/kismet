@@ -1,7 +1,8 @@
 /* libFuzzer harness for the SAEnguine parsers (phy_80211_associds.h): the action body checks
  * and the error-bit robust action decision (against a reference table), the element walk with
  * its RSN count and OWE Diffie-Hellman checks, the RSN summary and the association request
- * decisions, and the EAPOL-Key reader.  The first byte sets the frame
+ * decisions (SAEASSOCNOMFP and the AKM profile bits against a reference RSN reader),
+ * CLIENTREMOVAL against a reference table, and the EAPOL-Key reader.  The first byte sets the frame
  * flags, the rest is the body, copied to a buffer of its exact size so any read past it is
  * caught.
  *
@@ -42,6 +43,117 @@ static bool ref_unprot_robust(uint8_t category, uint8_t action) {
         listed |= e[0] == low && e[1] == action;
 
     return is_robust && listed;
+}
+
+// What the reference reads from the first whole RSN element of an element list, written from
+// 802.11-2020 9.4.2.24 apart from the header's walk and summary
+struct ref_rsn {
+    bool found = false;
+    bool akms_whole = false;
+    size_t akm_count = 0;
+    bool sae = false;
+    bool owe = false;
+    bool ft = false;
+    bool fils = false;
+    bool unknown = false;
+    bool caps = false;
+    unsigned int cap_bits = 0;
+};
+
+static ref_rsn ref_first_rsn(std::string_view ies) {
+    ref_rsn r;
+    std::string_view e;
+    for (size_t i = 0; i + 2 <= ies.size(); ) {
+        const size_t n = static_cast<uint8_t>(ies[i + 1]);
+        if (ies.size() - i - 2 < n)
+            break;
+        if (static_cast<uint8_t>(ies[i]) == 48) {
+            e = ies.substr(i + 2, n);
+            r.found = true;
+            break;
+        }
+        i += 2 + n;
+    }
+    if (!r.found)
+        return r;
+
+    const auto le = [&](size_t at) {
+        return static_cast<size_t>(static_cast<uint8_t>(e[at])) | (static_cast<size_t>(static_cast<uint8_t>(e[at + 1])) << 8);
+    };
+    // version, group, pairwise count and suites, AKM count and suites, capabilities
+    if (e.size() < 8)
+        return r;
+    const size_t pw = le(6);
+    const size_t akm_at = 8 + pw * 4;
+    if (e.size() < akm_at + 2)
+        return r;
+    r.akm_count = le(akm_at);
+    if (e.size() < akm_at + 2 + r.akm_count * 4)
+        return r;
+    r.akms_whole = true;
+    for (size_t k = 0; k < r.akm_count; k++) {
+        const auto s = e.substr(akm_at + 2 + k * 4, 4);
+        const bool ieee = s.substr(0, 3) == std::string_view("\x00\x0f\xac", 3);
+        const unsigned int t = static_cast<uint8_t>(s[3]);
+        r.sae |= ieee && (t == 8 || t == 9 || t == 24 || t == 25);
+        r.owe |= ieee && t == 18;
+        r.ft |= ieee && (t == 3 || t == 4 || t == 9 || t == 13 || t == 16 || t == 17 || t == 19 || t == 22 || t == 25);
+        r.fils |= ieee && t >= 14 && t <= 17;
+        r.unknown |= ieee ? (t == 0 || t > 25) : s != std::string_view("\x50\x6f\x9a\x02", 4);
+    }
+    const size_t cap_at = akm_at + 2 + r.akm_count * 4;
+    if (e.size() >= cap_at + 2) {
+        r.caps = true;
+        r.cap_bits = static_cast<unsigned int>(le(cap_at));
+    }
+    return r;
+}
+
+// Any whole WFA RSN Override element (50-6F-9A:0x29, 0x2a, 0x2b) before the elements stop fitting
+static bool ref_rsn_override(std::string_view ies) {
+    for (size_t i = 0; i + 2 <= ies.size(); ) {
+        const size_t n = static_cast<uint8_t>(ies[i + 1]);
+        if (ies.size() - i - 2 < n)
+            return false;
+        const auto b = ies.substr(i + 2, n);
+        if (static_cast<uint8_t>(ies[i]) == 221 && n >= 4 && b.substr(0, 3) == std::string_view("\x50\x6f\x9a", 3) &&
+                static_cast<uint8_t>(b[3]) >= 0x29 && static_cast<uint8_t>(b[3]) <= 0x2b)
+            return true;
+        i += 2 + n;
+    }
+    return false;
+}
+
+// Any whole Mobility Domain element (54) of length 3 before the elements stop fitting
+static bool ref_mobility_domain(std::string_view ies) {
+    for (size_t i = 0; i + 2 <= ies.size(); ) {
+        const size_t n = static_cast<uint8_t>(ies[i + 1]);
+        if (ies.size() - i - 2 < n)
+            return false;
+        if (static_cast<uint8_t>(ies[i]) == 54 && n == 3)
+            return true;
+        i += 2 + n;
+    }
+    return false;
+}
+
+// CLIENTREMOVAL from the plan's table: 0, 7, 8, 9 and 0xffff never; 10-0xfffe always; 1 to a
+// beaconed RSN network with a known non-WEP group; 2-6 to a beaconed network whose read, fully
+// known AKMs include none for the algorithm
+static client_removal_fault ref_client_removal(unsigned int alg, uint16_t bss) {
+    if (alg == 0 || (alg >= 7 && alg <= 9) || alg == 0xffff)
+        return client_removal_fault::none;
+    if (alg >= 10)
+        return client_removal_fault::unassigned_alg;
+    const bool beaconed = bss & bss_flag::beaconed;
+    if (alg == 1)
+        return beaconed && (bss & bss_flag::rsn) && !(bss & bss_flag::group_wep) && !(bss & bss_flag::akm_unread) ?
+            client_removal_fault::shared_key : client_removal_fault::none;
+    if (!beaconed || (bss & bss_flag::akm_unread) || (bss & bss_flag::akm_unknown))
+        return client_removal_fault::none;
+    static constexpr uint16_t needs[] = {0, 0, bss_flag::akm_ft, bss_flag::akm_sae, bss_flag::akm_fils,
+        bss_flag::akm_fils, bss_flag::akm_fils};
+    return (bss & needs[alg]) ? client_removal_fault::none : client_removal_fault::alg_not_offered;
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -241,6 +353,65 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (oa != owe_assoc_fault::none && (!req.rsn.akms_read || !(req.rsn.akms & akm_flag::owe)))
         abort();
     if (oa == owe_assoc_fault::no_dh && (!(flags & 1) || req.owe_dh || req.rsn.akm_count != 1))
+        abort();
+
+    // The first whole RSN element as the reference reads it, and the profile bits from it
+    const auto ref = ref_first_rsn(body);
+    if (ref.found != req.rsn_present || (ref.found && ref.akms_whole != req.rsn.akms_read) ||
+            (ref.akms_whole && ref.akm_count != req.rsn.akm_count) ||
+            (ref.caps != req.rsn.capabilities.has_value()) || (ref.caps && ref.cap_bits != *req.rsn.capabilities))
+        abort();
+    // An RSN Override element marks the AKMs unknown, with or without an RSN element
+    const bool rsno = ref_rsn_override(body);
+    if (req.presence.rsn_override != rsno)
+        abort();
+    // A Mobility Domain element offers FT, with or without an RSN element
+    const bool mde = ref_mobility_domain(body);
+    if (req.presence.mobility_domain != mde)
+        abort();
+    const uint16_t prof = bss_profile_flags(req, true);
+    const uint16_t auth_bits = bss_flag::akm_ft | bss_flag::akm_fils;
+    const uint16_t mde_ft = mde ? bss_flag::akm_ft : 0;
+    if (!ref.found && (prof & bss_flag::rsn_bits) != ((rsno ? bss_flag::akm_unknown : 0) | mde_ft))
+        abort();
+    if (ref.found && (!!(prof & bss_flag::akm_unread) != !ref.akms_whole ||
+                (!ref.akms_whole && (prof & auth_bits) != mde_ft) ||
+                !!(prof & bss_flag::akm_unknown) != (rsno || (ref.akms_whole && ref.unknown)) ||
+                (ref.akms_whole && (!!(prof & bss_flag::akm_ft) != (ref.ft || mde) ||
+                                    !!(prof & bss_flag::akm_fils) != ref.fils))))
+        abort();
+
+    // SAEASSOCNOMFP: SAE among a whole AKM list, capabilities captured with MFPC clear, not
+    // OWEASSOCCRASH's several AKMs with OWE when that was raised; several AKMs anywhere, one only
+    // to a beaconed network allowing only SAE and OWE or requiring MFP
+    for (bool owe_reported : {false, true}) {
+        auto sae_want = sae_nomfp_fault::none;
+        if (ref.found && ref.akms_whole && ref.sae && ref.caps && !(ref.cap_bits & 0x0080) &&
+                !(owe_reported && ref.owe && ref.akm_count > 1)) {
+            const bool wpa3_bss = (bss & bss_flag::beaconed) && ((bss & bss_flag::mfpr) ||
+                    ((bss & (bss_flag::akm_sae | bss_flag::akm_owe)) && !(bss & (bss_flag::akm_psk | bss_flag::akm_other))));
+            if (ref.akm_count > 1)
+                sae_want = sae_nomfp_fault::several_akms;
+            else if (wpa3_bss)
+                sae_want = sae_nomfp_fault::one_akm;
+        }
+        for (bool uncut : {false, true})
+            if (sae_assoc_without_mfpc(req, uncut, bss, owe_reported) != sae_want)
+                abort();
+        if (owe_reported && sae_want != sae_nomfp_fault::none && oa != owe_assoc_fault::none)
+            abort();
+    }
+
+    // CLIENTREMOVAL for the algorithm in the first two body bytes and for each class edge,
+    // against the reference
+    const unsigned int alg = len >= 2 ? static_cast<unsigned int>(data[1]) | (static_cast<unsigned int>(data[2]) << 8) : len;
+    if (client_removal_auth(static_cast<uint16_t>(alg), bss) != ref_client_removal(alg, bss))
+        abort();
+    for (unsigned int edge : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 0xfffeu, 0xffffu})
+        if (client_removal_auth(static_cast<uint16_t>(edge), bss) != ref_client_removal(edge, bss))
+            abort();
+    if ((client_removal_protected(bss) == client_removal_fault::protected_auth) !=
+            (ref_client_removal(1, bss) == client_removal_fault::shared_key))
         abort();
 
     const auto k = parse_eapol_key(body);

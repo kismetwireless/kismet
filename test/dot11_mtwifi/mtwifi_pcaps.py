@@ -2,7 +2,8 @@
 # (re)association requests, and NOCLIENTMFP for a client without MFP joining a BSS that
 # advertises MFP capable) and the SAEnguine single-frame checks (EAPOLSTAINVALID,
 # MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, UNPROTROBUSTACTION, and the BADFIXLENIE and LONGSSID
-# extensions), and the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH).
+# extensions), and the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH,
+# SAEASSOCNOMFP) and authentication check (CLIENTREMOVAL).
 # Raw 802.11 (DLT 105) without FCS, or radiotap (DLT 127) for the FCS scenarios.  Written
 # from the frame layouts in 802.11-2020, not from the published proof of concept (except
 # WPS_LONG, which keeps the published element's bytes).
@@ -92,6 +93,8 @@ def beacons(ssid, caps, count=20, start=0, src=AP):
 # A mobility domain element must hold 3 bytes; 1 makes the IE dissector fail after the RSN
 # element was read
 BAD_MOBILITY = ie(54, b"\x01")
+# A valid one: MDID, FT capability and policy
+MDE = ie(54, b"\x34\x12\x01")
 
 # Action frames: a station to its AP (address 1 and 3 the BSSID), or the AP to the station
 def action(t, body, to_ap=True, a3=None, flags=0, a1=None, a2=None):
@@ -159,10 +162,12 @@ LLC_IP = b"\xaa\xaa\x03\x00\x00\x00\x08\x00"
 # Association request checks (WPSASSOCBYPASS, OWEASSOCCRASH)
 AKM_PSK, AKM_SAE, AKM_OWE = 2, 8, 18
 
-# RSN with the given AKMs (00-0F-AC types) and capabilities
-def rsn_akms(akms, caps):
-    body = struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + \
-        struct.pack("<H", len(akms)) + b"".join(b"\x00\x0f\xac" + bytes([a]) for a in akms) + struct.pack("<H", caps)
+# RSN with the given AKMs (00-0F-AC types) and capabilities (None leaves them out), group
+# cipher CCMP unless given (1: WEP-40)
+def rsn_akms(akms, caps, group=4):
+    body = struct.pack("<H", 1) + b"\x00\x0f\xac" + bytes([group]) + struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + \
+        struct.pack("<H", len(akms)) + b"".join(b"\x00\x0f\xac" + bytes([a]) for a in akms) + \
+        (b"" if caps is None else struct.pack("<H", caps))
     return ie(48, body)
 
 # WPS with no attributes, and with version 1.0 and request type 1 (enrollee)
@@ -229,7 +234,7 @@ def build_assoc_checks(name, t):
         return adv_beacons(SSID, OWE_BSS) + [assoc_with(t, rsn_akms([AKM_OWE], MFPC) + SWALLOW)]
     if name == "auth_protected":
         # a protected authentication whose ciphertext reads as an open one with a bad HT
-        # operation length isn't walked
+        # operation length isn't walked, and is CLIENTREMOVAL's to an RSN network
         return adv_beacons(SSID, SAE_BSS) + [
             (t - 50 * MS, hdr(0xb0, AP, CLIENT, AP, flags=PROTECTED) + struct.pack("<HHH", 0, 1, 0) + NOT_ELEMENTS),
             assoc_with(t, SAE_REQ)]
@@ -350,6 +355,176 @@ def build_assoc_checks(name, t):
     if name == "owe_cut_nodh":
         # the Diffie-Hellman element is where the capture cut the request
         return adv_beacons(SSID, OWE_BSS) + [cut(assoc_with(t, rsn_akms([AKM_OWE], MFPC) + OWE_DH), 30)]
+    return None
+
+# CLIENTREMOVAL: authentication frames naming an algorithm the BSS doesn't support (PoC 07:
+# algorithm 1, sequence 1, status 0, no body, addresses 1 and 3 the BSSID)
+AKM_FT_PSK, AKM_FT_SAE, AKM_FILS, AKM_UNKNOWN = 4, 9, 14, 26
+FT_PSK_BSS = rsn_akms([AKM_PSK, AKM_FT_PSK], MFPC)
+UNKNOWN_AKM_BSS = rsn_akms([AKM_PSK, AKM_UNKNOWN], MFPC)
+WEP_GROUP_BSS = rsn_akms([AKM_PSK], 0, group=1)
+
+# A WFA RSN Override element (50-6F-9A:type), its body an RSN element's after the version
+def rsno(rsno_type, akms, caps):
+    return ie(221, b"\x50\x6f\x9a" + bytes([rsno_type]) + rsn_akms(akms, caps)[4:])
+
+# WPA3 compatibility mode (hostapd rsn_override_key_mgmt): PSK in the RSN element, SAE and
+# SAE-EXT in the override elements
+AKM_SAE_EXT = 24
+COMPAT_RSNO = rsno(0x29, [AKM_SAE], MFPC | MFPR) + rsno(0x2a, [AKM_SAE_EXT], MFPC | MFPR)
+# SAE commit: group 19, scalar, element
+SAE_COMMIT = struct.pack("<H", 19) + b"s" * 32 + b"e" * 64
+# A WEP-encrypted body (IV, ciphertext, ICV) whose IV reads as algorithm 1, sequence 1
+WEP_BODY = b"\x01\x00\x01\x00" + b"c" * 136 + b"i" * 4
+
+# A network without RSN that sets the privacy bit
+def wep_beacons(count=20):
+    return [(i * 102_400, hdr(0x80, BC, AP, AP) + struct.pack("<QHH", 50_000_000 + i * 102_400, 100, CAPABILITY) +
+             ie(0, SSID) + RATES + ie(3, b"\x06") + ht_op()) for i in range(count)]
+
+def protected_auth(t, body):
+    return (t, hdr(0xb0, AP, CLIENT, AP, flags=PROTECTED) + body)
+
+def build_client_removal(name, t):
+    psk = adv_beacons(SSID, PSK_BSS)
+    # Positive
+    if name == "auth_alg1_rsn":
+        return psk + [auth(t, 1, 1, b"")]
+    if name == "auth_alg1_seq3_rsn":
+        return psk + [auth(t, 1, 3, b"")]
+    if name == "auth_alg3_psk_bss":
+        return psk + [auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_alg2_no_ft_bss":
+        return psk + [ft_auth(t, rsn_akms([AKM_FT_PSK], MFPC))]
+    if name == "auth_alg4_no_fils_bss":
+        return psk + [auth(t, 4, 1, RSN_FILS + FILS_NONCE + FILS_SESSION)]
+    if name == "auth_alg6_open_bss":
+        return adv_beacons(SSID, b"") + [auth(t, 6, 1, struct.pack("<H", 19) + NOT_ELEMENTS)]
+    if name == "auth_alg_reserved":
+        return psk + [auth(t, 0x1234, 1, b"")]
+    if name == "auth_alg_reserved_no_beacon":
+        return [auth(t, 0x1234, 1, b"")]
+    if name == "auth_alg10_unassigned":
+        return psk + [auth(t, 10, 1, b"")]
+    if name == "auth_alg1_rsno_bss":
+        return adv_beacons(SSID, PSK_BSS, COMPAT_RSNO) + [auth(t, 1, 1, b"")]
+    if name == "auth_alg3_rsno_probe_resp_psk_bss":
+        # a probe response with override elements after the PSK beacons changes nothing
+        return psk + [adv_probe_resp(t - 10 * MS, SSID, PSK_BSS, COMPAT_RSNO), auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_protected_iv_alg1":
+        return psk + [protected_auth(t, WEP_BODY)]
+    if name == "auth_alg1_tail":
+        # a stray byte where elements would start
+        return psk + [auth(t, 1, 1, b"\xdd")]
+    if name == "auth_alg1_cut_after_status":
+        # a challenge text element the capture cut off; the algorithm was captured
+        frame = auth(t, 1, 1, ie(16, b"x" * 128))
+        return psk + [cut(frame, 130)]
+    if name == "auth_alg3_forged_sae_probe_resp":
+        # a probe response naming SAE after the PSK beacons changes nothing
+        return psk + [adv_probe_resp(t - 10 * MS, SSID, SAE_BSS), auth(t, 3, 1, SAE_COMMIT)]
+    # Negative
+    if name == "auth_alg1_wep_bss":
+        return wep_beacons() + [auth(t, 1, 1, b"")]
+    if name == "auth_alg1_rsn_wep_group":
+        return adv_beacons(SSID, WEP_GROUP_BSS) + [auth(t, 1, 1, b"")]
+    if name == "auth_alg1_no_beacon":
+        return [auth(t, 1, 1, b"")]
+    if name == "auth_alg1_protected_seq3_wep_bss":
+        return wep_beacons() + [auth(t - MS, 1, 1, b""), protected_auth(t, WEP_BODY)]
+    if name == "auth_alg0_rsn":
+        return psk + [auth(t, 0, 1, b"")]
+    if name == "auth_alg7_pasn":
+        return psk + [auth(t, 7, 1, NOT_ELEMENTS)]
+    if name == "auth_alg_vendor":
+        return psk + [auth(t, 0xffff, 1, NOT_ELEMENTS)]
+    if name == "auth_alg8_1x":
+        # 802.11bi: 802.1X over authentication frames
+        return psk + [auth(t, 8, 1, NOT_ELEMENTS)]
+    if name == "auth_alg9_eppke":
+        return psk + [auth(t, 9, 1, NOT_ELEMENTS)]
+    if name == "auth_alg3_rsno_bss":
+        return adv_beacons(SSID, PSK_BSS, COMPAT_RSNO) + [auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_alg2_rsno_bss":
+        # PSK in the RSN element, SAE and FT over SAE in the override
+        return adv_beacons(SSID, PSK_BSS, rsno(0x29, [AKM_SAE, AKM_FT_SAE], MFPC | MFPR)) + \
+            [ft_auth(t, rsn_akms([AKM_FT_SAE], MFPC | MFPR))]
+    if name == "auth_alg3_psk_probe_resp_rsno_bss":
+        # a probe response without the override elements after the beacons changes nothing
+        return adv_beacons(SSID, PSK_BSS, COMPAT_RSNO) + [adv_probe_resp(t - 10 * MS, SSID, PSK_BSS),
+                                                          auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_alg3_sae_bss":
+        return adv_beacons(SSID, SAE_BSS) + [auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_alg3_ft_sae_bss":
+        # an FT over SAE network's initial association uses SAE authentication
+        return adv_beacons(SSID, rsn_akms([AKM_FT_SAE], MFPC | MFPR)) + [auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_alg2_ft_bss":
+        return adv_beacons(SSID, FT_PSK_BSS) + [ft_auth(t, rsn_akms([AKM_FT_PSK], MFPC))]
+    if name == "auth_alg3_unknown_akm_bss":
+        return adv_beacons(SSID, UNKNOWN_AKM_BSS) + [auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_alg3_probe_resp_only":
+        return [adv_probe_resp(t - 10 * MS, SSID, PSK_BSS), auth(t, 3, 1, SAE_COMMIT)]
+    if name == "auth_alg1_cut_in_status":
+        frame = auth(t, 1, 1, b"")
+        return psk + [cut(frame, 1)]
+    if name == "auth_alg1_from_ap":
+        return psk + [(t, hdr(0xb0, CLIENT, AP, AP) + struct.pack("<HHH", 1, 2, 0) + ie(16, b"x" * 128))]
+    if name == "auth_alg1_not_to_bssid":
+        return psk + [(t, hdr(0xb0, AP2, CLIENT, AP) + struct.pack("<HHH", 1, 1, 0))]
+    # FT on an open network: a Mobility Domain element in the beacon offers it
+    if name == "auth_alg2_open_bss":
+        return adv_beacons(SSID, b"") + [ft_auth(t, MDE)]
+    if name == "auth_alg2_open_mde_bss":
+        return adv_beacons(SSID, b"", MDE) + [ft_auth(t, MDE)]
+    if name == "auth_alg2_open_mde_probe_resp":
+        # a probe response with the element after open beacons without it changes nothing
+        return adv_beacons(SSID, b"") + [adv_probe_resp(t - 10 * MS, SSID, b"", MDE), ft_auth(t, MDE)]
+    return None
+
+# SAEASSOCNOMFP: SAE without MFPC (PoC 02's primers: rsn(SAE, 0) and rsn([PSK, SAE], 0))
+SAE_CAPS0 = rsn_akms([AKM_SAE], 0)
+PSK_SAE_CAPS0 = rsn_akms([AKM_PSK, AKM_SAE], 0)
+
+def build_sae_nomfp(name, t):
+    sae = adv_beacons(SSID, SAE_BSS)
+    # Positive
+    if name == "sae_assoc_caps0_sae_only_bss":
+        return sae + [assoc_with(t, SAE_CAPS0)]
+    if name == "sae_assoc_caps0_sae_mfpc_bss":
+        # SAE only, MFP capable but not required
+        return adv_beacons(SSID, rsn_akms([AKM_SAE], MFPC)) + [assoc_with(t, SAE_CAPS0)]
+    if name == "psk_sae_assoc_caps0":
+        return adv_beacons(SSID, TRANS_BSS) + [assoc_with(t, PSK_SAE_CAPS0)]
+    if name == "psk_sae_assoc_caps0_no_beacon":
+        return [assoc_with(t, PSK_SAE_CAPS0)]
+    if name == "sae_assoc_caps0_cut":
+        return sae + [cut(assoc_with(t, SAE_CAPS0 + EXT_CAPS), 4)]
+    if name == "sae_assoc_caps0_tail":
+        return sae + [assoc_with(t, SAE_CAPS0 + b"\xdd")]
+    if name == "sae_reassoc_caps0":
+        return sae + [assoc_with(t, SAE_CAPS0, reassoc=True)]
+    if name == "sae_assoc_caps0_forged_probe_resp":
+        return sae + [adv_probe_resp(t - 10 * MS, SSID, TRANS_BSS), assoc_with(t, SAE_CAPS0)]
+    # Negative
+    if name == "sae_assoc_caps0_transition_bss":
+        return adv_beacons(SSID, TRANS_BSS) + [assoc_with(t, SAE_CAPS0)]
+    if name == "sae_assoc_mfpc":
+        return sae + [assoc_with(t, rsn_akms([AKM_SAE], MFPC))]
+    if name == "sae_assoc_caps_absent":
+        return sae + [assoc_with(t, rsn_akms([AKM_SAE], None))]
+    if name in ("sae_owe_caps0", "sae_owe_caps0_noowe"):
+        # run.sh disables OWEASSOCCRASH for _noowe
+        return sae + [assoc_with(t, rsn_akms([AKM_SAE, AKM_OWE], 0))]
+    if name == "sae_owe_caps0_owe_rl":
+        # run.sh limits OWEASSOCCRASH to one: the second request falls back to SAEASSOCNOMFP
+        return sae + [assoc_with(t - MS, rsn_akms([AKM_SAE, AKM_OWE], 0)), assoc_with(t, rsn_akms([AKM_SAE, AKM_OWE], 0))]
+    if name == "sae_assoc_caps0_no_beacon":
+        return [assoc_with(t, SAE_CAPS0)]
+    if name == "sae_assoc_rsn_cut":
+        # cut inside the capabilities: no whole RSN element
+        return sae + [cut(assoc_with(t, SAE_CAPS0), 1)]
+    if name == "sae_assoc_caps0_not_to_bssid":
+        return sae + [assoc_with(t, SAE_CAPS0, dst=CLIENT)]
     return None
 
 # The scenarios whose frames get a radiotap header, and its flags (0x40: failed FCS check)
@@ -542,8 +717,8 @@ def build(name):
     # Authentication and association bodies that aren't elements past a point
     if name == "fils_auth":
         # FILS SK with PFS (5) and FILS PK (6): group 19 and its key before the elements; FILS SK
-        # (4): elements only, ending in FILS Wrapped Data
-        return beacons(SSID, 0) + [
+        # (4): elements only, ending in FILS Wrapped Data; to a network offering FILS
+        return adv_beacons(SSID, RSN_FILS) + [
             auth(t, 5, 1, struct.pack("<H", 19) + NOT_ELEMENTS + RSN_FILS + FILS_NONCE + FILS_SESSION),
             auth(t + MS, 6, 1, struct.pack("<H", 19) + NOT_ELEMENTS + RSN_FILS + FILS_NONCE + FILS_SESSION),
             auth(t + 2 * MS, 4, 1, RSN_FILS + FILS_NONCE + FILS_SESSION + ie(255, b"\x08" + b"w" * 40))]
@@ -553,8 +728,9 @@ def build(name):
         # a FILS Session element in front of a PSK association request hides nothing after it
         return beacons(SSID, 0) + [assoc_req(t, 0, owe_dh(19, 197), rsn=FILS_SESSION + rsn_ie(0))]
     if name == "sae_auth":
-        # SAE commit (group, scalar, element), SAE confirm (send-confirm, confirm), and PASN (7)
-        return beacons(SSID, 0) + [
+        # SAE commit (group, scalar, element), SAE confirm (send-confirm, confirm), and PASN (7),
+        # to a network offering SAE
+        return adv_beacons(SSID, SAE_BSS) + [
             auth(t, 3, 1, struct.pack("<H", 19) + NOT_ELEMENTS[:32] + NOT_ELEMENTS),
             auth(t + MS, 3, 2, struct.pack("<H", 1) + NOT_ELEMENTS[:32]),
             auth(t + 2 * MS, 7, 1, NOT_ELEMENTS)]
@@ -574,9 +750,10 @@ def build(name):
         return beacons(SSID, 0) + [data_to_ap(t, b"\x01\x00\x00\x20\x00\x00\x00\x00" + b"c" * 40,
                                               flags=MORE_FRAG | PROTECTED)]
 
-    frames = build_assoc_checks(name, t)
-    if frames is not None:
-        return frames
+    for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp):
+        frames = builder(name, t)
+        if frames is not None:
+            return frames
     raise SystemExit("unknown scenario " + name)
 
 # Version 0, length 9, present: flags
