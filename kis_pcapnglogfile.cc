@@ -76,10 +76,6 @@ kis_pcapng_logfile::kis_pcapng_logfile(shared_log_builder in_builder) :
 
     block_on_buffer =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.pcapng.blocking", false);
-
-    auto packetchain = Globalreg::fetch_mandatory_global_as<packet_chain>("PACKETCHAIN");
-    pack_comp_l1data = packetchain->register_packet_component("L1RAW");
-    pack_comp_linkframe = packetchain->register_packet_component("LINKFRAME");
 }
 
 size_t kis_pcapng_logfile::configured_buffer_bytes() {
@@ -109,26 +105,7 @@ bool kis_pcapng_logfile::open_log(const std::string& in_template,
         return false;
     }
 
-    auto l1data_selector = std::function<std::shared_ptr<kis_datachunk>(std::shared_ptr<kis_packet>)>();
-
-    if (truncate_duplicate_packets) {
-        l1data_selector = [this](std::shared_ptr<kis_packet> in_packet) -> std::shared_ptr<kis_datachunk> {
-            if (in_packet->duplicate) {
-                auto target_datachunk = in_packet->fetch<kis_datachunk>(pack_comp_l1data);
-                if (target_datachunk == nullptr) {
-                    auto target_datachunk = in_packet->fetch<kis_datachunk>(pack_comp_linkframe);
-                }
-
-                return target_datachunk;
-            }
-
-            return in_packet->fetch<kis_datachunk>(pack_comp_linkframe);
-        };
-    } else {
-        l1data_selector = nullptr;
-    }
-
-    pcapng = new pcapng_stream_packetchain(buffer, 
+    pcapng = new pcapng_stream_packetchain(buffer,
             pcapng_logfile_accept_ftor(log_duplicate_packets, log_data_packets),
             pcapng_logfile_select_ftor(truncate_duplicate_packets), buffer_backlog,
             block_on_buffer);

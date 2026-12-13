@@ -884,6 +884,10 @@ public:
     // alert is retried; not serialized
     uint8_t wps_broadcom_alerted = 0;
 
+    // Made from a cut frame, which may have lost the encryption elements: the first complete
+    // frame records its encryption without a change alert; not serialized
+    bool crypt_unconfirmed = false;
+
     __ProxyFullyDynamicTrackable(location, kis_tracked_location, location_id);
 
     __Proxy(dot11r_mobility, uint8_t, bool, bool, dot11r_mobility);

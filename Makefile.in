@@ -297,6 +297,16 @@ TEST_DOT11_DIRECTED_BEACON = test/dot11_directed_beacon/directed_beacon_test
 TEST_DOT11_DIRECTED_BEACON_O = \
 	test/dot11_directed_beacon/directed_beacon_test.cc.o util.cc.o
 
+# The decisions for beacons and probe responses captured short; built on request
+TEST_DOT11_CUT_FRAME = test/dot11_cut_frames/cut_frame_test
+TEST_DOT11_CUT_FRAME_O = \
+	test/dot11_cut_frames/cut_frame_test.cc.o
+
+# The names of changed encryption bits in the ADVCRYPTCHANGE alert; built on request
+TEST_DOT11_CRYPT_CHANGE = test/dot11_crypt_change/crypt_change_test
+TEST_DOT11_CRYPT_CHANGE_O = \
+	test/dot11_crypt_change/crypt_change_test.cc.o
+
 # The UTF-8 validation tests; built on request
 TEST_UTIL_UTF8 = test/util_utf8/utf8_test
 TEST_UTIL_UTF8_O = \
@@ -915,6 +925,12 @@ $(TEST_DOT11_DATA_HTC_HEADER):	$(TEST_DOT11_DATA_HTC_HEADER_O)
 
 $(TEST_DOT11_DIRECTED_BEACON):	$(TEST_DOT11_DIRECTED_BEACON_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_DIRECTED_BEACON) $(TEST_DOT11_DIRECTED_BEACON_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DOT11_CUT_FRAME):	$(TEST_DOT11_CUT_FRAME_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_CUT_FRAME) $(TEST_DOT11_CUT_FRAME_O) $(CXXLIBS)
+
+$(TEST_DOT11_CRYPT_CHANGE):	$(TEST_DOT11_CRYPT_CHANGE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_CRYPT_CHANGE) $(TEST_DOT11_CRYPT_CHANGE_O) $(CXXLIBS)
 
 $(TEST_UTIL_UTF8):	$(TEST_UTIL_UTF8_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UTIL_UTF8) $(TEST_UTIL_UTF8_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -1823,6 +1839,8 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_eapol/*.o $(TEST_DOT11_EAPOL_HEADER)
 	@-rm -f test/dot11_data_htc/*.o $(TEST_DOT11_DATA_HTC_HEADER)
 	@-rm -f test/dot11_directed_beacon/*.o $(TEST_DOT11_DIRECTED_BEACON)
+	@-rm -f test/dot11_cut_frames/*.o $(TEST_DOT11_CUT_FRAME)
+	@-rm -f test/dot11_crypt_change/*.o $(TEST_DOT11_CRYPT_CHANGE)
 	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)

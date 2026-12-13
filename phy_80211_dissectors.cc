@@ -38,6 +38,7 @@
 
 #include "endian_magic.h"
 #include "phy_80211.h"
+#include "phy_80211_cut_frame.h"
 #include "phy_80211_packetsignatures.h"
 #include "packetchain.h"
 #include "alertracker.h"
@@ -1019,6 +1020,12 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
     packinfo->type = packet_unknown;
     packinfo->subtype = packet_sub_unknown;
     packinfo->distrib = distrib_unknown;
+
+    {
+        const auto linkframe = in_pack->fetch<kis_datachunk>(pack_comp_linkframe);
+        packinfo->cut = dot11_cut_frame::frame_cut(in_pack->original_len, linkframe != nullptr,
+                linkframe != nullptr ? linkframe->length() : 0);
+    }
 
     // We always have addr0 even on phy
     addr0 = reinterpret_cast<const uint8_t *>(&chunk->data()[4]);
@@ -2179,6 +2186,8 @@ std::shared_ptr<dot11_packinfo> kis_80211_phy::build_mbssid_packinfo(const dot11
     pi->bssid_mac = bssid;
     pi->ess = profile.capability() & 0x01;
     pi->ibss = (profile.capability() >> 1) & 0x01;
+    // Inherited elements past the transmitter's cut are missing too
+    pi->cut = tx->cut;
 
     try {
         pi->ie_tags.parse(merged);
