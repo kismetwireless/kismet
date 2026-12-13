@@ -160,8 +160,6 @@ protected:
 
     // Keeps the timer from waking a buffer rotate_log() is replacing
     std::mutex buffer_mutex;
-
-    int pack_comp_l1data, pack_comp_linkframe;
 };
 
 class pcapng_logfile_builder : public kis_logfile_builder {
