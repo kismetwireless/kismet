@@ -18,6 +18,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <chrono>
 
 #include "kis_external_packet.h"
@@ -83,6 +84,67 @@ std::optional<uint64_t> kis_log_limiter::due() {
     const int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     return due(now_s);
+}
+
+namespace {
+    int64_t monotonic_s() {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+}
+
+bool kis_repeat_log_gate::same(std::string_view reason) const {
+    const auto n = std::min(reason.size(), max_reason_len);
+
+    return have_reason_ && reason.size() == reason_len_ && reason.compare(0, n, std::string_view{reason_.data(), n}) == 0;
+}
+
+std::optional<uint64_t> kis_repeat_log_gate::due(std::string_view reason, int64_t now_s) {
+    if (open_.stayed_up(now_s))
+        reset();
+
+    if (same(reason) && now_s >= last_s_ && now_s - last_s_ < interval_s_) {
+        held_++;
+        return std::nullopt;
+    }
+
+    const auto n = std::min(reason.size(), max_reason_len);
+    const uint64_t held = same(reason) ? held_ : 0;
+
+    reason.copy(reason_.data(), n);
+    reason_len_ = reason.size();
+    have_reason_ = true;
+    last_s_ = now_s;
+    held_ = 0;
+
+    return held;
+}
+
+std::optional<uint64_t> kis_repeat_log_gate::due(std::string_view reason) {
+    return due(reason, monotonic_s());
+}
+
+void kis_open_window::opened() {
+    opened(monotonic_s());
+}
+
+bool kis_open_window::stayed_up() {
+    return stayed_up(monotonic_s());
+}
+
+void kis_repeat_log_gate::opened(int64_t now_s) {
+    open_.opened(now_s);
+}
+
+void kis_repeat_log_gate::opened() {
+    open_.opened(monotonic_s());
+}
+
+void kis_repeat_log_gate::reset() {
+    have_reason_ = false;
+    last_s_ = 0;
+    held_ = 0;
+    reason_len_ = 0;
 }
 
 std::string kis_log_suppressed_note(uint64_t suppressed) {

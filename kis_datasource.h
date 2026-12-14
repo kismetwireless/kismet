@@ -389,6 +389,12 @@ public:
         return false;
     }
 
+    // What a channel string is compared by when the open merges the reported, channel=,
+    // channels=, add_channels= and block_channels= lists: two channels with equal keys are one.
+    // By default the text in any case.  Called with the source locked; it must be pure (no
+    // locks, no tracker access).
+    virtual std::string channel_key(const std::string& in_channel) const;
+
     // A channel named as a frequency, such as 433.92MHz, 1090MHz or 915000kHz, in kHz;
     // 0 if it isn't one
     static double channel_frequency_khz(const std::string& in_channel);
@@ -1343,6 +1349,21 @@ protected:
     virtual void handle_source_error();
 
     void publish_source_opened();
+
+    // Repeats of one error while the server keeps re-opening a source: handle_error's line
+    // keyed by the error it got, and handle_source_error's line, SOURCEERROR alert and retry
+    // notice keyed by the final reason (which a subclass may rewrite).  Guarded by ext_mutex.
+    kis_repeat_log_gate error_line_gate;
+    kis_repeat_log_gate source_error_gate;
+    // Whether the retry timer says it re-opens: the error that armed it was logged
+    bool retry_notice{true};
+    // Whether the source stayed up long enough since its last open to clear the retry count.
+    // Guarded by ext_mutex.
+    kis_open_window retry_open_window;
+
+    // A successful open, under ext_mutex: the next error is logged at once, and the retry
+    // count cleared, if the source stays up a minute
+    void note_source_opened();
 
     // Arbitrary data stored about the source, entered by the user
     std::shared_ptr<tracker_element_string> source_info_antenna_type;

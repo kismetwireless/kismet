@@ -359,6 +359,225 @@ static void test_log_limiter_threads() {
     CHECK(lines.load() + 1 + counted.load() + flush.value_or(0) == n_threads * per_thread + 1);
 }
 
+// One source's repeated error: logged at once, then at most once a minute with the count
+// held back; a new reason at once; after an open that lasted a minute, at once again
+static void test_repeat_gate() {
+    const std::string busy = "could not open rtl-sdr device 0: in use by another program";
+    const std::string gone = "could not open rtl-sdr device 0: it was removed";
+
+    {
+        kis_repeat_log_gate g;
+        CHECK(g.due(busy, 1000) == std::optional<uint64_t>(0));
+
+        // Every 5.5 s retry inside the minute is held
+        for (int t = 1005; t < 1060; t += 5)
+            CHECK(!g.due(busy, t));
+        CHECK(g.due(busy, 1060) == std::optional<uint64_t>(11));
+        CHECK(!g.due(busy, 1061));
+        CHECK(!g.due(busy, 1119));
+        CHECK(g.due(busy, 1120) == std::optional<uint64_t>(2));
+
+        // Flat: the next minute again, never longer
+        for (int t = 1125; t < 1180; t += 5)
+            CHECK(!g.due(busy, t));
+        CHECK(g.due(busy, 1180) == std::optional<uint64_t>(11));
+        CHECK(g.due(busy, 1300) == std::optional<uint64_t>(0));
+
+        // A new reason at once; the old one's held count doesn't carry over
+        CHECK(!g.due(busy, 1301));
+        CHECK(g.due(gone, 1302) == std::optional<uint64_t>(0));
+        CHECK(!g.due(gone, 1303));
+        // and back: a change again
+        CHECK(g.due(busy, 1304) == std::optional<uint64_t>(0));
+        CHECK(!g.due(busy, 1305));
+
+        g.reset();
+        CHECK(g.due(busy, 1306) == std::optional<uint64_t>(0));
+    }
+
+    // A source that opened and stayed up a minute logs its next error at once; one that
+    // flapped (up less than a minute) stays held
+    {
+        kis_repeat_log_gate g;
+        CHECK(g.due(busy, 0) == std::optional<uint64_t>(0));
+        g.opened(5);
+        CHECK(!g.due(busy, 30));
+        g.opened(35);
+        CHECK(!g.due(busy, 59));
+        CHECK(g.due(busy, 60) == std::optional<uint64_t>(2));
+
+        g.opened(100);
+        CHECK(g.due(busy, 160) == std::optional<uint64_t>(0));
+        CHECK(!g.due(busy, 161));
+        CHECK(g.due(busy, 220) == std::optional<uint64_t>(1));
+    }
+
+    // An open counts for the first error after it only
+    {
+        kis_repeat_log_gate g(100, 10);
+        CHECK(g.due(busy, 0) == std::optional<uint64_t>(0));
+        g.opened(1);
+        CHECK(!g.due(busy, 2));
+        CHECK(!g.due(busy, 50));
+        g.opened(51);
+        g.opened(60);
+        CHECK(!g.due(busy, 65));
+        g.opened(66);
+        CHECK(g.due(busy, 76) == std::optional<uint64_t>(0));
+    }
+
+    // A monotonic clock that goes backwards (or a caller with a different epoch) logs
+    {
+        kis_repeat_log_gate g;
+        CHECK(g.due(busy, 500) == std::optional<uint64_t>(0));
+        CHECK(!g.due(busy, 510));
+        CHECK(g.due(busy, 499) == std::optional<uint64_t>(1));
+        CHECK(!g.due(busy, 500));
+
+        g.opened(1000);
+        CHECK(g.due(busy, 900) == std::optional<uint64_t>(0));
+    }
+
+    // Compared by the first max_reason_len bytes and the length; nothing kept past that
+    {
+        kis_repeat_log_gate g;
+        std::string a(4096, 'x'), b(4096, 'x'), c(4097, 'x');
+        b[4000] = 'y';
+        CHECK(g.due(a, 0) == std::optional<uint64_t>(0));
+        CHECK(!g.due(b, 1));
+        CHECK(g.due(c, 2) == std::optional<uint64_t>(0));
+
+        std::string p(kis_repeat_log_gate::max_reason_len - 1, 'q'), q = p + "r";
+        CHECK(g.due(p, 3) == std::optional<uint64_t>(0));
+        CHECK(g.due(q, 4) == std::optional<uint64_t>(0));
+        CHECK(!g.due(q, 5));
+
+        // Empty and embedded NUL reasons are reasons like any other
+        CHECK(g.due("", 6) == std::optional<uint64_t>(0));
+        CHECK(!g.due("", 7));
+        CHECK(g.due(std::string_view("a\0b", 3), 8) == std::optional<uint64_t>(0));
+        CHECK(g.due(std::string_view("a\0c", 3), 9) == std::optional<uint64_t>(0));
+    }
+
+    // Intervals other than the default
+    {
+        kis_repeat_log_gate g(10, 0);
+        CHECK(g.due(busy, 0) == std::optional<uint64_t>(0));
+        CHECK(!g.due(busy, 9));
+        CHECK(g.due(busy, 10) == std::optional<uint64_t>(1));
+        g.opened(11);
+        CHECK(g.due(busy, 11) == std::optional<uint64_t>(0));
+    }
+
+    // The monotonic forms
+    {
+        kis_repeat_log_gate g;
+        CHECK(g.due(busy) == std::optional<uint64_t>(0));
+        CHECK(!g.due(busy));
+        g.opened();
+        CHECK(!g.due(busy));
+    }
+}
+
+static void test_open_window() {
+    kis_open_window w;
+
+    // No open, or an open already counted: not up
+    CHECK(!w.stayed_up(100));
+    w.opened(100);
+    CHECK(!w.stayed_up(159));
+    CHECK(!w.stayed_up(1000));
+
+    w.opened(200);
+    CHECK(w.stayed_up(260));
+    CHECK(!w.stayed_up(400));
+
+    // The last open is the one timed
+    w.opened(300);
+    w.opened(390);
+    CHECK(!w.stayed_up(400));
+
+    // A clock that went backwards counts as up
+    w.opened(500);
+    CHECK(w.stayed_up(499));
+
+    kis_open_window z(0);
+    z.opened(10);
+    CHECK(z.stayed_up(10));
+
+    kis_open_window m;
+    CHECK(!m.stayed_up());
+    m.opened();
+    CHECK(!m.stayed_up());
+}
+
+// The retry count and delay as handle_source_error keeps them: a source that opens and fails
+// within seconds keeps backing off, one that stayed up a minute starts again at 5 seconds
+static void test_retry_backoff() {
+    struct source {
+        kis_open_window w;
+        unsigned int failures{0};
+
+        unsigned int fail(int64_t now_s, unsigned int max_s) {
+            if (w.stayed_up(now_s))
+                failures = 0;
+            return kis_source_retry_delay_s(++failures, max_s);
+        }
+    };
+
+    {
+        source s;
+        int64_t t = 1000;
+        std::vector<unsigned int> delays;
+
+        delays.push_back(s.fail(t, 60));
+        for (int i = 0; i < 6; i++) {
+            t += delays.back();
+            s.w.opened(t);
+            t += 2;
+            delays.push_back(s.fail(t, 60));
+        }
+
+        CHECK((delays == std::vector<unsigned int>{5, 10, 20, 40, 60, 60, 60}));
+        CHECK(s.failures == 7);
+
+        // Up just under a minute: still backing off
+        t += delays.back();
+        s.w.opened(t);
+        CHECK(s.fail(t + 59, 60) == 60);
+        CHECK(s.failures == 8);
+
+        // Up a minute or more: the count and the delay start again
+        s.w.opened(t + 100);
+        CHECK(s.fail(t + 160, 60) == 5);
+        CHECK(s.failures == 1);
+
+        s.w.opened(t + 165);
+        CHECK(s.fail(t + 167, 60) == 10);
+        CHECK(s.failures == 2);
+        s.w.opened(t + 177);
+        CHECK(s.fail(t + 177 + 3600, 60) == 5);
+        CHECK(s.failures == 1);
+    }
+
+    // The default fixed 5 seconds is unchanged however the source flaps
+    {
+        source s;
+        for (int64_t t = 0; t < 600; t += 7) {
+            CHECK(s.fail(t, 5) == 5);
+            s.w.opened(t + 5);
+        }
+    }
+
+    // A failure with no open between (the re-open failed) counts too
+    {
+        source s;
+        CHECK(s.fail(0, 3600) == 5);
+        CHECK(s.fail(5, 3600) == 10);
+        CHECK(s.fail(15, 3600) == 20);
+    }
+}
+
 int main() {
     test_commands();
     test_routes();
@@ -366,6 +585,9 @@ int main() {
     test_headers();
     test_log_limiter();
     test_log_limiter_threads();
+    test_repeat_gate();
+    test_open_window();
+    test_retry_backoff();
 
     if (failures != 0) {
         fprintf(stderr, "%d failures\n", failures);
