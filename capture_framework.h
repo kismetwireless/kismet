@@ -1193,7 +1193,11 @@ int cf_send_warning(kis_capture_handler_t *caph, const char *warning);
 /* Send an ERROR
  * Can be called from any thread
  *
- * Send an error message indicating this source is now closed
+ * Report an error, usually just before the source spins down.  The server logs
+ * it and, if the connection closes soon after, gives it as the reason the
+ * source closed; the ERROR alone doesn't close the source.  Older servers drop
+ * it, so helpers that must be seen there send the text as an error MESSAGE
+ * first.
  *
  * Returns:
  * -1   An error occurred writing the frame

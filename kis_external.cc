@@ -37,6 +37,7 @@
 #include "json_adapter.h"
 
 #include "kis_external.h"
+#include "kis_external_frame_text.h"
 #include "kis_external_packet.h"
 #include "kis_external_policy.h"
 #include "kis_fd_close.h"
@@ -81,11 +82,14 @@ std::string kis_external_ipc::remote_addresss() {
     return fmt::format("PID {}", pid_);
 }
 
+// On the strand, after every frame read before it was dispatched (a backlog pause leaves
+// unread data in the stream with no read outstanding), so an ERROR sent before the tool
+// closed its end is already kept for the close reason
 void kis_external_io::handle_read_error(const boost::system::error_code& ec) {
     if (ec.value() == boost::asio::error::operation_aborted) {
         if (!stopped_) {
             close();
-            interface_->trigger_error("IPC connection aborted");
+            interface_->trigger_close_error("IPC connection aborted");
         }
 
         return;
@@ -95,14 +99,14 @@ void kis_external_io::handle_read_error(const boost::system::error_code& ec) {
         if (!stopped_) {
             close();
             stopped_ = true;
-            interface_->trigger_error("IPC connection closed");
+            interface_->trigger_close_error("IPC connection closed");
         }
 
         return;
     }
 
     close();
-    interface_->trigger_error(fmt::format("IPC connection error: {}", ec.message()));
+    interface_->trigger_close_error(fmt::format("IPC connection error: {}", ec.message()));
 }
 
 int kis_external_io::dispatch_frames() {
@@ -597,6 +601,29 @@ void kis_external_interface::trigger_error_if_io(const std::shared_ptr<kis_exter
     close_external();
 }
 
+void kis_external_interface::trigger_close_error(const std::string& in_transport) {
+    if (cancelled.exchange(true))
+        return;
+
+    handle_error(close_reason(in_transport));
+
+    close_external();
+}
+
+void kis_external_interface::trigger_close_error_if_io(const std::shared_ptr<kis_external_io>& in_io,
+        const std::string& in_transport) {
+    {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "kei trigger_close_error_if_io");
+
+        if (in_io == nullptr || get_io() != in_io || cancelled.exchange(true))
+            return;
+    }
+
+    handle_error(close_reason(in_transport));
+
+    close_external();
+}
+
 std::string kis_external_interface::frame_error_reason(kis_external_frame_error in_error) {
     if (in_error == kis_external_frame_error::bad_signature)
         return "invalid signature on frame";
@@ -868,7 +895,7 @@ bool kis_external_interface::run_ipc() {
                              self->close_external();
                          },
                          [self = shared_from_this()](const std::string& err) {
-                             self->trigger_error(err);
+                             self->trigger_close_error(err);
                          });
 
     ipctracker->register_ipc(ipc);
@@ -1135,6 +1162,9 @@ bool kis_external_interface::dispatch_rx_packet_v3(std::shared_ptr<boost::asio::
         case KIS_EXTERNAL_V3_CMD_SHUTDOWN:
             handle_packet_shutdown_v3(seqno, code, content);
             return true;
+        case KIS_EXTERNAL_V3_CMD_ERROR:
+            handle_packet_error_v3(seqno, code, content);
+            return true;
         case KIS_EXTERNAL_V3_WEB_REGISTERURI:
             handle_packet_http_register_v3(seqno, code, content);
             return true;
@@ -1206,6 +1236,23 @@ void kis_external_interface::handle_packet_message_v3(uint32_t in_seqno,
     }
 
     handle_msg_proxy(message_str, clamp_capture_msgtype(msgtype));
+}
+
+void kis_external_interface::handle_packet_error_v3(uint32_t in_seqno,
+        uint16_t code, const std::string_view& in_content) {
+    const auto text = kis_external_error_text_v3(in_content);
+
+    if (!text) {
+        handle_peer_error(kis_external_peer_error::bad_message,
+                "Kismet external interface got malformed v3 ERROR", "invalid v3 ERROR");
+        return;
+    }
+
+    handle_helper_error(*text);
+}
+
+void kis_external_interface::handle_helper_error(const std::string& in_text) {
+    handle_msg_proxy(in_text.empty() ? std::string(kis_helper_error_slot::no_text) : in_text, MSGFLAG_ERROR);
 }
 
 void kis_external_interface::handle_packet_ping_v3(uint32_t in_seqno,

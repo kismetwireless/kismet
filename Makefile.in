@@ -463,6 +463,18 @@ TEST_EXTERNAL_POLICY = test/external_policy/policy_test
 TEST_EXTERNAL_POLICY_O = \
 	test/external_policy/policy_test.cc.o kis_external_policy.cc.o
 
+# A capture tool's v3 ERROR: its text, and what a datasource keeps and logs of it; built on request
+TEST_EXTERNAL_ERROR_TEXT = test/external_error/error_text_test
+TEST_EXTERNAL_ERROR_TEXT_O = \
+	test/external_error/error_text_test.cc.o kis_external_frame_text.cc.o util.cc.o mpack/mpack.c.o
+TEST_EXTERNAL_ERROR_SLOT = test/external_error/error_slot_test
+TEST_EXTERNAL_ERROR_SLOT_O = \
+	test/external_error/error_slot_test.cc.o kis_external_policy.cc.o
+# Seeded random frames through the ERROR text decoder (a libFuzzer target under unit.sh)
+TEST_EXTERNAL_ERROR_TEXT_FUZZ = test/external_error/error_text_fuzz
+TEST_EXTERNAL_ERROR_TEXT_FUZZ_O = \
+	test/external_error/error_text_fuzz.cc.o kis_external_frame_text.cc.o util.cc.o mpack/mpack.c.o
+
 # The channel request a datasource restores on re-open and remote reconnect; built on request
 TEST_DATASOURCE_CHANNEL_LOCK = test/datasource_channel_lock/lock_test
 TEST_DATASOURCE_CHANNEL_LOCK_O = \
@@ -497,10 +509,12 @@ TEST_EXTERNAL_LISTREPORT_FUZZ_O = \
 
 # kismet_list_sources: frames, the per-tool state machine and path checks, and its output; built on request
 LIST_SOURCES_UNITS_O = \
-	tools/list_sources_frame.cc.o tools/list_sources_run.cc.o tools/list_sources_output.cc.o
+	tools/list_sources_frame.cc.o tools/list_sources_run.cc.o tools/list_sources_output.cc.o \
+	kis_external_frame_text.cc.o
 TEST_LIST_SOURCES_FRAME = test/list_sources/frame_test
 TEST_LIST_SOURCES_FRAME_O = \
-	test/list_sources/frame_test.cc.o tools/list_sources_frame.cc.o mpack/mpack.c.o
+	test/list_sources/frame_test.cc.o tools/list_sources_frame.cc.o kis_external_frame_text.cc.o \
+	util.cc.o mpack/mpack.c.o
 TEST_LIST_SOURCES_RUN = test/list_sources/run_test
 TEST_LIST_SOURCES_RUN_O = \
 	test/list_sources/run_test.cc.o $(LIST_SOURCES_UNITS_O) $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
@@ -653,7 +667,8 @@ TEST_DATASOURCE_PROBED_O = \
 	uuid.cc.o datasourcetracker.cc.o devicerules/dr_compile.cc.o devicerules/dr_jit.cc.o \
 	devicerules/dr_parse.cc.o devicerules/dr_sort.cc.o devicerules/dr_vm.cc.o \
 	gpsframer_v1.cc.o gpsnmea_v3.cc.o gpssirf_v1.cc.o gpsubx_v1.cc.o webhooks.cc.o \
-	devicerules/dr_sljit.c.o kis_datasource.cc.o kis_external.cc.o kis_external_policy.cc.o mpack/mpack.c.o \
+	devicerules/dr_sljit.c.o kis_datasource.cc.o kis_external.cc.o kis_external_policy.cc.o \
+	kis_external_frame_text.cc.o mpack/mpack.c.o \
 	$(LISTREPORT_O) kis_fd_close.cc.o \
 	version.c.o ipctracker_v2.cc.o environment_report.cc.o
 
@@ -662,7 +677,7 @@ TEST_DATASOURCE_PROBED_O = \
 TEST_LIST_SOURCES_GOLDEN = test/list_sources/golden_test
 TEST_LIST_SOURCES_GOLDEN_O = \
 	test/list_sources/golden_test.cc.o $(LIST_SOURCES_UNITS_O) \
-	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+	$(filter-out test/datasource_probed/probed_test.cc.o kis_external_frame_text.cc.o,$(TEST_DATASOURCE_PROBED_O))
 
 # The datasource catalog kismet_list_sources reads, and its comparison with the builders; built
 # on request
@@ -814,7 +829,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	packet.cc.o configfile.cc.o config_definition.cc.o \
 	battery.cc.o \
 	ipctracker_v2.cc.o \
-	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o kis_external_policy.cc.o \
+	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o kis_external_policy.cc.o kis_external_frame_text.cc.o \
 	kis_external_listreport.cc.o datasource_hwid.cc.o kis_fd_close.cc.o \
 	dlttracker.cc.o antennatracker.cc.o datasourcetracker.cc.o kis_datasource.cc.o \
 	datasource_builtin.cc.o datasource_catalog.cc.o \
@@ -1060,6 +1075,15 @@ $(TEST_ALERT_CONFIG_API):	$(TEST_ALERT_CONFIG_API_O)
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
 
+$(TEST_EXTERNAL_ERROR_TEXT):	$(TEST_EXTERNAL_ERROR_TEXT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_TEXT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_EXTERNAL_ERROR_SLOT):	$(TEST_EXTERNAL_ERROR_SLOT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_SLOT_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_ERROR_TEXT_FUZZ):	$(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
 $(TEST_DATASOURCE_CHANNEL_LOCK):	$(TEST_DATASOURCE_CHANNEL_LOCK_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_CHANNEL_LOCK) $(TEST_DATASOURCE_CHANNEL_LOCK_O) $(CXXLIBS)
 
@@ -1079,7 +1103,7 @@ $(TEST_EXTERNAL_LISTREPORT_FUZZ):	$(TEST_EXTERNAL_LISTREPORT_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_LISTREPORT_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_LIST_SOURCES_FRAME):	$(TEST_LIST_SOURCES_FRAME_O)
-	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_FRAME_O) $(CXXLIBS)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_FRAME_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_LIST_SOURCES_RUN):	$(TEST_LIST_SOURCES_RUN_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_RUN_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -1929,6 +1953,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/kismetdb_journal/*.o $(TEST_KISMETDB_JOURNAL)
 	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
+	@-rm -f test/external_error/*.o $(TEST_EXTERNAL_ERROR_TEXT) $(TEST_EXTERNAL_ERROR_SLOT) $(TEST_EXTERNAL_ERROR_TEXT_FUZZ)
 	@-rm -f test/datasource_channel_lock/*.o $(TEST_DATASOURCE_CHANNEL_LOCK)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
 	@-rm -f test/datasource_hwid/*.o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_FUZZ)

@@ -904,6 +904,10 @@ public:
     virtual void set_device_gps(std::shared_ptr<kis_gps> in_gps);
     virtual void clear_device_gps();
 
+    // A new connection drops the capture tool error the last one kept
+    virtual void attach_io(std::shared_ptr<kis_external_io> io) override;
+    virtual bool attach_tcp_socket(tcp::socket& socket) override;
+
     // A remote source closes on these with the one rate limited line from handle_error;
     // local helpers log as the base interface does
     virtual void handle_frame_error(kis_external_frame_error in_error, size_t in_data_sz) override;
@@ -935,6 +939,14 @@ protected:
     // A remote source's SHUTDOWN closes it with the reason in the handle_error line alone
     virtual void handle_packet_shutdown_v3(uint32_t in_seqno, uint16_t code,
             const std::string_view& in_content) override;
+
+    // A capture tool's ERROR: logged (gated and limited), and kept as the reason if the
+    // connection ends soon after; no change to the source's state.  No ext_mutex on this path.
+    virtual void handle_helper_error(const std::string& in_text) override;
+    virtual std::string close_reason(const std::string& in_transport) override;
+
+    // This connection's capture tool errors; reset per connection, before its reads start
+    kis_helper_error_slot helper_errors;
 #ifdef HAVE_PROTOBUF_CPP
     virtual void handle_packet_shutdown(uint32_t in_seqno, const std::string_view& in_content) override;
 #endif

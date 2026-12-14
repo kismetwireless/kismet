@@ -1369,8 +1369,13 @@ void datasource_tracker::trigger_deferred_startup() {
 
                 incoming->kill();
 
+                // When the read loop ended the websocket (the peer closed it, a read failed),
+                // handle_read ran close_impl on the ws strand after the last message's handler
+                // returned, and close_impl's promise woke this thread: an ERROR in that message
+                // is kept already.  A close from elsewhere (login expiry, a full write queue, the
+                // server) can race a message still being handled and loses only its text.
                 if (bridged != nullptr && bridged != incoming)
-                    bridged->trigger_error_if_io(ws_io, "websocket connection closed");
+                    bridged->trigger_close_error_if_io(ws_io, "websocket connection closed");
                 }));
 }
 

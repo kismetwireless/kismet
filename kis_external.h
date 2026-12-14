@@ -399,6 +399,12 @@ public:
     void trigger_error_if_io(const std::shared_ptr<kis_external_io>& in_io,
             const std::string& in_error);
 
+    // The connection ended (EOF, a read error, the helper exited): trigger_error with
+    // close_reason(in_transport), so an ERROR the tool sent just before it went is the reason
+    void trigger_close_error(const std::string& in_transport);
+    void trigger_close_error_if_io(const std::shared_ptr<kis_external_io>& in_io,
+            const std::string& in_transport);
+
     // Capture tool and peer text rules, in kis_external_text.h
     static constexpr size_t capture_text_max_len = kis_external_text::capture_text_max_len;
 
@@ -458,6 +464,14 @@ protected:
 
     // Handle an error; override in child classes; called when an error causes a shutdown
     virtual void handle_error(const std::string& error) { }
+
+    // A v3 ERROR's cleaned text, empty if it gave none.  It doesn't close anything: tools
+    // also send one and keep running.  Logged as an error MESSAGE here; not called with
+    // ext_mutex held.
+    virtual void handle_helper_error(const std::string& in_text);
+
+    // What a connection that ended with in_transport reports as its reason
+    virtual std::string close_reason(const std::string& in_transport) { return in_transport; }
 
     // Web routes, web logins and the eventbus are only for external plugins Kismet launches
     // itself (external_http_plugin_harness); capture helpers, remote captures and anything
@@ -638,6 +652,8 @@ protected:
     virtual void handle_packet_ping_v3(uint32_t in_seqno, uint16_t code, const std::string_view& in_content);
     virtual void handle_packet_pong_v3(uint32_t in_seqno, uint16_t code, const std::string_view& in_content);
     virtual void handle_packet_shutdown_v3(uint32_t in_seqno, uint16_t code, const std::string_view& in_content);
+    // seqno and code are ignored: tools send 0 and 1 (cf_send_error)
+    virtual void handle_packet_error_v3(uint32_t in_seqno, uint16_t code, const std::string_view& in_content);
 
     // Eventbus
     virtual void handle_packet_eventbus_register_v3(uint32_t in_seqno, uint16_t code, const std::string_view& in_content);

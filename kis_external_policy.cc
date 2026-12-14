@@ -191,7 +191,7 @@ kis_repeat_log_registry::entry& kis_repeat_log_registry::find_or_add(std::string
 
     const kis_repeat_log_gate g{interval_s_, stable_s_};
 
-    return entries_.emplace(std::string{key}, entry{{g, g, g}, now_s}).first->second;
+    return entries_.emplace(std::string{key}, entry{{g, g, g, g}, now_s}).first->second;
 }
 
 std::optional<uint64_t> kis_repeat_log_registry::due(std::string_view key, kis_repeat_gate_kind kind,
@@ -265,6 +265,89 @@ std::string kis_remote_repeat_key(std::string_view uuid, std::string_view type, 
     append_key_part(key, peer, max_peer_len);
 
     return key;
+}
+
+void kis_helper_error_slot::reset(std::string_view repeat_key) {
+    std::lock_guard<std::mutex> lk(mutex_);
+
+    repeat_key_ = repeat_key;
+    have_text_ = false;
+    text_.clear();
+    text_ms_ = 0;
+    text_logged_ = false;
+    have_message_ = false;
+    message_.clear();
+    message_ms_ = 0;
+    last_reason_.clear();
+    last_reason_logged_ = false;
+}
+
+void kis_helper_error_slot::opened(int64_t now_s) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    gate_.opened(now_s);
+}
+
+void kis_helper_error_slot::note_error_message(std::string_view text, int64_t now_ms) {
+    std::lock_guard<std::mutex> lk(mutex_);
+
+    have_message_ = true;
+    message_ = text;
+    message_ms_ = now_ms;
+}
+
+kis_helper_error_slot::receipt kis_helper_error_slot::receive(std::string_view text, bool in_log, int64_t now_ms) {
+    std::lock_guard<std::mutex> lk(mutex_);
+
+    if (!text.empty() && !(have_text_ && text == closing_notice)) {
+        have_text_ = true;
+        text_ = text;
+        text_ms_ = now_ms;
+        text_logged_ = in_log;
+    }
+
+    if (!in_log)
+        return {};
+
+    // Helpers that know old servers drop the ERROR send the same text as a MESSAGE first
+    if (!text.empty() && have_message_ && text == message_ && in_window(message_ms_, now_ms))
+        return {};
+
+    if (!repeat_key_.empty())
+        return {0, repeat_key_};
+
+    const int64_t now_s = now_ms / 1000;
+    const auto held = gate_.due(text.empty() ? no_text : text, now_s);
+
+    if (!held)
+        return {};
+
+    return {line_limit_.due_after_held(*held, now_s), {}};
+}
+
+std::optional<uint64_t> kis_helper_error_slot::line_due(uint64_t held, int64_t now_s) {
+    return line_limit_.due_after_held(held, now_s);
+}
+
+std::string kis_helper_error_slot::close_reason(std::string_view transport, int64_t now_ms) {
+    std::lock_guard<std::mutex> lk(mutex_);
+
+    if (!have_text_ || !in_window(text_ms_, now_ms)) {
+        last_reason_.clear();
+        last_reason_logged_ = false;
+        return std::string{transport};
+    }
+
+    last_reason_ = text_ + " (";
+    last_reason_.append(transport.data(), transport.size());
+    last_reason_ += ')';
+    last_reason_logged_ = text_logged_;
+
+    return last_reason_;
+}
+
+bool kis_helper_error_slot::reason_logged(std::string_view reason) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return last_reason_logged_ && !last_reason_.empty() && reason == last_reason_;
 }
 
 std::string kis_log_suppressed_note(uint64_t suppressed) {

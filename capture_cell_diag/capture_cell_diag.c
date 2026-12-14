@@ -2262,30 +2262,20 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
 
 /* Report a fatal post-open condition so the operator actually sees the reason.
  *
- * Do not "simplify" this back to a bare cf_send_error(). Under the v3
- * protocol cf_send_error() is silently discarded by the server. There is no
- * `case KIS_EXTERNAL_V3_CMD_ERROR` in either dispatcher --
- * kis_external_interface::dispatch_rx_packet_v3 falls through to
- * kis_datasource::dispatch_rx_packet_v3, which also has no case for it, so the
- * frame is dropped. From kis_datasource.cc:
- *
- *   // v3 drops explicit error/warning reports and rolls them into the return
- *   // codes of the packet headers itself.  The error message is sent as a
- *   // message prior to the packet being sent.
- *
- * "Sent as a message prior" is the prescribed idiom, and that is what the
- * cf_send_message() below is. It rides KIS_EXTERNAL_V3_CMD_MESSAGE, which the
- * server does handle.
+ * Do not "simplify" this back to a bare cf_send_error(). Older servers drop a
+ * v3 ERROR (their dispatchers had no case for it), so on them the reason
+ * reaches the operator only through the MESSAGE sent first. Newer servers log
+ * the ERROR, skip its line when it repeats that MESSAGE, and keep its text as
+ * the reason the source closed instead of a bare "IPC connection closed".
+ * Helpers and servers are upgraded separately, so keep sending both.
  *
  * Errors raised from open_callback do not need this: they ride out on the open
  * report's return code. Without it, post-open failures (deferred bring-up,
- * replay open, a decoder that cannot be armed) would surface only as a bare
- * "IPC connection closed".
+ * replay open, a decoder that cannot be armed) would surface on older servers
+ * only as a bare "IPC connection closed".
  *
- * cf_send_error() is still called after it: it is the protocol-correct thing to
- * emit, it is what a v2 peer would consume, and it is what puts the source into
- * the error state that drives Kismet's re-open. It just cannot be relied on to
- * carry the human-readable reason. */
+ * The ERROR alone does not close the source on any server: the source goes
+ * into its error state, and re-opens, only when this helper exits. */
 static void diag_report_error(kis_capture_handler_t *caph, const char *msg) {
     cf_send_message(caph, msg, MSGFLAG_ERROR);
     cf_send_error(caph, 0, msg);
