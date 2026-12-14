@@ -25,6 +25,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdint.h>
 #include <string>
@@ -194,8 +195,9 @@ private:
 };
 
 // The lines a datasource gates by repeat: handle_error's line, handle_source_error's line and
-// SOURCEERROR alert, and the tracker's "could not connect remote source" line
-enum class kis_repeat_gate_kind : uint8_t { error_line = 0, source_error = 1, connect_error = 2 };
+// SOURCEERROR alert, the tracker's "could not connect remote source" line, and the line for an
+// ERROR a capture tool sends
+enum class kis_repeat_gate_kind : uint8_t { error_line = 0, source_error = 1, connect_error = 2, helper_error = 3 };
 
 // Repeat gates for remote sources, kept across reconnects.  Until an open succeeds, every
 // connect of a remote capture is a new source object, so per-object gates never see a repeat;
@@ -229,7 +231,8 @@ public:
     size_t size() const { return entries_.size(); }
 
 private:
-    static constexpr size_t gate_kinds = 3;
+    static constexpr size_t gate_kinds = 4;
+    static_assert(static_cast<size_t>(kis_repeat_gate_kind::helper_error) + 1 == gate_kinds);
 
     struct entry {
         std::array<kis_repeat_log_gate, gate_kinds> gates;
@@ -253,6 +256,88 @@ private:
 // one part can't pose as another and the key fits kis_repeat_log_registry::max_key_len.
 std::string kis_remote_repeat_key(std::string_view uuid, std::string_view type, std::string_view interface,
         std::string_view peer);
+
+// The v3 ERRORs a capture tool sent on one connection.  Tools send one before they exit, but
+// some also send one and keep running (a failed channel set), so an ERROR changes nothing by
+// itself: its text is kept as the reason for a close that follows within window_ms, and gets
+// a line, gated by repeat and limited per source.  Thread safe: the datasource's io strand,
+// a websocket request thread and the helper reaper all reach it.  Its mutex is a leaf; nothing
+// is taken or logged under it.
+class kis_helper_error_slot {
+public:
+    static constexpr int64_t window_ms = 10000;
+
+    // Lines per source after the repeat gate, so a tool alternating texts can't flood
+    static constexpr int64_t line_interval_s = 60;
+    static constexpr uint64_t line_burst = 5;
+
+    // The line for an ERROR without text; nothing is kept for it
+    static constexpr std::string_view no_text = "[no reason given by the capture tool]";
+
+    // What the capture framework sends when a close stops it starting a hop thread; it never
+    // replaces the error kept before it
+    static constexpr std::string_view closing_notice = "source is closing, not starting a channel hopping thread";
+
+    struct receipt {
+        // A line is due, with the count held back before it; nullopt when it isn't
+        std::optional<uint64_t> due;
+        // A remote's repeat key: the caller gates the line by it, then calls line_due
+        std::string repeat_key;
+    };
+
+    // A new connection: the kept error, message and close reason are dropped; the repeat gate
+    // and line limit go on.  repeat_key is a remote's kis_remote_repeat_key, empty when local.
+    void reset(std::string_view repeat_key);
+
+    // The source opened at now_s; for its repeat gate, as kis_repeat_log_gate::opened
+    void opened(int64_t now_s);
+
+    // The tool logged text as an ERROR-level MESSAGE; an ERROR with that text in the window
+    // adds no line of its own
+    void note_error_message(std::string_view text, int64_t now_ms);
+
+    // An ERROR at now_ms with cleaned text, empty if it gave none.  The text is kept (the last
+    // one wins) unless it is empty, or the closing notice while another is kept.  With in_log
+    // false (probing, listing, a requested close) it is only kept.  Otherwise it counts as
+    // logged, and the line is due unless it repeats the ERROR MESSAGE in the window; for a
+    // local source, also unless the repeat gate or the line limit holds it back.
+    receipt receive(std::string_view text, bool in_log, int64_t now_ms);
+
+    // The line limit for a remote's line that its registry gate let through with held
+    std::optional<uint64_t> line_due(uint64_t held, int64_t now_s);
+
+    // The reason a connection that closed with transport at now_ms closed: "text (transport)"
+    // with the kept text when it is at most window_ms old (a clock that went backwards
+    // doesn't count), else transport
+    std::string close_reason(std::string_view transport, int64_t now_ms);
+
+    // reason is the last close_reason built from a kept text, and that text counted as logged
+    bool reason_logged(std::string_view reason);
+
+private:
+    static bool in_window(int64_t then_ms, int64_t now_ms) {
+        return now_ms >= then_ms && now_ms - then_ms <= window_ms;
+    }
+
+    std::mutex mutex_;
+
+    std::string repeat_key_;
+
+    bool have_text_{false};
+    std::string text_;
+    int64_t text_ms_{0};
+    bool text_logged_{false};
+
+    bool have_message_{false};
+    std::string message_;
+    int64_t message_ms_{0};
+
+    std::string last_reason_;
+    bool last_reason_logged_{false};
+
+    kis_repeat_log_gate gate_;
+    kis_log_limiter line_limit_{line_interval_s, line_burst};
+};
 
 constexpr size_t kis_external_max_routes = 64;
 constexpr size_t kis_external_max_route_len = 256;

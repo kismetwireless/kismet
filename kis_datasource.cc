@@ -31,6 +31,7 @@
 #include "packetchain.h"
 #include "timetracker.h"
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <future>
@@ -70,6 +71,11 @@ namespace {
     remote_repeat_gates& remote_gates() {
         static remote_repeat_gates gates;
         return gates;
+    }
+
+    int64_t steady_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
     // The error a remote's SHUTDOWN leaves
@@ -1170,6 +1176,9 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
     // and leaves this setup alone
     auto old_io = swap_io(nullptr);
 
+    // Before the remote's connection is moved here and its frames reach this source
+    helper_errors.reset(remote_repeat_key);
+
     // Unlock before attaching sockets
     lk.unlock();
 
@@ -1289,30 +1298,36 @@ void kis_datasource::handle_error(const std::string& in_error) {
         return;
     }
 
+    // A reason built from a capture tool's ERROR whose own line was logged (or counted) isn't
+    // logged again here
+    const bool helper_logged = helper_errors.reason_logged(in_error);
+
     kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource handle_error");
 
     // A source failing the same way on every retry or reconnect logs it once a minute; the
     // remote limit across all remote sources applies after this source's own
-    const bool logs_error = !quiet_errors && in_error.length();
-    const auto repeat = logs_error ?
-        repeat_due(kis_repeat_gate_kind::error_line, in_error) : std::optional<uint64_t>{};
+    const bool logs_error = !quiet_errors && in_error.length() && !helper_logged;
 
-    // This line (or its gate's count) stands for the tracker's failed-connect line, as a local
-    // source logs a failed open once
-    remote_failure_logged = remote_failure_logged || (logs_error && get_source_remote());
+    // This line (or its gate's count, or the ERROR's line) stands for the tracker's
+    // failed-connect line, as a local source logs a failed open once
+    remote_failure_logged = remote_failure_logged || ((logs_error || helper_logged) && get_source_remote());
 
-    if (repeat && get_source_remote()) {
-        // Lines this source held back never reached the remote limit, so the counts add, and
-        // carry over to its next line if it holds this one
-        if (const auto suppressed = remote_source_error_log.due_after_held(*repeat))
-            kis_log_limited_inject({}, censor::format("Data source '{} / {}' ('{}') from {} encountered an error: {}",
+    if (logs_error) {
+        if (const auto repeat = repeat_due(kis_repeat_gate_kind::error_line, in_error)) {
+            if (get_source_remote()) {
+                // Lines this source held back never reached the remote limit, so the counts
+                // add, and carry over to its next line if it holds this one
+                if (const auto suppressed = remote_source_error_log.due_after_held(*repeat))
+                    kis_log_limited_inject({}, censor::format("Data source '{} / {}' ('{}') from {} encountered an error: {}",
+                                get_source_name(), redact_source_definition(generate_source_definition()),
+                                get_source_interface(), external_peer_address(), in_error),
+                            *suppressed, MSGFLAG_ERROR);
+            } else {
+                _MSG_ERROR("Data source '{} / {}' ('{}') encountered an error: {}{}",
                         get_source_name(), redact_source_definition(generate_source_definition()),
-                        get_source_interface(), external_peer_address(), in_error),
-                    *suppressed, MSGFLAG_ERROR);
-    } else if (repeat) {
-        _MSG_ERROR("Data source '{} / {}' ('{}') encountered an error: {}{}",
-                get_source_name(), redact_source_definition(generate_source_definition()),
-                get_source_interface(), in_error, kis_log_suppressed_note(*repeat));
+                        get_source_interface(), in_error, kis_log_suppressed_note(*repeat));
+            }
+        }
     }
 
     set_int_source_error(true);
@@ -1885,6 +1900,9 @@ void kis_datasource::handle_msg_proxy(const std::string& msg, const int type) {
     if (mode_probing || mode_listing)
         return;
 
+    if (type & MSGFLAG_ERROR)
+        helper_errors.note_error_message(msg, steady_ms());
+
     if (!get_source_remote()) {
         _MSG(msg, type);
         return;
@@ -1893,6 +1911,65 @@ void kis_datasource::handle_msg_proxy(const std::string& msg, const int type) {
     if (const auto suppressed = remote_source_message_log.due())
         kis_log_limited_inject({}, censor::format("{} ({}) - {}", get_source_name(), external_peer_address(), msg),
                 *suppressed, type);
+}
+
+void kis_datasource::attach_io(std::shared_ptr<kis_external_io> io) {
+    helper_errors.reset({});
+    kis_external_interface::attach_io(io);
+}
+
+bool kis_datasource::attach_tcp_socket(tcp::socket& socket) {
+    helper_errors.reset({});
+    return kis_external_interface::attach_tcp_socket(socket);
+}
+
+void kis_datasource::handle_helper_error(const std::string& in_text) {
+    // Only kept while probing or listing (every driver's helper sees a probed source), and
+    // during a requested close, whose INFO line gives the reason
+    const bool in_log = !(mode_probing || mode_listing || graceful_close_pending || cancelled);
+    const auto now_ms = steady_ms();
+
+    // Decided under the slot's lock, logged after it
+    const auto receipt = helper_errors.receive(in_text, in_log, now_ms);
+
+    if (!receipt.due)
+        return;
+
+    const std::string text = in_text.empty() ? std::string(kis_helper_error_slot::no_text) : in_text;
+
+    // Not the definition, which generate_source_definition builds under ext_mutex
+    if (receipt.repeat_key.empty()) {
+        _MSG_ERROR("Data source '{}' ('{}') reported an error: {}{}", get_source_name(),
+                get_source_interface(), text, kis_log_suppressed_note(*receipt.due));
+        return;
+    }
+
+    // A remote: its gate across reconnects, this source's line limit, then the limit across
+    // all remote sources.  The registry's mutex is a leaf, taken alone here.
+    std::optional<uint64_t> repeat;
+
+    {
+        auto& gates = remote_gates();
+        kis_lock_guard<kis_mutex> lk(gates.mutex, "datasource handle_helper_error remote gates");
+        repeat = gates.registry.due(receipt.repeat_key, kis_repeat_gate_kind::helper_error, text);
+    }
+
+    if (!repeat)
+        return;
+
+    const auto held = helper_errors.line_due(*repeat, now_ms / 1000);
+
+    if (!held)
+        return;
+
+    if (const auto suppressed = remote_source_error_log.due_after_held(*held))
+        kis_log_limited_inject({}, censor::format("Data source '{}' ('{}') from {} reported an error: {}",
+                    get_source_name(), get_source_interface(), external_peer_address(), text),
+                *suppressed, MSGFLAG_ERROR);
+}
+
+std::string kis_datasource::close_reason(const std::string& in_transport) {
+    return helper_errors.close_reason(in_transport, steady_ms());
 }
 
 void kis_datasource::handle_frame_error(kis_external_frame_error in_error, size_t in_data_sz) {
@@ -2807,6 +2884,7 @@ void kis_datasource::note_source_opened() {
     source_opened_once = true;
     error_line_gate.opened();
     source_error_gate.opened();
+    helper_errors.opened(steady_ms() / 1000);
     retry_open_window.opened();
 
     if (!remote_repeat_key.empty()) {
@@ -2824,6 +2902,7 @@ std::optional<uint64_t> kis_datasource::repeat_due(kis_repeat_gate_kind in_kind,
             case kis_repeat_gate_kind::source_error:
                 return source_error_gate.due(in_reason);
             case kis_repeat_gate_kind::connect_error:
+            case kis_repeat_gate_kind::helper_error:
                 break;
         }
 
@@ -5325,6 +5404,8 @@ bool kis_datasource::launch_ipc() {
         old_io->stop();
         old_io->close();
     }
+
+    helper_errors.reset({});
 
     set_int_source_ipc_pid(-1);
 

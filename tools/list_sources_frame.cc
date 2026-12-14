@@ -22,8 +22,7 @@
 
 #include "list_sources_frame.h"
 
-#include "mpack/mpack.h"
-#include "mpack/mpack_cpp.h"
+#include "kis_external_frame_text.h"
 
 namespace {
     // Field offsets of the packed headers in kis_external_packet.h
@@ -159,29 +158,12 @@ split_result split_frame(std::string_view buf) {
 }
 
 std::optional<std::string> frame_text(std::string_view content, uint64_t field) {
-    if (content.empty())
+    const auto text = kis_external_frame_text(content, field);
+
+    if (!text)
         return std::nullopt;
 
-    mpack_tree_raii tree;
-    mpack_tree_init_data(&tree, content.data(), content.size());
-
-    if (!mpack_tree_try_parse(&tree))
-        return std::nullopt;
-
-    auto root = mpack_tree_root(&tree);
-    auto n = mpack_node_map_uint_optional(root, field);
-    if (mpack_tree_error(&tree) != mpack_ok)
-        return std::nullopt;
-
-    if (mpack_node_is_missing(n))
-        return std::string();
-
-    const char *s = mpack_node_str(n);
-    const size_t len = mpack_node_data_len(n);
-    if (mpack_tree_error(&tree) != mpack_ok || (s == nullptr && len != 0))
-        return std::nullopt;
-
-    return std::string(s == nullptr ? "" : s, len);
+    return std::string(*text);
 }
 
 }

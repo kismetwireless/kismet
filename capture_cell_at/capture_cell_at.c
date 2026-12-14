@@ -3646,21 +3646,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 /* Report a fatal post-open condition so the operator actually sees the reason.
  * celldiag has the same helper.
  *
- * Do not "simplify" this to a bare cf_send_error(). Under the v3
- * protocol cf_send_error() is silently discarded by the server. There is no
- * `case KIS_EXTERNAL_V3_CMD_ERROR` in either dispatcher --
- * kis_external_interface::dispatch_rx_packet_v3 falls through to
- * kis_datasource::dispatch_rx_packet_v3, which also has no case for it, so the
- * frame this helper carefully serialised is dropped on the floor. From
- * kis_datasource.cc:1084:
- *
- *   // v3 drops explicit error/warning reports and rolls them into the return
- *   // codes of the packet headers itself.  The error message is sent as a
- *   // message prior to the packet being sent.
- *
- * "Sent as a message prior" is the prescribed idiom, and that is what the
- * cf_send_message() below is. It rides KIS_EXTERNAL_V3_CMD_MESSAGE, which the
- * server does handle.
+ * Do not "simplify" this to a bare cf_send_error(). Older servers drop a v3
+ * ERROR (their dispatchers had no case for it), so on them the reason reaches
+ * the operator only through the MESSAGE sent first. Newer servers log the
+ * ERROR, skip its line when it repeats that MESSAGE, and keep its text as the
+ * reason the source closed. Helpers and servers are upgraded separately, so
+ * keep sending both.
  *
  * The symptom of a lost reason is worse here than in celldiag, which replays
  * a file and exits. cellat surveys forever: every one of the sites below is
@@ -3672,15 +3663,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
  * discarded on every single iteration.
  *
  * Errors raised from open_callback do not belong here: they ride out on the
- * open report's return code, which is the idiom the comment above prescribes,
- * and routing them through this would double-report. cellat has no
- * cf_send_error() call in its open path and must not gain one; the asymmetry is
- * pinned by test_open_path_errors_do_not_use_the_message_channel.
+ * open report's return code, and routing them through this would
+ * double-report. cellat has no cf_send_error() call in its open path and must
+ * not gain one; the asymmetry is pinned by
+ * test_open_path_errors_do_not_use_the_message_channel.
  *
- * cf_send_error() is still called after the message: it is the protocol-correct
- * thing to emit, it is what a v2 peer would consume, and it is what puts the
- * source into the error state that drives Kismet's re-open. It just cannot be
- * relied on to carry the human-readable reason. */
+ * The ERROR alone does not close the source on any server: the source goes
+ * into its error state, and re-opens, only when this helper exits. */
 static void cellat_report_error(kis_capture_handler_t *caph, const char *msg) {
     cf_send_message(caph, msg, MSGFLAG_ERROR);
     cf_send_error(caph, 0, msg);

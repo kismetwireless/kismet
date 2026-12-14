@@ -1132,7 +1132,7 @@ int main(int argc, char *argv[]) {
     if (wired_drop_privileges(caph, &local_wired.priv) < 0) {
         fprintf(stderr, "FATAL: kismet_cap_wired %s\n", local_wired.priv.why);
 
-        /* The server shows messages but not error frames.  Spun down, the loop
+        /* Older servers show messages but not error frames.  Spun down, the loop
          * sends what is queued and stops without reading a request.  A websocket
          * isn't connected until the loop runs, and connecting resets spindown, so
          * that one just exits */
