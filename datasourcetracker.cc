@@ -2347,11 +2347,12 @@ std::shared_ptr<kis_datasource> datasource_tracker::open_remote_datasource(dst_i
                                         merge_target_device->get_source_uuid()),
                                     *suppressed, MSGFLAG_INFO);
                         calculate_source_hopping(merge_target_device);
-                    } else if (const auto suppressed = remote_connect_failed_log.due()) {
-                        kis_log_limited_inject(peer, censor::format("could not reconnect remote source "
-                                    "{} ({}) - {}", merge_target_device->get_source_name(),
-                                    merge_target_device->get_source_uuid(), msg),
-                                *suppressed, MSGFLAG_ERROR);
+                    } else if (const auto repeat = merge_target_device->remote_connect_error_due(msg)) {
+                        if (const auto suppressed = remote_connect_failed_log.due_after_held(*repeat))
+                            kis_log_limited_inject(peer, censor::format("could not reconnect remote source "
+                                        "{} ({}) - {}", merge_target_device->get_source_name(),
+                                        merge_target_device->get_source_uuid(), msg),
+                                    *suppressed, MSGFLAG_ERROR);
                     }
                 });
 
@@ -2379,10 +2380,14 @@ std::shared_ptr<kis_datasource> datasource_tracker::open_remote_datasource(dst_i
                                 ds->get_source_uuid());
                         merge_source(ds);
                     } else {
-                        if (const auto suppressed = remote_connect_failed_log.due())
-                            kis_log_limited_inject(peer, censor::format("could not connect new remote "
-                                        "source {} ({}) - {}", ds->get_source_name(), ds->get_source_uuid(),
-                                        msg), *suppressed, MSGFLAG_ERROR);
+                        // Each failed connect is a new source object: its gate is the remote's,
+                        // kept across connects
+                        if (const auto repeat = ds->remote_connect_error_due(msg)) {
+                            if (const auto suppressed = remote_connect_failed_log.due_after_held(*repeat))
+                                kis_log_limited_inject(peer, censor::format("could not connect new remote "
+                                            "source {} ({}) - {}", ds->get_source_name(), ds->get_source_uuid(),
+                                            msg), *suppressed, MSGFLAG_ERROR);
+                        }
                         kis_lock_guard<kis_mutex> lk(dst_lock, "dst remote connect lambda broken");
                         broken_source_vec.push_back(ds);
                         schedule_cleanup();

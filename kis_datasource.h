@@ -36,6 +36,7 @@
 #include "packetchain.h"
 #include "entrytracker.h"
 #include "kis_external.h"
+#include "kis_external_policy.h"
 #include "timetracker.h"
 
 #ifdef HAVE_PROTOBUF_CPP
@@ -394,6 +395,12 @@ public:
     // By default the text in any case.  Called with the source locked; it must be pure (no
     // locks, no tracker access).
     virtual std::string channel_key(const std::string& in_channel) const;
+
+    // Whether the tracker's "could not connect remote source" line for this reason is due, and
+    // how many it held back: limited once a minute across the remote's reconnects, as the
+    // source's own error lines.  Never due when this connect's failure was already logged
+    // (or held) by the source's own error line.  Takes ext_mutex.
+    std::optional<uint64_t> remote_connect_error_due(const std::string& in_reason);
 
     // A channel named as a frequency, such as 433.92MHz, 1090MHz or 915000kHz, in kHz;
     // 0 if it isn't one
@@ -1355,6 +1362,18 @@ protected:
     // notice keyed by the final reason (which a subclass may rewrite).  Guarded by ext_mutex.
     kis_repeat_log_gate error_line_gate;
     kis_repeat_log_gate source_error_gate;
+    // A remote source's gates live in a registry, by this key (kis_remote_repeat_key), so they
+    // last across its reconnects; empty for a local source, which uses the two above.  Set by
+    // connect_remote.  Guarded by ext_mutex.
+    std::string remote_repeat_key;
+    // This remote connect's failure went through the source's own error line; cleared by
+    // connect_remote.  Guarded by ext_mutex.
+    bool remote_failure_logged = false;
+    // An open of this object has succeeded, so it is a known source, not a failed first open.
+    // Guarded by ext_mutex.
+    bool source_opened_once = false;
+    // This source's gate of a kind; with ext_mutex held
+    std::optional<uint64_t> repeat_due(kis_repeat_gate_kind in_kind, const std::string& in_reason);
     // Whether the retry timer says it re-opens: the error that armed it was logged
     bool retry_notice{true};
     // Whether the source stayed up long enough since its last open to clear the retry count.

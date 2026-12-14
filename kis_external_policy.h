@@ -23,6 +23,8 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
+#include <map>
 #include <optional>
 #include <stdint.h>
 #include <string>
@@ -173,6 +175,10 @@ public:
     // Forget the last reason
     void reset();
 
+    // Nothing held back and the interval since the last line has passed: a fresh gate would
+    // decide every later reason the same way
+    bool idle(int64_t now_s) const;
+
 private:
     bool same(std::string_view reason) const;
 
@@ -186,6 +192,67 @@ private:
 
     kis_open_window open_;
 };
+
+// The lines a datasource gates by repeat: handle_error's line, handle_source_error's line and
+// SOURCEERROR alert, and the tracker's "could not connect remote source" line
+enum class kis_repeat_gate_kind : uint8_t { error_line = 0, source_error = 1, connect_error = 2 };
+
+// Repeat gates for remote sources, kept across reconnects.  Until an open succeeds, every
+// connect of a remote capture is a new source object, so per-object gates never see a repeat;
+// these are found by kis_remote_repeat_key instead.  An open of a key with no errors adds
+// nothing.  Bounded: at most max_entries; adding one first drops entries that can't hold
+// anything back (idle) or held a count for held_expire_s, then the one used longest ago if
+// still full.  Keys compare by their first max_key_len bytes.  An ordered map, so keys a
+// remote picks can't be chosen to collide.  Not thread safe: the owner serializes calls.
+class kis_repeat_log_registry {
+public:
+    static constexpr size_t default_max_entries = 256;
+    static constexpr size_t max_key_len = 256;
+    static constexpr int64_t held_expire_s = 3600;
+
+    explicit kis_repeat_log_registry(size_t max_entries = default_max_entries,
+            int64_t interval_s = kis_repeat_log_gate::default_interval_s,
+            int64_t stable_s = kis_repeat_log_gate::default_stable_s) :
+        max_entries_{max_entries > 0 ? max_entries : 1},
+        interval_s_{interval_s},
+        stable_s_{stable_s} { }
+
+    // kis_repeat_log_gate::due on that key's gate of this kind
+    std::optional<uint64_t> due(std::string_view key, kis_repeat_gate_kind kind, std::string_view reason,
+            int64_t now_s);
+    std::optional<uint64_t> due(std::string_view key, kis_repeat_gate_kind kind, std::string_view reason);
+
+    // The source with that key opened at now_s
+    void opened(std::string_view key, int64_t now_s);
+    void opened(std::string_view key);
+
+    size_t size() const { return entries_.size(); }
+
+private:
+    static constexpr size_t gate_kinds = 3;
+
+    struct entry {
+        std::array<kis_repeat_log_gate, gate_kinds> gates;
+        int64_t touched_s;
+    };
+
+    entry& find_or_add(std::string_view key, int64_t now_s);
+    bool expired(const entry& e, int64_t now_s) const;
+
+    size_t max_entries_;
+    int64_t interval_s_;
+    int64_t stable_s_;
+    std::map<std::string, entry, std::less<>> entries_;
+};
+
+// The key a remote source's repeat gates are kept under across its reconnects: "uuid:", the
+// UUID it announced and its peer address (UUIDs can collide across hosts), or, without one,
+// its source type, capture interface and peer address
+// (not the definition, whose options may hold secrets and change between connects; not the
+// peer's port, which changes on every connect).  Each part is length-prefixed and capped, so
+// one part can't pose as another and the key fits kis_repeat_log_registry::max_key_len.
+std::string kis_remote_repeat_key(std::string_view uuid, std::string_view type, std::string_view interface,
+        std::string_view peer);
 
 constexpr size_t kis_external_max_routes = 64;
 constexpr size_t kis_external_max_route_len = 256;

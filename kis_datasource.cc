@@ -49,6 +49,27 @@ namespace {
     constinit kis_log_limiter remote_source_error_log{remote_source_log_interval_s, remote_source_log_burst};
     constinit kis_log_limiter remote_source_definition_log{remote_source_log_interval_s};
 
+    // SOURCEERROR alerts from remotes, after each remote's own once-a-minute gate.  A remote
+    // can connect with a new UUID every time, and raise_one_shot ignores the alert's rate, so
+    // this caps the critical alerts (and their lines) from all remotes together: ten a minute
+    // lets a site of remotes failing at once (a capture host rebooting) each alert, the rest
+    // are counted into the next one.
+    constexpr int64_t remote_source_alert_interval_s = 60;
+    constexpr uint64_t remote_source_alert_burst = 10;
+    constinit kis_log_limiter remote_source_alert_log{remote_source_alert_interval_s, remote_source_alert_burst};
+
+    // Remote sources' repeat gates, by kis_remote_repeat_key, shared by every source object a
+    // remote connects as.  The mutex is a leaf: taken last (after ext_mutex), nothing under it.
+    struct remote_repeat_gates {
+        kis_mutex mutex{"remote source repeat gates"};
+        kis_repeat_log_registry registry;
+    };
+
+    remote_repeat_gates& remote_gates() {
+        static remote_repeat_gates gates;
+        return gates;
+    }
+
     // The error a remote's SHUTDOWN leaves
     std::string remote_shutdown_error(const std::optional<std::string>& in_reason) {
         if (!in_reason)
@@ -844,21 +865,41 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
 
     set_source_uuid(uuid);
     provisional_uuid = false;
+    remote_failure_logged = false;
 
-    // Populate our local info about the interface
-    if (!parse_source_definition(in_definition)) {
+    // Populate our local info about the interface; a failed parse still sets the interface
+    const bool parsed = parse_source_definition(in_definition);
+
+    {
+        // Its repeat gates outlive this object, which a failed open or parse discards
+        const auto peer_io = in_remote->get_io();
+        const auto builder = get_source_builder();
+        const bool have_uuid = !uuid.error && !(uuid == 0);
+
+        remote_repeat_key = kis_remote_repeat_key(have_uuid ? uuid.uuid_to_string() : std::string{},
+                builder != nullptr ? builder->get_source_type() : std::string{}, get_source_interface(),
+                peer_io != nullptr ? peer_io->remote_addresss() : std::string{});
+    }
+
+    if (!parsed) {
         set_int_source_running(false);
         set_int_source_error(true);
         set_int_source_error_reason("Unable to parse interface definition of remote source");
 
+        // This line stands for the tracker's, by this remote's gate, then the limit across remotes
+        const auto repeat = repeat_due(kis_repeat_gate_kind::connect_error, get_source_error_reason());
+        remote_failure_logged = true;
+
         // The callback takes the tracker lock, which comes before ext_mutex
         lk.unlock();
 
-        if (const auto suppressed = remote_source_definition_log.due()) {
-            auto io = in_remote->get_io();
-            kis_log_limited_inject(fmt::format("Remote capture connection from {}",
-                        io != nullptr ? io->remote_addresss() : "an unknown peer"),
-                    "sent a source definition Kismet can't parse.", *suppressed, MSGFLAG_ERROR);
+        if (repeat) {
+            if (const auto suppressed = remote_source_definition_log.due_after_held(*repeat)) {
+                auto io = in_remote->get_io();
+                kis_log_limited_inject(fmt::format("Remote capture connection from {}",
+                            io != nullptr ? io->remote_addresss() : "an unknown peer"),
+                        "sent a source definition Kismet can't parse.", *suppressed, MSGFLAG_ERROR);
+            }
         }
 
         if (in_cb)
@@ -1039,10 +1080,15 @@ void kis_datasource::handle_error(const std::string& in_error) {
 
     kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource handle_error");
 
-    // A source failing the same way on every retry logs it once a minute; the remote limit
-    // across all remote sources applies after this source's own
-    const auto repeat = (!quiet_errors && in_error.length()) ? error_line_gate.due(in_error) :
-        std::optional<uint64_t>{};
+    // A source failing the same way on every retry or reconnect logs it once a minute; the
+    // remote limit across all remote sources applies after this source's own
+    const bool logs_error = !quiet_errors && in_error.length();
+    const auto repeat = logs_error ?
+        repeat_due(kis_repeat_gate_kind::error_line, in_error) : std::optional<uint64_t>{};
+
+    // This line (or its gate's count) stands for the tracker's failed-connect line, as a local
+    // source logs a failed open once
+    remote_failure_logged = remote_failure_logged || (logs_error && get_source_remote());
 
     if (repeat && get_source_remote()) {
         // Lines this source held back never reached the remote limit, so the counts add, and
@@ -2528,9 +2574,44 @@ void kis_datasource::publish_source_opened() {
 }
 
 void kis_datasource::note_source_opened() {
+    source_opened_once = true;
     error_line_gate.opened();
     source_error_gate.opened();
     retry_open_window.opened();
+
+    if (!remote_repeat_key.empty()) {
+        auto& gates = remote_gates();
+        kis_lock_guard<kis_mutex> lk(gates.mutex, "datasource note_source_opened remote gates");
+        gates.registry.opened(remote_repeat_key);
+    }
+}
+
+std::optional<uint64_t> kis_datasource::repeat_due(kis_repeat_gate_kind in_kind, const std::string& in_reason) {
+    if (remote_repeat_key.empty()) {
+        switch (in_kind) {
+            case kis_repeat_gate_kind::error_line:
+                return error_line_gate.due(in_reason);
+            case kis_repeat_gate_kind::source_error:
+                return source_error_gate.due(in_reason);
+            case kis_repeat_gate_kind::connect_error:
+                break;
+        }
+
+        return 0;
+    }
+
+    auto& gates = remote_gates();
+    kis_lock_guard<kis_mutex> lk(gates.mutex, "datasource repeat_due remote gates");
+    return gates.registry.due(remote_repeat_key, in_kind, in_reason);
+}
+
+std::optional<uint64_t> kis_datasource::remote_connect_error_due(const std::string& in_reason) {
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource remote_connect_error_due");
+
+    if (remote_failure_logged)
+        return std::nullopt;
+
+    return repeat_due(kis_repeat_gate_kind::connect_error, in_reason);
 }
 
 std::string kis_datasource::channel_key(const std::string& in_channel) const {
@@ -4892,14 +4973,25 @@ void kis_datasource::handle_source_error() {
         _MSG(alrt, MSGFLAG_ERROR);
     };
 
-    // Do nothing if we don't handle retry
+    // Do nothing if we don't handle retry.  handle_error has already marked the source
+    // stopped, so a remote alerts on every error, failed opens included, limited by its gate
+    // across reconnects, then by the limit across all remotes.
     if (get_source_remote()) {
-        if (get_source_running()) {
-            if (const auto repeat = source_error_gate.due(get_source_error_reason()))
-                raise_source_error(fmt::format("Source {} ({}) has encountered an error ({}).  "
-                    "Remote sources are not locally reconnected; waiting for the remote source "
-                    "to reconnect to resume capture.", get_source_name(), get_source_uuid(),
-                    get_source_error_reason()), *repeat);
+        if (const auto repeat = repeat_due(kis_repeat_gate_kind::source_error, get_source_error_reason())) {
+            // Alerts this remote held back never reached the shared limit, so the counts add
+            if (const auto suppressed = remote_source_alert_log.due_after_held(*repeat)) {
+                // A source whose first open failed is discarded, not kept to resume
+                if (source_opened_once)
+                    raise_source_error(fmt::format("Source {} ({}) has encountered an error ({}).  "
+                        "Remote sources are not locally reconnected; waiting for the remote source "
+                        "to reconnect to resume capture.", get_source_name(), get_source_uuid(),
+                        get_source_error_reason()), *suppressed);
+                else
+                    raise_source_error(fmt::format("Remote source {} ({}) could not be opened ({}) "
+                        "and was not added.  It is added when the remote capture tool connects "
+                        "and opens it successfully.", get_source_name(), get_source_uuid(),
+                        get_source_error_reason()), *suppressed);
+            }
         }
 
         set_int_source_running(false);

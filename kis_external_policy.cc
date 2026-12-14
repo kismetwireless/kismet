@@ -155,6 +155,118 @@ void kis_repeat_log_gate::reset() {
     reason_len_ = 0;
 }
 
+bool kis_repeat_log_gate::idle(int64_t now_s) const {
+    // Whatever the reason, or a pending open, the next one is logged with no count
+    return held_ == 0 && (!have_reason_ || now_s < last_s_ || now_s - last_s_ >= interval_s_);
+}
+
+bool kis_repeat_log_registry::expired(const entry& e, int64_t now_s) const {
+    if (now_s >= e.touched_s && now_s - e.touched_s >= held_expire_s)
+        return true;
+
+    for (const auto& g : e.gates)
+        if (!g.idle(now_s))
+            return false;
+
+    return true;
+}
+
+kis_repeat_log_registry::entry& kis_repeat_log_registry::find_or_add(std::string_view key, int64_t now_s) {
+    key = key.substr(0, std::min(key.size(), max_key_len));
+
+    if (auto i = entries_.find(key); i != entries_.end()) {
+        i->second.touched_s = now_s;
+        return i->second;
+    }
+
+    std::erase_if(entries_, [this, now_s](const auto& kv) { return expired(kv.second, now_s); });
+
+    if (entries_.size() >= max_entries_) {
+        auto oldest = entries_.begin();
+        for (auto i = entries_.begin(); i != entries_.end(); ++i)
+            if (i->second.touched_s < oldest->second.touched_s)
+                oldest = i;
+        entries_.erase(oldest);
+    }
+
+    const kis_repeat_log_gate g{interval_s_, stable_s_};
+
+    return entries_.emplace(std::string{key}, entry{{g, g, g}, now_s}).first->second;
+}
+
+std::optional<uint64_t> kis_repeat_log_registry::due(std::string_view key, kis_repeat_gate_kind kind,
+        std::string_view reason, int64_t now_s) {
+    const auto k = static_cast<size_t>(kind);
+
+    if (k >= gate_kinds)
+        return 0;
+
+    return find_or_add(key, now_s).gates[k].due(reason, now_s);
+}
+
+std::optional<uint64_t> kis_repeat_log_registry::due(std::string_view key, kis_repeat_gate_kind kind,
+        std::string_view reason) {
+    return due(key, kind, reason, monotonic_s());
+}
+
+void kis_repeat_log_registry::opened(std::string_view key, int64_t now_s) {
+    key = key.substr(0, std::min(key.size(), max_key_len));
+
+    auto i = entries_.find(key);
+    if (i == entries_.end())
+        return;
+
+    i->second.touched_s = now_s;
+    for (auto& g : i->second.gates)
+        g.opened(now_s);
+}
+
+void kis_repeat_log_registry::opened(std::string_view key) {
+    opened(key, monotonic_s());
+}
+
+namespace {
+    // "<length>:<text>", the text cut to max_len
+    void append_key_part(std::string& out, std::string_view part, size_t max_len) {
+        part = part.substr(0, std::min(part.size(), max_len));
+        out += std::to_string(part.size());
+        out += ':';
+        out.append(part.data(), part.size());
+    }
+}
+
+std::string kis_remote_repeat_key(std::string_view uuid, std::string_view type, std::string_view interface,
+        std::string_view peer) {
+    // Room for the prefixes and length digits within max_key_len
+    constexpr size_t max_uuid_len = 64;
+    constexpr size_t max_type_len = 48;
+    constexpr size_t max_interface_len = 128;
+    constexpr size_t max_peer_len = 48;
+
+    static_assert(5 + 2 * 4 + max_uuid_len + max_peer_len <= kis_repeat_log_registry::max_key_len);
+    static_assert(4 + 3 * 4 + max_type_len + max_interface_len + max_peer_len <= kis_repeat_log_registry::max_key_len);
+
+    std::string key;
+
+    // UUIDs can collide across hosts (serial-derived ones), so the peer address is part of
+    // the key too
+    if (!uuid.empty()) {
+        key = "uuid:";
+        append_key_part(key, uuid, max_uuid_len);
+        append_key_part(key, peer, max_peer_len);
+        return key;
+    }
+
+    // Without the port, keyless remotes of one type and interface behind one NAT address share
+    // a gate; that only merges their repeat counts
+    key = "def:";
+    append_key_part(key, type, max_type_len);
+    append_key_part(key, interface, max_interface_len);
+    append_key_part(key, peer, max_peer_len);
+
+    return key;
+}
+
 std::string kis_log_suppressed_note(uint64_t suppressed) {
     if (suppressed == 0)
         return {};

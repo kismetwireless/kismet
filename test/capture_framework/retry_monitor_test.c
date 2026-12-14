@@ -36,6 +36,8 @@
  *              ends it at once
  *   twice      the child ignores SIGTERM; a second SIGTERM kills it and ends the
  *              monitor without the grace
+ *   grow       the server drops each child at once: the next comes 5 s, then 10 s,
+ *              after (remote_backoff_test has the whole schedule)
  *
  * On Linux a monitor starts every capture child after the first by running this
  * binary again (--retry-child), unless no_new_privs or the like means a fresh start
@@ -103,19 +105,26 @@ static int failures = 0;
 enum test_case {
     CASE_TERM, CASE_KILL, CASE_CLEARED, CASE_OPENCLEAR, CASE_RESPAWN, CASE_BACKOFF,
     CASE_IGNORE, CASE_NOHUP, CASE_HANDLER, CASE_SIGINT, CASE_BLOCKED, CASE_FORKFAIL,
-    CASE_TWICE, CASE_XTERM, CASE_XKILL, CASE_XCLEARED, CASE_XBLOCKED, CASE_NNP, CASE_THREAD,
+    CASE_TWICE, CASE_GROW, CASE_XTERM, CASE_XKILL, CASE_XCLEARED, CASE_XBLOCKED, CASE_NNP, CASE_THREAD,
     CASE_XFAIL, CASE_MAX
 };
 
 static const char *case_names[CASE_MAX] = {
     "term", "kill", "cleared", "openclear", "respawn", "backoff", "ignore", "nohup",
-    "handler", "sigint", "blocked", "forkfail", "twice", "xterm", "xkill", "xcleared",
+    "handler", "sigint", "blocked", "forkfail", "twice", "grow", "xterm", "xkill", "xcleared",
     "xblocked", "nnp", "thread", "xfail"
 };
 
-/* The monitor gives up after this many fresh children fail in a row, 5 s apart */
+/* The monitor gives up after this many fresh children fail in a row, 5, 10 and 20 s
+ * after the first child */
 #define XFAIL_EXIT          3
-#define XFAIL_MS            16000
+#define XFAIL_MS            45000
+
+/* grow: children dropped at once come 5 s, then 10 s, after the last one ended */
+#define GROW1_MIN_MS        4500
+#define GROW1_MAX_MS        8000
+#define GROW2_MIN_MS        9500
+#define GROW2_MAX_MS        13500
 
 /* What a capture child started by running this binary again finds its case by */
 #define ENV_HELPER  "RMT_HELPER"
@@ -765,6 +774,31 @@ static void run_case(enum test_case tc) {
             pump(&s, 500);
             CHECK(s.accepted == 1);
             break;
+
+        case CASE_GROW: {
+            uint64_t gap;
+
+            drop_conns(&s);
+            t0 = now_ms();
+            child2 = next_child(&s, pid_rd, GROW1_MAX_MS);
+            gap = now_ms() - t0;
+            CHECK(child2 > 0 && gap >= GROW1_MIN_MS && gap < GROW1_MAX_MS);
+            fprintf(stderr, "case grow: second child after %llu ms\n", (unsigned long long) gap);
+            if (child2 <= 0)
+                break;
+            child = child2;
+
+            pump(&s, 200);
+            drop_conns(&s);
+            t0 = now_ms();
+            child2 = next_child(&s, pid_rd, GROW2_MAX_MS);
+            gap = now_ms() - t0;
+            CHECK(child2 > 0 && gap >= GROW2_MIN_MS && gap < GROW2_MAX_MS);
+            fprintf(stderr, "case grow: third child after %llu ms\n", (unsigned long long) gap);
+            if (child2 > 0)
+                child = child2;
+            break;
+        }
 
         case CASE_IGNORE:
             t0 = now_ms();

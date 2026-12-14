@@ -1008,8 +1008,20 @@ int cf_handler_ws_remote_connect(kis_capture_handler_t *caph);
  * dropped to the user counts against that user's RLIMIT_NPROC, which root ignored,
  * when it forks; and it exits after 3 fresh children in a row fail to start (exec
  * failed, or exit 255 from their own option checks), since it can't fork them instead.
+ *
+ * Between children the monitor waits cf_remote_retry_delay_ms: 5 s, doubling for each
+ * child in a row that ended within a minute of starting (a failed connect or open, or a
+ * source that fell over soon after), up to 60 s, and 5 s again after one that ran for a
+ * minute or more.
  */
 void cf_handler_remote_capture(kis_capture_handler_t *caph);
+
+/* The count of capture children in a row that ended within a minute of starting, after
+ * one that ran lived_ms; count is the count before it.  Saturates. */
+unsigned int cf_remote_retry_count(unsigned int count, uint64_t lived_ms);
+
+/* The retry monitor's wait before the next capture child, after count such children */
+unsigned int cf_remote_retry_delay_ms(unsigned int count);
 
 /* The daemon fork cf_handler_remote_capture starts with, for a capture tool which
  * has to fork its own processes after it and before the remote capture; only the
