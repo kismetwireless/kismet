@@ -5794,6 +5794,37 @@ static void *cf_ws_ipc_thread(void *arg) {
 
     return NULL;
 }
+
+/* lws 4.3 sends a close frame in a later service pass than the callback that asked for
+ * it, after the loop has seen shutdown */
+#define CF_WS_CLOSE_DRAIN_MS        250
+#define CF_WS_CLOSE_DRAIN_STEP_MS   2
+
+/* Service the context until the connection closes or the drain deadline passes.  Any
+ * timeout_ms >= 0 lets lws_service wait for its next timer or socket event, which can be
+ * seconds away, so poll with -1 and sleep between passes.  Like the main loop, never
+ * service again after a failure. */
+static void cf_ws_close_drain(kis_capture_handler_t *caph) {
+    uint64_t deadline = cf_mono_ms() + CF_WS_CLOSE_DRAIN_MS;
+    uint64_t now, step;
+
+    while (caph->lwsclientwsi != NULL) {
+        if (lws_service(caph->lwscontext, -1) < 0)
+            return;
+
+        if (caph->lwsclientwsi == NULL)
+            return;
+
+        now = cf_mono_ms();
+        if (now >= deadline)
+            return;
+
+        step = deadline - now;
+        if (step > CF_WS_CLOSE_DRAIN_STEP_MS)
+            step = CF_WS_CLOSE_DRAIN_STEP_MS;
+        usleep((useconds_t) (step * 1000));
+    }
+}
 #endif
 
 int cf_handler_loop(kis_capture_handler_t *caph) {
@@ -6135,6 +6166,11 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
             fprintf(stderr, "Datasource exiting libwebsocket loop\n");
         else
             fprintf(stderr, "FATAL:  Datasource exiting libwebsocket loop\n");
+
+        /* Let a close frame lws deferred go out; a connection still in its handshake has
+         * nothing to close and must not finish it here */
+        if (ret >= 0 && caph->lwsestablished)
+            cf_ws_close_drain(caph);
 
         pthread_mutex_lock(&(caph->handler_lock));
         caph->ipcthread_stop = 1;

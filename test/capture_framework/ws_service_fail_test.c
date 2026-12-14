@@ -646,7 +646,8 @@ static void run_case(int c) {
             CHECK(res.close_ms < CLOSE_MAX_MS);
             break;
         case CASE_SPUN:
-            /* T-369 changes the close path: recheck that spindown still reaches a service call */
+            /* Spindown reaches a service call through lws_cancel_service, EVENT_WAIT_CANCELLED
+             * and WRITEABLE; anything that sets shutdown directly removes that window */
             if (res.code == EXIT_BASE) {
                 fprintf(stderr, "FAIL spun: precondition: lws_service was never called while "
                         "spinning down, so the case tested nothing\n");
