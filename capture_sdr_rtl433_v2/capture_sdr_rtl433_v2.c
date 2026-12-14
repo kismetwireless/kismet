@@ -44,6 +44,7 @@
 #include <sys/capability.h>
 #endif
 
+#include <libusb.h>
 #include <rtl-sdr.h>
 
 #include "../capture_framework.h"
@@ -82,6 +83,12 @@ _Static_assert(RTL433_TUNER_UNKNOWN == RTLSDR_TUNER_UNKNOWN && RTL433_TUNER_E400
         RTL433_TUNER_FC2580 == RTLSDR_TUNER_FC2580 && RTL433_TUNER_R820T == RTLSDR_TUNER_R820T &&
         RTL433_TUNER_R828D == RTLSDR_TUNER_R828D, "tuner ids must match librtlsdr's");
 
+_Static_assert(RTL433_USB_ERROR_ACCESS == LIBUSB_ERROR_ACCESS &&
+        RTL433_USB_ERROR_NO_DEVICE == LIBUSB_ERROR_NO_DEVICE &&
+        RTL433_USB_ERROR_NOT_FOUND == LIBUSB_ERROR_NOT_FOUND &&
+        RTL433_USB_ERROR_BUSY == LIBUSB_ERROR_BUSY &&
+        RTL433_OPEN_NO_HANDLE == KIS_RTL433_OPEN_NO_HANDLE, "open error codes must match libusb's");
+
 typedef struct {
     kis_capture_handler_t *caph;
 
@@ -90,8 +97,11 @@ typedef struct {
     kis_rtl433_engine_t *eng;
     rtl433_acq_t *acq;
 
-    /* Written by the open, copied by the capture thread at the handoff */
+    /* Written by the open, copied by the capture thread at the handoff: the name, and the
+     * channels= entries the tuner refuses, reported once by the capture thread */
     char open_name[32];
+    uint32_t open_refused[RTL433_CHANNELS_MAX + 1];
+    unsigned int open_refused_count;
 
     /* Frequencies the channel callback posts for the capture thread, and the ones the
      * tuner refused */
@@ -129,6 +139,27 @@ typedef struct {
     int index;
     kis_rtl433_usb_id_t usb;
 } rtl433_dev_t;
+
+/* The open's choice of initial frequency, made by the engine once the tuner is known */
+typedef struct {
+    const rtl433_chanplan_t *plan;
+    int explicit_initial;
+    int tuner;
+    unsigned int picked;
+} rtl433_pick_t;
+
+static int pick_initial(void *ctx, int tuner, uint32_t *hz, char *err, size_t err_sz) {
+    rtl433_pick_t *pick = (rtl433_pick_t *) ctx;
+
+    pick->tuner = tuner;
+
+    if (rtl433_chanplan_pick(pick->plan, pick->explicit_initial, tuner, &pick->picked, err,
+                err_sz) < 0)
+        return -1;
+
+    *hz = pick->plan->hz[pick->picked];
+    return 0;
+}
 
 static int serial_by_index(void *ctx, int i, char *serial) {
     char manuf[RTL433_SERIAL_MAX];
@@ -470,6 +501,7 @@ static int hop_service(local_rtl433_t *local, kis_rtl433_engine_t *eng, rtl433_a
     kis_capture_handler_t *caph = local->caph;
     rtl433_hop_state_t *hop = &local->hop;
     char errstr[STATUS_MAX];
+    char text[256];
     uint32_t want = 0;
     uint32_t cur = kis_rtl433_engine_frequency(eng);
     rtl433_retune_t r;
@@ -513,6 +545,18 @@ static int hop_service(local_rtl433_t *local, kis_rtl433_engine_t *eng, rtl433_a
                         "while it retunes", local->name, (unsigned long long) hop->took_ms);
                 cf_send_message(caph, errstr, MSGFLAG_INFO);
             }
+            return 0;
+
+        case RTL433_RETUNE_REFUSED:
+            /* Nothing was touched; once per frequency until it expires from the bad set */
+            if (!rtl433_tuner_refusal(local->tuner, want, text, sizeof(text)))
+                snprintf(text, sizeof(text), "%.6fMHz can't be tuned", (double) want / 1000000.0);
+            snprintf(errstr, STATUS_MAX, "%s %s; it stays on %.6fMHz, the source's current "
+                    "channel may show %.6fMHz until the next change, and %.6fMHz is skipped for "
+                    "%u minutes", local->name, text, (double) cur / 1000000.0,
+                    (double) want / 1000000.0, (double) want / 1000000.0,
+                    RTL433_HOP_BAD_EXPIRE_MS / 60000u);
+            cf_send_message(caph, errstr, MSGFLAG_INFO);
             return 0;
 
         case RTL433_RETUNE_BAD_FREQ:
@@ -605,6 +649,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     char err[STATUS_MAX];
     char buf[STATUS_MAX];
     rtl433_chanplan_t *plan = NULL;
+    rtl433_pick_t pick;
     char *val = NULL;
     char *chan = NULL;
     char *chans = NULL;
@@ -612,6 +657,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     unsigned int i;
     uint32_t freq;
     int ppm = 0;
+    uint64_t now_ms;
 
     *ret_spectrum = NULL;
     *ret_interface = cf_params_interface_new();
@@ -703,6 +749,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     kis_rtl433_engine_opts_init(&opts);
     opts.frequency = freq;
 
+    memset(&pick, 0, sizeof(pick));
+    pick.plan = plan;
+    pick.explicit_initial = chan != NULL;
+    pick.picked = plan->initial;
+    opts.pick_freq = pick_initial;
+    opts.pick_ctx = &pick;
+
     if ((val_len = cf_find_flag(&val, "protocols", definition)) > 0) {
         if (rtl433_parse_protocols(val, (size_t) val_len, kis_rtl433_decoder_count(), &protos,
                     msg, STATUS_MAX) < 0)
@@ -714,7 +767,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     }
 
     /* The channels= entries as written, so the server's list merges them without
-     * duplicates, and the initial frequency as the current channel */
+     * duplicates, and (after the open) the initial frequency as the current channel */
     (*ret_interface)->channels = (char **) calloc(plan->count, sizeof(char *));
     if ((*ret_interface)->channels == NULL) {
         snprintf(msg, STATUS_MAX, "Out of memory");
@@ -727,10 +780,6 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             goto fail;
         }
     }
-    if (((*ret_interface)->chanset = strdup(plan->name[plan->initial])) == NULL) {
-        snprintf(msg, STATUS_MAX, "Out of memory");
-        goto fail;
-    }
 
     eng = kis_rtl433_engine_new(&opts, record_cb, local, err, sizeof(err));
     if (eng == NULL) {
@@ -740,8 +789,26 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     if (kis_rtl433_engine_open_sdr(eng, (unsigned int) dev.index, &dev.usb, gain, ppm,
                 err, sizeof(err)) < 0) {
-        snprintf(buf, STATUS_MAX, "%s %s", name, err);
-        open_failed_msg(eng, msg, buf);
+        const char *cause = rtl433_open_error_cause(kis_rtl433_engine_open_rc(eng));
+
+        /* A named cause says it all; rtl_433's log lines only repeat that the open failed */
+        if (cause != NULL) {
+            snprintf(msg, STATUS_MAX, "%s rtl_433: could not open rtl-sdr device %d: %s", name,
+                    dev.index, cause);
+        } else {
+            snprintf(buf, STATUS_MAX, "%s %s", name, err);
+            open_failed_msg(eng, msg, buf);
+        }
+        goto fail;
+    }
+
+    if (pick.picked >= plan->count) {
+        snprintf(msg, STATUS_MAX, "%s rtl_433: no frequency was chosen", name);
+        goto fail;
+    }
+
+    if (((*ret_interface)->chanset = strdup(plan->name[pick.picked])) == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
         goto fail;
     }
 
@@ -754,11 +821,16 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if (drop_after_open(local, msg, name) < 0)
         goto fail;
 
-    free(plan);
-    plan = NULL;
-
-    /* A request left from an earlier open in this process must not retune this one */
+    /* A request left from an earlier open in this process must not retune this one.  Then
+     * the entries the tuner refuses are bad from the start: the channel callback refuses
+     * them, so the server's hop list and channel sets drop them until they expire. */
     rtl433_hop_clear(&local->hopbox);
+
+    now_ms = rtl433_now_ms();
+    for (i = 0; i < plan->count; i++) {
+        if (rtl433_tuner_refuses(pick.tuner, plan->hz[i]))
+            rtl433_hop_bad_add(&local->hopbox, plan->hz[i], now_ms);
+    }
 
     /* The capture thread takes these.  If it can't be launched the helper is already
      * going down or spins down, and the device goes with the process; it is never
@@ -767,7 +839,15 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     local->eng = eng;
     local->acq = acq;
     snprintf(local->open_name, sizeof(local->open_name), "%s", name);
+    local->open_refused_count = 0;
+    for (i = 0; i < plan->count && i < RTL433_CHANNELS_MAX + 1; i++) {
+        if (rtl433_tuner_refuses(pick.tuner, plan->hz[i]))
+            local->open_refused[local->open_refused_count++] = plan->hz[i];
+    }
     pthread_mutex_unlock(&local->lock);
+
+    free(plan);
+    plan = NULL;
 
     return 1;
 
@@ -784,6 +864,9 @@ void capture_thread(kis_capture_handler_t *caph) {
     rtl433_acq_t *acq;
     rtl433_slot_t slot;
     char errstr[STATUS_MAX];
+    char text[256];
+    uint32_t refused[RTL433_CHANNELS_MAX + 1];
+    unsigned int refused_count, i;
     int loop_rc = 0;
     int hop_rc = 0;
     int r;
@@ -799,6 +882,9 @@ void capture_thread(kis_capture_handler_t *caph) {
     local->eng = NULL;
     local->acq = NULL;
     snprintf(local->name, sizeof(local->name), "%s", local->open_name);
+    refused_count = local->open_refused_count;
+    memcpy(refused, local->open_refused, refused_count * sizeof(refused[0]));
+    local->open_refused_count = 0;
     pthread_mutex_unlock(&local->lock);
 
     if (eng == NULL || acq == NULL) {
@@ -822,6 +908,14 @@ void capture_thread(kis_capture_handler_t *caph) {
     local->range_warned_count = 0;
 
     drain_logs(local, eng);
+
+    for (i = 0; i < refused_count; i++) {
+        if (rtl433_tuner_refusal(local->tuner, refused[i], text, sizeof(text))) {
+            snprintf(errstr, STATUS_MAX, "%s %s; it is skipped for %u minutes", local->name,
+                    text, RTL433_HOP_BAD_EXPIRE_MS / 60000u);
+            cf_send_message(caph, errstr, MSGFLAG_INFO);
+        }
+    }
 
     /* The open's frequency; a channel set before the first read warns on its retune */
     warn_range(local, kis_rtl433_engine_frequency(eng));

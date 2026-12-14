@@ -101,6 +101,8 @@ typedef enum {
                                        loop may still run if closing was seen first) */
     RTL433_RETUNE_RESET = 9,        /* tuned, but the buffer reset failed; back on the old
                                        frequency, reading; not added to the bad set */
+    RTL433_RETUNE_REFUSED = 10,     /* the tuner can't lock it (rtl433_tuner_refuses);
+                                       nothing touched; hop_step adds it to the bad set */
 } rtl433_retune_t;
 
 /* Non-zero when the helper is closing or shutting down */
@@ -135,9 +137,10 @@ typedef struct {
 void rtl433_hop_state_init(rtl433_hop_state_t *st);
 
 /* The capture loop's check, between buffers: a pending request, once min_ms has passed
- * since the last retune, goes to rtl433_retune unless it is the current frequency or in
- * the box's bad set.  want and from_set get the request; took_ms and the totals cover
- * the retune. */
+ * since the last retune, goes to rtl433_retune unless it is the current frequency, in
+ * the box's bad set, or one the tuner refuses (added to the bad set; no time, retune or
+ * settle counted).  want and from_set get the request; took_ms and the totals cover the
+ * retune. */
 rtl433_retune_t rtl433_hop_step(rtl433_hop_state_t *st, rtl433_hop_box_t *box,
         rtl433_acq_t *acq, kis_rtl433_engine_t *eng, unsigned int stop_ms,
         rtl433_hop_stop_fn should_stop, void *ctx, uint32_t *want);

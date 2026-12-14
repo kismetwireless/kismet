@@ -437,19 +437,24 @@ typedef struct {
     const char *text;
     uint32_t lo[2];
     uint32_t hi[2];
+    /* Refused above this (0: never), see rtl433_tuner_refuses */
+    uint32_t refuse_above;
 } tuner_range_t;
 
 /* The tuners' usual ranges (rtl-sdr.com and osmocom docs, not verified on hardware), for
- * warnings only; a 0 hi ends the list */
+ * warnings; a 0 hi ends the list.  The R82XX limit is librtlsdr 0.6.0's VCO limit, 1770 MHz,
+ * less the 3.57 MHz IF it uses at the default bandwidth. */
 static const tuner_range_t tuner_ranges[] = {
     { RTL433_TUNER_E4000, "E4000 (52 to 1100 and 1250 to 2200 MHz)",
-        { 52000000u, 1250000000u }, { 1100000000u, 2200000000u } },
-    { RTL433_TUNER_FC0012, "FC0012 (22 to 948.6 MHz)", { 22000000u, 0 }, { 948600000u, 0 } },
-    { RTL433_TUNER_FC0013, "FC0013 (22 to 1100 MHz)", { 22000000u, 0 }, { 1100000000u, 0 } },
+        { 52000000u, 1250000000u }, { 1100000000u, 2200000000u }, 0 },
+    { RTL433_TUNER_FC0012, "FC0012 (22 to 948.6 MHz)", { 22000000u, 0 }, { 948600000u, 0 }, 0 },
+    { RTL433_TUNER_FC0013, "FC0013 (22 to 1100 MHz)", { 22000000u, 0 }, { 1100000000u, 0 }, 0 },
     { RTL433_TUNER_FC2580, "FC2580 (146 to 308 and 438 to 924 MHz)",
-        { 146000000u, 438000000u }, { 308000000u, 924000000u } },
-    { RTL433_TUNER_R820T, "R820T (24 to 1766 MHz)", { 24000000u, 0 }, { 1766000000u, 0 } },
-    { RTL433_TUNER_R828D, "R828D (24 to 1766 MHz)", { 24000000u, 0 }, { 1766000000u, 0 } },
+        { 146000000u, 438000000u }, { 308000000u, 924000000u }, 0 },
+    { RTL433_TUNER_R820T, "R820T (24 to 1766 MHz)", { 24000000u, 0 }, { 1766000000u, 0 },
+        1766000000u },
+    { RTL433_TUNER_R828D, "R828D (24 to 1766 MHz)", { 24000000u, 0 }, { 1766000000u, 0 },
+        1766000000u },
 };
 
 static const tuner_range_t *tuner_find(int tuner) {
@@ -482,6 +487,71 @@ const char *rtl433_tuner_range(int tuner) {
     const tuner_range_t *t = tuner_find(tuner);
 
     return t != NULL ? t->text : "unknown tuner";
+}
+
+int rtl433_tuner_refuses(int tuner, uint32_t hz) {
+    const tuner_range_t *t = tuner_find(tuner);
+
+    return t != NULL && t->refuse_above != 0 && hz > t->refuse_above;
+}
+
+int rtl433_tuner_refusal(int tuner, uint32_t hz, char *msg, size_t msg_sz) {
+    if (!rtl433_tuner_refuses(tuner, hz))
+        return 0;
+
+    snprintf(msg, msg_sz, "%.6fMHz is above what this rtl-sdr's tuner, %s, can tune; "
+            "librtlsdr can report success there with the PLL unlocked, receiving nothing",
+            (double) hz / 1000000.0, rtl433_tuner_range(tuner));
+    return 1;
+}
+
+int rtl433_chanplan_pick(const rtl433_chanplan_t *plan, int explicit_initial, int tuner,
+        unsigned int *idx, char *err, size_t err_sz) {
+    unsigned int i;
+
+    if (plan->count == 0 || plan->count > RTL433_CHANNELS_MAX + 1 || plan->initial >= plan->count)
+        return fail(err, err_sz, "No frequency to tune");
+
+    if (!rtl433_tuner_refuses(tuner, plan->hz[plan->initial])) {
+        *idx = plan->initial;
+        return 0;
+    }
+
+    if (explicit_initial) {
+        rtl433_tuner_refusal(tuner, plan->hz[plan->initial], err, err_sz);
+        return -1;
+    }
+
+    for (i = 0; i < plan->count; i++) {
+        if (!rtl433_tuner_refuses(tuner, plan->hz[i])) {
+            *idx = i;
+            return 0;
+        }
+    }
+
+    snprintf(err, err_sz, "Every channel is above what this rtl-sdr's tuner, %s, can tune; "
+            "librtlsdr can report success there with the PLL unlocked, receiving nothing",
+            rtl433_tuner_range(tuner));
+    return -1;
+}
+
+const char *rtl433_open_error_cause(int rc) {
+    switch (rc) {
+        case RTL433_USB_ERROR_BUSY:
+            return "in use by another program (rtl_433, rtl_tcp, dump1090, another Kismet "
+                "source) or held by the dvb_usb_rtl28xxu kernel driver";
+        case RTL433_USB_ERROR_ACCESS:
+            return "no permission to open it; install the rtl-sdr udev rules or run as a user "
+                "in the group they name";
+        case RTL433_USB_ERROR_NO_DEVICE:
+        case RTL433_USB_ERROR_NOT_FOUND:
+            return "it was removed";
+        case RTL433_OPEN_NO_HANDLE:
+            return "the dvb_usb_rtl28xxu kernel driver holds it and librtlsdr could not detach "
+                "it; unload or blacklist that module";
+        default:
+            return NULL;
+    }
 }
 
 int rtl433_tuner_warning(int tuner, uint32_t hz, char *msg, size_t msg_sz) {

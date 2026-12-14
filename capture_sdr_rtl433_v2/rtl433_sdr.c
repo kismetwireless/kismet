@@ -26,6 +26,13 @@
 int kis_rtl433_sdr_usb_strings(sdr_dev_t *dev, char *manuf, char *product, char *serial);
 int kis_rtl433_sdr_cancel(sdr_dev_t *dev);
 int kis_rtl433_sdr_tuner(sdr_dev_t *dev);
+int kis_rtl433_sdr_has_device(sdr_dev_t *dev);
+
+/* sdr_open_rtl hands back a struct without a librtlsdr device when rtlsdr_open returned 0
+ * without one (a failed kernel driver detach) */
+int kis_rtl433_sdr_has_device(sdr_dev_t *dev) {
+    return dev != NULL && dev->rtlsdr_dev != NULL;
+}
 
 /* librtlsdr's enum rtlsdr_tuner, RTLSDR_TUNER_UNKNOWN (0) without a device */
 int kis_rtl433_sdr_tuner(sdr_dev_t *dev) {

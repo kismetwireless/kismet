@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "rtl433_hop.h"
+#include "rtl433_opts.h"
 
 void rtl433_hop_box_init(rtl433_hop_box_t *box) {
     memset(box, 0, sizeof(*box));
@@ -131,6 +132,9 @@ rtl433_retune_t rtl433_retune(rtl433_acq_t *acq, kis_rtl433_engine_t *eng, uint3
     if (want == cur)
         return RTL433_RETUNE_SAME;
 
+    if (rtl433_tuner_refuses(kis_rtl433_engine_tuner(eng), want))
+        return RTL433_RETUNE_REFUSED;
+
     if ((*should_stop)(ctx))
         return RTL433_RETUNE_CLOSING;
 
@@ -189,6 +193,12 @@ rtl433_retune_t rtl433_hop_step(rtl433_hop_state_t *st, rtl433_hop_box_t *box,
 
     if (rtl433_hop_bad_has(box, hz, start))
         return RTL433_RETUNE_SKIPPED;
+
+    /* Before the stop, so a frequency the tuner can't lock costs no blind time */
+    if (rtl433_tuner_refuses(kis_rtl433_engine_tuner(eng), hz)) {
+        rtl433_hop_bad_add(box, hz, start);
+        return RTL433_RETUNE_REFUSED;
+    }
 
     r = rtl433_retune(acq, eng, hz, start + stop_ms, should_stop, ctx);
 
