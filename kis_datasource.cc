@@ -39,6 +39,8 @@
 #include <string_view>
 #include <utility>
 
+static_assert(datasource_channel_lock::channel_max_len == kis_external_interface::capture_channel_max_len);
+
 namespace {
     // Lines a remote source causes.  A remote can connect again and again, as the same source
     // or as a new one, so each kind is limited across all remote sources; the burst keeps the
@@ -678,51 +680,243 @@ void kis_datasource::set_channel(std::string in_channel, unsigned int in_transac
         return;
     }
 
-    send_configure_channel(in_channel, in_transaction, in_cb);
+    // Marked under the same hold of ext_mutex as the send, so the answer can't come first
+    const auto sent_seqno = send_configure_channel(in_channel, in_transaction, in_cb);
+    attach_channel_command(sent_seqno, datasource_channel_lock::fixed_request(in_channel));
 }
 
 void kis_datasource::reapply_channel_config() {
+    if (send_channel_restore(false))
+        return;
+
     // The tracker skips sources that aren't running, so one whose first open failed (or whose
     // hop options were changed since) has no hop decision to send again: let the tracker make it
     // and split the source with its peers.  If it doesn't hop, send the channel as before.
-    if (!hop_calculated) {
-        auto builder = get_source_builder();
-        auto datasourcetracker = Globalreg::fetch_global_as<datasource_tracker>();
+    auto datasourcetracker = Globalreg::fetch_global_as<datasource_tracker>();
 
-        if (builder != nullptr && builder->get_hop_capable() && channel_control_available() &&
-                datasourcetracker != nullptr) {
-            // The tracker takes dst_lock, which orders before ext_mutex; a caller holding
-            // ext_mutex (the error retry timer, around an open that answers at once) gets
-            // this from the io context instead
-            if (ext_mutex.owned_by_this_thread()) {
-                auto self = weak_from_this().lock();
+    if (datasourcetracker != nullptr) {
+        // The tracker takes dst_lock, which orders before ext_mutex; a caller holding
+        // ext_mutex (the error retry timer, around an open that answers at once) gets
+        // this from the io context instead
+        if (ext_mutex.owned_by_this_thread()) {
+            auto self = weak_from_this().lock();
 
-                if (self != nullptr) {
-                    boost::asio::post(Globalreg::globalreg->io, [self]() {
-                            std::static_pointer_cast<kis_datasource>(self)->reapply_channel_config();
-                        });
-                    return;
-                }
-            } else if (datasourcetracker->calculate_source_hopping(
-                        std::static_pointer_cast<kis_datasource>(shared_from_this()))) {
+            if (self != nullptr) {
+                boost::asio::post(Globalreg::globalreg->io, [self]() {
+                        std::static_pointer_cast<kis_datasource>(self)->reapply_channel_config();
+                    });
                 return;
             }
+        } else if (datasourcetracker->calculate_source_hopping(
+                    std::static_pointer_cast<kis_datasource>(shared_from_this()))) {
+            return;
         }
     }
 
-    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource reapply_channel_config");
+    send_channel_restore(true);
+}
 
-    if (get_source_hopping()) {
-        // Reset the channel hop if we're hopping
-        set_channel_hop(get_source_hop_rate(),
-                get_source_hop_vec(),
-                get_source_hop_shuffle(),
-                get_source_hop_offset(),
-                0, NULL);
-    } else if (get_source_channel() != "") {
-        // Reset the fixed channel if we have one
-        set_channel(get_source_channel(), 0, NULL);
+// Clears the send mode however the setter returns
+struct kis_datasource::send_mode_scope {
+    channel_send_mode& mode;
+
+    send_mode_scope(channel_send_mode& in_mode, channel_send_mode in_set) : mode{in_mode} {
+        mode = in_set;
     }
+
+    ~send_mode_scope() {
+        mode = channel_send_mode::record;
+    }
+};
+
+bool kis_datasource::send_channel_restore(bool in_hop_decided) {
+    using datasource_channel_lock::restore_action;
+
+    kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource send_channel_restore");
+
+    const auto builder = get_source_builder();
+    const bool chanctl = channel_control_available();
+    const bool can_hop = builder != nullptr && builder->get_hop_capable() && chanctl &&
+        Globalreg::fetch_global_as<datasource_tracker>() != nullptr;
+
+    const auto plan = [&]() {
+        return datasource_channel_lock::plan_restore(channel_request.k, chanctl, in_hop_decided || hop_calculated,
+                can_hop, restores_fixed_channel(), get_source_hopping(), get_source_channel() != "");
+    };
+
+    auto action = plan();
+    std::optional<std::string> dropped;
+
+    // A request whose restores keep going unanswered is dropped before another attempt
+    if (action == restore_action::send_fixed || action == restore_action::send_hop) {
+        dropped = take_restore_attempt();
+
+        if (dropped.has_value())
+            action = plan();
+    }
+
+    // Copied: the setters below are virtual, and the request may be replaced once they return
+    const auto req = channel_request;
+
+    switch (action) {
+        case restore_action::decide_hopping:
+            if (dropped.has_value()) {
+                lk.unlock();
+                _MSG_ERROR("{}", *dropped);
+            }
+            return false;
+        case restore_action::send_fixed: {
+            // No callback: a refusal is counted where its report is handled, and a cancel or
+            // timeout isn't a refusal
+            send_mode_scope scope(channel_send, channel_send_mode::restore);
+            set_channel(req.channel, 0, nullptr);
+            break;
+        }
+        case restore_action::send_hop: {
+            send_mode_scope scope(channel_send, channel_send_mode::restore);
+            set_channel_hop(req.rate, req.hop_list, req.shuffle, req.offset, 0, nullptr);
+            break;
+        }
+        case restore_action::resend_reported_hop: {
+            send_mode_scope scope(channel_send, channel_send_mode::resend);
+            set_channel_hop(get_source_hop_rate(), get_source_hop_vec(), get_source_hop_shuffle(),
+                    get_source_hop_offset(), 0, nullptr);
+            break;
+        }
+        case restore_action::resend_reported_channel: {
+            send_mode_scope scope(channel_send, channel_send_mode::resend);
+            set_channel(get_source_channel(), 0, nullptr);
+            break;
+        }
+        case restore_action::none:
+            break;
+    }
+
+    if (dropped.has_value()) {
+        lk.unlock();
+        _MSG_ERROR("{}", *dropped);
+    }
+
+    return true;
+}
+
+bool kis_datasource::restore_hop_request(std::optional<unsigned int> in_offset) {
+    kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource restore_hop_request");
+
+    if (channel_request.k != datasource_channel_lock::kind::hop || !channel_control_available())
+        return false;
+
+    if (auto dropped = take_restore_attempt(); dropped.has_value()) {
+        lk.unlock();
+        _MSG_ERROR("{}", *dropped);
+        return false;
+    }
+
+    const auto req = channel_request;
+
+    send_mode_scope scope(channel_send, channel_send_mode::restore);
+    set_channel_hop(req.rate, req.hop_list, req.shuffle, in_offset.value_or(req.offset), 0, nullptr);
+
+    return true;
+}
+
+datasource_channel_lock::request kis_datasource::get_channel_request() {
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource get_channel_request");
+    return channel_request;
+}
+
+datasource_channel_lock::kind kis_datasource::get_channel_request_kind() {
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource get_channel_request_kind");
+    return channel_request.k;
+}
+
+bool kis_datasource::restores_channel_on_reconnect() {
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource restores_channel_on_reconnect");
+    return datasource_channel_lock::remote_reconnect_restores(channel_request.k, restores_fixed_channel());
+}
+
+std::string kis_datasource::describe_channel_request() const {
+    if (channel_request.k == datasource_channel_lock::kind::fixed)
+        return fmt::format("channel {}", clean_capture_text(channel_request.channel));
+
+    return "its hop pattern";
+}
+
+std::optional<std::string> kis_datasource::take_restore_attempt() {
+    if (!channel_restore_refusals.attempt(channel_request_gen))
+        return std::nullopt;
+
+    const auto what = describe_channel_request();
+
+    clear_channel_request();
+
+    return fmt::format("Source '{}' could not go back to {} after re-opening {} times (the capture "
+            "tool stopped or did not answer); it is no longer restored, and the source opens as "
+            "configured", get_source_name(), what,
+            datasource_channel_lock::restore_refusals::attempts_to_clear);
+}
+
+void kis_datasource::attach_channel_command(uint32_t in_seqno,
+        std::optional<datasource_channel_lock::request> in_request) {
+    if (in_seqno == 0)
+        return;
+
+    auto ci = command_ack_map.find(in_seqno);
+    if (ci == command_ack_map.end())
+        return;
+
+    switch (channel_send) {
+        case channel_send_mode::record:
+            ci->second->on_success = std::move(in_request);
+            break;
+        case channel_send_mode::restore:
+            ci->second->restore_gen = channel_request_gen;
+            break;
+        case channel_send_mode::resend:
+            break;
+    }
+}
+
+std::optional<std::string> kis_datasource::channel_command_reported(const tracked_command& in_cmd,
+        bool in_success, const std::string& in_msg) {
+    if (in_cmd.restore_gen.has_value()) {
+        const auto gen = *in_cmd.restore_gen;
+
+        // A newer request replaced the one restored
+        if (gen != channel_request_gen)
+            return std::nullopt;
+
+        if (in_success) {
+            channel_restore_refusals.accepted(gen);
+            return std::nullopt;
+        }
+
+        if (!channel_restore_refusals.refused(gen))
+            return std::nullopt;
+
+        const auto what = describe_channel_request();
+
+        clear_channel_request();
+
+        return fmt::format("Source '{}' could not go back to {} after re-opening, twice ({}); it is "
+                "no longer restored, and the source opens as configured", get_source_name(), what,
+                in_msg.empty() ? "no reason given" : in_msg);
+    }
+
+    if (in_success && in_cmd.on_success.has_value()) {
+        channel_request = *in_cmd.on_success;
+        channel_request_gen++;
+    }
+
+    return std::nullopt;
+}
+
+void kis_datasource::clear_channel_request() {
+    if (channel_request.k == datasource_channel_lock::kind::none)
+        return;
+
+    channel_request = {};
+    channel_request_gen++;
 }
 
 void kis_datasource::set_channel_hop(double in_rate, std::vector<std::string> in_chans,
@@ -807,9 +1001,16 @@ void kis_datasource::set_channel_hop(double in_rate,
     if (hop_sync && hop_sync_asked == 0)
         hop_sync_asked = (time_t) Globalreg::globalreg->last_tv_sec;
 
-    // Generate the command and send it
-    send_configure_channel_hop(in_rate, in_chans, in_shuffle, in_offt,
+    // Generate the command and send it, and mark it under the same hold of ext_mutex
+    const auto sent_seqno = send_configure_channel_hop(in_rate, in_chans, in_shuffle, in_offt,
             in_transaction, in_cb);
+
+    // The request is built only for a command it records
+    if (sent_seqno != 0 && channel_send == channel_send_mode::record)
+        attach_channel_command(sent_seqno, datasource_channel_lock::hop_request(in_rate,
+                    std::vector<std::string>(in_chans->begin(), in_chans->end()), in_shuffle, in_offt));
+    else
+        attach_channel_command(sent_seqno, std::nullopt);
 }
 
 bool kis_datasource::get_helper_not_syncing() const {
@@ -867,6 +1068,10 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
     provisional_uuid = false;
     remote_failure_logged = false;
 
+    // The hop options the source opened with before: this remote's last connect, or a local
+    // source it takes over
+    const auto previous_hop_opts = parsed_hop_opts;
+
     // Populate our local info about the interface; a failed parse still sets the interface
     const bool parsed = parse_source_definition(in_definition);
 
@@ -907,6 +1112,12 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
 
         return;
     }
+
+    // A remote restarted with other hop options was re-specified there; it decides afresh.
+    // Compared by this definition's own options: the merged ones keep options an earlier
+    // definition had and this one dropped.
+    if (datasource_channel_lock::hop_options_changed(previous_hop_opts, parsed_hop_opts))
+        clear_channel_request();
 
     if (has_definition_opt("metagps")) {
         auto gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
@@ -1405,6 +1616,19 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
         source_definition_opts[o.first] = o.second;
     }
 
+    // The same fold over this definition alone, without what earlier ones left in the merge
+    {
+        auto fresh = def.has_options() ? def.last_wins_map() : std::map<std::string, std::string>{};
+
+        for (const auto& o : source_append_opts)
+            fresh.emplace(o.first, o.second);
+
+        for (const auto& o : source_override_opts)
+            fresh[o.first] = o.second;
+
+        parsed_hop_opts = datasource_channel_lock::hop_options(fresh);
+    }
+
     set_int_source_definition(generate_source_definition());
 
     // Set some basic options
@@ -1487,24 +1711,15 @@ bool kis_datasource::append_source_definition(const std::string& in_key,
 
 void kis_datasource::update_source_definition(const std::string& in_key,
         const std::string& in_data) {
-    // Options the tracker decides hopping and the channel split from
-    static constexpr std::string_view hop_definition_keys[] = {
-        "channel_hop", "channel_hoprate", "channels", "channel", "add_channels",
-        "block_channels", "split_same_sources"
-    };
-
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource update_interface");
 
     const auto key = str_lower(in_key);
 
-    // A changed hop option makes the next open decide hopping again; any other override keeps
-    // the hop state (an API-set rate) the source restores
-    for (const auto& k : hop_definition_keys) {
-        if (key == k) {
-            if (get_definition_opt(key) != in_data)
-                hop_calculated = false;
-            break;
-        }
+    // A changed hop option makes the next open decide hopping again, instead of restoring the
+    // channel or hop pattern set before; any other override keeps them
+    if (datasource_channel_lock::is_hop_definition_key(key) && get_definition_opt(key) != in_data) {
+        hop_calculated = false;
+        clear_channel_request();
     }
 
     source_override_opts[key] = in_data;
@@ -2425,7 +2640,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
         if (mpack_tree_error(&tree) != mpack_ok) {
             _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
             trigger_error("invalid v3 CONFIGUREREPORT");
-            handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+            handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
             return;
         }
 
@@ -2433,9 +2648,20 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
     }
 
     if (code == 0) {
+        // Looked up first: the error cancels every pending command
+        std::optional<std::string> dropped;
+        if (auto ci = command_ack_map.find(report_seqno); ci != command_ack_map.end())
+            dropped = channel_command_reported(*ci->second, false, msg);
+
         trigger_error(msg);
         set_int_source_error_reason(msg);
         handle_configsource_report_v3_callback(report_seqno, code, lock, msg);
+
+        if (dropped.has_value()) {
+            lock.unlock();
+            _MSG_ERROR("{}", *dropped);
+        }
+
         return;
     }
 
@@ -2449,7 +2675,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
         if (mpack_tree_error(&tree) != mpack_ok || !capture_id_ok(chan_s, chan_sz, capture_channel_max_len)) {
             _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
             trigger_error("invalid v3 CONFIGUREREPORT");
-            handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+            handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
             return;
         }
 
@@ -2463,7 +2689,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
         if (mpack_tree_error(&tree) != mpack_ok) {
             _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
             trigger_error("invalid v3 CONFIGUREREPORT");
-            handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+            handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
             return;
         }
 
@@ -2478,7 +2704,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
                 trigger_error("invalid v3 CONFIGUREREPORT");
-                handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+                handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
                 return;
             }
 
@@ -2497,7 +2723,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
                 trigger_error("invalid v3 CONFIGUREREPORT");
-                handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+                handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
                 return;
             }
 
@@ -2512,7 +2738,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
                 trigger_error("invalid v3 CONFIGUREREPORT");
-                handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+                handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
                 return;
             }
 
@@ -2525,7 +2751,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
                 trigger_error("invalid v3 CONFIGUREREPORT");
-                handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+                handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
                 return;
             }
 
@@ -2538,7 +2764,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
                 trigger_error("invalid v3 CONFIGUREREPORT");
-                handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+                handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
                 return;
             }
 
@@ -2552,7 +2778,7 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
                 if (mpack_tree_error(&tree) != mpack_ok || !capture_id_ok(chan_s, chan_sz, capture_channel_max_len)) {
                     _MSG_ERROR("Kismet datasource got malformed v3 CONFIGUREREPORT");
                     trigger_error("invalid v3 CONFIGUREREPORT");
-                    handle_configsource_report_v3_callback(report_seqno, 1, lock, "invalid v3 CONFIGUREREPORT");
+                    handle_configsource_report_v3_callback(report_seqno, 0, lock, "invalid v3 CONFIGUREREPORT");
                     return;
                 }
 
@@ -2562,6 +2788,10 @@ void kis_datasource::handle_packet_configure_report_v3(uint32_t seqno, uint16_t 
             set_int_source_hop_list(chans);
         }
     }
+
+    // Recorded before the callback, so a caller told it worked finds it kept
+    if (auto ci = command_ack_map.find(report_seqno); ci != command_ack_map.end())
+        channel_command_reported(*ci->second, true, msg);
 
     handle_configsource_report_v3_callback(report_seqno, code, lock, msg);
 }
@@ -3564,7 +3794,8 @@ unsigned int kis_datasource::send_configure_channel_v3(const std::string& in_cha
     cmd->configure_cb = in_cb;
     command_ack_map.insert(std::make_pair(seqno, cmd));
 
-    return 1;
+    // The sequence, which set_channel marks the command by
+    return seqno;
 }
 
 unsigned int kis_datasource::send_configure_channel_hop_v3(double in_rate,
@@ -3653,7 +3884,7 @@ unsigned int kis_datasource::send_configure_channel_hop_v3(double in_rate,
     cmd->configure_cb = in_cb;
     command_ack_map.insert(std::make_pair(seqno, cmd));
 
-    return 1;
+    return seqno;
 }
 
 unsigned int kis_datasource::send_list_interfaces_v3(unsigned int in_transaction,
@@ -4265,10 +4496,14 @@ void kis_datasource::handle_packet_configure_report_v2(uint32_t in_seqno,
 
     // Get the sequence number and look up our command
     uint32_t seq = report.success().seqno();
+    std::optional<std::string> dropped;
     auto ci = command_ack_map.find(seq);
     if (ci != command_ack_map.end()) {
         auto cb = ci->second->configure_cb;
         auto transaction = ci->second->transaction;
+
+        // Before the callback, as v3
+        dropped = channel_command_reported(*ci->second, report.success().success(), msg);
 
         command_ack_map.erase(ci);
 
@@ -4284,6 +4519,10 @@ void kis_datasource::handle_packet_configure_report_v2(uint32_t in_seqno,
         set_int_source_error_reason(msg);
     }
 
+    if (dropped.has_value()) {
+        lock.unlock();
+        _MSG_ERROR("{}", *dropped);
+    }
 }
 
 void kis_datasource::handle_packet_data_report_v2(uint32_t in_seqno,

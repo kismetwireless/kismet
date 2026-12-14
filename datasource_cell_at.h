@@ -49,6 +49,11 @@ protected:
     virtual void connect_remote(std::string in_definition, kis_datasource* in_remote,
             const uuid& in_uuid, bool in_tcp, configure_callback_t in_cb) override;
 
+    // The band/RAT lock comes back from the helper's readback, after an error reopen only
+    // (open_interface); the base restoring the last lock sent would re-lock an explicit
+    // reopen too.  A hop pattern is still restored by the base.
+    virtual bool restores_fixed_channel() const override { return false; }
+
     // Intercept the helper's "cellat_stats" control line and SET the
     // registered fields from it; everything else (CellModem observations,
     // RawAT, ClockAnchor) goes to the base handler unchanged. Mirrors
