@@ -24,6 +24,7 @@
 #include <time.h>
 
 #include <array>
+#include <mutex>
 
 #include "globalregistry.h"
 #include "json_adapter_v2.h"
@@ -130,29 +131,23 @@ public:
             d_array.fill(M_Aggregator::default_value());
         }
 
+    // A new history takes the source's deferral and any rollup it still owes
     kis_rrd_v2(kis_rrd_v2&& r) :
-        update_first{r.update_first},
-        defer_rollups{r.defer_rollups},
-        rollup_pending{r.rollup_pending},
-        last_time{r.last_time},
-        serial_time{r.serial_time},
-        last_value{r.last_value},
-        last_value_n1{r.last_value_n1},
-        m_array{std::move(r.m_array)},
-        h_array{std::move(r.h_array)},
-        d_array{std::move(r.d_array)} { }
+        kis_rrd_v2() {
+        auto lg = kis_lock_guard(r.mutex, __func__);
+        defer_rollups = r.defer_rollups;
+        copy_history(r);
+    }
 
+    // The target keeps its own deferral; an eager target finishes a rollup the source owed
 	kis_rrd_v2& operator =(const kis_rrd_v2& op) {
-		update_first = op.update_first;
-		defer_rollups = op.defer_rollups;
-		rollup_pending = op.rollup_pending;
-		last_time = op.last_time;
-		serial_time = op.serial_time;
-		last_value = op.last_value;
-		last_value_n1 = op.last_value_n1;
-		m_array = op.m_array;
-		h_array = op.h_array;
-		d_array = op.d_array;
+		if (this == &op)
+			return *this;
+
+		std::scoped_lock lk(mutex, op.mutex);
+		copy_history(op);
+		if (!defer_rollups)
+			finish_pending_rollup();
 		return *this;
 	}
 
@@ -414,9 +409,22 @@ protected:
     // Mutex must be held
     void finish_pending_rollup() {
         if (rollup_pending) {
-            update_rollups((last_time / 60) % 60, (last_time / 3600) % 24);
+            update_rollups(static_cast<size_t>((last_time / 60) % 60), static_cast<size_t>((last_time / 3600) % 24));
             rollup_pending = false;
         }
+    }
+
+    // Source mutex held, and ours unless we're being constructed; deferral stays with the caller
+    void copy_history(const kis_rrd_v2& r) {
+        update_first = r.update_first;
+        rollup_pending = r.rollup_pending;
+        last_time = r.last_time;
+        serial_time = r.serial_time;
+        last_value = r.last_value;
+        last_value_n1 = r.last_value_n1;
+        m_array = r.m_array;
+        h_array = r.h_array;
+        d_array = r.d_array;
     }
 
     constexpr size_t minutes_different(size_t m1, size_t m2) const {
@@ -458,7 +466,8 @@ protected:
         }
     }
 
-    kis_mutex mutex;
+    // Mutable so a copy can lock its source
+    mutable kis_mutex mutex;
 
     M_Aggregator m_agg;
     H_Aggregator h_agg;

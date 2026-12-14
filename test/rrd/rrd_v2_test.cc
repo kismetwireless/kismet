@@ -1,10 +1,13 @@
-/* Late, stale and negative-time samples against a per-second model, and
- * deferred v2 rollups against the eager history.
+/* Late, stale and negative-time samples against a per-second model, deferred v2 rollups
+ * against the eager history, and copies and moves of deferred histories.
  *   make test/rrd/rrd_v2_test && test/rrd/rrd_v2_test
  */
 
 #include "globalregistry.h"
 #include "rrd_v2.h"
+
+#include <atomic>
+#include <thread>
 
 #include <cstdio>
 #include <limits>
@@ -129,6 +132,7 @@ static void check_deferred(const char *name) {
             for (bool filtered : {false, true}) {
                 Rrd a, b;
                 a = eager;
+                b.defer_same_second_rollups();
                 b = deferred;
                 Rrd moved(std::move(b));
                 expect(serialize(a, filtered) == serialize(moved, filtered),
@@ -301,10 +305,92 @@ static void check_random(const char *name, unsigned seed) {
     }
 }
 
+// Assignment keeps the target's deferral, and an eager target finishes a rollup the source
+// still owed; a move takes the source's deferral and pending rollup.
+template<typename Rrd>
+static void check_assign(const char *name) {
+    constexpr time_t t = (time_t) 20000 * 86400 + 30;
+    Rrd eager, deferred;
+    deferred.defer_same_second_rollups();
+    for (double value : {1, 4}) {
+        eager.add_sample(value, t);
+        deferred.add_sample(value, t);
+    }
+    expect(deferred.pending(), name, "source rollup not pending", 0);
+
+    Rrd to_eager;
+    to_eager = deferred;
+    expect(!to_eager.pending() && to_eager.state() == eager.state(), name, "eager target kept a pending rollup", 0);
+    to_eager.add_sample(9, t);
+    expect(to_eager.rollups_current(), name, "assignment turned on deferral", 0);
+
+    Rrd to_deferred;
+    to_deferred.defer_same_second_rollups();
+    to_deferred = eager;
+    to_deferred.add_sample(9, t);
+    expect(to_deferred.pending() && !to_deferred.rollups_current(), name, "assignment turned off deferral", 0);
+
+    const auto before_self = to_deferred.state();
+    Rrd& self = to_deferred;
+    to_deferred = self;
+    expect(to_deferred.pending() && to_deferred.state() == before_self, name, "self-assignment changed history", 0);
+
+    Rrd carried;
+    carried.defer_same_second_rollups();
+    carried = deferred;
+    expect(carried.pending() && carried.state() == deferred.state(), name, "deferred target lost the pending rollup", 0);
+
+    Rrd moved(std::move(carried));
+    expect(moved.pending() && moved.state() == deferred.state(), name, "move lost the pending rollup", 0);
+    moved.add_sample(3, t + 1);
+    eager.add_sample(3, t + 1);
+    expect(!moved.pending() && moved.state() == eager.state(), name, "carried rollup differs", 0);
+    moved.add_sample(9, t + 1);
+    expect(!moved.rollups_current(), name, "move lost deferral", 0);
+}
+
+// Copies and moves lock their source, and opposite assignments between two histories can't
+// deadlock.  Run under TSan.
+static void check_concurrent_copy() {
+    using Rrd = rrd_probe<kis_rrd_v2_sum_aggregator>;
+    constexpr time_t t = (time_t) 20000 * 86400;
+    constexpr int samples = 20000;
+    Rrd a, b, c;
+    a.defer_same_second_rollups();
+    std::atomic<bool> stop{false};
+
+    std::thread writer([&]() {
+        for (int i = 0; i < samples; ++i)
+            a.add_sample(1, t + i / 8);
+        stop = true;
+    });
+    std::thread forward([&]() {
+        while (!stop) {
+            b = a;
+            c = b;
+        }
+    });
+    std::thread backward([&]() {
+        while (!stop) {
+            b = c;
+            Rrd moved(std::move(a));
+            serialize(moved);
+        }
+    });
+    writer.join();
+    forward.join();
+    backward.join();
+
+    b = a;
+    expect(serialize(a) == serialize(b), "rrd sum", "concurrent copy differs", 0);
+}
+
 template<typename Rrd>
 static void check_all(const char *name) {
-    if constexpr (Rrd::rollups)
+    if constexpr (Rrd::rollups) {
         check_deferred<Rrd>(name);
+        check_assign<Rrd>(name);
+    }
 
     // Mid-minute, and backfills into the previous minute and hour
     for (time_t t : {(time_t) 20000 * 86400 + 30, (time_t) 20000 * 86400 + 3600 + 2}) {
@@ -325,6 +411,7 @@ int main() {
     check_all<minute_probe<kis_rrd_v2_default_aggregator>>("minute rrd default");
     check_all<minute_probe<kis_rrd_v2_sum_aggregator>>("minute rrd sum");
     check_all<minute_probe<kis_rrd_v2_peak_aggregator>>("minute rrd peak");
+    check_concurrent_copy();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d rrd_v2 checks failed\n", failures);

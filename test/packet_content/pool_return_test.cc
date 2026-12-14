@@ -1,4 +1,5 @@
-/* Return pooled packet components concurrently, including while the owner goes away. */
+/* Return pooled packet components concurrently, including while the owner goes away, and from
+ * a pooled object's destructor while the pool shrinks. */
 
 #include "config.h"
 #include "objectpool.h"
@@ -68,10 +69,41 @@ bool owner_exit() {
     return component::live == 0;
 }
 
+// A pooled object whose destructor returns another pooled object to the same pool
+struct parent {
+    static inline std::atomic<int> live{0};
+    parent() { ++live; }
+    ~parent() { --live; }
+    std::shared_ptr<parent> child;
+};
+
+bool reentrant_reduce() {
+    constexpr size_t parents = 4;
+    shared_object_pool<parent> p;
+    {
+        std::vector<std::shared_ptr<parent>> held;
+        for (size_t i = 0; i < parents; ++i) {
+            std::shared_ptr<parent> c = p.acquire();
+            c->child = p.acquire();
+            held.push_back(std::move(c));
+        }
+    }
+    if (p.size() != parents || parent::live != static_cast<int>(2 * parents))
+        return false;
+
+    // Dropping the parents returns their children
+    p.reduce(0);
+    if (p.size() != parents || parent::live != static_cast<int>(parents))
+        return false;
+
+    p.reduce(0);
+    return p.empty() && parent::live == 0;
+}
+
 }
 
 int main() {
-    if (!concurrent_returns() || !owner_exit())
+    if (!concurrent_returns() || !owner_exit() || !reentrant_reduce())
         return 1;
     std::puts("pool returns passed");
 }
