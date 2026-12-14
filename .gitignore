@@ -99,6 +99,7 @@ test/capture_framework/remote_backoff_test
 test/capture_framework/retry_exec_test
 test/capture_framework/open_chanctl_test
 test/capture_framework/ws_service_fail_test
+test/capture_framework/ws_close_wake_test
 test/firmware_file/fw_privilege_test
 test/serial_baud/baud_test
 test/device_open/device_open_test
