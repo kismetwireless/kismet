@@ -81,6 +81,8 @@ test/capture_framework/out_reserve_test
 test/capture_framework/out_reserve_mt_test
 test/capture_framework/rx_full_fuzz
 test/capture_framework/rx_split_fuzz
+test/capture_framework/ws_rx_collect_fuzz
+test/capture_framework/ws_rx_collect_test
 test/capture_framework/rx_v2_partial_test
 test/capture_framework/chan_refuse_test
 test/capture_framework/data_encoding_test
