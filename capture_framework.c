@@ -6103,14 +6103,33 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
         }
         caph->ipcthread_running = 1;
 
-        while (ret >= 0 && !caph->shutdown)
-            lws_service(caph->lwscontext, 0);
+        /* lws_service fails only when the context can't be serviced again: service is no
+         * longer possible, the context destroyed itself (only after a destroy call, which
+         * the framework never makes), or, in lws 5.1, lws_default_loop_exit() interrupted
+         * it.  Never call it again after that.  lws 4.0 also returns 1 on every call once
+         * its vhosts are gone, which likewise needs a destroy. */
+        while (!caph->shutdown) {
+            ret = lws_service(caph->lwscontext, 0);
+
+            if (ret < 0)
+                break;
+        }
 
         /* Always said; fatal unless this helper was spinning down or asked to close */
         pthread_mutex_lock(&(caph->handler_lock));
+        if (ret < 0)
+            caph->shutdown = 1;
         int spun = caph->spindown ||
             __atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&(caph->handler_lock));
+
+        if (ret < 0) {
+            rv = -1;
+            if (spun)
+                fprintf(stderr, "Datasource websocket service failed\n");
+            else
+                fprintf(stderr, "FATAL: Datasource websocket service failed\n");
+        }
 
         if (spun)
             fprintf(stderr, "Datasource exiting libwebsocket loop\n");
