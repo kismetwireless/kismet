@@ -832,6 +832,9 @@ void packet_chain::dedupe_window::record_pair(const kis_packet& original, const 
 
     // Only extend a contiguous run of confirmed matches, oldest first. A spill,
     // hash collision or eviction can leave a gap, in which case keep scanning it.
+    // One gap (a third source, a collision, a missed ACK) stops the run growing
+    // until the slots before it expire; that costs scan time only, never a
+    // duplicate decision.
     auto& b = buckets[bucket_for(original.hash)];
     const auto slot = b.paired == no_slot ? b.tail : prev[b.paired];
     if (slot == no_slot || pkt[slot].get() != &original)

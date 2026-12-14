@@ -660,7 +660,8 @@ protected:
     unsigned long next_removed_hook_id = 1;
 
     // Skip the per-packet alert lookup while the monitored MAC list is empty.
-    // Writers set this under macdevice_mutex before inserting the first entry.
+    // The add endpoint sets it under macdevice_mutex before inserting the first entry;
+    // the constructor sets it after loading the config list, before packets flow.
     std::atomic<bool> macdevice_alerts_active{false};
 };
 

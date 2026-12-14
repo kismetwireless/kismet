@@ -22,6 +22,7 @@
 #include <cstddef>
 
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <mutex>
@@ -66,8 +67,9 @@ private:
                 objects.push_back(std::move(obj));
         }
 
-        // A user-supplied resetter's copy constructor or destructor can reenter
-        // the pool. The reset itself always runs outside the lock.
+        // A pooled object's destructor, or a resetter's copy or destructor, can reenter the
+        // pool.  The mutex is recursive, and resets and pooled object destruction run outside
+        // it, so a reentry never lands in the middle of a free list update.
         std::recursive_mutex mutex;
         std::vector<std::unique_ptr<T>> objects;
         size_t max_sz;
@@ -128,9 +130,16 @@ public:
     }
 
     void reduce(size_t sz) {
-        std::lock_guard<std::recursive_mutex> lk(state->mutex);
-        while (state->objects.size() > sz)
-            state->objects.pop_back();
+        std::vector<std::unique_ptr<T>> excess;
+        {
+            std::lock_guard<std::recursive_mutex> lk(state->mutex);
+            if (state->objects.size() <= sz)
+                return;
+
+            const auto keep = state->objects.begin() + static_cast<std::ptrdiff_t>(sz);
+            excess.assign(std::make_move_iterator(keep), std::make_move_iterator(state->objects.end()));
+            state->objects.erase(keep, state->objects.end());
+        }
     }
 
     ptr_type acquire() {
