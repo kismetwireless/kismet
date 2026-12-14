@@ -14,7 +14,7 @@
  *   tools/unit.sh <tree> test/rtl433_vendor/hop_test.c \
  *       --src capture_sdr_rtl433_v2/rtl433_hop.c capture_sdr_rtl433_v2/rtl433_engine.c \
  *             capture_sdr_rtl433_v2/rtl433_output.c capture_sdr_rtl433_v2/rtl433_acquire.c \
- *             test/rtl433_vendor/fake_rtlsdr.c \
+ *             capture_sdr_rtl433_v2/rtl433_opts.c test/rtl433_vendor/fake_rtlsdr.c \
  *       --cflags "-Icapture_sdr_rtl433_v2/rtl_433/include -Icapture_sdr_rtl433_v2 -Itest/rtl433_vendor" \
  *       --libs "<dir>/librtl433v.a -lusb-1.0 -lm" --flavor tsan --out <dir>
  *
