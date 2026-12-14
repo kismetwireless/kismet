@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,59 @@ namespace datasource_channels {
             return v / 1000;
 
         return 0;
+    }
+
+    // Merging a source's channel lists: two channels are the same when their keys are equal.
+    // The usual key is the text in ASCII lower case, strcasecmp's equality; a source type
+    // that can write one channel several ways keys by what it means (rtl433: the frequency).
+    inline std::string channel_text_key(const std::string& in_channel) {
+        std::string k(in_channel);
+
+        for (auto& c : k) {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+
+        return k;
+    }
+
+    // Appends, in order, each source entry whose key isn't in the destination yet, nor
+    // earlier in the source (string_vector_merge by key, without its n^2 compares)
+    template <class S, class D, class K>
+    void merge_channels(const S& in_source, D& in_dest, const K& in_key) {
+        std::set<std::string> have;
+
+        for (const auto& d : in_dest)
+            have.insert(in_key(d));
+
+        for (const auto& s : in_source) {
+            if (have.insert(in_key(s)).second)
+                in_dest.push_back(s);
+        }
+    }
+
+    // Removes every destination entry whose key is one of the filter's, keeping the order
+    template <class D, class F, class K>
+    void filter_channels(D& in_dest, const F& in_filter, const K& in_key) {
+        if (in_filter.size() == 0)
+            return;
+
+        std::set<std::string> drop;
+        for (const auto& f : in_filter)
+            drop.insert(in_key(f));
+
+        std::vector<std::string> keep;
+        for (const auto& d : in_dest) {
+            if (drop.count(in_key(d)) == 0)
+                keep.push_back(d);
+        }
+
+        if (keep.size() == in_dest.size())
+            return;
+
+        in_dest.clear();
+        for (auto& k : keep)
+            in_dest.push_back(std::move(k));
     }
 }
 

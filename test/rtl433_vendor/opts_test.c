@@ -558,6 +558,135 @@ static void test_tuner(void) {
     CHECK(plan(NULL, "433.92MHz,1900MHz,13.56MHz", &p) == 0 && p.count == 3);
 }
 
+/* R820T/R828D above the PLL's VCO limit; nothing else, so the soft edges stay warnings */
+static void test_tuner_refuses(void) {
+    static const int r82xx[] = { RTL433_TUNER_R820T, RTL433_TUNER_R828D };
+    static const int never[] = { RTL433_TUNER_UNKNOWN, RTL433_TUNER_E4000, RTL433_TUNER_FC0012,
+        RTL433_TUNER_FC0013, RTL433_TUNER_FC2580, 99, -1 };
+    size_t i;
+
+    for (i = 0; i < sizeof(r82xx) / sizeof(r82xx[0]); i++) {
+        CHECK(!rtl433_tuner_refuses(r82xx[i], 1766000000u));
+        CHECK(rtl433_tuner_refuses(r82xx[i], 1766000001u));
+        CHECK(rtl433_tuner_refuses(r82xx[i], 1900000000u));
+        CHECK(rtl433_tuner_refuses(r82xx[i], 2200000000u));
+        CHECK(!rtl433_tuner_refuses(r82xx[i], 433920000u));
+        CHECK(!rtl433_tuner_refuses(r82xx[i], 24000000u));
+        /* Below the usual range is only a warning (the Blog V4 upconverts HF) */
+        CHECK(!rtl433_tuner_refuses(r82xx[i], 13560000u));
+        CHECK(!rtl433_tuner_refuses(r82xx[i], RTL433_FREQ_MIN));
+    }
+
+    for (i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+        CHECK(!rtl433_tuner_refuses(never[i], 2200000000u));
+        CHECK(!rtl433_tuner_refuses(never[i], 1900000000u));
+        CHECK(!rtl433_tuner_refuses(never[i], RTL433_FREQ_MIN));
+    }
+
+    strcpy(err, "untouched");
+    CHECK(rtl433_tuner_refusal(RTL433_TUNER_R820T, 1766000000u, err, sizeof(err)) == 0);
+    CHECK(strcmp(err, "untouched") == 0);
+    CHECK(rtl433_tuner_refusal(RTL433_TUNER_E4000, 2200000000u, err, sizeof(err)) == 0);
+    CHECK(strcmp(err, "untouched") == 0);
+    CHECK(rtl433_tuner_refusal(RTL433_TUNER_R820T, 2200000000u, err, sizeof(err)) == 1);
+    CHECK(strstr(err, "2200.000000MHz") != NULL && strstr(err, "R820T (24 to 1766 MHz)") != NULL);
+    CHECK(strstr(err, "PLL") != NULL);
+    CHECK(rtl433_tuner_refusal(RTL433_TUNER_R828D, 1766000001u, err, sizeof(err)) == 1);
+    CHECK(strstr(err, "1766.000001MHz") != NULL && strstr(err, "R828D") != NULL);
+
+    /* Cut to the buffer, terminated */
+    {
+        char small[8];
+        memset(small, 'x', sizeof(small));
+        CHECK(rtl433_tuner_refusal(RTL433_TUNER_R820T, 2200000000u, small, sizeof(small)) == 1);
+        CHECK(small[sizeof(small) - 1] == '\0');
+    }
+}
+
+/* The initial frequency once the tuner is known */
+static void test_chanplan_pick(void) {
+    static rtl433_chanplan_t p;
+    unsigned int idx;
+
+    /* channel= refused: an error, whatever channels= holds */
+    CHECK(plan("2200MHz", NULL, &p) == 0);
+    idx = 99;
+    CHECK(rtl433_chanplan_pick(&p, 1, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == -1);
+    CHECK(idx == 99);
+    CHECK(strstr(err, "2200.000000MHz") != NULL && strstr(err, "R820T") != NULL);
+    CHECK(plan("2200MHz", "433.92MHz,915MHz", &p) == 0);
+    CHECK(rtl433_chanplan_pick(&p, 1, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == -1);
+    CHECK(plan("1900MHz", "433.92MHz,1900MHz", &p) == 0 && p.initial == 1);
+    CHECK(rtl433_chanplan_pick(&p, 1, RTL433_TUNER_R828D, &idx, err, sizeof(err)) == -1);
+
+    /* The same definitions on an E4000, or a tuner librtlsdr doesn't name */
+    CHECK(plan("2200MHz", "433.92MHz,915MHz", &p) == 0);
+    CHECK(rtl433_chanplan_pick(&p, 1, RTL433_TUNER_E4000, &idx, err, sizeof(err)) == 0);
+    CHECK(idx == p.initial && p.hz[idx] == 2200000000u);
+    CHECK(rtl433_chanplan_pick(&p, 1, RTL433_TUNER_UNKNOWN, &idx, err, sizeof(err)) == 0);
+    CHECK(p.hz[idx] == 2200000000u);
+
+    /* channel= in range: taken, even with refused channels= entries */
+    CHECK(plan("433.92MHz", "1900MHz,433.92MHz,2200MHz", &p) == 0);
+    CHECK(rtl433_chanplan_pick(&p, 1, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == 0);
+    CHECK(idx == 1 && p.hz[idx] == 433920000u);
+
+    /* From channels= only: the first entry the tuner takes */
+    CHECK(plan(NULL, "2200MHz,1900MHz,915MHz,433.92MHz", &p) == 0 && p.initial == 0);
+    CHECK(rtl433_chanplan_pick(&p, 0, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == 0);
+    CHECK(idx == 2 && p.hz[idx] == 915000000u);
+    CHECK(rtl433_chanplan_pick(&p, 0, RTL433_TUNER_E4000, &idx, err, sizeof(err)) == 0);
+    CHECK(idx == 0);
+    CHECK(plan(NULL, "433.92MHz,2200MHz", &p) == 0);
+    CHECK(rtl433_chanplan_pick(&p, 0, RTL433_TUNER_R828D, &idx, err, sizeof(err)) == 0);
+    CHECK(idx == 0);
+
+    /* None the tuner takes */
+    CHECK(plan(NULL, "2200MHz,1900MHz", &p) == 0);
+    idx = 99;
+    CHECK(rtl433_chanplan_pick(&p, 0, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == -1);
+    CHECK(idx == 99);
+    CHECK(strstr(err, "R820T (24 to 1766 MHz)") != NULL);
+
+    /* The default */
+    CHECK(plan(NULL, NULL, &p) == 0);
+    CHECK(rtl433_chanplan_pick(&p, 0, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == 0);
+    CHECK(idx == 0 && p.hz[0] == 433920000u);
+
+    /* A plan with no entries (never made by rtl433_chanplan) or out of order is refused */
+    memset(&p, 0, sizeof(p));
+    CHECK(rtl433_chanplan_pick(&p, 0, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == -1);
+    CHECK(plan(NULL, "433.92MHz", &p) == 0);
+    p.initial = 5;
+    CHECK(rtl433_chanplan_pick(&p, 0, RTL433_TUNER_R820T, &idx, err, sizeof(err)) == -1);
+}
+
+/* Fixed text per libusb code; nothing from the device */
+static void test_open_error_cause(void) {
+    const char *c;
+
+    c = rtl433_open_error_cause(RTL433_USB_ERROR_BUSY);
+    CHECK(c != NULL && strstr(c, "in use by another program") != NULL);
+    CHECK(c != NULL && strstr(c, "dvb_usb_rtl28xxu") != NULL);
+    c = rtl433_open_error_cause(RTL433_USB_ERROR_ACCESS);
+    CHECK(c != NULL && strstr(c, "no permission") != NULL && strstr(c, "udev") != NULL);
+    c = rtl433_open_error_cause(RTL433_USB_ERROR_NO_DEVICE);
+    CHECK(c != NULL && strstr(c, "removed") != NULL);
+    c = rtl433_open_error_cause(RTL433_USB_ERROR_NOT_FOUND);
+    CHECK(c != NULL && strstr(c, "removed") != NULL);
+    c = rtl433_open_error_cause(RTL433_OPEN_NO_HANDLE);
+    CHECK(c != NULL && strstr(c, "kernel driver") != NULL && strstr(c, "dvb_usb_rtl28xxu") != NULL);
+
+    /* -1 is librtlsdr's own "no such device" as well as LIBUSB_ERROR_IO; -12 is -ENOMEM */
+    CHECK(rtl433_open_error_cause(-1) == NULL);
+    CHECK(rtl433_open_error_cause(-12) == NULL);
+    CHECK(rtl433_open_error_cause(0) == NULL);
+    CHECK(rtl433_open_error_cause(-99) == NULL);
+    CHECK(rtl433_open_error_cause(2) == NULL);
+    CHECK(rtl433_open_error_cause(-2147483647 - 1) == NULL);
+    CHECK(rtl433_open_error_cause(2147483647) == NULL);
+}
+
 static void test_count_option(void) {
     CHECK(rtl433_count_option("rtl433-0", "channel") == 0);
     CHECK(rtl433_count_option("rtl433-0:channel=433.92MHz", "channel") == 1);
@@ -603,6 +732,9 @@ int main(void) {
     test_channel();
     test_chanplan();
     test_tuner();
+    test_tuner_refuses();
+    test_chanplan_pick();
+    test_open_error_cause();
     test_count_option();
 
     if (failures) {

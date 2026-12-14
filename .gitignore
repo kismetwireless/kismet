@@ -93,6 +93,7 @@ test/capture_framework/verbose_escape_test
 test/capture_framework/list_hwid_test
 test/capture_framework/remote_failed_open_test
 test/capture_framework/retry_monitor_test
+test/capture_framework/remote_backoff_test
 test/capture_framework/retry_exec_test
 test/capture_framework/open_chanctl_test
 test/firmware_file/fw_privilege_test
@@ -157,6 +158,7 @@ test/list_sources/golden_test
 test/gpsd_tpv/tpv_test
 test/rtl433_json/rtl433_test
 test/rtl433_server/defaults_test
+test/rtl433_server/chankey_fuzz
 test/rtl433_vendor/channel_twin_test
 test/rtl433_vendor/acquire_test
 test/rtl433_vendor/decoder_fuzz

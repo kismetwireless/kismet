@@ -45,6 +45,12 @@ public:
         return true;
     }
 
+    // One entry per frequency however it is written (433.92MHz, 433.920000MHz, 433920kHz),
+    // as the capture tool tunes them
+    virtual std::string channel_key(const std::string& in_channel) const override {
+        return rtl433_options::frequency_key(in_channel);
+    }
+
     // Capture tools older than the channel-control advert can't retune: channel and hop
     // changes are refused for them, and until an open says otherwise, instead of erroring
     // the source.

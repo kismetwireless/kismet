@@ -45,6 +45,13 @@ namespace rtl433_options {
     // The same in Hz, scaled once as the capture tool scales it
     double channel_hz(const std::string& in_channel);
 
+    // What a channel is compared by: its whole Hz when it is a frequency, as the capture tool
+    // tunes it, else its text in any case.  The two kinds never compare equal.
+    std::string frequency_key(const std::string& in_channel);
+
+    // Whether two channels name the same frequency (or, not being frequencies, the same text)
+    bool same_frequency(const std::string& a, const std::string& b);
+
     // How many different frequencies a channel list names: each frequency once however it is
     // written, anything that isn't one by its text in any case
     size_t distinct_frequencies(const std::vector<std::string>& in_channels);

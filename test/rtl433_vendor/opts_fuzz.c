@@ -48,6 +48,27 @@ static void check_plan(const char *chans, size_t chans_len, const char *chan, si
         for (j = 0; j < i; j++)
             check(plan.hz[j] != plan.hz[i], "plan without repeats");
     }
+
+    /* The open's pick: an index in the plan the tuner takes, the initial one if it can */
+    for (j = 0; j < 2; j++) {
+        static const int tuners[] = { RTL433_TUNER_R820T, RTL433_TUNER_E4000 };
+        unsigned int k;
+
+        for (k = 0; k < 2; k++) {
+            unsigned int idx = RTL433_CHANNELS_MAX + 5;
+
+            if (rtl433_chanplan_pick(&plan, (int) j, tuners[k], &idx, err, sizeof(err)) == 0) {
+                check(idx < plan.count, "pick in the plan");
+                check(!rtl433_tuner_refuses(tuners[k], plan.hz[idx]), "pick tunable");
+                check(rtl433_tuner_refuses(tuners[k], plan.hz[plan.initial]) || idx == plan.initial,
+                        "pick keeps a tunable initial");
+            } else {
+                check(idx == RTL433_CHANNELS_MAX + 5, "failed pick leaves idx");
+                check(memchr(err, '\0', sizeof(err)) != NULL, "pick error terminated");
+                check(rtl433_tuner_refuses(tuners[k], plan.hz[plan.initial]), "pick fails only on refusal");
+            }
+        }
+    }
 }
 
 /* As a definition string */
@@ -132,6 +153,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         check(rtl433_parse_freq(copy, size, &hz2, err, sizeof(err)) == 0 && hz2 == hz,
                 "every channel is the same channel= value");
         rtl433_tuner_warning(RTL433_TUNER_FC2580, hz, err, sizeof(err));
+        check(rtl433_tuner_refusal(RTL433_TUNER_R828D, hz, err, sizeof(err)) == (hz > 1766000000u),
+                "refusal above the R82XX limit only");
     }
 
     /* The input as channels=, then as channel= with a fixed list */

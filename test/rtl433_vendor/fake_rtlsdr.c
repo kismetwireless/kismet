@@ -6,7 +6,9 @@
  *
  * Linked into a test build of the helper itself, the controls come from the environment
  * when the process starts: FAKE_RTLSDR_IQ (a CU8 file, played in a loop), FAKE_RTLSDR_COUNT,
- * FAKE_RTLSDR_MODE (stream, error, stall, hang, claim), FAKE_RTLSDR_AFTER, FAKE_RTLSDR_HANG_MS,
+ * FAKE_RTLSDR_MODE (stream, error, stall, hang, claim, nohandle), FAKE_RTLSDR_CLAIM_RC (what
+ * claim mode's rtlsdr_open returns, default -5), FAKE_RTLSDR_CLAIM_WHILE (a path: claim mode
+ * fails opens only while it exists), FAKE_RTLSDR_AFTER, FAKE_RTLSDR_HANG_MS,
  * FAKE_RTLSDR_PACE=1 (deliver at the sample rate instead of as fast as possible),
  * FAKE_RTLSDR_TUNER (enum rtlsdr_tuner, default R820T), FAKE_RTLSDR_FAIL_FREQ (a frequency
  * every tune to fails) and FAKE_RTLSDR_IQ_FOR="HZ:FILE,HZ:FILE" (up to four per-frequency CU8
@@ -19,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <rtl-sdr.h>
 
@@ -49,9 +52,13 @@ fake_rtlsdr_ctl_t fake_ctl = {
     .fail_freq = 0,
     .fail_tunes = 0,
     .fail_resets = 0,
+    .claim_rc = -5,
 };
 
 static atomic_int fake_status = ST_INACTIVE;
+
+/* FAKE_RTLSDR_CLAIM_WHILE, for a helper build: a scenario releases the device by removing it */
+static const char *claim_while = NULL;
 
 atomic_int fake_opens = 0;
 atomic_int fake_closes = 0;
@@ -70,6 +77,12 @@ static unsigned int env_uint(const char *name, unsigned int dfl) {
     const char *v = getenv(name);
 
     return v != NULL && *v != '\0' ? (unsigned int) strtoul(v, NULL, 10) : dfl;
+}
+
+static int env_int(const char *name, int dfl) {
+    const char *v = getenv(name);
+
+    return v != NULL && *v != '\0' ? (int) strtol(v, NULL, 10) : dfl;
 }
 
 static const uint8_t *read_file(const char *path, size_t *len) {
@@ -150,6 +163,11 @@ __attribute__((constructor)) static void fake_env_init(void) {
     fake_ctl.pace = (int) env_uint("FAKE_RTLSDR_PACE", 0);
     fake_ctl.tuner = (int) env_uint("FAKE_RTLSDR_TUNER", (unsigned int) fake_ctl.tuner);
     fake_ctl.fail_freq = env_uint("FAKE_RTLSDR_FAIL_FREQ", 0);
+    fake_ctl.claim_rc = env_int("FAKE_RTLSDR_CLAIM_RC", fake_ctl.claim_rc);
+
+    claim_while = getenv("FAKE_RTLSDR_CLAIM_WHILE");
+    if (claim_while != NULL && *claim_while == '\0')
+        claim_while = NULL;
 
     if (mode != NULL) {
         if (strcmp(mode, "error") == 0)
@@ -160,6 +178,8 @@ __attribute__((constructor)) static void fake_env_init(void) {
             fake_ctl.mode = FAKE_HANG;
         else if (strcmp(mode, "claim") == 0)
             fake_ctl.mode = FAKE_CLAIM;
+        else if (strcmp(mode, "nohandle") == 0)
+            fake_ctl.mode = FAKE_NOHANDLE;
     }
 
     if (iq != NULL && *iq != '\0')
@@ -208,10 +228,18 @@ int rtlsdr_open(rtlsdr_dev_t **dev, uint32_t index) {
     if (index >= fake_ctl.count)
         return -1;
 
-    /* A device another process holds, or one deauthorized (no configuration) */
-    if (fake_ctl.mode == FAKE_CLAIM) {
-        fprintf(stderr, "usb_claim_interface error -5\n");
-        return -5;
+    /* A device another process holds (-6), one deauthorized (-5, no configuration), or
+     * no permission (-3, from libusb_open in librtlsdr); with FAKE_RTLSDR_CLAIM_WHILE, only
+     * while that file exists */
+    if (fake_ctl.mode == FAKE_CLAIM && (claim_while == NULL || access(claim_while, F_OK) == 0)) {
+        fprintf(stderr, "usb_claim_interface error %d\n", fake_ctl.claim_rc);
+        return fake_ctl.claim_rc;
+    }
+
+    /* librtlsdr built with DETACH_KERNEL_DRIVER, when the detach fails: 0, no device */
+    if (fake_ctl.mode == FAKE_NOHANDLE) {
+        fprintf(stderr, "Detaching kernel driver failed!");
+        return 0;
     }
 
     *dev = (rtlsdr_dev_t *) calloc(1, sizeof(**dev));

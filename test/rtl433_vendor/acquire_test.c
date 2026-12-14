@@ -77,6 +77,8 @@ static void reset_fake(void) {
     fake_ctl.swap = 0;
     fake_ctl.iq = NULL;
     fake_ctl.iq_len = 0;
+    fake_ctl.claim_rc = -5;
+    fake_ctl.tuner = RTL433_TUNER_R820T;
 }
 
 static kis_rtl433_engine_t *open_engine(sink_t *sink, const kis_rtl433_engine_opts_t *o) {
@@ -570,6 +572,168 @@ static void test_claim_fail(void) {
     reset_fake();
 }
 
+/* Each libusb code rtlsdr_open returns is kept for the helper's message, which names the
+ * cause; a librtlsdr that returns 0 without a device (failed kernel driver detach) fails
+ * the open too, leaving nothing open */
+static void test_open_causes(void) {
+    static const struct {
+        fake_mode_t mode;
+        int rc;
+        int want;
+        const char *cause;
+    } cases[] = {
+        { FAKE_CLAIM, -6, -6, "in use by another program" },
+        { FAKE_CLAIM, -3, -3, "no permission" },
+        { FAKE_CLAIM, -4, -4, "removed" },
+        { FAKE_CLAIM, -5, -5, "removed" },
+        { FAKE_CLAIM, -1, -1, NULL },
+        { FAKE_CLAIM, -12, -12, NULL },
+        { FAKE_NOHANDLE, 0, KIS_RTL433_OPEN_NO_HANDLE, "kernel driver" },
+    };
+    sink_t sink = { 0 };
+    kis_rtl433_engine_opts_t opts;
+    kis_rtl433_usb_id_t u = usb_id(0);
+    kis_rtl433_engine_t *eng;
+    char err[256] = "";
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int opens = atomic_load(&fake_opens);
+        int closes = atomic_load(&fake_closes);
+        int tunes = atomic_load(&fake_tunes);
+        const char *cause;
+
+        reset_fake();
+        fake_ctl.mode = cases[i].mode;
+        fake_ctl.claim_rc = cases[i].rc;
+
+        kis_rtl433_engine_opts_init(&opts);
+        eng = kis_rtl433_engine_new(&opts, sink_cb, &sink, err, sizeof(err));
+        CHECK(eng != NULL);
+        if (eng == NULL)
+            return;
+
+        CHECK(kis_rtl433_engine_open_rc(eng) == 0);
+        CHECK(kis_rtl433_engine_open_sdr(eng, 0, &u, "", 0, err, sizeof(err)) == -1);
+        CHECK(strstr(err, "could not open rtl-sdr device 0") != NULL);
+        CHECK(kis_rtl433_engine_open_rc(eng) == cases[i].want);
+        CHECK(kis_rtl433_engine_sdr(eng) == NULL);
+
+        cause = rtl433_open_error_cause(kis_rtl433_engine_open_rc(eng));
+        if (cases[i].cause == NULL)
+            CHECK(cause == NULL);
+        else
+            CHECK(cause != NULL && strstr(cause, cases[i].cause) != NULL);
+
+        kis_rtl433_engine_free(eng);
+        CHECK(atomic_load(&fake_opens) == opens);
+        CHECK(atomic_load(&fake_closes) == closes);
+        CHECK(atomic_load(&fake_tunes) == tunes);
+    }
+
+    /* A good open clears the code */
+    reset_fake();
+    fake_ctl.mode = FAKE_CLAIM;
+    fake_ctl.claim_rc = -6;
+    kis_rtl433_engine_opts_init(&opts);
+    eng = kis_rtl433_engine_new(&opts, sink_cb, &sink, err, sizeof(err));
+    CHECK(eng != NULL);
+    if (eng == NULL)
+        return;
+    CHECK(kis_rtl433_engine_open_sdr(eng, 0, &u, "", 0, err, sizeof(err)) == -1);
+    CHECK(kis_rtl433_engine_open_rc(eng) == -6);
+    fake_ctl.mode = FAKE_STREAM;
+    CHECK(kis_rtl433_engine_open_sdr(eng, 0, &u, "", 0, err, sizeof(err)) == 0);
+    CHECK(kis_rtl433_engine_open_rc(eng) == 0);
+    kis_rtl433_engine_free(eng);
+
+    reset_fake();
+}
+
+typedef struct {
+    int calls;
+    int tuner;
+    uint32_t preset;
+    uint32_t give;
+    int fail;
+} pick_t;
+
+static int test_pick(void *ctx, int tuner, uint32_t *hz, char *err, size_t err_sz) {
+    pick_t *p = (pick_t *) ctx;
+
+    p->calls++;
+    p->tuner = tuner;
+    p->preset = *hz;
+
+    if (p->fail) {
+        rtl433_tuner_refusal(tuner, *hz, err, err_sz);
+        return -1;
+    }
+
+    *hz = p->give;
+    return 0;
+}
+
+/* The open asks for its frequency once the tuner is known: a refusal fails the open before
+ * the device is tuned; another choice is tuned and followed */
+static void test_open_pick(void) {
+    sink_t sink = { 0 };
+    kis_rtl433_engine_opts_t opts;
+    kis_rtl433_usb_id_t u = usb_id(0);
+    kis_rtl433_engine_t *eng;
+    char err[256] = "";
+    pick_t pick;
+    int tunes;
+
+    reset_fake();
+
+    memset(&pick, 0, sizeof(pick));
+    pick.fail = 1;
+    kis_rtl433_engine_opts_init(&opts);
+    opts.frequency = 2200000000u;
+    opts.pick_freq = test_pick;
+    opts.pick_ctx = &pick;
+    eng = kis_rtl433_engine_new(&opts, sink_cb, &sink, err, sizeof(err));
+    CHECK(eng != NULL);
+    if (eng == NULL)
+        return;
+
+    tunes = atomic_load(&fake_tunes);
+    CHECK(kis_rtl433_engine_open_sdr(eng, 0, &u, "", 0, err, sizeof(err)) == -1);
+    CHECK(atomic_load(&fake_tunes) == tunes);
+    CHECK(pick.calls == 1 && pick.tuner == RTL433_TUNER_R820T && pick.preset == 2200000000u);
+    CHECK(strstr(err, "2200.000000MHz") != NULL && strstr(err, "R820T") != NULL);
+    CHECK(kis_rtl433_engine_open_rc(eng) == 0);
+    CHECK(kis_rtl433_engine_frequency(eng) == 2200000000u);
+    kis_rtl433_engine_free(eng);
+
+    /* A choice of 0 is a failure too */
+    memset(&pick, 0, sizeof(pick));
+    eng = kis_rtl433_engine_new(&opts, sink_cb, &sink, err, sizeof(err));
+    CHECK(eng != NULL);
+    if (eng == NULL)
+        return;
+    tunes = atomic_load(&fake_tunes);
+    CHECK(kis_rtl433_engine_open_sdr(eng, 0, &u, "", 0, err, sizeof(err)) == -1);
+    CHECK(atomic_load(&fake_tunes) == tunes);
+    kis_rtl433_engine_free(eng);
+
+    memset(&pick, 0, sizeof(pick));
+    pick.give = 915000000u;
+    eng = kis_rtl433_engine_new(&opts, sink_cb, &sink, err, sizeof(err));
+    CHECK(eng != NULL);
+    if (eng == NULL)
+        return;
+    tunes = atomic_load(&fake_tunes);
+    CHECK(kis_rtl433_engine_open_sdr(eng, 0, &u, "", 0, err, sizeof(err)) == 0);
+    CHECK(atomic_load(&fake_tunes) == tunes + 1);
+    CHECK(kis_rtl433_engine_frequency(eng) == 915000000u);
+    CHECK(kis_rtl433_engine_cfg(eng)->center_frequency == 915000000u);
+    kis_rtl433_engine_free(eng);
+
+    reset_fake();
+}
+
 /* A full queue counts as suppressed only the lines that would reach Kismet */
 static void test_log_drop_count(void) {
     sink_t sink = { 0 };
@@ -736,6 +900,8 @@ int main(void) {
     test_log_levels();
     test_log_drop_count();
     test_claim_fail();
+    test_open_causes();
+    test_open_pick();
     test_exit_last_error();
 
     free(b.iq);

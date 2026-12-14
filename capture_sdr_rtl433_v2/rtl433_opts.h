@@ -113,11 +113,43 @@ int rtl433_count_option(const char *definition, const char *key);
 #define RTL433_TUNER_R820T 5
 #define RTL433_TUNER_R828D 6
 
-/* Whether hz is in the tuner's usual range.  Only a warning: librtlsdr may report success
- * for a frequency a tuner can't reach (an R820T whose PLL doesn't lock), but some builds
- * reach past these ranges (direct sampling, the RTL-SDR Blog V4's HF upconverter), and the
- * ranges are not verified on hardware.  Unknown tuners cover everything. */
+/* Whether hz is in the tuner's usual range.  Only a warning: some builds reach past these
+ * ranges (direct sampling, the RTL-SDR Blog V4's HF upconverter), and the ranges are not
+ * verified on hardware.  Unknown tuners cover everything.  The hard limit is
+ * rtl433_tuner_refuses. */
 int rtl433_tuner_covers(int tuner, uint32_t hz);
+
+/* Whether an open or retune must refuse hz for this tuner.  Only R820T and R828D above
+ * 1766 MHz: librtlsdr's R82XX PLL code finds no divider for an LO above its 1770 MHz VCO
+ * limit (less the default 3.57 MHz IF), programs a truncated value and can report success
+ * with the PLL unlocked, receiving nothing.  Other and unknown tuners are never refused;
+ * their drivers return an error themselves. */
+int rtl433_tuner_refuses(int tuner, uint32_t hz);
+
+/* The refusal for hz into msg; 0 (msg untouched) when the tuner doesn't refuse it */
+int rtl433_tuner_refusal(int tuner, uint32_t hz, char *msg, size_t msg_sz);
+
+/* The frequency an open tunes, once the device's tuner is known: the plan's initial
+ * frequency when the tuner takes it; when that came from channel= or frequency=
+ * (explicit), a refusal is an error.  Otherwise the first channels= entry the tuner takes,
+ * and an error only when it takes none.  The index into *idx; -1 with the reason in err. */
+int rtl433_chanplan_pick(const rtl433_chanplan_t *plan, int explicit_initial, int tuner,
+        unsigned int *idx, char *err, size_t err_sz);
+
+/* libusb error codes, as librtlsdr's rtlsdr_open returns them (checked against libusb.h
+ * in the helper) */
+#define RTL433_USB_ERROR_ACCESS -3
+#define RTL433_USB_ERROR_NO_DEVICE -4
+#define RTL433_USB_ERROR_NOT_FOUND -5
+#define RTL433_USB_ERROR_BUSY -6
+
+/* rtlsdr_open returned 0 without a device: a librtlsdr built to detach the kernel driver
+ * (Debian's is) does that when the detach fails */
+#define RTL433_OPEN_NO_HANDLE 1
+
+/* Why rtlsdr_open failed, from its return code (or RTL433_OPEN_NO_HANDLE): fixed text
+ * naming the cause, or NULL when the code doesn't say */
+const char *rtl433_open_error_cause(int rc);
 
 /* "R820T (24 to 1766 MHz)", for messages */
 const char *rtl433_tuner_range(int tuner);

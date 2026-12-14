@@ -4692,8 +4692,9 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
                 fprintf(stderr, "FATAL: Unable to send configure response.\n");
             }
 
+            /* A notice, not an error: the source hops on the rest */
             if (chanhop_refused > 0)
-                cf_send_warning(caph, msgstr);
+                cf_send_message(caph, msgstr, MSGFLAG_INFO);
 
             mpack_tree_destroy(&tree);
 
@@ -8483,7 +8484,30 @@ static const int cf_monitor_stop_sigs[] = { SIGTERM, SIGINT, SIGHUP };
 #ifndef CF_MONITOR_IDLE_MS
 #define CF_MONITOR_IDLE_MS          30000U
 #endif
-#define CF_MONITOR_BACKOFF_MS       5000U
+
+/* The wait before the next capture process, as the server's re-open of a local source with
+ * kismet.sources.retry_max_delay=60: from 5 s, doubling per capture process in a row that
+ * ended within a minute of starting, up to 60 s */
+#define CF_REMOTE_RETRY_MIN_MS      5000U
+#define CF_REMOTE_RETRY_MAX_MS      60000U
+#define CF_REMOTE_RETRY_STABLE_MS   60000U
+
+unsigned int cf_remote_retry_count(unsigned int count, uint64_t lived_ms) {
+    if (lived_ms >= CF_REMOTE_RETRY_STABLE_MS)
+        return 1;
+
+    return count < UINT_MAX ? count + 1 : UINT_MAX;
+}
+
+unsigned int cf_remote_retry_delay_ms(unsigned int count) {
+    unsigned int delay = CF_REMOTE_RETRY_MIN_MS;
+    unsigned int i;
+
+    for (i = 1; i < count && delay < CF_REMOTE_RETRY_MAX_MS; i++)
+        delay *= 2;
+
+    return delay < CF_REMOTE_RETRY_MAX_MS ? delay : CF_REMOTE_RETRY_MAX_MS;
+}
 
 /* A capture process whose exec failed exits with this; that many in a row and the
  * monitor, which can't get its privileges back, stops so it can be started again */
@@ -8658,8 +8682,8 @@ static int cf_monitor_wait_child(pid_t pid) {
     }
 }
 
-static void cf_monitor_backoff(void) {
-    uint64_t end = cf_mono_ms() + CF_MONITOR_BACKOFF_MS;
+static void cf_monitor_backoff(unsigned int ms) {
+    uint64_t end = cf_mono_ms() + ms;
     uint64_t now;
 
     while (cf_monitor_stop_sig == 0 && (now = cf_mono_ms()) < end)
@@ -9286,6 +9310,9 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
     pid_t self = 0;
     int reexec = 0, code;
     unsigned int started = 0, fresh_fails = 0;
+    /* Capture processes in a row that ended within a minute, and the wait after the last */
+    unsigned int retry_count = 0, retry_ms;
+    uint64_t child_start;
 
     /* --list connects nowhere; cf_handler_loop lists */
     if (caph->list_devices)
@@ -9346,7 +9373,9 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
             if (started < UINT_MAX)
                 started++;
 
+            child_start = cf_mono_ms();
             code = cf_monitor_wait_child(monitor_pid);
+            retry_count = cf_remote_retry_count(retry_count, cf_mono_ms() - child_start);
 
             /* Reaped, so its pid can be reused: shutdown must not signal it */
             pthread_mutex_lock(&(caph->handler_lock));
@@ -9425,13 +9454,19 @@ void cf_handler_remote_capture(kis_capture_handler_t *caph) {
         if (cf_monitor_stop_sig != 0)
             cf_monitor_exit();
 
+        /* A fork that failed counts as a capture process that ended at once */
         if (monitor_pid < 0)
-            fprintf(stderr, "INFO: Sleeping 5 seconds before trying to start a capture "
-                    "process again\n");
+            retry_count = cf_remote_retry_count(retry_count, 0);
+
+        retry_ms = cf_remote_retry_delay_ms(retry_count);
+
+        if (monitor_pid < 0)
+            fprintf(stderr, "INFO: Sleeping %u seconds before trying to start a capture "
+                    "process again\n", retry_ms / 1000);
         else
-            fprintf(stderr, "INFO: Sleeping 5 seconds before attempting to reconnect to "
-                    "remote server\n");
-        cf_monitor_backoff();
+            fprintf(stderr, "INFO: Sleeping %u seconds before attempting to reconnect to "
+                    "remote server\n", retry_ms / 1000);
+        cf_monitor_backoff(retry_ms);
     }
 }
 

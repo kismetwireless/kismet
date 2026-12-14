@@ -43,6 +43,7 @@ static const unsigned int kis_rtl433_num_decoders = 0 DEVICES;
 /* rtl433_sdr.c */
 int kis_rtl433_sdr_usb_strings(sdr_dev_t *dev, char *manuf, char *product, char *serial);
 int kis_rtl433_sdr_tuner(sdr_dev_t *dev);
+int kis_rtl433_sdr_has_device(sdr_dev_t *dev);
 
 typedef struct {
     int level;
@@ -57,6 +58,10 @@ struct kis_rtl433_engine {
 
     uint32_t sample_rate;
     uint32_t frequency;
+
+    kis_rtl433_pick_freq_fn pick_freq;
+    void *pick_ctx;
+    int open_rc;
 
     /* One live-sized block; the demodulator gets a private copy of the input */
     uint8_t *block;
@@ -217,6 +222,8 @@ kis_rtl433_engine_t *kis_rtl433_engine_new(const kis_rtl433_engine_opts_t *opts,
     pthread_mutex_init(&eng->log_mutex, NULL);
     eng->sample_rate = opts->sample_rate;
     eng->frequency = opts->frequency;
+    eng->pick_freq = opts->pick_freq;
+    eng->pick_ctx = opts->pick_ctx;
 
     /* rtl_433's main(), for one fixed frequency, as -F json -M level */
     r_init_cfg(cfg);
@@ -413,6 +420,9 @@ int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
     struct r_cfg *cfg;
     kis_rtl433_usb_id_t *got;
     char query[16];
+    char reason[KIS_RTL433_LOG_LEN];
+    uint32_t hz;
+    int rc;
 
     if (eng == NULL || eng->cfg == NULL || eng->cfg->dev != NULL || expect == NULL) {
         snprintf(err, err_sz, "rtl_433: no engine, or a device is already open");
@@ -420,14 +430,27 @@ int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
     }
 
     cfg = eng->cfg;
+    eng->open_rc = 0;
 
     /* sdr_open takes only this decimal index from us, never a definition string */
     snprintf(query, sizeof(query), "%u", index);
 
-    if (sdr_open(&cfg->dev, query, 1) < 0 || cfg->dev == NULL) {
+    if ((rc = sdr_open(&cfg->dev, query, 1)) < 0) {
         cfg->dev = NULL;
-        snprintf(err, err_sz, "rtl_433: could not open rtl-sdr device %u: no permission (udev "
-                "rules), in use by another program, or removed?", index);
+        eng->open_rc = rc;
+        snprintf(err, err_sz, "rtl_433: could not open rtl-sdr device %u (librtlsdr error %d): "
+                "no permission (udev rules), in use by another program, or removed?", index, rc);
+        return -1;
+    }
+
+    /* librtlsdr returns 0 without a device when it fails to detach the kernel driver */
+    if (!kis_rtl433_sdr_has_device(cfg->dev)) {
+        if (cfg->dev != NULL)
+            sdr_close(cfg->dev);
+        cfg->dev = NULL;
+        eng->open_rc = KIS_RTL433_OPEN_NO_HANDLE;
+        snprintf(err, err_sz, "rtl_433: could not open rtl-sdr device %u: librtlsdr opened no "
+                "device", index);
         return -1;
     }
 
@@ -478,12 +501,34 @@ int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
 
     sdr_activate(cfg->dev);
 
-    if (sdr_set_center_freq(cfg->dev, eng->frequency, 1) < 0) {
+    hz = eng->frequency;
+
+    if (eng->pick_freq != NULL) {
+        reason[0] = '\0';
+
+        if ((*eng->pick_freq)(eng->pick_ctx, kis_rtl433_sdr_tuner(cfg->dev), &hz, reason,
+                    sizeof(reason)) < 0 || hz == 0) {
+            snprintf(err, err_sz, "rtl_433: %s", reason[0] != '\0' ? reason : "no frequency to tune");
+            return -1;
+        }
+    }
+
+    if (sdr_set_center_freq(cfg->dev, hz, 1) < 0) {
         snprintf(err, err_sz, "rtl_433: could not tune rtl-sdr device %u", index);
         return -1;
     }
 
+    kis_rtl433_engine_retune_end(eng, hz);
+
+    /* The pick's context belongs to the caller's open and ends with it */
+    eng->pick_freq = NULL;
+    eng->pick_ctx = NULL;
+
     return 0;
+}
+
+int kis_rtl433_engine_open_rc(kis_rtl433_engine_t *eng) {
+    return eng != NULL ? eng->open_rc : 0;
 }
 
 struct sdr_dev *kis_rtl433_engine_sdr(kis_rtl433_engine_t *eng) {

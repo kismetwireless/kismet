@@ -94,19 +94,25 @@ double rtl433_options::channel_hz(const std::string& in_channel) {
     return 0;
 }
 
+std::string rtl433_options::frequency_key(const std::string& in_channel) {
+    // Whole Hz, as the capture tool tunes them; below 1e15 so llround can't overflow
+    const double f = channel_hz(in_channel);
+
+    if (f > 0 && f < 1e15)
+        return "hz:" + std::to_string(std::llround(f));
+
+    return "text:" + lower(in_channel);
+}
+
+bool rtl433_options::same_frequency(const std::string& a, const std::string& b) {
+    return frequency_key(a) == frequency_key(b);
+}
+
 size_t rtl433_options::distinct_frequencies(const std::vector<std::string>& in_channels) {
-    // Whole Hz, as the capture tool tunes them
-    std::set<long long> hz;
-    std::set<std::string> other;
+    std::set<std::string> keys;
 
-    for (const auto& c : in_channels) {
-        const double f = channel_hz(c);
+    for (const auto& c : in_channels)
+        keys.insert(frequency_key(c));
 
-        if (f > 0 && f < 1e15)
-            hz.insert(std::llround(f));
-        else
-            other.insert(lower(c));
-    }
-
-    return hz.size() + other.size();
+    return keys.size();
 }

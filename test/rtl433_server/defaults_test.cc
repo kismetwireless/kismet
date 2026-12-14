@@ -123,10 +123,125 @@ static void test_distinct() {
     CHECK(std::fabs(rtl433_options::max_hop_rate - 0.1) < 1e-12);
 }
 
+static void test_same_frequency() {
+    using rtl433_options::same_frequency;
+    using rtl433_options::frequency_key;
+
+    const std::vector<std::string> one = { "433.92MHz", "433.920000MHz", "433920kHz", "433920000",
+        "433920000Hz", "433.92mhz", " 433.92MHz", "433.92 MHz", "+433.92MHz", "0.43392GHz",
+        "433919999.6" };
+
+    for (const auto& a : one) {
+        for (const auto& b : one)
+            CHECK_IN(same_frequency(a, b), a + " / " + b);
+    }
+
+    CHECK(!same_frequency("433.92MHz", "433.93MHz"));
+    CHECK(!same_frequency("433.92MHz", "433.920001MHz"));
+    CHECK(!same_frequency("433.92MHz", "433919999.4"));
+
+    // Not frequencies: by text in any case, never equal to a frequency
+    CHECK(same_frequency("foo", "FOO"));
+    CHECK(!same_frequency("foo", "bar"));
+    CHECK(!same_frequency("foo", "433.92MHz"));
+    CHECK(!same_frequency("0", "0.3"));
+    CHECK(same_frequency("", ""));
+    CHECK(!same_frequency("", "433.92MHz"));
+
+    // Hostile text: out of range, exponents, hex, nan, long strings
+    CHECK(!same_frequency("1e400MHz", "433.92MHz"));
+    CHECK(same_frequency("1e400MHz", "1E400mhz"));
+    CHECK(!same_frequency("1e400MHz", "1e401MHz"));
+    CHECK(!same_frequency("1e300MHz", "1e300GHz"));
+    CHECK(frequency_key("1e300MHz").rfind("text:", 0) == 0);
+    CHECK(frequency_key("999999.9GHz").rfind("hz:", 0) == 0);
+    CHECK(frequency_key("1000000GHz").rfind("text:", 0) == 0);
+    CHECK(!same_frequency("nan", "NaNMHz"));
+    CHECK(!same_frequency("0x1p3", "8"));
+    CHECK(!same_frequency("inf", "infMHz"));
+
+    const std::string big(4096, '9');
+    CHECK(frequency_key(big).rfind("text:", 0) == 0);
+    CHECK(!same_frequency(big, big + "0"));
+    CHECK(same_frequency(big + "MHz", big + "mhz"));
+}
+
+// The open's list merges with each source type's key (kis_datasource.cc v3 and v2 paths)
+static void test_merge() {
+    using datasource_channels::merge_channels;
+    using datasource_channels::filter_channels;
+    using datasource_channels::channel_text_key;
+
+    const auto rtl = [](const std::string& c) { return rtl433_options::frequency_key(c); };
+    const auto text = [](const std::string& c) { return channel_text_key(c); };
+
+    // An old capture tool reports 433.920000MHz; the definition says channel=433.92MHz
+    {
+        std::vector<std::string> chans = { "433.920000MHz" };
+        merge_channels(std::vector<std::string>{ "433.92MHz" }, chans, rtl);
+        CHECK(chans.size() == 1 && chans[0] == "433.920000MHz");
+
+        std::vector<std::string> base = { "433.920000MHz" };
+        merge_channels(std::vector<std::string>{ "433.92MHz" }, base, text);
+        CHECK(base.size() == 2);
+    }
+
+    // channels= with spellings of one frequency: the first of each kept, in order
+    {
+        std::vector<std::string> chans = { "433.920000MHz", "915.000000MHz" };
+        std::vector<std::string> hop;
+        const std::vector<std::string> def = { "915MHz", "433920kHz", "868.3MHz", "868300kHz", "433.92MHz" };
+        merge_channels(def, chans, rtl);
+        CHECK(chans == (std::vector<std::string>{ "433.920000MHz", "915.000000MHz", "868.3MHz" }));
+        merge_channels(def, hop, rtl);
+        CHECK(hop == (std::vector<std::string>{ "915MHz", "433920kHz", "868.3MHz" }));
+    }
+
+    // block_channels=433.92MHz against a reported 433.920000MHz
+    {
+        std::vector<std::string> chans = { "433.920000MHz", "915.000000MHz", "433.92MHZ" };
+        filter_channels(chans, std::vector<std::string>{ "433.92MHz" }, rtl);
+        CHECK(chans == (std::vector<std::string>{ "915.000000MHz" }));
+
+        std::vector<std::string> base = { "433.920000MHz", "915.000000MHz", "433.92MHZ" };
+        filter_channels(base, std::vector<std::string>{ "433.92MHz" }, text);
+        CHECK(base == (std::vector<std::string>{ "433.920000MHz", "915.000000MHz" }));
+
+        // An empty filter, and one matching nothing, leave the list as it was
+        filter_channels(base, std::vector<std::string>{}, text);
+        filter_channels(base, std::vector<std::string>{ "1" }, text);
+        CHECK(base.size() == 2);
+    }
+
+    // The text key is strcasecmp's equality, as the merges were before
+    {
+        std::vector<std::string> base = { "Ch1", "ch2" };
+        merge_channels(std::vector<std::string>{ "CH1", "ch1", "Ch3", "CH3", "ch2 " }, base, text);
+        CHECK(base == (std::vector<std::string>{ "Ch1", "ch2", "Ch3", "ch2 " }));
+        CHECK(channel_text_key("\xc3\x89T\xe9") == "\xc3\x89t\xe9");
+    }
+
+    // A long hostile list: every entry distinct, n log n, nothing lost
+    {
+        std::vector<std::string> chans, add;
+        for (int i = 0; i < 8000; i++) {
+            chans.push_back(std::to_string(1000000 + i));
+            add.push_back(std::to_string(1000000 + i) + "Hz");
+            add.push_back(std::to_string(2000000 + i));
+        }
+        merge_channels(add, chans, rtl);
+        CHECK(chans.size() == 16000);
+        filter_channels(chans, add, rtl);
+        CHECK(chans.empty());
+    }
+}
+
 int main() {
     test_channel_khz();
     test_channel_list();
     test_distinct();
+    test_same_frequency();
+    test_merge();
 
     if (failures) {
         fprintf(stderr, "defaults_test: %d failure(s)\n", failures);

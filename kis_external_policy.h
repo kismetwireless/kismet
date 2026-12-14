@@ -21,7 +21,10 @@
 
 #include "config.h"
 
+#include <array>
 #include <atomic>
+#include <functional>
+#include <map>
 #include <optional>
 #include <stdint.h>
 #include <string>
@@ -58,6 +61,11 @@ public:
     std::optional<uint64_t> due(int64_t now_s);
     std::optional<uint64_t> due();
 
+    // The same for a line a caller's own gate let through after holding back also_held of its
+    // own: they are in the count when it is due, and counted with it when it is held back
+    std::optional<uint64_t> due_after_held(uint64_t also_held, int64_t now_s);
+    std::optional<uint64_t> due_after_held(uint64_t also_held);
+
 private:
     const int64_t interval_s_;
     const uint64_t burst_;
@@ -70,6 +78,181 @@ private:
 
 // " (N similar suppressed)" for a line that follows N held back ones, or empty for none
 std::string kis_log_suppressed_note(uint64_t suppressed);
+
+// Whether a source that opened stayed up for stable_s, asked at its next failure; an open
+// counts for the first failure after it only, and a clock that went backwards counts as up.
+// Not thread safe: the owner serializes calls (a datasource holds its ext_mutex).
+class kis_open_window {
+public:
+    static constexpr int64_t default_stable_s = 60;
+
+    explicit constexpr kis_open_window(int64_t stable_s = default_stable_s) noexcept :
+        stable_s_{stable_s} { }
+
+    // The source opened at now_s
+    constexpr void opened(int64_t now_s) noexcept {
+        pending_ = true;
+        opened_s_ = now_s;
+    }
+    void opened();
+
+    // A failure at now_s: true when it follows an open that lasted stable_s
+    constexpr bool stayed_up(int64_t now_s) noexcept {
+        if (!pending_)
+            return false;
+
+        pending_ = false;
+
+        return now_s < opened_s_ || now_s - opened_s_ >= stable_s_;
+    }
+    bool stayed_up();
+
+private:
+    int64_t stable_s_;
+    bool pending_{false};
+    int64_t opened_s_{0};
+};
+
+constexpr unsigned int kis_source_retry_min_delay_s = 5;
+constexpr unsigned int kis_source_retry_max_delay_cap_s = 3600;
+
+// Seconds before re-opening a source after its Nth error in a row.  By default a fixed
+// 5 seconds; with kismet.sources.retry_max_delay (max_s) set above 5, the wait starts at 5
+// and doubles per failure up to max_s, so a source that can't be opened isn't retried every
+// 5 seconds for as long as Kismet runs.
+constexpr unsigned int kis_source_retry_delay_s(unsigned int failures, unsigned int max_s) {
+    // Capped here too, so the doubling can't wrap
+    if (max_s > kis_source_retry_max_delay_cap_s)
+        max_s = kis_source_retry_max_delay_cap_s;
+
+    unsigned int delay = kis_source_retry_min_delay_s;
+
+    for (unsigned int i = 1; i < failures && delay < max_s; i++)
+        delay *= 2;
+
+    if (delay > max_s)
+        delay = max_s;
+
+    return delay > kis_source_retry_min_delay_s ? delay : kis_source_retry_min_delay_s;
+}
+
+static_assert(kis_source_retry_delay_s(0, 5) == 5 && kis_source_retry_delay_s(1, 5) == 5 &&
+        kis_source_retry_delay_s(100, 5) == 5 && kis_source_retry_delay_s(100, 0) == 5);
+static_assert(kis_source_retry_delay_s(1, 60) == 5 && kis_source_retry_delay_s(2, 60) == 10 &&
+        kis_source_retry_delay_s(4, 60) == 40 && kis_source_retry_delay_s(5, 60) == 60 &&
+        kis_source_retry_delay_s(0xFFFFFFFF, 60) == 60);
+static_assert(kis_source_retry_delay_s(2, 7) == 7 && kis_source_retry_delay_s(10, 3600) == 2560 &&
+        kis_source_retry_delay_s(11, 3600) == 3600 &&
+        kis_source_retry_delay_s(0xFFFFFFFF, 0xFFFFFFFF) == 3600);
+
+// Repeats of one source's error, such as a busy or unplugged device the server keeps trying
+// to open: a reason other than the last one logged is logged at once, the same reason at most
+// once per interval, with the count held back since.  After opened(), the next reason is
+// logged at once if the source stayed up for stable_s, so a source that flaps doesn't log
+// every failure.  Reasons are compared by their first max_reason_len bytes and their length.
+// Not thread safe: the owner serializes calls (a datasource holds its ext_mutex).
+class kis_repeat_log_gate {
+public:
+    static constexpr int64_t default_interval_s = 60;
+    static constexpr int64_t default_stable_s = kis_open_window::default_stable_s;
+    static constexpr size_t max_reason_len = 256;
+
+    explicit constexpr kis_repeat_log_gate(int64_t interval_s = default_interval_s,
+            int64_t stable_s = default_stable_s) noexcept :
+        interval_s_{interval_s},
+        open_{stable_s} { }
+
+    // When this reason may be logged, how many were held back since the last line; nullopt
+    // when it is held back.  A clock that went backwards counts as due.  The second form
+    // reads the monotonic clock.
+    std::optional<uint64_t> due(std::string_view reason, int64_t now_s);
+    std::optional<uint64_t> due(std::string_view reason);
+
+    // The source opened at now_s
+    void opened(int64_t now_s);
+    void opened();
+
+    // Forget the last reason
+    void reset();
+
+    // Nothing held back and the interval since the last line has passed: a fresh gate would
+    // decide every later reason the same way
+    bool idle(int64_t now_s) const;
+
+private:
+    bool same(std::string_view reason) const;
+
+    int64_t interval_s_;
+
+    bool have_reason_{false};
+    int64_t last_s_{0};
+    uint64_t held_{0};
+    size_t reason_len_{0};
+    std::array<char, max_reason_len> reason_{};
+
+    kis_open_window open_;
+};
+
+// The lines a datasource gates by repeat: handle_error's line, handle_source_error's line and
+// SOURCEERROR alert, and the tracker's "could not connect remote source" line
+enum class kis_repeat_gate_kind : uint8_t { error_line = 0, source_error = 1, connect_error = 2 };
+
+// Repeat gates for remote sources, kept across reconnects.  Until an open succeeds, every
+// connect of a remote capture is a new source object, so per-object gates never see a repeat;
+// these are found by kis_remote_repeat_key instead.  An open of a key with no errors adds
+// nothing.  Bounded: at most max_entries; adding one first drops entries that can't hold
+// anything back (idle) or held a count for held_expire_s, then the one used longest ago if
+// still full.  Keys compare by their first max_key_len bytes.  An ordered map, so keys a
+// remote picks can't be chosen to collide.  Not thread safe: the owner serializes calls.
+class kis_repeat_log_registry {
+public:
+    static constexpr size_t default_max_entries = 256;
+    static constexpr size_t max_key_len = 256;
+    static constexpr int64_t held_expire_s = 3600;
+
+    explicit kis_repeat_log_registry(size_t max_entries = default_max_entries,
+            int64_t interval_s = kis_repeat_log_gate::default_interval_s,
+            int64_t stable_s = kis_repeat_log_gate::default_stable_s) :
+        max_entries_{max_entries > 0 ? max_entries : 1},
+        interval_s_{interval_s},
+        stable_s_{stable_s} { }
+
+    // kis_repeat_log_gate::due on that key's gate of this kind
+    std::optional<uint64_t> due(std::string_view key, kis_repeat_gate_kind kind, std::string_view reason,
+            int64_t now_s);
+    std::optional<uint64_t> due(std::string_view key, kis_repeat_gate_kind kind, std::string_view reason);
+
+    // The source with that key opened at now_s
+    void opened(std::string_view key, int64_t now_s);
+    void opened(std::string_view key);
+
+    size_t size() const { return entries_.size(); }
+
+private:
+    static constexpr size_t gate_kinds = 3;
+
+    struct entry {
+        std::array<kis_repeat_log_gate, gate_kinds> gates;
+        int64_t touched_s;
+    };
+
+    entry& find_or_add(std::string_view key, int64_t now_s);
+    bool expired(const entry& e, int64_t now_s) const;
+
+    size_t max_entries_;
+    int64_t interval_s_;
+    int64_t stable_s_;
+    std::map<std::string, entry, std::less<>> entries_;
+};
+
+// The key a remote source's repeat gates are kept under across its reconnects: "uuid:", the
+// UUID it announced and its peer address (UUIDs can collide across hosts), or, without one,
+// its source type, capture interface and peer address
+// (not the definition, whose options may hold secrets and change between connects; not the
+// peer's port, which changes on every connect).  Each part is length-prefixed and capped, so
+// one part can't pose as another and the key fits kis_repeat_log_registry::max_key_len.
+std::string kis_remote_repeat_key(std::string_view uuid, std::string_view type, std::string_view interface,
+        std::string_view peer);
 
 constexpr size_t kis_external_max_routes = 64;
 constexpr size_t kis_external_max_route_len = 256;

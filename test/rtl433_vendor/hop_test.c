@@ -5,7 +5,8 @@
  * stream's frequency, every buffer fed with the engine's frequency, counts as a no-hop
  * baseline, the device never tuned while its read loop runs), a retune before the first
  * start, a retune while no buffers flow, the same frequency, tune failure and the skip after
- * it, a failed tune back, a close between stop and restart, the minimum interval, the settle
+ * it, tuner refusals (also with the bad set full, their reports capped), a failed tune back,
+ * a close between stop and restart, the minimum interval, the settle
  * skip with an odd-length buffer, the mailbox hammered from four threads, and last a read
  * thread that won't stop during a retune, which is detached and leaks by design.
  *
@@ -419,6 +420,153 @@ static void test_no_buffers(void) {
     rtl433_hop_box_destroy(&box);
 }
 
+/* An R820T can't lock above 1766 MHz, though librtlsdr may say it tuned: the hop is refused
+ * before the read loop stops, costs no blind time or settle, and the frequency joins the bad
+ * set (so it is skipped and the channel callback refuses it).  An E4000 tunes there. */
+static void test_tuner_refusal(void) {
+    static sink_t sink;
+    rtl433_hop_state_t st;
+    rtl433_hop_box_t box;
+    kis_rtl433_engine_t *eng;
+    rtl433_acq_t *acq;
+    uint64_t blind;
+    unsigned long hops;
+    int tunes, resets;
+
+    reset_fake();
+    memset(&sink, 0, sizeof(sink));
+    rtl433_hop_box_init(&box);
+    rtl433_hop_state_init(&st);
+    st.min_ms = 0;
+
+    eng = open_engine(&sink, FREQ_A);
+    CHECK(eng != NULL);
+    if (eng == NULL)
+        return;
+    acq = rtl433_acq_new();
+    CHECK(rtl433_acq_start(acq, kis_rtl433_engine_sdr(eng)) == 0);
+
+    CHECK(hop_to(&st, &box, acq, eng, FREQ_B) == RTL433_RETUNE_OK);
+    pump(eng, acq, &st, 2, 20000);
+    st.settle_left = 0;
+
+    tunes = atomic_load(&fake_tunes);
+    resets = atomic_load(&fake_resets);
+    blind = st.blind_ms;
+    hops = st.hops;
+    st.took_ms = 12345;
+
+    CHECK(hop_to(&st, &box, acq, eng, 2200000000u) == RTL433_RETUNE_REFUSED);
+    CHECK(atomic_load(&fake_tunes) == tunes);
+    CHECK(atomic_load(&fake_resets) == resets);
+    CHECK(rtl433_acq_running(acq));
+    CHECK(kis_rtl433_engine_frequency(eng) == FREQ_B);
+    CHECK(st.blind_ms == blind && st.hops == hops && st.settle_left == 0 && st.took_ms == 12345);
+    CHECK(rtl433_hop_bad_has(&box, 2200000000u, rtl433_now_ms()));
+
+    /* Then skipped, as any bad frequency */
+    CHECK(hop_to(&st, &box, acq, eng, 2200000000u) == RTL433_RETUNE_SKIPPED);
+    CHECK(atomic_load(&fake_tunes) == tunes);
+
+    /* The edge itself tunes */
+    CHECK(hop_to(&st, &box, acq, eng, 1766000000u) == RTL433_RETUNE_OK);
+    CHECK(atomic_load(&fake_tunes) == tunes + 1);
+
+    /* rtl433_retune refuses on its own too, before touching anything */
+    CHECK(rtl433_retune(acq, eng, 1900000000u, rtl433_now_ms() + 2200, never_stop, NULL) ==
+            RTL433_RETUNE_REFUSED);
+    CHECK(atomic_load(&fake_tunes) == tunes + 1);
+    CHECK(rtl433_acq_running(acq));
+
+    /* R828D the same; E4000 tunes there */
+    fake_ctl.tuner = RTLSDR_TUNER_R828D;
+    CHECK(hop_to(&st, &box, acq, eng, 1900000000u) == RTL433_RETUNE_REFUSED);
+    CHECK(atomic_load(&fake_tunes) == tunes + 1);
+    fake_ctl.tuner = RTLSDR_TUNER_E4000;
+    CHECK(hop_to(&st, &box, acq, eng, 2100000000u) == RTL433_RETUNE_OK);
+    CHECK(atomic_load(&fake_tunes) == tunes + 2);
+    CHECK(kis_rtl433_engine_frequency(eng) == 2100000000u);
+    CHECK(fake_tunes_while_running == 0);
+
+    CHECK(rtl433_acq_stop(acq, rtl433_now_ms() + 2500) == 0);
+    rtl433_acq_free(acq);
+    kis_rtl433_engine_free(eng);
+    rtl433_hop_box_destroy(&box);
+    reset_fake();
+}
+
+/* Refused frequencies don't depend on room in the bad set: with it full, a refused hop is
+ * still never tuned, reported once and then skipped, and reports are capped per period */
+static void test_refused_full_bad_set(void) {
+    static sink_t sink;
+    rtl433_hop_state_t st;
+    rtl433_hop_box_t box;
+    kis_rtl433_engine_t *eng;
+    rtl433_acq_t *acq;
+    struct timespec ts = { 0, 150 * 1000000L };
+    unsigned int i, reported = 0, skipped = 0;
+    rtl433_retune_t r;
+    int tunes;
+
+    reset_fake();
+    memset(&sink, 0, sizeof(sink));
+    rtl433_hop_box_init(&box);
+    rtl433_hop_state_init(&st);
+    st.min_ms = 0;
+    CHECK(st.noted_expire_ms == RTL433_HOP_BAD_EXPIRE_MS);
+
+    eng = open_engine(&sink, FREQ_A);
+    CHECK(eng != NULL);
+    if (eng == NULL)
+        return;
+    acq = rtl433_acq_new();
+    CHECK(rtl433_acq_start(acq, kis_rtl433_engine_sdr(eng)) == 0);
+
+    for (i = 0; i < RTL433_HOP_BAD_MAX; i++)
+        rtl433_hop_bad_add(&box, 100000000u + i, rtl433_now_ms());
+    CHECK(box.bad_count == RTL433_HOP_BAD_MAX);
+
+    tunes = atomic_load(&fake_tunes);
+    st.noted_expire_ms = 100;
+
+    CHECK(hop_to(&st, &box, acq, eng, 1900000000u) == RTL433_RETUNE_REFUSED);
+    CHECK(!rtl433_hop_bad_has(&box, 1900000000u, rtl433_now_ms()));
+    CHECK(hop_to(&st, &box, acq, eng, 1900000000u) == RTL433_RETUNE_SKIPPED);
+    CHECK(hop_to(&st, &box, acq, eng, 1900000000u) == RTL433_RETUNE_SKIPPED);
+
+    for (i = 0; i < RTL433_HOP_NOTED_MAX + 8; i++) {
+        r = hop_to(&st, &box, acq, eng, 2000000000u + i * 1000u);
+        if (r == RTL433_RETUNE_REFUSED)
+            reported++;
+        else if (r == RTL433_RETUNE_SKIPPED)
+            skipped++;
+    }
+    CHECK(reported == RTL433_HOP_NOTED_MAX - 1);
+    CHECK(skipped == 9);
+    CHECK(st.noted_count == RTL433_HOP_NOTED_MAX);
+
+    CHECK(atomic_load(&fake_tunes) == tunes);
+    CHECK(rtl433_acq_running(acq));
+    CHECK(kis_rtl433_engine_frequency(eng) == FREQ_A);
+    CHECK(st.blind_ms == 0 && st.hops == 0 && st.settle_left == 0);
+
+    /* Reported again once its period is over */
+    nanosleep(&ts, NULL);
+    CHECK(hop_to(&st, &box, acq, eng, 1900000000u) == RTL433_RETUNE_REFUSED);
+    CHECK(hop_to(&st, &box, acq, eng, 1900000000u) == RTL433_RETUNE_SKIPPED);
+
+    /* A frequency it can tune still does */
+    CHECK(hop_to(&st, &box, acq, eng, FREQ_B) == RTL433_RETUNE_OK);
+    CHECK(atomic_load(&fake_tunes) == tunes + 1);
+    CHECK(atomic_load(&fake_tunes_while_running) == 0);
+
+    CHECK(rtl433_acq_stop(acq, rtl433_now_ms() + 2500) == 0);
+    rtl433_acq_free(acq);
+    kis_rtl433_engine_free(eng);
+    rtl433_hop_box_destroy(&box);
+    reset_fake();
+}
+
 static void test_tune_failures(void) {
     static sink_t sink;
     rtl433_hop_state_t st;
@@ -785,6 +933,8 @@ int main(void) {
     test_before_start();
     test_no_buffers();
     test_tune_failures();
+    test_tuner_refusal();
+    test_refused_full_bad_set();
     test_bad_expiry_retry();
     test_hang_during_retune();
 

@@ -53,6 +53,10 @@ extern "C" {
 
 #define KIS_RTL433_PROTOCOLS_MAX 64
 
+/* Chooses the frequency an open tunes once the device's tuner (enum rtlsdr_tuner) is
+ * known: 0 with *hz (preset to the configured frequency), or -1 with the reason in err */
+typedef int (*kis_rtl433_pick_freq_fn)(void *ctx, int tuner, uint32_t *hz, char *err, size_t err_sz);
+
 typedef struct kis_rtl433_engine_opts {
     uint32_t sample_rate;
     uint32_t frequency;
@@ -66,6 +70,10 @@ typedef struct kis_rtl433_engine_opts {
     unsigned int proto_count;
     int proto_negate;
     uint16_t proto_num[KIS_RTL433_PROTOCOLS_MAX];
+    /* NULL tunes frequency; otherwise called by kis_rtl433_engine_open_sdr on its thread,
+     * and forgotten once an open succeeds */
+    kis_rtl433_pick_freq_fn pick_freq;
+    void *pick_ctx;
 } kis_rtl433_engine_opts_t;
 
 typedef struct kis_rtl433_engine kis_rtl433_engine_t;
@@ -115,13 +123,20 @@ typedef struct {
 } kis_rtl433_usb_id_t;
 
 /* Open rtl-sdr device index and set it up as rtl_433's start_sdr does: sample rate,
- * gain (NULL or "" for automatic), ppm correction, buffer reset, frequency.  The
- * opened device's USB strings must match expect, which the caller resolved index
- * from, so a device swapped in between is refused.  The device belongs to the engine
- * and is closed by kis_rtl433_engine_free, which must not run while a read loop is
- * still using it.  Returns -1 with the reason in err. */
+ * gain (NULL or "" for automatic), ppm correction, buffer reset, frequency (the
+ * pick_freq option's choice, if set).  The opened device's USB strings must match
+ * expect, which the caller resolved index from, so a device swapped in between is
+ * refused.  The device belongs to the engine and is closed by kis_rtl433_engine_free,
+ * which must not run while a read loop is still using it.  Returns -1 with the reason
+ * in err. */
 int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
         const kis_rtl433_usb_id_t *expect, const char *gain, int ppm, char *err, size_t err_sz);
+
+/* When the last open_sdr failed to open the device itself: librtlsdr's rtlsdr_open code
+ * (a libusb error, or -1), or KIS_RTL433_OPEN_NO_HANDLE when it returned 0 without a
+ * device.  0 otherwise. */
+#define KIS_RTL433_OPEN_NO_HANDLE 1
+int kis_rtl433_engine_open_rc(kis_rtl433_engine_t *eng);
 
 /* The open device (struct sdr_dev), or NULL */
 struct sdr_dev *kis_rtl433_engine_sdr(kis_rtl433_engine_t *eng);

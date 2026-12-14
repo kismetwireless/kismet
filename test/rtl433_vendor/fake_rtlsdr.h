@@ -12,7 +12,8 @@ typedef enum {
     FAKE_ERROR = 1,     /* after `after` buffers, read_async fails as on unplug */
     FAKE_STALL = 2,     /* after `after` buffers, nothing more until cancelled */
     FAKE_HANG = 3,      /* as STALL, and a cancel takes hang_ms to be seen */
-    FAKE_CLAIM = 4,     /* rtlsdr_open fails as librtlsdr does when the claim fails */
+    FAKE_CLAIM = 4,     /* rtlsdr_open fails with claim_rc, as librtlsdr does */
+    FAKE_NOHANDLE = 5,  /* rtlsdr_open returns 0 without a device (failed kernel detach) */
 } fake_mode_t;
 
 /* The IQ a read loop plays while tuned to freq, or NULL for silence */
@@ -39,6 +40,8 @@ typedef struct {
     int fail_tunes;
     /* The next n rtlsdr_reset_buffer calls fail (the open resets once too) */
     unsigned int fail_resets;
+    /* What rtlsdr_open returns in FAKE_CLAIM mode */
+    int claim_rc;
 } fake_rtlsdr_ctl_t;
 
 extern fake_rtlsdr_ctl_t fake_ctl;

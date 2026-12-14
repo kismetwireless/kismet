@@ -1186,7 +1186,8 @@ int main(void) {
     CHECK(r.hop_chans == 2);
     CHECK(strstr(r.msg, "srcA could not use 2 of the 4 channels in the hop list") != NULL);
     CHECK(r.messages == 1);
-    CHECK(r.msg_flags == MSGFLAG_ERROR);
+    /* A notice: the source hops on the rest */
+    CHECK(r.msg_flags == MSGFLAG_INFO);
     CHECK(strcmp(r.message, r.msg) == 0);
     CHECK(r.report_pos > 0 && r.report_pos < r.first_msg_pos);
     CHECK(s.sz == 2 && strcmp(s.list[0], "1") == 0 && strcmp(s.list[1], "6") == 0);
@@ -1287,6 +1288,7 @@ int main(void) {
     CHECK(r.hop_chans == 4);
     CHECK(strstr(r.msg, "srcA could not use 1 of the 4 channels in the hop list") != NULL);
     CHECK(r.messages == 1);
+    CHECK(r.msg_flags == MSGFLAG_INFO);
     CHECK(r.report_pos > 0 && r.report_pos < r.first_msg_pos);
     CHECK(s.sz == 4 && s.fails == 1);
 

@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <future>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -47,6 +48,27 @@ namespace {
     constinit kis_log_limiter remote_source_message_log{remote_source_log_interval_s, remote_source_log_burst};
     constinit kis_log_limiter remote_source_error_log{remote_source_log_interval_s, remote_source_log_burst};
     constinit kis_log_limiter remote_source_definition_log{remote_source_log_interval_s};
+
+    // SOURCEERROR alerts from remotes, after each remote's own once-a-minute gate.  A remote
+    // can connect with a new UUID every time, and raise_one_shot ignores the alert's rate, so
+    // this caps the critical alerts (and their lines) from all remotes together: ten a minute
+    // lets a site of remotes failing at once (a capture host rebooting) each alert, the rest
+    // are counted into the next one.
+    constexpr int64_t remote_source_alert_interval_s = 60;
+    constexpr uint64_t remote_source_alert_burst = 10;
+    constinit kis_log_limiter remote_source_alert_log{remote_source_alert_interval_s, remote_source_alert_burst};
+
+    // Remote sources' repeat gates, by kis_remote_repeat_key, shared by every source object a
+    // remote connects as.  The mutex is a leaf: taken last (after ext_mutex), nothing under it.
+    struct remote_repeat_gates {
+        kis_mutex mutex{"remote source repeat gates"};
+        kis_repeat_log_registry registry;
+    };
+
+    remote_repeat_gates& remote_gates() {
+        static remote_repeat_gates gates;
+        return gates;
+    }
 
     // The error a remote's SHUTDOWN leaves
     std::string remote_shutdown_error(const std::optional<std::string>& in_reason) {
@@ -476,6 +498,7 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
         set_int_source_running(1);
         set_int_source_error(0);
         set_int_source_error_reason("");
+        note_source_opened();
 
         lock.unlock();
         if (in_cb != NULL) {
@@ -842,21 +865,41 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
 
     set_source_uuid(uuid);
     provisional_uuid = false;
+    remote_failure_logged = false;
 
-    // Populate our local info about the interface
-    if (!parse_source_definition(in_definition)) {
+    // Populate our local info about the interface; a failed parse still sets the interface
+    const bool parsed = parse_source_definition(in_definition);
+
+    {
+        // Its repeat gates outlive this object, which a failed open or parse discards
+        const auto peer_io = in_remote->get_io();
+        const auto builder = get_source_builder();
+        const bool have_uuid = !uuid.error && !(uuid == 0);
+
+        remote_repeat_key = kis_remote_repeat_key(have_uuid ? uuid.uuid_to_string() : std::string{},
+                builder != nullptr ? builder->get_source_type() : std::string{}, get_source_interface(),
+                peer_io != nullptr ? peer_io->remote_addresss() : std::string{});
+    }
+
+    if (!parsed) {
         set_int_source_running(false);
         set_int_source_error(true);
         set_int_source_error_reason("Unable to parse interface definition of remote source");
 
+        // This line stands for the tracker's, by this remote's gate, then the limit across remotes
+        const auto repeat = repeat_due(kis_repeat_gate_kind::connect_error, get_source_error_reason());
+        remote_failure_logged = true;
+
         // The callback takes the tracker lock, which comes before ext_mutex
         lk.unlock();
 
-        if (const auto suppressed = remote_source_definition_log.due()) {
-            auto io = in_remote->get_io();
-            kis_log_limited_inject(fmt::format("Remote capture connection from {}",
-                        io != nullptr ? io->remote_addresss() : "an unknown peer"),
-                    "sent a source definition Kismet can't parse.", *suppressed, MSGFLAG_ERROR);
+        if (repeat) {
+            if (const auto suppressed = remote_source_definition_log.due_after_held(*repeat)) {
+                auto io = in_remote->get_io();
+                kis_log_limited_inject(fmt::format("Remote capture connection from {}",
+                            io != nullptr ? io->remote_addresss() : "an unknown peer"),
+                        "sent a source definition Kismet can't parse.", *suppressed, MSGFLAG_ERROR);
+            }
         }
 
         if (in_cb)
@@ -1037,16 +1080,28 @@ void kis_datasource::handle_error(const std::string& in_error) {
 
     kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource handle_error");
 
-    if (!quiet_errors && in_error.length() && get_source_remote()) {
-        if (const auto suppressed = remote_source_error_log.due())
+    // A source failing the same way on every retry or reconnect logs it once a minute; the
+    // remote limit across all remote sources applies after this source's own
+    const bool logs_error = !quiet_errors && in_error.length();
+    const auto repeat = logs_error ?
+        repeat_due(kis_repeat_gate_kind::error_line, in_error) : std::optional<uint64_t>{};
+
+    // This line (or its gate's count) stands for the tracker's failed-connect line, as a local
+    // source logs a failed open once
+    remote_failure_logged = remote_failure_logged || (logs_error && get_source_remote());
+
+    if (repeat && get_source_remote()) {
+        // Lines this source held back never reached the remote limit, so the counts add, and
+        // carry over to its next line if it holds this one
+        if (const auto suppressed = remote_source_error_log.due_after_held(*repeat))
             kis_log_limited_inject({}, censor::format("Data source '{} / {}' ('{}') from {} encountered an error: {}",
                         get_source_name(), redact_source_definition(generate_source_definition()),
                         get_source_interface(), external_peer_address(), in_error),
                     *suppressed, MSGFLAG_ERROR);
-    } else if (!quiet_errors && in_error.length()) {
-        _MSG_ERROR("Data source '{} / {}' ('{}') encountered an error: {}",
+    } else if (repeat) {
+        _MSG_ERROR("Data source '{} / {}' ('{}') encountered an error: {}{}",
                 get_source_name(), redact_source_definition(generate_source_definition()),
-                get_source_interface(), in_error);
+                get_source_interface(), in_error, kis_log_suppressed_note(*repeat));
     }
 
     set_int_source_error(true);
@@ -2518,6 +2573,51 @@ void kis_datasource::publish_source_opened() {
     eventbus->publish(evt);
 }
 
+void kis_datasource::note_source_opened() {
+    source_opened_once = true;
+    error_line_gate.opened();
+    source_error_gate.opened();
+    retry_open_window.opened();
+
+    if (!remote_repeat_key.empty()) {
+        auto& gates = remote_gates();
+        kis_lock_guard<kis_mutex> lk(gates.mutex, "datasource note_source_opened remote gates");
+        gates.registry.opened(remote_repeat_key);
+    }
+}
+
+std::optional<uint64_t> kis_datasource::repeat_due(kis_repeat_gate_kind in_kind, const std::string& in_reason) {
+    if (remote_repeat_key.empty()) {
+        switch (in_kind) {
+            case kis_repeat_gate_kind::error_line:
+                return error_line_gate.due(in_reason);
+            case kis_repeat_gate_kind::source_error:
+                return source_error_gate.due(in_reason);
+            case kis_repeat_gate_kind::connect_error:
+                break;
+        }
+
+        return 0;
+    }
+
+    auto& gates = remote_gates();
+    kis_lock_guard<kis_mutex> lk(gates.mutex, "datasource repeat_due remote gates");
+    return gates.registry.due(remote_repeat_key, in_kind, in_reason);
+}
+
+std::optional<uint64_t> kis_datasource::remote_connect_error_due(const std::string& in_reason) {
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource remote_connect_error_due");
+
+    if (remote_failure_logged)
+        return std::nullopt;
+
+    return repeat_due(kis_repeat_gate_kind::connect_error, in_reason);
+}
+
+std::string kis_datasource::channel_key(const std::string& in_channel) const {
+    return datasource_channels::channel_text_key(in_channel);
+}
+
 void kis_datasource::handle_opensource_report_v3_callback(uint32_t in_seqno, uint16_t code,
         kis_unique_lock<kis_mutex>& lock, const std::string& msg) {
 
@@ -2947,53 +3047,33 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
 
     source_hop_vec->clear();
 
+    // Channels compare by this source type's key; a list keeps the first spelling of each
+    const auto key = [this](const std::string& c) { return channel_key(c); };
+
     // add the channel= to the source channels list
-    if (def_chan != "") {
-        string_vector_merge<std::vector<std::string>, tracker_element_vector_string>({def_chan}, source_channels_vec.get(),
-                [](const std::string& a, const std::string& b) -> bool {
-                    return strcasecmp(a.c_str(), b.c_str()) != 0;
-                });
-    }
+    if (def_chan != "")
+        datasource_channels::merge_channels(std::vector<std::string>{def_chan}, *source_channels_vec, key);
 
     // handle the channel list merge
 
     if (def_vec.size() != 0) {
         // if a channels= option was given, merge it into the known possible
         // channels as reported by the source
-        string_vector_merge<std::vector<std::string>, tracker_element_vector_string>(def_vec, source_channels_vec.get(),
-                [](const std::string& a, const std::string& b) -> bool {
-                    return strcasecmp(a.c_str(), b.c_str()) != 0;
-                });
+        datasource_channels::merge_channels(def_vec, *source_channels_vec, key);
 
         // and apply them to the source hopping vector as the only hopping channels, using merge
         // to clean up any duplicate channels
         source_hop_vec->clear();
-        string_vector_merge<std::vector<std::string>, tracker_element_vector_string>(def_vec, source_hop_vec.get(),
-                [](const std::string& a, const std::string& b) -> bool {
-                    return strcasecmp(a.c_str(), b.c_str()) != 0;
-                });
+        datasource_channels::merge_channels(def_vec, *source_hop_vec, key);
     } else {
         // otherwise we use the reported list of supported channels on the source to hop,
         // with optional filtering of blocked channels and addition of non-auto-detected
         // channels.
-
-        string_vector_inline_filter<tracker_element_vector_string, std::vector<std::string>>(source_channels_vec.get(),
-                block_vec,
-                [](const std::string& a, const std::string& b) -> bool {
-                    return strcasecmp(a.c_str(), b.c_str()) == 0;
-                });
-
-        string_vector_merge<std::vector<std::string>, tracker_element_vector_string>(add_vec, source_channels_vec.get(),
-                [](const std::string& a, const std::string& b) -> bool {
-                    return strcasecmp(a.c_str(), b.c_str()) != 0;
-                });
+        datasource_channels::filter_channels(*source_channels_vec, block_vec, key);
+        datasource_channels::merge_channels(add_vec, *source_channels_vec, key);
 
         source_hop_vec->clear();
-        string_vector_merge<tracker_element_vector_string, tracker_element_vector_string>(source_channels_vec.get(),
-                source_hop_vec.get(),
-                [](const std::string& a, const std::string& b) -> bool {
-                    return strcasecmp(a.c_str(), b.c_str()) != 0;
-                });
+        datasource_channels::merge_channels(*source_channels_vec, *source_hop_vec, key);
     }
 
     update_channel_spans();
@@ -3007,9 +3087,11 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     set_source_paused(0);
     set_int_source_error(code == 0);
     set_int_source_hw_key(code != 0 ? open_hw_key : std::string{});
-    // A successful open clears a stale reason such as "Source disabled"
+    // A successful open clears a stale reason such as "Source disabled"; the retry count
+    // clears at the next error if the source stayed up (handle_source_error)
     if (code != 0) {
         set_int_source_error_reason("");
+        note_source_opened();
         publish_source_opened();
     }
 
@@ -3958,85 +4040,41 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
 
     source_hop_vec->clear();
 
-    // Add the channel= to the channels list
-    if (def_chan != "") {
-        bool append = true;
-        for (const auto& sci : *source_channels_vec) {
-            if (strcasecmp(sci.c_str(), def_chan.c_str()) == 0) {
-                append = false;
-                break;
-            }
-        }
+    // Channels compare by this source type's key, as on the v3 path
+    const auto key = [this](const std::string& c) { return channel_key(c); };
 
-        if (append) {
-            source_channels_vec->push_back(def_chan);
-        }
-    }
+    // Add the channel= to the channels list
+    if (def_chan != "")
+        datasource_channels::merge_channels(std::vector<std::string>{def_chan}, *source_channels_vec, key);
 
     if (def_vec.size() != 0) {
         // If we override the channels, use our supplied list entirely, and we don't
-        // care about the blocked channels
-        for (auto dc : def_vec) {
-            source_hop_vec->push_back(dc);
-
-            // Do we need to add the custom channels to the list of channels the
-            // source supports?
-            bool append = true;
-            for (const auto& sci : *source_channels_vec) {
-                if (strcasecmp(sci.c_str(), dc.c_str()) == 0) {
-                    append = false;
-                    break;
-                }
-            }
-
-            if (append)
-                source_channels_vec->push_back(dc);
-        }
+        // care about the blocked channels; add the custom channels to the list of
+        // channels the source supports
+        datasource_channels::merge_channels(def_vec, *source_hop_vec, key);
+        datasource_channels::merge_channels(def_vec, *source_channels_vec, key);
     } else if (add_vec.size() != 0) {
         // Add all our existing channels, filtering for blocked channels
-        for (const auto& c : *source_channels_vec) {
-            bool skip = false;
-            for (const auto& bchan : block_vec) {
-                if (str_lower(c) == str_lower(bchan)) {
-                    skip = true;
-                    break;
-                }
-            }
+        for (const auto& c : *source_channels_vec)
+            source_hop_vec->push_back(c);
+        datasource_channels::filter_channels(*source_hop_vec, block_vec, key);
 
-            if (!skip)
-                source_hop_vec->push_back(c);
-        }
+        // Add any new channels from the add_vec, we don't filter blocked channels here
+        std::set<std::string> have;
+        for (const auto& c : *source_channels_vec)
+            have.insert(key(c));
 
-        for (auto ac : add_vec) {
-            // Add any new channels from the add_vec, we don't filter blocked channels here
-            bool append = true;
-            for (const auto& sci : *source_channels_vec) {
-                if (strcasecmp(sci.c_str(), ac.c_str()) == 0) {
-                    append = false;
-                    break;
-                }
-            }
-
-            if (append) {
+        for (const auto& ac : add_vec) {
+            if (have.insert(key(ac)).second) {
                 source_hop_vec->push_back(ac);
                 source_channels_vec->push_back(ac);
             }
         }
-
     } else {
         // Otherwise, or hop list is our channels list, filtering for blocks
-        for (const auto& c : *source_channels_vec) {
-            bool skip = false;
-            for (const auto& bchan : block_vec) {
-                if (str_lower(c) == str_lower(bchan)) {
-                    skip = true;
-                    break;
-                }
-            }
-
-            if (!skip)
-                source_hop_vec->push_back(c);
-        }
+        for (const auto& c : *source_channels_vec)
+            source_hop_vec->push_back(c);
+        datasource_channels::filter_channels(*source_hop_vec, block_vec, key);
     }
 
     update_channel_spans();
@@ -4046,15 +4084,13 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
             !settle_provisional_uuid(reported_uuid, report.success().seqno(), lock))
         return;
 
-    if (report.success().success())
-        set_int_source_retry_attempts(0);
-
     set_int_source_running(report.success().success());
     set_int_source_channel_control(report.success().success() && channel_control_available());
 
     set_int_source_error(!report.success().success());
     if (report.success().success()) {
         set_int_source_error_reason("");
+        note_source_opened();
         publish_source_opened();
     }
 
@@ -4909,36 +4945,9 @@ void kis_datasource::register_fields() {
 
 }
 
-constexpr unsigned int source_retry_min_delay_s = datasource_tracker_defaults::retry_min_delay_s;
-constexpr unsigned int source_retry_max_delay_s = datasource_tracker_defaults::retry_max_delay_cap_s;
-
-// Seconds before re-opening a source after its Nth error in a row.  By default a
-// fixed 5 seconds; with kismet.sources.retry_max_delay (max_s) set above 5, the wait
-// starts at 5 and doubles per failure up to max_s, so a source that can't be opened
-// isn't retried every 5 seconds for as long as Kismet runs.
-static constexpr unsigned int source_retry_delay_s(unsigned int failures, unsigned int max_s) {
-    // Capped here too, so the doubling can't wrap
-    if (max_s > source_retry_max_delay_s)
-        max_s = source_retry_max_delay_s;
-
-    unsigned int delay = source_retry_min_delay_s;
-
-    for (unsigned int i = 1; i < failures && delay < max_s; i++)
-        delay *= 2;
-
-    if (delay > max_s)
-        delay = max_s;
-
-    return delay > source_retry_min_delay_s ? delay : source_retry_min_delay_s;
-}
-
-static_assert(source_retry_delay_s(0, 5) == 5 && source_retry_delay_s(1, 5) == 5 &&
-        source_retry_delay_s(100, 5) == 5 && source_retry_delay_s(100, 0) == 5);
-static_assert(source_retry_delay_s(1, 60) == 5 && source_retry_delay_s(2, 60) == 10 &&
-        source_retry_delay_s(4, 60) == 40 && source_retry_delay_s(5, 60) == 60 &&
-        source_retry_delay_s(0xFFFFFFFF, 60) == 60);
-static_assert(source_retry_delay_s(2, 7) == 7 && source_retry_delay_s(10, 3600) == 2560 &&
-        source_retry_delay_s(11, 3600) == 3600 && source_retry_delay_s(0xFFFFFFFF, 0xFFFFFFFF) == 3600);
+// The re-open delay and the retry_max_delay config check share their limits
+static_assert(kis_source_retry_min_delay_s == datasource_tracker_defaults::retry_min_delay_s &&
+        kis_source_retry_max_delay_cap_s == datasource_tracker_defaults::retry_max_delay_cap_s);
 
 void kis_datasource::handle_source_error() {
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasouce handle_source_error");
@@ -4952,19 +4961,37 @@ void kis_datasource::handle_source_error() {
         ping_timer_id = -1;
     }
 
-    // Do nothing if we don't handle retry
+    // The error line, alert and retry notice follow one gate, keyed by the final reason (a
+    // subclass may have rewritten handle_error's)
+    const auto raise_source_error = [](const std::string& in_alert, uint64_t in_held) {
+        const auto alrt = in_alert + kis_log_suppressed_note(in_held);
+
+        std::shared_ptr<alert_tracker> alertracker =
+            Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
+        alertracker->raise_one_shot("SOURCEERROR", "SYSTEM", kis_alert_severity::critical, alrt, -1);
+
+        _MSG(alrt, MSGFLAG_ERROR);
+    };
+
+    // Do nothing if we don't handle retry.  handle_error has already marked the source
+    // stopped, so a remote alerts on every error, failed opens included, limited by its gate
+    // across reconnects, then by the limit across all remotes.
     if (get_source_remote()) {
-        if (get_source_running()) {
-            auto alrt = fmt::format("Source {} ({}) has encountered an error ({}).  "
-                "Remote sources are not locally reconnected; waiting for the remote source "
-                "to reconnect to resume capture.", get_source_name(), get_source_uuid(),
-                get_source_error_reason());
-
-            std::shared_ptr<alert_tracker> alertracker =
-                Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
-            alertracker->raise_one_shot("SOURCEERROR", "SYSTEM", kis_alert_severity::critical, alrt, -1);
-
-            _MSG(alrt, MSGFLAG_ERROR);
+        if (const auto repeat = repeat_due(kis_repeat_gate_kind::source_error, get_source_error_reason())) {
+            // Alerts this remote held back never reached the shared limit, so the counts add
+            if (const auto suppressed = remote_source_alert_log.due_after_held(*repeat)) {
+                // A source whose first open failed is discarded, not kept to resume
+                if (source_opened_once)
+                    raise_source_error(fmt::format("Source {} ({}) has encountered an error ({}).  "
+                        "Remote sources are not locally reconnected; waiting for the remote source "
+                        "to reconnect to resume capture.", get_source_name(), get_source_uuid(),
+                        get_source_error_reason()), *suppressed);
+                else
+                    raise_source_error(fmt::format("Remote source {} ({}) could not be opened ({}) "
+                        "and was not added.  It is added when the remote capture tool connects "
+                        "and opens it successfully.", get_source_name(), get_source_uuid(),
+                        get_source_error_reason()), *suppressed);
+            }
         }
 
         set_int_source_running(false);
@@ -4973,15 +5000,10 @@ void kis_datasource::handle_source_error() {
 
     if (!get_source_retry()) {
         if (get_source_running()) {
-            auto alrt = fmt::format("Source {} ({}) has encountered an error ({}) but "
-                "is not configured to automatically re-try opening; it will remain "
-                "closed.", get_source_name(), get_source_uuid(), get_source_error_reason());
-
-            std::shared_ptr<alert_tracker> alertracker =
-                Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
-            alertracker->raise_one_shot("SOURCEERROR", "SYSTEM", kis_alert_severity::critical, alrt, -1);
-
-            _MSG(alrt, MSGFLAG_ERROR);
+            if (const auto repeat = source_error_gate.due(get_source_error_reason()))
+                raise_source_error(fmt::format("Source {} ({}) has encountered an error ({}) but "
+                    "is not configured to automatically re-try opening; it will remain "
+                    "closed.", get_source_name(), get_source_uuid(), get_source_error_reason()), *repeat);
         }
 
         set_int_source_running(false);
@@ -4996,23 +5018,26 @@ void kis_datasource::handle_source_error() {
     // count, and set a timer
     if (error_timer_id <= 0 && get_source_retry()) {
 
-        // Increment our failures
+        // Increment our failures; an open clears them only if the source stayed up a minute,
+        // so one that opens and fails within seconds keeps backing off
+        if (retry_open_window.stayed_up())
+            set_int_source_retry_attempts(0);
+
         inc_int_source_retry_attempts(1);
         inc_int_source_total_retry_attempts(1);
 
-        const auto delay = source_retry_delay_s(get_source_retry_attempts(), retry_max_delay_s);
+        const auto delay = kis_source_retry_delay_s(get_source_retry_attempts(), retry_max_delay_s);
 
-        // Notify about it
-        auto alrt = fmt::format("Source {} ({}) has encountered an error ({}) "
-            "Kismet will attempt to re-open the source in {} seconds.  ({} failures)",
-            get_source_name(), get_source_uuid(), get_source_error_reason(), delay,
-            get_source_retry_attempts());
+        // Notify about it, unless it is the same error again within the minute; the retry
+        // count and error reason still show the live state
+        const auto repeat = source_error_gate.due(get_source_error_reason());
+        retry_notice = repeat.has_value();
 
-        std::shared_ptr<alert_tracker> alertracker =
-            Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
-        alertracker->raise_one_shot("SOURCEERROR", "SYSTEM", kis_alert_severity::critical, alrt, -1);
-
-        _MSG(alrt, MSGFLAG_ERROR);
+        if (repeat)
+            raise_source_error(fmt::format("Source {} ({}) has encountered an error ({}) "
+                "Kismet will attempt to re-open the source in {} seconds.  ({} failures)",
+                get_source_name(), get_source_uuid(), get_source_error_reason(), delay,
+                get_source_retry_attempts()), *repeat);
 
         // Set a new event to try to re-open the interface
         error_timer_id = timetracker->register_timer(std::chrono::seconds(delay), false, [this](int tid) -> int {
@@ -5021,7 +5046,8 @@ void kis_datasource::handle_source_error() {
                 if (get_source_retry() == false)
                     return 0;
 
-                _MSG("Attempting to re-open source " + get_source_name(), MSGFLAG_INFO);
+                if (retry_notice)
+                    _MSG("Attempting to re-open source " + get_source_name(), MSGFLAG_INFO);
 
                 // Call open on the same sourceline, no transaction
                 open_interface(generate_source_definition(), 0,
