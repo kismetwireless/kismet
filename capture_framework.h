@@ -90,6 +90,22 @@ struct cf_ws_msg {
 #define CAP_FRAMEWORK_RINGBUF_OUT_SZ    (1024 * 1024 * 4)
 #define CAP_FRAMEWORK_WS_BUF_SZ         (1024 * 4)
 
+/* Largest server message a websocket remote reassembles; the same frame size
+ * the TCP path accepts from the server */
+#define CAP_FRAMEWORK_WS_RX_MAX         CAP_FRAMEWORK_RINGBUF_IN_SZ
+
+/* One websocket message, collected from the pieces libwebsockets delivers: the
+ * server sends long messages as continuation frames, and lws hands large frames
+ * over in chunks.  The cap is fixed by cf_ws_rx_init; buf is allocated at cap
+ * on the first split message and never grows. */
+typedef struct {
+    uint8_t *buf;
+    size_t cap;
+    size_t len;
+    /* Dropping the rest of a message that went over cap, up to its final piece */
+    int discard;
+} cf_ws_rx_t;
+
 /* Outbound space data frames can't use, so pongs, responses and messages still
  * queue while a busy source keeps the rest full.  Helper notices (messages, hop
  * and sync reports) leave the reply share free; replies (pong, error, probe/open/
@@ -342,6 +358,9 @@ struct kis_capture_handler {
 
     /* Numeric address of the remote host which answered */
     char lwsaddress[64];
+
+    /* Partial server message; lws service thread only */
+    cf_ws_rx_t lwsrx;
 #endif
 
 
@@ -942,6 +961,21 @@ void cf_handler_wait_ringbuffer(kis_capture_handler_t *caph);
 /* Handle content in a data frame; called from rb rx or ws rx
  */
 int cf_handle_rx_content(kis_capture_handler_t *caph, const uint8_t *buffer, size_t len);
+
+/* Websocket message reassembly.  cf_ws_rx_init sets the cap on a new or freed
+ * collector.  cf_ws_rx_collect takes the next piece of a message; final is set on
+ * its last piece.  Returns 1 with *msg and *msg_len set to the whole message (in
+ * itself when it came in one piece, valid only as long as that input buffer; else
+ * valid until the next call on rx), 0 while more
+ * is coming or a dropped message ends, and -1 when the message is over cap or
+ * memory runs out; the rest of that message is then dropped up to its final piece.
+ * cf_ws_rx_reset drops a partial message and keeps the buffer; cf_ws_rx_free
+ * releases it and keeps the cap. */
+void cf_ws_rx_init(cf_ws_rx_t *rx, size_t cap);
+int cf_ws_rx_collect(cf_ws_rx_t *rx, const uint8_t *in, size_t len, int final,
+        const uint8_t **msg, size_t *msg_len);
+void cf_ws_rx_reset(cf_ws_rx_t *rx);
+void cf_ws_rx_free(cf_ws_rx_t *rx);
 
 /* Handle data in the rx ringbuffer; called from the select/poll loop.
  * Calls callbacks for packet types automatically when a complete packet is

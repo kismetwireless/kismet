@@ -786,6 +786,7 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     ch->lwssslcapath = NULL;
     ch->lwsuri = NULL;
     ch->lwsuuid = NULL;
+    cf_ws_rx_init(&ch->lwsrx, CAP_FRAMEWORK_WS_RX_MAX);
 #endif
 
     ch->source_label[0] = 0;
@@ -1362,6 +1363,11 @@ void cf_handler_free(kis_capture_handler_t *caph) {
     if (caph->in_ringbuf != NULL)
         kis_simple_ringbuf_free(caph->in_ringbuf);
     caph->in_ringbuf = NULL;
+
+#ifdef HAVE_LIBWEBSOCKETS
+    /* The lws service loop that fills it has returned */
+    cf_ws_rx_free(&caph->lwsrx);
+#endif
 
     pthread_mutex_unlock(&(caph->out_ringbuf_lock));
     pthread_mutex_unlock(&(caph->handler_lock));
@@ -4845,6 +4851,68 @@ int cf_handle_rx_content(kis_capture_handler_t *caph, const uint8_t *buffer, siz
             ntohl(external_frame_v3->seqno), external_frame_v3->data, packet_sz);
 }
 
+void cf_ws_rx_init(cf_ws_rx_t *rx, size_t cap) {
+    rx->buf = NULL;
+    rx->cap = cap;
+    rx->len = 0;
+    rx->discard = 0;
+}
+
+void cf_ws_rx_reset(cf_ws_rx_t *rx) {
+    rx->len = 0;
+    rx->discard = 0;
+}
+
+void cf_ws_rx_free(cf_ws_rx_t *rx) {
+    free(rx->buf);
+    rx->buf = NULL;
+    cf_ws_rx_reset(rx);
+}
+
+int cf_ws_rx_collect(cf_ws_rx_t *rx, const uint8_t *in, size_t len, int final,
+        const uint8_t **msg, size_t *msg_len) {
+    *msg = NULL;
+    *msg_len = 0;
+
+    /* The tail of a refused message is never taken as the start of a new one */
+    if (rx->discard) {
+        if (final)
+            rx->discard = 0;
+        return 0;
+    }
+
+    /* rx->len <= rx->cap always holds, so this can't wrap */
+    if (len > rx->cap - rx->len)
+        goto refuse;
+
+    if (rx->len == 0 && final) {
+        *msg = in;
+        *msg_len = len;
+        return 1;
+    }
+
+    if (len > 0) {
+        if (rx->buf == NULL && (rx->buf = (uint8_t *) malloc(rx->cap)) == NULL)
+            goto refuse;
+
+        memcpy(rx->buf + rx->len, in, len);
+        rx->len += len;
+    }
+
+    if (!final)
+        return 0;
+
+    *msg = rx->buf;
+    *msg_len = rx->len;
+    rx->len = 0;
+    return 1;
+
+refuse:
+    rx->len = 0;
+    rx->discard = !final;
+    return -1;
+}
+
 
 int cf_handle_rb_rx_data(kis_capture_handler_t *caph) {
     size_t rb_available;
@@ -5282,7 +5350,9 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
     kis_capture_handler_t *caph = (kis_capture_handler_t *) lws_context_user(lws_get_context(wsi));
 
     struct cf_ws_msg *wmsg;
-    int m, spun;
+    int m, spun, rc;
+    const uint8_t *rxmsg;
+    size_t rxmsg_len;
 
     switch (reason) {
         case LWS_CALLBACK_PROTOCOL_INIT:
@@ -5314,6 +5384,7 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
             lws_cancel_service(caph->lwscontext);
             break;
         case LWS_CALLBACK_CLIENT_ESTABLISHED:
+            cf_ws_rx_reset(&caph->lwsrx);
             caph->lwsestablished = 1;
             cf_send_newsource(caph, caph->lwsuuid);
             /* Request a write for anything queued before the handshake, even if
@@ -5398,10 +5469,21 @@ spun_down:
                 fprintf(stderr, "FATAL: Datasource websocket closed\n");
             return -1;
         case LWS_CALLBACK_CLIENT_RECEIVE:
+            /* The server's continuation frames and lws's chunks of large frames
+             * arrive as pieces of one message */
+            rc = cf_ws_rx_collect(&caph->lwsrx, (const uint8_t *) in, len,
+                    lws_is_final_fragment(wsi), &rxmsg, &rxmsg_len);
+
             /* As over TCP: send what is queued, such as a failed open's report,
              * then close */
-            if (cf_handle_rx_content(caph, (const uint8_t *) in, len) < 0)
+            if (rc < 0) {
+                fprintf(stderr, "FATAL: Capture source (%s) refused a websocket message from "
+                        "the server: over %zu bytes, or out of memory\n",
+                        caph->capsource_type, caph->lwsrx.cap);
                 cf_handler_spindown(caph);
+            } else if (rc > 0 && cf_handle_rx_content(caph, rxmsg, rxmsg_len) < 0) {
+                cf_handler_spindown(caph);
+            }
 
             break;
         default:
