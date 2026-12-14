@@ -59,6 +59,11 @@ public:
     std::optional<uint64_t> due(int64_t now_s);
     std::optional<uint64_t> due();
 
+    // The same for a line a caller's own gate let through after holding back also_held of its
+    // own: they are in the count when it is due, and counted with it when it is held back
+    std::optional<uint64_t> due_after_held(uint64_t also_held, int64_t now_s);
+    std::optional<uint64_t> due_after_held(uint64_t also_held);
+
 private:
     const int64_t interval_s_;
     const uint64_t burst_;

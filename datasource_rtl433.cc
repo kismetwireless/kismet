@@ -103,6 +103,8 @@ bool kis_datasource_rtl433::hops_by_default() {
     if (chans.empty())
         return true;
 
+    // Frequencies the device's tuner can't lock still count: only the capture tool knows the
+    // tuner.  It never tunes them, says so, and stays on what it can tune.
     return rtl433_options::distinct_frequencies(chans) >= rtl433_options::min_hop_frequencies;
 }
 

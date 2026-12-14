@@ -171,6 +171,34 @@ rtl433_retune_t rtl433_retune(rtl433_acq_t *acq, kis_rtl433_engine_t *eng, uint3
 void rtl433_hop_state_init(rtl433_hop_state_t *st) {
     memset(st, 0, sizeof(*st));
     st->min_ms = RTL433_HOP_MIN_MS;
+    st->noted_expire_ms = RTL433_HOP_BAD_EXPIRE_MS;
+}
+
+/* 1 when a refused frequency is to be reported now: not reported in its period yet, and
+ * there is room to remember it */
+static int refused_note(rtl433_hop_state_t *st, uint32_t hz, uint64_t now_ms) {
+    unsigned int i = 0;
+
+    while (i < st->noted_count) {
+        if (now_ms >= st->noted_until_ms[i]) {
+            st->noted_count--;
+            st->noted_hz[i] = st->noted_hz[st->noted_count];
+            st->noted_until_ms[i] = st->noted_until_ms[st->noted_count];
+        } else if (st->noted_hz[i] == hz) {
+            return 0;
+        } else {
+            i++;
+        }
+    }
+
+    if (st->noted_count >= RTL433_HOP_NOTED_MAX)
+        return 0;
+
+    st->noted_hz[st->noted_count] = hz;
+    st->noted_until_ms[st->noted_count] = now_ms + st->noted_expire_ms;
+    st->noted_count++;
+
+    return 1;
 }
 
 rtl433_retune_t rtl433_hop_step(rtl433_hop_state_t *st, rtl433_hop_box_t *box,
@@ -194,10 +222,11 @@ rtl433_retune_t rtl433_hop_step(rtl433_hop_state_t *st, rtl433_hop_box_t *box,
     if (rtl433_hop_bad_has(box, hz, start))
         return RTL433_RETUNE_SKIPPED;
 
-    /* Before the stop, so a frequency the tuner can't lock costs no blind time */
+    /* Before the stop, so a frequency the tuner can't lock costs no blind time.  Checked
+     * here rather than through the bad set, which may have no room for it. */
     if (rtl433_tuner_refuses(kis_rtl433_engine_tuner(eng), hz)) {
         rtl433_hop_bad_add(box, hz, start);
-        return RTL433_RETUNE_REFUSED;
+        return refused_note(st, hz, start) ? RTL433_RETUNE_REFUSED : RTL433_RETUNE_SKIPPED;
     }
 
     r = rtl433_retune(acq, eng, hz, start + stop_ms, should_stop, ctx);

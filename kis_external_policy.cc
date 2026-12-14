@@ -64,26 +64,34 @@ bool kis_external_v2_remote_handshake_cmd(std::string_view command) {
         command == "SHUTDOWN" || command == "KDSNEWSOURCE";
 }
 
-std::optional<uint64_t> kis_log_limiter::due(int64_t now_s) {
+std::optional<uint64_t> kis_log_limiter::due_after_held(uint64_t also_held, int64_t now_s) {
     auto start = window_s_.load();
 
     // Whoever opens a new interval logs; one that loses the race counts against the new one
     if ((start == 0 || now_s - start >= interval_s_) && window_s_.compare_exchange_strong(start, now_s)) {
         used_.store(1);
-        return held_.exchange(0);
+        return held_.exchange(0) + also_held;
     }
 
     if (used_.fetch_add(1) < burst_)
-        return held_.exchange(0);
+        return held_.exchange(0) + also_held;
 
-    held_.fetch_add(1);
+    held_.fetch_add(1 + also_held);
     return std::nullopt;
 }
 
-std::optional<uint64_t> kis_log_limiter::due() {
+std::optional<uint64_t> kis_log_limiter::due_after_held(uint64_t also_held) {
     const int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-    return due(now_s);
+    return due_after_held(also_held, now_s);
+}
+
+std::optional<uint64_t> kis_log_limiter::due(int64_t now_s) {
+    return due_after_held(0, now_s);
+}
+
+std::optional<uint64_t> kis_log_limiter::due() {
+    return due_after_held(0);
 }
 
 namespace {

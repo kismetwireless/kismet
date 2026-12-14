@@ -157,6 +157,7 @@ test/list_sources/golden_test
 test/gpsd_tpv/tpv_test
 test/rtl433_json/rtl433_test
 test/rtl433_server/defaults_test
+test/rtl433_server/chankey_fuzz
 test/rtl433_vendor/channel_twin_test
 test/rtl433_vendor/acquire_test
 test/rtl433_vendor/decoder_fuzz

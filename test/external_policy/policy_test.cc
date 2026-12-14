@@ -278,6 +278,31 @@ static void test_log_limiter() {
     CHECK(kis_log_suppressed_note(UINT64_MAX) == " (18446744073709551615 similar suppressed)");
 }
 
+// A source's own gate held back lines before the cross-source limiter sees one: the limiter's
+// note counts them whether it passes that line or holds it too
+static void test_log_limiter_after_held() {
+    kis_log_limiter lim{10};
+
+    CHECK(lim.due_after_held(3, 100) == 3);
+    CHECK(!lim.due_after_held(5, 101));
+    CHECK(!lim.due_after_held(0, 102));
+    CHECK(!lim.due(103));
+    // 5 + its own line, the next line, and the plain one
+    CHECK(lim.due_after_held(2, 110) == 10);
+    CHECK(lim.due_after_held(0, 120) == 0);
+    CHECK(lim.due(130) == 0);
+
+    kis_log_limiter burst{10, 2};
+    CHECK(burst.due_after_held(1, 100) == 1);
+    CHECK(burst.due_after_held(4, 101) == 4);
+    CHECK(!burst.due_after_held(7, 102));
+    CHECK(burst.due_after_held(0, 110) == 8);
+
+    kis_log_limiter mono{3600};
+    CHECK(mono.due_after_held(9) == 9);
+    CHECK(!mono.due_after_held(9));
+}
+
 // Every line asked for is either logged or counted in a later logged line, exactly once
 static void test_log_limiter_threads() {
     constexpr int n_threads = 8;
@@ -584,6 +609,7 @@ int main() {
     test_route_clash();
     test_headers();
     test_log_limiter();
+    test_log_limiter_after_held();
     test_log_limiter_threads();
     test_repeat_gate();
     test_open_window();

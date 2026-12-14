@@ -55,6 +55,10 @@ extern "C" {
 #define RTL433_HOP_BAD_MAX 32
 #define RTL433_HOP_BAD_EXPIRE_MS 600000u
 
+/* Refused frequencies reported from hopping, each once per RTL433_HOP_BAD_EXPIRE_MS; when
+ * full, others are skipped without a report until one expires */
+#define RTL433_HOP_NOTED_MAX 32
+
 typedef struct {
     pthread_mutex_t mutex;
     uint32_t hz;
@@ -132,14 +136,22 @@ typedef struct {
     uint64_t blind_ms;
     uint64_t max_ms;
     uint64_t took_ms;
+
+    /* Refused frequencies already reported, until their time is up; RTL433_HOP_BAD_EXPIRE_MS
+     * from init */
+    unsigned int noted_expire_ms;
+    uint32_t noted_hz[RTL433_HOP_NOTED_MAX];
+    uint64_t noted_until_ms[RTL433_HOP_NOTED_MAX];
+    unsigned int noted_count;
 } rtl433_hop_state_t;
 
 void rtl433_hop_state_init(rtl433_hop_state_t *st);
 
 /* The capture loop's check, between buffers: a pending request, once min_ms has passed
  * since the last retune, goes to rtl433_retune unless it is the current frequency, in
- * the box's bad set, or one the tuner refuses (added to the bad set; no time, retune or
- * settle counted).  want and from_set get the request; took_ms and the totals cover the
+ * the box's bad set, or one the tuner refuses (added to the bad set if there is room; no
+ * time, retune or settle counted; REFUSED the first time in its noted period, else
+ * SKIPPED).  want and from_set get the request; took_ms and the totals cover the
  * retune. */
 rtl433_retune_t rtl433_hop_step(rtl433_hop_state_t *st, rtl433_hop_box_t *box,
         rtl433_acq_t *acq, kis_rtl433_engine_t *eng, unsigned int stop_ms,

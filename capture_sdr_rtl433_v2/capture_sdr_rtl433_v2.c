@@ -548,7 +548,7 @@ static int hop_service(local_rtl433_t *local, kis_rtl433_engine_t *eng, rtl433_a
             return 0;
 
         case RTL433_RETUNE_REFUSED:
-            /* Nothing was touched; once per frequency until it expires from the bad set */
+            /* Nothing was touched; once per frequency per noted period (rtl433_hop_step) */
             if (!rtl433_tuner_refusal(local->tuner, want, text, sizeof(text)))
                 snprintf(text, sizeof(text), "%.6fMHz can't be tuned", (double) want / 1000000.0);
             snprintf(errstr, STATUS_MAX, "%s %s; it stays on %.6fMHz, the source's current "

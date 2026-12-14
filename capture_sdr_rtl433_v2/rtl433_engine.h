@@ -70,7 +70,8 @@ typedef struct kis_rtl433_engine_opts {
     unsigned int proto_count;
     int proto_negate;
     uint16_t proto_num[KIS_RTL433_PROTOCOLS_MAX];
-    /* NULL tunes frequency; otherwise called by kis_rtl433_engine_open_sdr on its thread */
+    /* NULL tunes frequency; otherwise called by kis_rtl433_engine_open_sdr on its thread,
+     * and forgotten once an open succeeds */
     kis_rtl433_pick_freq_fn pick_freq;
     void *pick_ctx;
 } kis_rtl433_engine_opts_t;

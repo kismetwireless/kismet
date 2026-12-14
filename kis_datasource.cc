@@ -1045,12 +1045,13 @@ void kis_datasource::handle_error(const std::string& in_error) {
         std::optional<uint64_t>{};
 
     if (repeat && get_source_remote()) {
-        // Lines this source held back never reached the remote limit, so the counts add
-        if (const auto suppressed = remote_source_error_log.due())
+        // Lines this source held back never reached the remote limit, so the counts add, and
+        // carry over to its next line if it holds this one
+        if (const auto suppressed = remote_source_error_log.due_after_held(*repeat))
             kis_log_limited_inject({}, censor::format("Data source '{} / {}' ('{}') from {} encountered an error: {}",
                         get_source_name(), redact_source_definition(generate_source_definition()),
                         get_source_interface(), external_peer_address(), in_error),
-                    *suppressed + *repeat, MSGFLAG_ERROR);
+                    *suppressed, MSGFLAG_ERROR);
     } else if (repeat) {
         _MSG_ERROR("Data source '{} / {}' ('{}') encountered an error: {}{}",
                 get_source_name(), redact_source_definition(generate_source_definition()),
@@ -3969,9 +3970,7 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
         // If we override the channels, use our supplied list entirely, and we don't
         // care about the blocked channels; add the custom channels to the list of
         // channels the source supports
-        for (const auto& dc : def_vec)
-            source_hop_vec->push_back(dc);
-
+        datasource_channels::merge_channels(def_vec, *source_hop_vec, key);
         datasource_channels::merge_channels(def_vec, *source_channels_vec, key);
     } else if (add_vec.size() != 0) {
         // Add all our existing channels, filtering for blocked channels

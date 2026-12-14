@@ -520,6 +520,10 @@ int kis_rtl433_engine_open_sdr(kis_rtl433_engine_t *eng, unsigned int index,
 
     kis_rtl433_engine_retune_end(eng, hz);
 
+    /* The pick's context belongs to the caller's open and ends with it */
+    eng->pick_freq = NULL;
+    eng->pick_ctx = NULL;
+
     return 0;
 }
 
