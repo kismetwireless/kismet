@@ -27,6 +27,7 @@
 #include <vector>
 #include <optional>
 
+#include "datasource_channel_lock.h"
 #include "globalregistry.h"
 #include "kis_mutex.h"
 #include "uuid.h"
@@ -479,9 +480,25 @@ public:
     // Send the hop pattern or the fixed channel the source had again.  A capture tool
     // started by a new open sits on one channel until it's told to hop, so anything that
     // re-opens a source (the open_source API, a plugin) calls this after a successful open.
-    // A source whose hopping was never decided (its first open failed, or a hop option was
-    // overridden since) gets that done now, as a first open would.
+    // The last channel or hop pattern the source was told and accepted comes back first.
+    // Without one, a source whose hopping was never decided (its first open failed, or a hop
+    // option was overridden since) gets that done now, as a first open would.
     void reapply_channel_config();
+
+    // A copy of the last channel or hop pattern the source was told and accepted; takes
+    // ext_mutex
+    datasource_channel_lock::request get_channel_request();
+
+    // Just the kind of that request; takes ext_mutex
+    datasource_channel_lock::kind get_channel_request_kind();
+
+    // A remote reconnecting restores its channel instead of being split again; takes ext_mutex
+    bool restores_channel_on_reconnect();
+
+    // Sends the saved hop pattern again as a restore (its refusals count toward dropping it),
+    // at in_offset or its own offset; false, sending nothing, when there is no hop pattern to
+    // restore (none saved, no channel control, or dropped now).  Takes ext_mutex.
+    bool restore_hop_request(std::optional<unsigned int> in_offset);
 
     // Set by the tracker once it has decided hopping for this source while it ran
     void set_hop_calculated() { hop_calculated = true; }
@@ -1032,6 +1049,11 @@ protected:
         probe_callback_t probe_cb;
         open_callback_t open_cb;
         configure_callback_t configure_cb;
+
+        // A channel command: the request it records once the capture tool accepts it, or the
+        // generation of the request it restores
+        std::optional<datasource_channel_lock::request> on_success;
+        std::optional<uint64_t> restore_gen;
     };
 
     // Tracked commands we need to ack
@@ -1410,6 +1432,52 @@ protected:
     // Hopping has been decided for this source (datasource_tracker::calculate_source_hopping);
     // cleared by an override that changes a hop option, so the next open decides again
     std::atomic<bool> hop_calculated{false};
+
+    // The last channel or hop pattern the source was told and accepted, restored by a re-open
+    // and a remote reconnect; its generation moves on every change.  Kept across close, retry
+    // and reconnect; cleared by a changed hop option and by a restore the capture tool refuses
+    // twice in a row.  All guarded by ext_mutex.
+    datasource_channel_lock::request channel_request;
+    uint64_t channel_request_gen = 0;
+    datasource_channel_lock::restore_refusals channel_restore_refusals;
+
+    // How the base setters mark the channel command they send: recorded on success, a
+    // restore of the current request, or the reported state sent again (recorded neither
+    // way).  Set by send_channel_restore around its call, under ext_mutex.
+    enum class channel_send_mode : uint8_t { record, restore, resend };
+    channel_send_mode channel_send = channel_send_mode::record;
+    struct send_mode_scope;
+
+    // Counts a restore about to be sent, with ext_mutex held; when the last ones of this request
+    // never got an answer, drops the request and returns the line to log after unlocking
+    std::optional<std::string> take_restore_attempt();
+
+    // The request for a log line, its channel made printable; with ext_mutex held
+    std::string describe_channel_request() const;
+
+    // The hop options of the definition as last parsed (overrides folded in), without the options
+    // earlier definitions left behind; a remote reconnect compares against these (D4).  Guarded
+    // by ext_mutex.
+    std::map<std::string, std::string> parsed_hop_opts;
+
+    // Sends the restore plan_restore picks, with ext_mutex taken; false when the tracker has to
+    // decide hopping first.  in_hop_decided: the tracker was asked and didn't hop.
+    bool send_channel_restore(bool in_hop_decided);
+
+    // Marks the channel command just sent as channel_send says; with ext_mutex held
+    void attach_channel_command(uint32_t in_seqno, std::optional<datasource_channel_lock::request> in_request);
+
+    // The capture tool answered a channel command, with ext_mutex held and before its
+    // callback: records an accepted request, or counts a refused restore.  Returns the line to
+    // log, after unlocking, when a refused restore dropped the request.  Shared by v2 and v3.
+    std::optional<std::string> channel_command_reported(const tracked_command& in_cmd, bool in_success,
+            const std::string& in_msg);
+
+    // With ext_mutex held
+    void clear_channel_request();
+
+    // The base restores a fixed channel request on re-open; cellat restores its band lock itself
+    virtual bool restores_fixed_channel() const { return true; }
 
     // Sensor report interval sent in the last open request, 0 if none; reports are
     // only taken after asking for them, and a malformed one is logged once

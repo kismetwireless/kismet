@@ -463,6 +463,11 @@ TEST_EXTERNAL_POLICY = test/external_policy/policy_test
 TEST_EXTERNAL_POLICY_O = \
 	test/external_policy/policy_test.cc.o kis_external_policy.cc.o
 
+# The channel request a datasource restores on re-open and remote reconnect; built on request
+TEST_DATASOURCE_CHANNEL_LOCK = test/datasource_channel_lock/lock_test
+TEST_DATASOURCE_CHANNEL_LOCK_O = \
+	test/datasource_channel_lock/lock_test.cc.o
+
 # The LISTREPORT decoder and the hardware id rules it uses, for links without the server's objects
 LISTREPORT_O = kis_external_listreport.cc.o datasource_hwid.cc.o
 
@@ -1054,6 +1059,9 @@ $(TEST_ALERT_CONFIG_API):	$(TEST_ALERT_CONFIG_API_O)
 
 $(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_CHANNEL_LOCK):	$(TEST_DATASOURCE_CHANNEL_LOCK_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_CHANNEL_LOCK) $(TEST_DATASOURCE_CHANNEL_LOCK_O) $(CXXLIBS)
 
 $(TEST_DATASOURCE_HWID):	$(TEST_DATASOURCE_HWID_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_O) $(CXXLIBS)
@@ -1921,6 +1929,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/kismetdb_journal/*.o $(TEST_KISMETDB_JOURNAL)
 	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
+	@-rm -f test/datasource_channel_lock/*.o $(TEST_DATASOURCE_CHANNEL_LOCK)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
 	@-rm -f test/datasource_hwid/*.o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_FUZZ)
 	@-rm -f test/fd_close/*.o $(TEST_FD_CLOSE)
