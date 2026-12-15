@@ -223,6 +223,10 @@ public:
 
     virtual bool open_gps(std::string in_definition);
 
+    // A driver whose GPS only stamps the sources that name it (meta) is data-only whatever
+    // the definition says
+    virtual bool forced_data_only() const { return false; }
+
     // The UUID a GPS opened with this definition takes: its uuid= option (in_uuid_opt), or one
     // derived from the server name and the definition with its secrets out.  Empty when
     // in_uuid_opt isn't a valid UUID.

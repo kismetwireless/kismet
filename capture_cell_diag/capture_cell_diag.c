@@ -5306,13 +5306,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     /* stats_interval=<sec> health-status cadence (0 disables). Default 30 so a
      * stalled modem surfaces without the operator opting in. */
     local->stats_interval = 30;
-    if ((placeholder_len = cf_find_flag(&placeholder, "stats_interval", definition)) > 0) {
-        char *v = strndup(placeholder, placeholder_len);
-        long iv = strtol(v, NULL, 10);
-        if (iv < 0)
-            iv = 0;
-        local->stats_interval = (time_t)iv;
-        free(v);
+    if ((placeholder_len = cf_find_flag(&placeholder, "stats_interval", definition)) > 0 &&
+        diag_stats_parse_interval(placeholder, (size_t)placeholder_len,
+                                  &local->stats_interval) < 0) {
+        snprintf(msg, STATUS_MAX, "%s: stats_interval= is 0 (off) to %d seconds",
+                 local->src_name, DIAG_STATS_INTERVAL_MAX_SEC);
+        free(profiles_dir);
+        return -1;
     }
     diag_stats_init(&local->stats, time(NULL));
 

@@ -404,6 +404,39 @@ static void test_cadence_due(void) {
     CHECK(diag_stats_due(&s, 30, t0 + 75) == 1, "another interval later -> due");
 }
 
+static void test_parse_interval(void) {
+    static const struct {
+        const char *v;
+        int rc;
+        time_t want;
+    } cases[] = {
+        { "0", 0, 0 }, { "30", 0, 30 }, { "86400", 0, 86400 }, { "007", 0, 7 },
+        { "86401", -1, 0 }, { "abc", -1, 0 }, { "30s", -1, 0 }, { "-5", -1, 0 },
+        { "+5", -1, 0 }, { " 5", -1, 0 }, { "5 ", -1, 0 }, { "0x10", -1, 0 },
+        { "99999999999999999999", -1, 0 },
+    };
+    size_t i;
+    time_t out;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        out = 12345;
+        int rc = diag_stats_parse_interval(cases[i].v, strlen(cases[i].v), &out);
+        CHECK(rc == cases[i].rc, "parse_interval('%s') rc %d, expected %d",
+              cases[i].v, rc, cases[i].rc);
+        if (cases[i].rc == 0)
+            CHECK(out == cases[i].want, "parse_interval('%s') = %ld", cases[i].v, (long)out);
+        else
+            CHECK(out == 12345, "parse_interval('%s') changed out on error", cases[i].v);
+    }
+
+    /* Only vl bytes are read: the option value is not terminated in the definition */
+    CHECK(diag_stats_parse_interval("45,debug=false", 2, &out) == 0 && out == 45,
+          "parse_interval reads only vl bytes");
+    CHECK(diag_stats_parse_interval("", 0, &out) == -1, "empty refused");
+    CHECK(diag_stats_parse_interval(NULL, 2, &out) == -1 &&
+          diag_stats_parse_interval("30", 2, NULL) == -1, "NULL refused");
+}
+
 static void test_mark_status_resets_since(void) {
     diag_stats_t s;
     time_t t0 = base_now();
@@ -778,6 +811,7 @@ int main(void) {
     test_rate_ring_saturation();
     test_rate_full_ring_partial_window();
     test_cadence_due();
+    test_parse_interval();
     test_mark_status_resets_since();
     test_format_contains_fields();
     test_format_stalled_distinguishable();

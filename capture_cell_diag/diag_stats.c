@@ -135,6 +135,24 @@ int diag_stats_due(const diag_stats_t *s, time_t interval, time_t now) {
     return (now - s->last_status_ts) >= interval;
 }
 
+int diag_stats_parse_interval(const char *v, size_t vl, time_t *out) {
+    unsigned long secs = 0;
+    size_t i;
+
+    if (v == NULL || out == NULL || vl == 0)
+        return -1;
+    /* Digits only: strtol would take a sign, leading space and trailing junk */
+    for (i = 0; i < vl; i++) {
+        if (v[i] < '0' || v[i] > '9')
+            return -1;
+        secs = secs * 10 + (unsigned long)(v[i] - '0');
+        if (secs > DIAG_STATS_INTERVAL_MAX_SEC)
+            return -1;
+    }
+    *out = (time_t)secs;
+    return 0;
+}
+
 /* Age in seconds since `ts`, or -1 if `ts` is 0 (never). */
 static long age_or_never(time_t ts, time_t now) {
     if (ts == 0)

@@ -296,6 +296,9 @@ protected:
     // Strand only; UBX configuration of this open
     ubx_cfg_state ubx_cfg = ubx_cfg_state::idle;
     uint64_t cfg_step = 0;
+    // What the cfg_timer of cfg_step runs; kept here, not in the handler (gcc 15 false
+    // -Wuninitialized through asio's handler moves)
+    std::function<void ()> cfg_fn;
     bool ubx_writes_allowed = false;
     bool ublox_hint = false;
     bool sirf_hint = false;
