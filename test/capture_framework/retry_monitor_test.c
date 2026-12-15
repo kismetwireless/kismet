@@ -581,7 +581,9 @@ static void run_case(enum test_case tc) {
 
     memset(&s, 0, sizeof(s));
     s.send_open = (tc == CASE_OPENCLEAR);
-    s.lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    s.lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (s.lfd >= 0)
+        fcntl(s.lfd, F_SETFD, FD_CLOEXEC);
     memset(&sin, 0, sizeof(sin));
     sin.sin_family = AF_INET;
     sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

@@ -739,6 +739,31 @@ static void cf_monitor_arm_death_signal(void) {
 
 static uint64_t cf_mono_ms(void);
 
+/* Both ends non-blocking and close-on-exec, or both -1: a blocking read end would hang
+ * a drain whose byte another reader took */
+static void cf_wake_pipe_open(int fds[2]) {
+    int i, fl;
+
+    if (pipe(fds) != 0) {
+        fds[0] = -1;
+        fds[1] = -1;
+        return;
+    }
+
+    for (i = 0; i < 2; i++) {
+        fl = fcntl(fds[i], F_GETFL, 0);
+
+        if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
+                fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            fds[0] = -1;
+            fds[1] = -1;
+            return;
+        }
+    }
+}
+
 kis_capture_handler_t *cf_handler_init(const char *in_type) {
     kis_capture_handler_t *ch;
     pthread_mutexattr_t mutexattr;
@@ -827,17 +852,7 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     pthread_cond_init(&(ch->out_ringbuf_flush_cond), NULL);
     pthread_mutex_init(&(ch->out_ringbuf_flush_cond_mutex), NULL);
 
-    if (pipe(ch->out_ringbuf_wake) == 0) {
-        fcntl(ch->out_ringbuf_wake[0], F_SETFL,
-                fcntl(ch->out_ringbuf_wake[0], F_GETFL, 0) | O_NONBLOCK);
-        fcntl(ch->out_ringbuf_wake[1], F_SETFL,
-                fcntl(ch->out_ringbuf_wake[1], F_GETFL, 0) | O_NONBLOCK);
-        fcntl(ch->out_ringbuf_wake[0], F_SETFD, FD_CLOEXEC);
-        fcntl(ch->out_ringbuf_wake[1], F_SETFD, FD_CLOEXEC);
-    } else {
-        ch->out_ringbuf_wake[0] = -1;
-        ch->out_ringbuf_wake[1] = -1;
-    }
+    cf_wake_pipe_open(ch->out_ringbuf_wake);
     ch->out_ringbuf_wake_armed = 0;
 
     ch->out_ctl_dropped = 0;
@@ -938,11 +953,31 @@ void cf_set_remote_capable(kis_capture_handler_t *caph, int in_capable) {
     caph->remote_capable = in_capable;
 }
 
-/* Wake cf_handler_loop() out of select(); a full pipe already has a wakeup pending */
-static void cf_handler_wake_loop(kis_capture_handler_t *caph) {
+/* A full pipe already has a wakeup pending */
+static void cf_wake_pipe_write(kis_capture_handler_t *caph) {
     uint8_t b = 0;
     ssize_t r;
 
+    if (caph->out_ringbuf_wake[1] < 0)
+        return;
+
+    r = write(caph->out_ringbuf_wake[1], &b, 1);
+    (void) r;
+}
+
+/* Stops at EAGAIN, so a byte another reader took can't block it */
+static void cf_wake_pipe_drain(kis_capture_handler_t *caph) {
+    uint8_t drain[64];
+
+    if (caph->out_ringbuf_wake[0] < 0)
+        return;
+
+    while (read(caph->out_ringbuf_wake[0], drain, sizeof(drain)) > 0)
+        ;
+}
+
+/* Wake cf_handler_loop() out of select() */
+static void cf_handler_wake_loop(kis_capture_handler_t *caph) {
 #ifdef HAVE_LIBWEBSOCKETS
     /* The websocket loop waits in lws_service instead; safe from any thread */
     if (caph->use_ws) {
@@ -952,11 +987,7 @@ static void cf_handler_wake_loop(kis_capture_handler_t *caph) {
     }
 #endif
 
-    if (caph->out_ringbuf_wake[1] < 0)
-        return;
-
-    r = write(caph->out_ringbuf_wake[1], &b, 1);
-    (void) r;
+    cf_wake_pipe_write(caph);
 }
 
 /* Only wake a loop parked in select, so a busy source costs one write per loop
@@ -5796,7 +5827,15 @@ static void *cf_ws_ipc_thread(void *arg) {
 
         pthread_mutex_unlock(&(caph->handler_lock));
 
-        /* With nothing to wait on this is the delay before looking again */
+        /* The loop's exit writes the wake pipe after setting the stop */
+        if (cf_fd_selectable(caph->out_ringbuf_wake[0])) {
+            FD_SET(caph->out_ringbuf_wake[0], &rset);
+            if (max_fd < caph->out_ringbuf_wake[0])
+                max_fd = caph->out_ringbuf_wake[0];
+        }
+
+        /* The backstop when the wake byte is missing (no pipe, or another retry
+         * capture took it), and with nothing to wait on the delay before looking again */
         tm.tv_sec = 0;
         tm.tv_usec = 500000;
 
@@ -5814,6 +5853,12 @@ static void *cf_ws_ipc_thread(void *arg) {
 
         if (ret == 0)
             continue;
+
+        /* Drained before the stop check, so a byte left by an earlier retry capture
+         * costs one pass */
+        if (cf_fd_selectable(caph->out_ringbuf_wake[0]) &&
+                FD_ISSET(caph->out_ringbuf_wake[0], &rset))
+            cf_wake_pipe_drain(caph);
 
         pthread_mutex_lock(&(caph->handler_lock));
 
@@ -6095,12 +6140,8 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
 
             /* The next pass's write-set check picks up whatever these announced */
             if (ret > 0 && caph->out_ringbuf_wake[0] >= 0 &&
-                    FD_ISSET(caph->out_ringbuf_wake[0], &rset)) {
-                uint8_t drain[64];
-
-                while (read(caph->out_ringbuf_wake[0], drain, sizeof(drain)) > 0)
-                    ;
-            }
+                    FD_ISSET(caph->out_ringbuf_wake[0], &rset))
+                cf_wake_pipe_drain(caph);
 
             pthread_mutex_lock(&caph->handler_lock);
 
@@ -6296,6 +6337,9 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
         pthread_mutex_lock(&(caph->handler_lock));
         caph->ipcthread_stop = 1;
         pthread_mutex_unlock(&(caph->handler_lock));
+
+        /* Ends its select at once instead of at the 500 ms timeout */
+        cf_wake_pipe_write(caph);
 
         pthread_join(caph->ipcthread, NULL);
         caph->ipcthread_running = 0;

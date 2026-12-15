@@ -422,7 +422,11 @@ struct kis_capture_handler {
     pthread_mutex_t out_ringbuf_flush_cond_mutex;
 
     /* Self-pipe that wakes cf_handler_loop() out of select() when data is
-     * committed to out_ringbuf; -1 if pipe() failed */
+     * committed to out_ringbuf; -1 if it couldn't be made, non-blocking.  In
+     * websocket mode it only wakes the ipc thread to stop.  Made before the remote
+     * monitor forks, so retry captures share it: a byte one of them left, or took
+     * from another, costs one spurious pass or one 500 ms select timeout, never a
+     * hang, since every read is non-blocking. */
     int out_ringbuf_wake[2];
 
     /* Set while the loop may block in select(); a commit only writes the pipe

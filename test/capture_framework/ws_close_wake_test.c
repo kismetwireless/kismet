@@ -27,14 +27,18 @@
  * and the close frame follows everything it queued.  Before T-363 lws_service waited for
  * a socket event, so none of these woke the loop.
  *
+ * The loop's exit wakes the ipc thread, which services child programs in its own select,
+ * so the join is prompt; before it the exit waited out that thread's 500 ms select timeout.
+ *
  *   ws_close_wake_test [case...]   runs only the numbered cases
  *
  * Built without libwebsockets, the test prints SKIP and passes.
  *
- * The test also defines lws_service and send, reaching the library's through
+ * The test also defines lws_service, send and select, reaching the library's through
  * dlsym(RTLD_NEXT).  The lws_service wrapper can hold the service thread between calls,
  * so the queued case knows messages are waiting when it spins down, and times the drain;
- * the send wrapper counts close frames sent inside and outside a service call.
+ * the send wrapper counts close frames sent inside and outside a service call; the select
+ * wrapper tells the ipc wake case when the ipc thread has started a fresh select.
  */
 
 #define _GNU_SOURCE 1
@@ -50,7 +54,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -138,14 +144,18 @@ static int failures = 0;
 /* As 11; the capture thread queues messages while the service thread is held past the
  * deadline, so the loop spins down with them queued */
 #define CASE_CLOSE_STUCK_QUEUED 12
-#define CASE_COUNT              13
+/* The capture thread spins down just after the ipc thread starts a fresh 500 ms select,
+ * so the loop's exit has to wake it; a stray byte already in the wake pipe must not
+ * upset that */
+#define CASE_IPC_WAKE           13
+#define CASE_COUNT              14
 
 /* The deadline cases.  The framework's CF_PING_TIMEOUT_MS, written out so the test also
  * builds against a framework without it */
 #define PING_TIMEOUT_MS         15000
 #define PING_SILENT_DEADLINE_MS 22000
 /* The helper's ping clock starts before its connect, so a little under 15 s after the
- * upgrade request; the exit after it joins the ipc thread (up to 500 ms) */
+ * upgrade request */
 #define PING_EOF_MIN_MS         (PING_TIMEOUT_MS - 100)
 #define PING_EOF_MAX_MS         (PING_TIMEOUT_MS + 1000 + TSAN_EXIT_MS)
 #define PING_LIVE_INTERVAL_MS   2000
@@ -165,9 +175,10 @@ static int failures = 0;
 /* The link is quiet from this long after the capture thread starts */
 #define QUIET_START_MS          100
 #define PING_MIN_QUIET_CALLS    10
-/* lws 4.0's own once-a-second timer can add a burst of quick passes; a loop polling
+/* lws 4.0's own once-a-second timer can add a burst of quick passes, and host load makes
+ * lws timers fire late and adds more (up to ~3000 seen 16 tests at once); a loop polling
  * every ms near each deadline made over 8000 */
-#define PING_MAX_QUIET_CALLS    3000
+#define PING_MAX_QUIET_CALLS    5000
 #define STUCK_MIN_QUIET_CALLS   2
 
 /* The framework's CF_WS_CLOSE_DRAIN_MS is 250; slack for sanitizer builds */
@@ -175,10 +186,15 @@ static int failures = 0;
 #define DRAIN_MAX_MS        400
 /* Under the drain, so a drain would finish the handshake and announce the source */
 #define HANDSHAKE_DELAY_MS  150
-/* The loop's exit joins the ipc thread, which sees its stop only after its 500 ms select
- * times out; the no-drain check is that no service call follows the shutdown */
-#define IPC_STOP_MS         500
-#define HANDSHAKE_EOF_MS    (IPC_STOP_MS + 50 + TSAN_EXIT_MS)
+/* From the last service call to cf_handler_loop's return, which joins the ipc thread.
+ * Measured at 1 ms; before the wake the join waited out the ipc thread's 500 ms select
+ * (500 ms measured). */
+#define IPC_WAKE_MAX_MS     (100 + TSAN_SLOW_MS)
+/* The ipc thread lives about 1.5 s in CASE_IPC_WAKE */
+#define IPC_MAX_SELECTS     20
+/* The exit joins the ipc thread too; the no-drain check is that no service call follows
+ * the shutdown */
+#define HANDSHAKE_EOF_MS    (IPC_WAKE_MAX_MS + 50 + TSAN_EXIT_MS)
 
 #define HELPER_LOG_MAX      16384
 
@@ -219,6 +235,10 @@ static pthread_mutex_t gate_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cond = PTHREAD_COND_INITIALIZER;
 static int gate_closed = 0;
 static int gate_parked = 0;
+/* CASE_IPC_WAKE: the ipc thread's 500 ms selects started, under gate_lock, and when the
+ * last service call returned */
+static unsigned int ipc_selects = 0;
+static uint64_t last_svc_ret_ms = 0;
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -329,6 +349,7 @@ int lws_service(struct lws_context *context, int timeout_ms) {
     __atomic_store_n(&in_svc, 1, __ATOMIC_RELAXED);
     r = real(context, timeout_ms);
     __atomic_store_n(&in_svc, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&last_svc_ret_ms, now_ms(), __ATOMIC_RELAXED);
 
     /* Shutdown without spindown, as cf_handler_shutdown takes the locks */
     if (__atomic_load_n(&force_shutdown, __ATOMIC_ACQUIRE) == 1 && helper_caph != NULL) {
@@ -376,6 +397,60 @@ ssize_t send(int fd, const void *buf, size_t len, int flags) {
     }
 
     return real_send(fd, buf, len, flags);
+}
+
+typedef int (*select_fn)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
+
+int select(int nfds, fd_set *rset, fd_set *wset, fd_set *eset, struct timeval *tv) {
+    static select_fn real_select = NULL;
+    select_fn fn = __atomic_load_n(&real_select, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        fn = (select_fn) dlsym(RTLD_NEXT, "select");
+        if (fn == NULL) {
+            errno = ENOSYS;
+            return -1;
+        }
+        __atomic_store_n(&real_select, fn, __ATOMIC_RELEASE);
+    }
+
+    /* While the websocket loop runs only the ipc thread selects, every 500 ms */
+    if (is_helper && helper_case == CASE_IPC_WAKE && rset != NULL && tv != NULL &&
+            tv->tv_sec == 0 && tv->tv_usec == 500000) {
+        pthread_mutex_lock(&gate_lock);
+        ipc_selects++;
+        pthread_cond_broadcast(&gate_cond);
+        pthread_mutex_unlock(&gate_lock);
+    }
+
+    return fn(nfds, rset, wset, eset, tv);
+}
+
+static unsigned int ipc_select_count(void) {
+    unsigned int n;
+
+    pthread_mutex_lock(&gate_lock);
+    n = ipc_selects;
+    pthread_mutex_unlock(&gate_lock);
+
+    return n;
+}
+
+/* 1 once the ipc thread has started at least n selects */
+static int wait_ipc_selects(unsigned int n) {
+    uint64_t start = now_ms();
+    struct timespec ts;
+    int seen;
+
+    pthread_mutex_lock(&gate_lock);
+    while (ipc_selects < n && now_ms() - start < GATE_MAX_MS) {
+        gate_tick(&ts);
+        pthread_cond_timedwait(&gate_cond, &gate_lock, &ts);
+    }
+    seen = ipc_selects >= n;
+    pthread_mutex_unlock(&gate_lock);
+
+    return seen;
 }
 
 static int test_probe_cb(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
@@ -478,6 +553,18 @@ static void capture_stuck_queued(kis_capture_handler_t *caph) {
         usleep(10000);
 }
 
+/* Spin down just after the ipc thread starts a fresh select.  No child program: shutdown
+ * kills children, and their EOF would end the select before the join */
+static void capture_ipc_wake(kis_capture_handler_t *caph) {
+    usleep(IDLE_MS * 1000);
+
+    if (!wait_ipc_selects(ipc_select_count() + 1))
+        fprintf(stderr, "wcw precondition: the ipc thread never selected\n");
+
+    log_trigger();
+    cf_handler_spindown(caph);
+}
+
 static void test_capture_cb(kis_capture_handler_t *caph) {
     uint64_t start = now_ms();
 
@@ -522,6 +609,9 @@ static void test_capture_cb(kis_capture_handler_t *caph) {
         case CASE_CLOSE_STUCK_QUEUED:
             capture_stuck_queued(caph);
             return;
+        case CASE_IPC_WAKE:
+            capture_ipc_wake(caph);
+            return;
         default:
             /* CASE_CLOSEREQ_NOGRACE: the service thread spins the helper down itself */
             break;
@@ -559,8 +649,19 @@ static void run_helper_main(int argc, char **argv) {
 
     helper_caph = caph;
 
+    /* As an earlier retry capture sharing the pipe may leave: one spurious ipc pass */
+    if (helper_case == CASE_IPC_WAKE && caph->out_ringbuf_wake[1] >= 0 &&
+            write(caph->out_ringbuf_wake[1], "s", 1) != 1)
+        fprintf(stderr, "wcw precondition: no stray wake byte: %s\n", strerror(errno));
+
     rv = cf_handler_loop(caph);
     fprintf(stderr, "wcw loop rv %d\n", rv);
+
+    if (helper_case == CASE_IPC_WAKE) {
+        fprintf(stderr, "wcw ipc join ms %llu\n",
+                (unsigned long long) (now_ms() - __atomic_load_n(&last_svc_ret_ms, __ATOMIC_RELAXED)));
+        fprintf(stderr, "wcw ipc selects %u\n", ipc_select_count());
+    }
 
     if (__atomic_load_n(&force_shutdown, __ATOMIC_ACQUIRE) == 2)
         fprintf(stderr, "wcw drain calls %u span %llu ms\n", drain_calls,
@@ -1152,6 +1253,8 @@ static const char *case_name(int c) {
             return "capture thread ignores a graceful close";
         case CASE_CLOSE_STUCK_QUEUED:
             return "graceful close deadline with messages queued";
+        case CASE_IPC_WAKE:
+            return "spindown while the ipc thread waits in select";
         default:
             return "shutdown with no close under way";
     }
@@ -1360,6 +1463,17 @@ static void check_case(int c, const struct case_result *res, const char *helper_
             CHECK(res->bursts == BURST_COUNT);
             CHECK(res->bursts_after_close == 0);
         }
+    }
+
+    if (c == CASE_IPC_WAKE) {
+        long long join = log_value(helper_out, "wcw ipc join ms ");
+        long long selects = log_value(helper_out, "wcw ipc selects ");
+
+        fprintf(stderr, "RESULT %s: last service call to loop return %lld ms, ipc selects %lld\n",
+                case_name(c), join, selects);
+        CHECK(join >= 0 && join < IPC_WAKE_MAX_MS);
+        /* About two a second; an undrained stray byte would spin it */
+        CHECK(selects >= 1 && selects <= IPC_MAX_SELECTS);
     }
 
     if (c == CASE_QUEUED_OTHER) {
