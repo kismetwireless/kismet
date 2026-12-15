@@ -349,9 +349,11 @@ struct kis_capture_handler {
     int lwsestablished;
 
     /* Service thread only: when the loop next checks its deadlines (CLOCK_MONOTONIC
-     * ms), and whether the ping timeout ended the loop */
+     * ms), whether the ping timeout ended the loop, and whether the connection
+     * attempt failed (both fatal, however the loop ends) */
     uint64_t lwstick_due_ms;
     int lwspingtimeout;
+    int lwsconnfail;
 
     char *lwsuri;
 
@@ -402,6 +404,14 @@ struct kis_capture_handler {
     unsigned int close_grace_ms;
     int close_requested;
     uint64_t close_deadline_ms;
+
+    /* Set when the loop spins down at close_deadline_ms: from then on every send is
+     * refused (-1) so a capture thread that keeps producing can't hold the close open;
+     * nothing more is needed to finish it.  Counted, and when one was last logged.
+     * Under out_ringbuf_lock; cleared with spindown for a new connection. */
+    int out_refuse;
+    uint64_t out_refused;
+    uint64_t out_refuse_log_ns;
 
     /* TCP/IPC buffers */
     kis_simple_ringbuf_t *in_ringbuf;
@@ -835,7 +845,9 @@ void cf_handler_spindown(kis_capture_handler_t *caph);
  *
  * cf_handler_close_requested() is what a capture loop polls, next to
  * caph->shutdown: once it is true, leave the loop, run the teardown (anything
- * sent now still reaches the server), and finish with cf_handler_spindown(). */
+ * sent now still reaches the server), and finish with cf_handler_spindown().
+ * Past the deadline every cf_send_* call returns -1 at once, as an error, and
+ * cf_handler_wait_ringbuffer() no longer waits, so a send loop stops. */
 void cf_handler_set_close_grace(kis_capture_handler_t *caph, unsigned int grace_ms);
 int cf_handler_close_requested(kis_capture_handler_t *caph);
 
@@ -966,7 +978,8 @@ int cf_handler_launch_hopping_thread(kis_capture_handler_t *caph);
 
 
 /* Perform a blocking wait, waiting for the ringbuffer to free data; returns at
- * once if the ring is empty, otherwise after a flush or at most 100ms */
+ * once if the ring is empty or sends are refused (past a close deadline), otherwise
+ * after a flush or at most 100ms */
 void cf_handler_wait_ringbuffer(kis_capture_handler_t *caph);
 
 
