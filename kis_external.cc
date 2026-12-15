@@ -75,7 +75,7 @@ kis_external_ipc::~kis_external_ipc() {
     close_impl();
 
     if (pid_ > 0) {
-        kill(pid_, SIGKILL);
+        ipctracker_->signal_live(pid_, SIGKILL);
     }
 }
 
@@ -100,17 +100,21 @@ void kis_external_io::handle_read_error(const boost::system::error_code& ec) {
     }
 
     if (ec.value() == boost::asio::error::eof) {
-        if (!stopped_) {
-            close();
-            stopped_ = true;
-            interface_->trigger_close_error_if_io(self, "IPC connection closed");
-        }
+        if (!stopped_)
+            handle_stream_end("IPC connection closed");
 
         return;
     }
 
+    handle_stream_end(fmt::format("IPC connection error: {}", ec.message()));
+}
+
+void kis_external_io::handle_stream_end(const std::string& transport) {
+    const auto self = shared_from_this();
+
     close();
-    interface_->trigger_close_error_if_io(self, fmt::format("IPC connection error: {}", ec.message()));
+    stopped_ = true;
+    interface_->trigger_close_error_if_io(self, transport);
 }
 
 int kis_external_io::dispatch_frames() {
@@ -174,6 +178,8 @@ int kis_external_io::dispatch_frames(bool allow_pause) {
         if (interface_->handle_packet(frame_buf) < 0)
             return -1;
 
+        progress_bytes_ += total_length;
+
         // Asio sizes reads from the buffer's spare capacity. Grow it once
         // packet reports start; handshakes keep the original read sizing.
         if (packet_report && rx_buf_.capacity() < MAX_EXTERNAL_FRAME_LEN)
@@ -235,11 +241,14 @@ void kis_external_io::dispatch_read(bool newly_read) {
         }
         if (stopped_)
             return;
-        if (result > 0 && !backlog_high())
+        if (result > 0 && !backlog_high()) {
+            backlog_paused_ = false;
             return start_read();
+        }
     }
 
     // Leave the data in the stream; the sender slows down rather than us dropping packets
+    backlog_paused_ = true;
     backlog_timer_.expires_after(std::chrono::milliseconds(2));
     backlog_timer_.async_wait(boost::asio::bind_executor(strand(),
                 [self = shared_from_this()](const boost::system::error_code& ec) {
@@ -262,7 +271,7 @@ void kis_external_ipc::write_impl() {
     if (out_bufs_.size() == 0)
         return;
 
-    if (stopped_)
+    if (stopped_ || stream_end_pending())
         return;
 
     auto buf = out_bufs_.front();
@@ -274,7 +283,9 @@ void kis_external_ipc::write_impl() {
                     self->out_bufs_.pop_front();
 
                 if (ec) {
-                    if (self->stopped() || ec.value() == boost::asio::error::operation_aborted) {
+                    // A helper that is gone takes no input; its stream's end is the reason
+                    if (self->stopped() || ec.value() == boost::asio::error::operation_aborted ||
+                            self->stream_end_pending()) {
                         return;
                     }
 
@@ -308,8 +319,12 @@ void kis_external_ipc::close() {
 void kis_external_ipc::close_impl() {
     stopped_ = true;
 
+    exit_timer_gen_++;
+    exit_timer_.cancel();
+
+    // Still reaped later, but nothing is reported to this io any more
     if (pid_ > 0) {
-        ipctracker_->remove_ipc(pid_);
+        ipctracker_->detach(pid_);
     }
 
     if (ipc_in_.is_open()) {
@@ -327,10 +342,81 @@ void kis_external_ipc::close_impl() {
     }
 
     if (pid_ > 0) {
-        kill(pid_, SIGTERM);
+        ipctracker_->signal_live(pid_, SIGTERM);
     }
 
     out_bufs_.clear();
+}
+
+void kis_external_ipc::notify_exit(const std::string& text) {
+    if (stopped_)
+        return;
+
+    boost::asio::post(strand(),
+            [self = shared_from_base<kis_external_ipc>(), text]() {
+                self->helper_exited(text);
+            });
+}
+
+int64_t kis_external_ipc::exit_clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The pipe closes a moment before the helper becomes a zombie: look for its exit status for
+// a short while, and only stop reading until then; closing now would SIGTERM a helper that is
+// still exiting and detach the record its exit is reported through
+void kis_external_ipc::handle_stream_end(const std::string& transport) {
+    if (stopped_)
+        return;
+
+    run_exit_action(exit_state_.stream_end(transport, ipctracker_->reap_now(pid_), exit_clock_ms()));
+}
+
+void kis_external_ipc::helper_exited(const std::string& text) {
+    if (stopped_)
+        return;
+
+    run_exit_action(exit_state_.exited(text, progress_bytes_, exit_clock_ms()));
+}
+
+void kis_external_ipc::exit_tick(uint64_t gen) {
+    if (stopped_ || gen != exit_timer_gen_)
+        return;
+
+    std::optional<std::string> reaped;
+    if (exit_state_.stream_end_pending())
+        reaped = ipctracker_->reap_now(pid_);
+
+    run_exit_action(exit_state_.tick(progress_bytes_, backlog_paused_, std::move(reaped), exit_clock_ms()));
+}
+
+void kis_external_ipc::run_exit_action(const kis_ipc_exit_state::action& in_action) {
+    switch (in_action.act) {
+        case kis_ipc_exit_state::what::none:
+            return;
+        case kis_ipc_exit_state::what::close:
+            return finish_exit(in_action.transport);
+        case kis_ipc_exit_state::what::arm:
+            break;
+    }
+
+    const auto gen = ++exit_timer_gen_;
+    exit_timer_.expires_after(std::chrono::milliseconds(in_action.ms));
+    exit_timer_.async_wait(boost::asio::bind_executor(strand(),
+                [self = shared_from_base<kis_external_ipc>(), gen](const boost::system::error_code& ec) {
+                    if (ec)
+                        return;
+
+                    self->exit_tick(gen);
+                }));
+}
+
+void kis_external_ipc::finish_exit(const std::string& transport) {
+    const auto self = shared_from_this();
+
+    close();
+    interface_->trigger_close_error_if_io(self, transport);
 }
 
 kis_external_tcp::~kis_external_tcp() {
@@ -883,15 +969,17 @@ bool kis_external_interface::run_ipc() {
         cmdarg.push_back(&a[0]);
     cmdarg.push_back(nullptr);
 
-    if ((child_pid = fork()) < 0) {
-        _MSG_ERROR("IPC could not fork(): {}", kis_strerror_r(errno));
-        ::close(inpipepair[0]);
-        ::close(inpipepair[1]);
-        ::close(outpipepair[0]);
-        ::close(outpipepair[1]);
+    // Forked under the tracker's lock, so the child is tracked before the reaper can see it exit
+    int fork_errno = 0;
+    child_pid = ipctracker->spawn([&]() -> pid_t {
+        const pid_t pid = fork();
 
-        return false;
-    } else if (child_pid == 0) {
+        if (pid < 0)
+            fork_errno = errno;
+
+        if (pid != 0)
+            return pid;
+
         // We're the child process
 
         // Unblock all signals in the child so nothing carries over from the parent fork
@@ -909,33 +997,86 @@ bool kis_external_interface::run_ipc() {
         execvp(cmdarg[0], cmdarg.data());
 
         _exit(255);
+    });
+
+    if (child_pid < 0) {
+        _MSG_ERROR("IPC could not fork(): {}", kis_strerror_r(fork_errno));
+        ::close(inpipepair[0]);
+        ::close(inpipepair[1]);
+        ::close(outpipepair[0]);
+        ::close(outpipepair[1]);
+
+        return false;
     }
 
     // Parent process
+
+    // Until its io has the child, a failed launch must not leave it running or tracked
+    struct unclaimed_child {
+        std::shared_ptr<ipc_tracker_v2> tracker;
+        pid_t pid;
+        bool claimed{false};
+
+        ~unclaimed_child() {
+            if (claimed)
+                return;
+            tracker->detach(pid);
+            tracker->signal_live(pid, SIGKILL);
+        }
+    } unclaimed{ipctracker, child_pid};
 
     // close the remote side of the pipes from the parent, they're open in the child
     ::close(inpipepair[0]);
     ::close(outpipepair[1]);
 
-    auto ipc_out = boost::asio::posix::stream_descriptor(Globalreg::globalreg->io, inpipepair[1]);
-    auto ipc_in = boost::asio::posix::stream_descriptor(Globalreg::globalreg->io, outpipepair[0]);
+    boost::asio::posix::stream_descriptor ipc_out(Globalreg::globalreg->io);
+    boost::asio::posix::stream_descriptor ipc_in(Globalreg::globalreg->io);
+    boost::system::error_code assign_ec;
+
+    ipc_out.assign(inpipepair[1], assign_ec);
+    if (assign_ec) {
+        ::close(inpipepair[1]);
+        ::close(outpipepair[0]);
+    } else {
+        ipc_in.assign(outpipepair[0], assign_ec);
+        if (assign_ec)
+            ::close(outpipepair[0]);
+    }
+
+    if (assign_ec) {
+        _MSG_ERROR("IPC could not use the helper's pipes: {}", assign_ec.message());
+        return false;
+    }
 
     cancelled = false;
 
-    ipc = kis_ipc_record(child_pid,
-                         [self = shared_from_this()](const std::string&) {
-                             self->close_external();
-                         },
-                         [self = shared_from_this()](const std::string& err) {
-                             self->trigger_close_error(err);
-                         });
-
-    ipctracker->register_ipc(ipc);
+    // The record handlers belong to this connection, not the interface: a helper reaped after
+    // the interface moved on to another connection must not fail that one
+    ipc = kis_ipc_record(child_pid, nullptr, nullptr);
 
     auto io = std::make_shared<kis_external_ipc>(shared_from_this(), ipc, ipc_in, ipc_out);
+    std::weak_ptr<kis_external_ipc> weak_io = io;
+
     swap_io(io);
 
+    auto exited = ipctracker->set_handlers(child_pid,
+            [weak_io, weak_self = weak_from_this()](const std::string&) {
+                auto helper_io = weak_io.lock();
+                auto self = weak_self.lock();
+                if (helper_io != nullptr && self != nullptr)
+                    self->close_external_if_io(helper_io);
+            },
+            [weak_io](const std::string& text) {
+                if (auto helper_io = weak_io.lock())
+                    helper_io->notify_exit(text);
+            });
+    unclaimed.claimed = true;
+
     io->start_read();
+
+    // Exited before its handlers were set
+    if (exited.has_value())
+        io->notify_exit(*exited);
 
     return true;
 }

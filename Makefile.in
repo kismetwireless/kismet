@@ -478,6 +478,15 @@ TEST_EXTERNAL_ERROR_TEXT_FUZZ = test/external_error/error_text_fuzz
 TEST_EXTERNAL_ERROR_TEXT_FUZZ_O = \
 	test/external_error/error_text_fuzz.cc.o kis_external_frame_text.cc.o util.cc.o mpack/mpack.c.o
 
+# Local helper processes: the child table, exit reasons and how an exit closes the stream;
+# built on request
+TEST_IPC_CHILD_TABLE = test/ipc_child/child_table_test
+TEST_IPC_CHILD_TABLE_O = test/ipc_child/child_table_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_EXIT_TEXT = test/ipc_child/exit_text_test
+TEST_IPC_CHILD_EXIT_TEXT_O = test/ipc_child/exit_text_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_EXIT_STATE = test/ipc_child/exit_state_test
+TEST_IPC_CHILD_EXIT_STATE_O = test/ipc_child/exit_state_test.cc.o kis_ipc_child.cc.o
+
 # Splitting a capture stream or websocket message into frames; built on request
 TEST_EXTERNAL_FRAME_SCAN = test/external_frame/frame_scan_test
 TEST_EXTERNAL_FRAME_SCAN_O = \
@@ -682,7 +691,7 @@ TEST_DATASOURCE_PROBED_O = \
 	devicerules/dr_sljit.c.o kis_datasource.cc.o kis_external.cc.o kis_external_policy.cc.o \
 	kis_external_frame_text.cc.o mpack/mpack.c.o \
 	$(LISTREPORT_O) kis_fd_close.cc.o \
-	version.c.o ipctracker_v2.cc.o environment_report.cc.o
+	version.c.o ipctracker_v2.cc.o kis_ipc_child.cc.o environment_report.cc.o
 
 # kismet_list_sources --json against the server's own serialization of the same interfaces;
 # built on request, with the same objects
@@ -840,7 +849,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	globalregistry.cc.o eventbus.cc.o \
 	packet.cc.o configfile.cc.o config_definition.cc.o \
 	battery.cc.o \
-	ipctracker_v2.cc.o \
+	ipctracker_v2.cc.o kis_ipc_child.cc.o \
 	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o kis_external_policy.cc.o kis_external_frame_text.cc.o \
 	kis_external_listreport.cc.o datasource_hwid.cc.o kis_fd_close.cc.o \
 	dlttracker.cc.o antennatracker.cc.o datasourcetracker.cc.o kis_datasource.cc.o \
@@ -1098,6 +1107,15 @@ $(TEST_EXTERNAL_ERROR_SLOT):	$(TEST_EXTERNAL_ERROR_SLOT_O)
 
 $(TEST_EXTERNAL_ERROR_TEXT_FUZZ):	$(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_IPC_CHILD_TABLE):	$(TEST_IPC_CHILD_TABLE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_TABLE_O) $(CXXLIBS) -lpthread
+
+$(TEST_IPC_CHILD_EXIT_TEXT):	$(TEST_IPC_CHILD_EXIT_TEXT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_EXIT_TEXT_O) $(CXXLIBS)
+
+$(TEST_IPC_CHILD_EXIT_STATE):	$(TEST_IPC_CHILD_EXIT_STATE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_EXIT_STATE_O) $(CXXLIBS)
 
 $(TEST_EXTERNAL_FRAME_SCAN):	$(TEST_EXTERNAL_FRAME_SCAN_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_FRAME_SCAN_O) $(CXXLIBS)
@@ -1975,6 +1993,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
 	@-rm -f test/external_error/*.o $(TEST_EXTERNAL_ERROR_TEXT) $(TEST_EXTERNAL_ERROR_SLOT) $(TEST_EXTERNAL_ERROR_TEXT_FUZZ)
+	@-rm -f test/ipc_child/*.o $(TEST_IPC_CHILD_TABLE) $(TEST_IPC_CHILD_EXIT_TEXT) $(TEST_IPC_CHILD_EXIT_STATE)
 	@-rm -f test/external_frame/*.o $(TEST_EXTERNAL_FRAME_SCAN) $(TEST_EXTERNAL_FRAME_SCAN_FUZZ)
 	@-rm -f test/datasource_channel_lock/*.o $(TEST_DATASOURCE_CHANNEL_LOCK)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)

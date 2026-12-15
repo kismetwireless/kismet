@@ -18,8 +18,14 @@
 
 #include "ipctracker_v2.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/wait.h>
+
+#include <chrono>
+#include <thread>
+#include <vector>
 
 #include "messagebus.h"
 #include "timetracker.h"
@@ -47,46 +53,113 @@ ipc_tracker_v2::~ipc_tracker_v2() {
     }
 }
 
+pid_t ipc_tracker_v2::spawn(const std::function<pid_t ()>& do_fork) {
+    pid_t pid;
+    bool added = true;
+
+    {
+        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 spawn");
+
+        pid = do_fork();
+
+        if (pid > 0)
+            added = children.add(pid);
+    }
+
+    if (!added)
+        _MSG_ERROR("Launched IPC PID {}, but it is already tracked.", pid);
+
+    return pid;
+}
+
+std::optional<std::string> ipc_tracker_v2::set_handlers(pid_t pid, kis_ipc_record::close_func_t close_func,
+        kis_ipc_record::error_func_t error_func) {
+    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 set_handlers");
+    return children.set_handlers(pid, std::move(close_func), std::move(error_func));
+}
+
+std::optional<std::string> ipc_tracker_v2::reap_now(pid_t pid) {
+    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 reap_now");
+
+    if (!children.live(pid))
+        return std::nullopt;
+
+    int pid_status;
+    const auto r = waitpid(pid, &pid_status, WNOHANG);
+
+    if (r == pid) {
+        children.remove(pid);
+        return kis_ipc_exit_text(pid_status);
+    }
+
+    // Reaped without us; nothing left to signal or report
+    if (r < 0 && errno == ECHILD)
+        children.remove(pid);
+
+    return std::nullopt;
+}
+
+void ipc_tracker_v2::detach(pid_t pid) {
+    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 detach");
+    children.detach(pid);
+}
+
+bool ipc_tracker_v2::signal_live(pid_t pid, int sig) {
+    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 signal_live");
+
+    if (pid <= 0 || !children.live(pid))
+        return false;
+
+    return kill(pid, sig) == 0;
+}
+
 void ipc_tracker_v2::register_ipc(const kis_ipc_record& ipc) {
-    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 register_ipc");
+    std::optional<std::string> exited;
+    bool added;
 
-    auto ik = ipc_map.find(ipc.pid);
+    {
+        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 register_ipc");
 
-    if (ik != ipc_map.end()) {
+        added = children.add(ipc.pid);
+        if (added)
+            exited = children.set_handlers(ipc.pid, ipc.close_func, ipc.error_func);
+    }
+
+    if (!added) {
         _MSG_ERROR("Attempted to register IPC PID {}, but it already exists.", ipc.pid);
         return;
     }
 
-    ipc_map[ipc.pid] = ipc;
+    if (exited.has_value() && ipc.error_func != nullptr)
+        ipc.error_func(*exited);
 }
 
 void ipc_tracker_v2::remove_ipc(pid_t pid) {
-    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 remove_ipc");
+    detach(pid);
+}
 
-    auto ik = ipc_map.find(pid);
+void ipc_tracker_v2::kill_all(int sig) {
+    std::vector<kis_ipc_child_table::handler_t> close_cbs;
 
-    if (ik != ipc_map.end())
-        ipc_map.erase(ik);
+    {
+        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 kill_all");
+
+        close_cbs = children.close_handlers();
+
+        for (const auto p : children.live_pids())
+            kill(p, sig);
+    }
+
+    for (const auto& cb : close_cbs)
+        cb("Shutting down all IPC connections");
 }
 
 void ipc_tracker_v2::soft_kill_all() {
-    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 soft_kill_all");
-
-    for (const auto& p : ipc_map) {
-        if (p.second.close_func != nullptr)
-            p.second.close_func("Shutting down all IPC connections");
-        kill(p.second.pid, SIGTERM);
-    }
+    kill_all(SIGTERM);
 }
 
 void ipc_tracker_v2::hard_kill_all() {
-    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 hard_kill_all");
-
-    for (const auto& p : ipc_map) {
-        if (p.second.close_func != nullptr)
-            p.second.close_func("Shutting down all IPC connections");
-        kill(p.second.pid, SIGKILL);
-    }
+    kill_all(SIGKILL);
 }
 
 void ipc_tracker_v2::shutdown_all(int in_soft_delay, int in_max_delay) {
@@ -94,72 +167,73 @@ void ipc_tracker_v2::shutdown_all(int in_soft_delay, int in_max_delay) {
     auto timetracker = Globalreg::fetch_global_as<time_tracker>();
 
     _MSG_DEBUG("tracker v2 shutdown_all");
-    
+
     if (timetracker != nullptr)
         timetracker->remove_timer(dead_reaper_event_id);
 
-    auto start_time = time(0);
+    const auto start = std::chrono::steady_clock::now();
     bool hardkilled = false;
 
-    // Spin waiting for them to exit
-    while (1) {
-        int pid_status;
-        pid_t caught_pid;
-        kis_ipc_record::close_func_t close_cb;
+    while (true) {
+        std::vector<std::pair<kis_ipc_child_table::handler_t, std::string>> closed;
+        size_t live;
 
-        if ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
-            {
-                kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 shutdown_all");
+        {
+            kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 shutdown_all");
 
-                auto pk = ipc_map.find(caught_pid);
+            int pid_status;
+            pid_t caught_pid;
 
-                if (pk != ipc_map.end()) {
-                    auto close_cb = pk->second.close_func;
-                    ipc_map.erase(pk);
-                }
+            while ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
+                auto c = children.reaped(caught_pid, kis_ipc_exit_text(pid_status),
+                        kis_ipc_child_table::pick::close_handler);
+                if (c.has_value())
+                    closed.push_back(std::move(*c));
             }
 
-            if (close_cb != nullptr)
-                close_cb("Shutting down all IPC...");
-        } else {
-            usleep(100);
+            live = children.live_count();
         }
 
-        if (time(0) - start_time > in_soft_delay && ipc_map.size() > 0 && !hardkilled) {
+        for (const auto& c : closed)
+            c.first("Shutting down all IPC...");
+
+        if (live == 0)
+            break;
+
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        if (elapsed > std::chrono::seconds(in_soft_delay) && !hardkilled) {
             hard_kill_all();
             hardkilled = true;
         }
 
-        if (time(0) - start_time > in_max_delay)
+        if (elapsed > std::chrono::seconds(in_max_delay))
             break;
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 
 int ipc_tracker_v2::dead_ipc_reaper_event() {
-    int pid_status;
-    pid_t caught_pid;
+    std::vector<std::pair<kis_ipc_child_table::handler_t, std::string>> exits;
 
-    while ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
-        kis_ipc_record::error_func_t err_cb;
+    {
+        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 dead_ipc_reaper_event");
 
-        {
-            kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 dead_ipc_reaper_event");
-            auto pk = ipc_map.find(caught_pid);
-            if (pk != ipc_map.end()) {
-                err_cb = pk->second.error_func;
-                ipc_map.erase(pk);
-            }
-        }
+        int pid_status;
+        pid_t caught_pid;
 
-        if (err_cb != nullptr) {
-            if (WIFSIGNALED(pid_status))
-                err_cb(fmt::format("Process killed by signal {} ({})", WTERMSIG(pid_status),
-                            strsignal(WTERMSIG(pid_status))));
-            else
-                err_cb(fmt::format("Process exited with status {}", WEXITSTATUS(pid_status)));
+        while ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
+            auto e = children.reaped(caught_pid, kis_ipc_exit_text(pid_status),
+                    kis_ipc_child_table::pick::exit_handler);
+            if (e.has_value())
+                exits.push_back(std::move(*e));
         }
     }
 
+    // The handlers post to the helper's connection; they never wait on it
+    for (const auto& e : exits)
+        e.first(e.second);
+
     return 1;
 }
-

@@ -209,6 +209,18 @@ public:
 
     void handle_read_error(const boost::system::error_code& ec);
 
+    // The stream ended (EOF or a read error), on the strand: fail the connection with transport
+    virtual void handle_stream_end(const std::string& transport);
+
+    // The stream ended and its close waits for more (the helper's exit status); nothing is
+    // written meanwhile and a write error is not the reason.  Strand only.
+    virtual bool stream_end_pending() { return false; }
+
+    // Bytes of frames dispatched, and whether reading is held back by the packet backlog;
+    // strand only
+    uint64_t progress_bytes_{0};
+    bool backlog_paused_{false};
+
 private:
     void dispatch_read(bool newly_read);
     // Returns 1 when another read is needed, 0 when paused, or -1 on error.
@@ -245,12 +257,31 @@ public:
 
     void close_impl();
 
+    // The reaper saw this io's helper exit; posts to the strand, never waits
+    void notify_exit(const std::string& text);
+
+    virtual void handle_stream_end(const std::string& transport) override;
+    virtual bool stream_end_pending() override { return exit_state_.stream_end_pending(); }
+
     boost::asio::posix::stream_descriptor ipc_in_, ipc_out_;
 
     // This io's own helper; the interface's record moves on to the next one it launches
     const pid_t pid_;
 
     std::shared_ptr<ipc_tracker_v2> ipctracker_;
+
+private:
+    // Strand only: the helper's end, reported with its exit status where it can be had
+    void helper_exited(const std::string& text);
+    void exit_tick(uint64_t gen);
+    void run_exit_action(const kis_ipc_exit_state::action& in_action);
+    void finish_exit(const std::string& transport);
+    static int64_t exit_clock_ms();
+
+    kis_ipc_exit_state exit_state_;
+    boost::asio::steady_timer exit_timer_{Globalreg::globalreg->io};
+    // A tick queued before a re-arm or cancel finds a newer generation and does nothing
+    uint64_t exit_timer_gen_{0};
 };
 
 class kis_external_tcp : public kis_external_io {
