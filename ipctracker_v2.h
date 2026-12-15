@@ -25,14 +25,15 @@
 #include <unistd.h>
 
 #include <functional>
-#include <unordered_map>
+#include <optional>
 #include <string>
 
 #include "globalregistry.h"
+#include "kis_ipc_child.h"
 #include "kis_mutex.h"
 
-// Simple tracker that gives us a callback if an ipc launched child gets an event; generally this
-// should also trigger a pipe close which would yield the same result.
+// The helper processes Kismet launched, reaped once a second.  A helper's error_func gets its
+// exit text and close_func a shutdown; both are called with no lock held and must not block.
 class kis_ipc_record {
 public:
     using error_func_t = std::function<void (const std::string& errmsg)>;
@@ -70,6 +71,25 @@ private:
 public:
     virtual ~ipc_tracker_v2();
 
+    // Run do_fork (which forks; the child execs or _exits) under the tracker lock and track the
+    // PID it returns, so the reaper can't reap the child before it is tracked
+    pid_t spawn(const std::function<pid_t ()>& do_fork);
+
+    // The handlers for a spawned pid; its exit text if it already exited (then the handlers
+    // are not kept and the caller reports the exit)
+    std::optional<std::string> set_handlers(pid_t pid, kis_ipc_record::close_func_t close_func,
+            kis_ipc_record::error_func_t error_func);
+
+    // spawn's PID is reaped now if it has exited: its exit text; no handler is called
+    std::optional<std::string> reap_now(pid_t pid);
+
+    // No more handlers for pid; it is still reaped (and signalled only while live)
+    void detach(pid_t pid);
+
+    // Signal pid only if it is ours and not reaped, so a reused PID never is
+    bool signal_live(pid_t pid, int sig);
+
+    // An already forked process; prefer spawn
     void register_ipc(const kis_ipc_record& ipc);
     void remove_ipc(pid_t pid);
 
@@ -79,9 +99,12 @@ public:
     void shutdown_all(int in_soft_delay, int in_max_delay);
 
 protected:
+    void kill_all(int sig);
+
+    // Guards children and every waitpid, so a PID in children is never reused
     kis_mutex mutex;
-    
-    std::unordered_map<pid_t, kis_ipc_record> ipc_map;
+
+    kis_ipc_child_table children;
 
     int dead_reaper_event_id;
     int dead_ipc_reaper_event();

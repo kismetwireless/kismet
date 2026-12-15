@@ -25,6 +25,7 @@
 
 #include "kis_datasource.h"
 #include "kis_databaselogfile.h"
+#include "kis_ipc_child.h"
 #include "datasource_cell_diag.h"
 #include "capture_cell_diag/diag_rawpkt.h"
 #include "capture_cell_diag/diag_stats.h"
@@ -619,17 +620,17 @@ bool kis_datasource_cell_diag::note_raw_slice(const uint8_t *p, size_t n) {
 
 void kis_datasource_cell_diag::handle_source_error() {
     // A helper whose deferred bring-up failed exits right after
-    // saying why, and the transport then reports the generic "IPC connection
-    // closed". The bring-up's own reason is the one an operator can act on
-    // ("Pass diagport=/dev/ttyUSBx explicitly"), so it wins -- only over that
-    // generic text, never over a specific error the transport raised.
+    // saying why, and the transport then reports a generic "IPC connection
+    // closed" or its exit status. The bring-up's own reason is the one an operator
+    // can act on ("Pass diagport=/dev/ttyUSBx explicitly"), so it wins -- only over
+    // such a bare reason, never over a specific error or the helper's own text.
     {
         std::string why;
         {
             kis_shared_lock<kis_recursive_shared_mutex> lk(data_mutex, "celldiag handle_source_error");
             why = diag_bringup_error->get();
         }
-        if (!why.empty() && get_source_error_reason() == "IPC connection closed")
+        if (!why.empty() && kis_ipc_bare_close_reason(get_source_error_reason()))
             set_int_source_error_reason("bring-up failed: " + why);
     }
 

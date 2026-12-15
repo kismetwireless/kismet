@@ -1,0 +1,163 @@
+/*
+    This file is part of Kismet
+
+    Kismet is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 2 of the License, or
+    (at your option) any later version.
+
+    Kismet is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Kismet; if not, write to the Free Software
+    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+*/
+
+#ifndef __KIS_IPC_CHILD_H__
+#define __KIS_IPC_CHILD_H__
+
+#include "config.h"
+
+#include <sys/types.h>
+
+#include <functional>
+#include <optional>
+#include <stdint.h>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+// The helper processes the server launches and how their ends are reported.  No server
+// dependencies, so it can be tested on its own.
+
+// The reason for a wait() status: "Process exited with status N", "Process killed by signal N
+// (name)", else "Process ended (wait status 0xN)".  strsignal isn't thread safe everywhere:
+// callers serialize (the IPC tracker calls it under its mutex).
+std::string kis_ipc_exit_text(int wait_status);
+
+// A close reason naming only the transport or the exit, with no capture tool text: what
+// kis_ipc_exit_text makes, "IPC connection closed", "IPC connection aborted" or
+// "IPC connection error: ..."
+bool kis_ipc_bare_close_reason(std::string_view reason);
+
+// The server's helper processes, from fork until reaped: a PID in the table and not reaped is
+// a child or a zombie, so its PID can't have been reused and is safe to signal.  Not thread
+// safe; the IPC tracker holds its mutex around every call, and around waitpid.
+class kis_ipc_child_table {
+public:
+    using handler_t = std::function<void (const std::string&)>;
+
+    // Which handler a reaped child's entry hands back
+    enum class pick : uint8_t {
+        exit_handler,
+        close_handler,
+    };
+
+    // A forked child.  A stale entry for a reaped PID (its text kept for a set_handlers that
+    // never came) is replaced; false if a live entry has the PID
+    bool add(pid_t pid);
+
+    // The handlers for pid.  If it was reaped already its exit text is returned and the entry
+    // removed; nullopt otherwise (also for a PID not in the table)
+    std::optional<std::string> set_handlers(pid_t pid, handler_t close_h, handler_t exit_h);
+
+    // pid was reaped with text: the picked handler and the text to call it with, entry
+    // removed.  nullopt for a PID not in the table, a detached one (removed) and one with no
+    // handlers yet (the text is kept for set_handlers)
+    std::optional<std::pair<handler_t, std::string>> reaped(pid_t pid, std::string text, pick which);
+
+    // No handler is called for pid any more; the entry stays until it is reaped
+    void detach(pid_t pid);
+
+    // Forget pid (reaped by its owner directly, or by someone else)
+    void remove(pid_t pid);
+
+    // In the table and not reaped
+    bool live(pid_t pid) const;
+
+    // The close handlers of the live, attached children
+    std::vector<handler_t> close_handlers() const;
+    std::vector<pid_t> live_pids() const;
+
+    size_t live_count() const;
+    size_t size() const { return children.size(); }
+
+private:
+    struct entry {
+        handler_t close_h;
+        handler_t exit_h;
+        bool attached{false};
+        bool detached{false};
+        // Reaped before its handlers were set
+        std::optional<std::string> exit_text;
+    };
+
+    std::unordered_map<pid_t, entry> children;
+};
+
+// How one local helper's end is reported, on its connection's strand: its exit status when it
+// can be had, after its pipe closed, and its pipe within a deadline after it exited.  Pure
+// decisions; the io runs the timers and the close.  Times are a steady clock in ms; one that
+// goes backwards counts as no time passed.
+class kis_ipc_exit_state {
+public:
+    // After the pipe closes, how often and how long to look for the exit status
+    static constexpr int64_t poll_ms = 20;
+    static constexpr unsigned int polls = 10;
+
+    // After the exit, close when nothing was read for idle_ms (and reading isn't held back by
+    // the packet backlog), or at max_ms (the ping timeout) regardless
+    static constexpr int64_t tick_ms = 1000;
+    static constexpr int64_t idle_ms = 5000;
+    static constexpr int64_t max_ms = 15000;
+
+    enum class what : uint8_t {
+        none,
+        arm,
+        close,
+    };
+
+    struct action {
+        what act{what::none};
+        // arm: wait this long, then tick
+        int64_t ms{0};
+        // close: the transport reason
+        std::string transport;
+    };
+
+    // The stream ended with transport; reaped is the exit text if the child was reaped right then
+    action stream_end(const std::string& transport, std::optional<std::string> reaped, int64_t now_ms);
+
+    // The reaper reported the exit with text; progress is the bytes read so far
+    action exited(const std::string& text, uint64_t progress, int64_t now_ms);
+
+    // A timer armed by an earlier action expired.  reaped: as for stream_end, looked up while
+    // the stream end is waiting for it
+    action tick(uint64_t progress, bool backlog_paused, std::optional<std::string> reaped, int64_t now_ms);
+
+    // The stream ended and the close is waiting for the exit status
+    bool stream_end_pending() const { return eof_transport.has_value() && !done; }
+    bool closed() const { return done; }
+
+private:
+    action close_with(const std::string& transport);
+    int64_t clock(int64_t now_ms);
+
+    bool done{false};
+    int64_t last_now{0};
+
+    std::optional<std::string> eof_transport;
+    unsigned int polls_left{0};
+
+    std::optional<std::string> exit_text;
+    int64_t exit_at{0};
+    uint64_t last_progress{0};
+    int64_t last_progress_at{0};
+};
+
+#endif
