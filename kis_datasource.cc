@@ -1856,6 +1856,76 @@ void kis_datasource::cancel_command(uint32_t in_transaction, std::string in_erro
     }
 }
 
+void kis_datasource::expire_command(uint32_t in_seqno) {
+    kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource expire_command");
+
+    auto ci = command_ack_map.find(in_seqno);
+    if (ci == command_ack_map.end())
+        return;
+
+    if (!ci->second->open_command) {
+        lk.unlock();
+        cancel_command(in_seqno, "Command did not complete");
+        return;
+    }
+
+    // Copied out, so the command is destroyed with its entry, under the lock
+    const auto cb = ci->second->open_cb;
+    const auto transaction = ci->second->transaction;
+    const auto sent_io = ci->second->sent_io.lock();
+    command_ack_map.erase(ci);
+
+    // No connection is current while connect_remote moves a new one in, and a connection
+    // already freed can't be the current one: either way the open is replaced.  Failing is
+    // decided with the erase, under one hold, so an open report can't be applied in between:
+    // the handlers drop reports once cancelled is set.
+    const auto current_io = get_io();
+    const bool replaced = sent_io == nullptr || current_io != sent_io;
+    const bool fail_now = !replaced && !cancelled.exchange(true);
+    const auto reason = replaced ? std::string{open_replaced_reason} :
+        fmt::format("capture tool did not answer the open within {} seconds", open_command_timeout_s);
+
+    lk.unlock();
+
+    // The error logs the reason and stands for the tracker's failed-connect line, so it goes
+    // first
+    if (fail_now) {
+        handle_error(reason);
+        close_external();
+    }
+
+    if (cb != nullptr)
+        run_command_callback([cb, transaction, reason]() { cb(transaction, false, reason); });
+}
+
+void kis_datasource::track_open_command(uint32_t in_seqno, unsigned int in_transaction, open_callback_t in_cb,
+        const std::shared_ptr<kis_external_io>& in_io) {
+    auto cmd = std::make_shared<tracked_command>(in_transaction, in_seqno, this, open_command_timeout_s);
+    cmd->open_cb = std::move(in_cb);
+    cmd->open_command = true;
+    cmd->sent_io = in_io;
+    command_ack_map.insert(std::make_pair(in_seqno, cmd));
+}
+
+bool kis_datasource::drop_replaced_open_report(uint32_t in_seqno, kis_unique_lock<kis_mutex>& lock) {
+    auto ci = command_ack_map.find(in_seqno);
+    if (ci == command_ack_map.end() || !ci->second->open_command ||
+            ci->second->sent_io.lock() == get_io())
+        return false;
+
+    const auto cb = ci->second->open_cb;
+    const auto transaction = ci->second->transaction;
+    command_ack_map.erase(ci);
+
+    if (cb != nullptr) {
+        lock.unlock();
+        run_command_callback([cb, transaction]() { cb(transaction, false, open_replaced_reason); });
+        lock.lock();
+    }
+
+    return true;
+}
+
 void kis_datasource::run_command_callback(std::function<void ()> in_cb) {
     if (!ext_mutex.owned_by_this_thread()) {
         in_cb();
@@ -3024,6 +3094,11 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     kis_unique_lock<kis_mutex> lock(ext_mutex, std::defer_lock, "datasource handle_packet_opensource_report_v3");
     lock.lock();
 
+    // Failed or closed already, by the open's deadline among others: a late report must not
+    // bring the source back
+    if (cancelled)
+        return;
+
     mpack_tree_raii tree;
     mpack_node_t root;
 
@@ -3043,6 +3118,9 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         trigger_error("invalid v3 OPENREPORT");
         return;
     }
+
+    if (drop_replaced_open_report(report_seqno, lock))
+        return;
 
     std::string msg;
     auto msg_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_MSG);
@@ -4040,6 +4118,7 @@ unsigned int kis_datasource::send_open_source_v3(const std::string& in_definitio
         }
     }
 
+    const auto sent_io = get_io();
     seqno = send_packet_v3(KIS_EXTERNAL_V3_KDS_OPENREQ, 0, 1, buf.data, buf.size);
 
     if (seqno == 0) {
@@ -4054,9 +4133,7 @@ unsigned int kis_datasource::send_open_source_v3(const std::string& in_definitio
         }
     }
 
-    auto cmd = std::make_shared<tracked_command>(in_transaction, seqno, this);
-    cmd->open_cb = in_cb;
-    command_ack_map.insert(std::make_pair(seqno, cmd));
+    track_open_command(seqno, in_transaction, in_cb, sent_io);
 
     return 1;
 }
@@ -4233,6 +4310,10 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
             "datasource handle_packet_opensource_report");
     lock.lock();
 
+    // Failed or closed already, as on the v3 path
+    if (cancelled)
+        return;
+
     // v2 capture tools never advertise channel control
     helper_chanctl = false;
 
@@ -4254,6 +4335,9 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
         trigger_error("Invalid KDSOPENSOURCEREPORT");
         return;
     }
+
+    if (drop_replaced_open_report(report.success().seqno(), lock))
+        return;
 
     std::string msg;
 
@@ -4898,11 +4982,12 @@ unsigned int kis_datasource::send_open_source_v2(std::string in_definition,
     if (in_transaction == 0)
         in_transaction = next_transaction++;
 
-    std::shared_ptr<tracked_command> cmd;
     uint32_t seqno;
 
     KismetDatasource::OpenSource o;
     o.set_definition(in_definition);
+
+    const auto sent_io = get_io();
 
     if (protocol_version == 2) {
         seqno = send_packet_v2("KDSOPENSOURCE", 0, o);
@@ -4921,10 +5006,7 @@ unsigned int kis_datasource::send_open_source_v2(std::string in_definition,
         return 0;
     }
 
-    cmd.reset(new tracked_command(in_transaction, seqno, this));
-    cmd->open_cb = in_cb;
-
-    command_ack_map.insert(std::make_pair(seqno, cmd));
+    track_open_command(seqno, in_transaction, in_cb, sent_io);
 
     return seqno;
 }

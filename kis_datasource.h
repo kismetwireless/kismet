@@ -592,6 +592,15 @@ public:
     // open waiting on it fails
     static constexpr unsigned int handshake_timeout_s = 15;
 
+    // How long a capture tool gets to answer a command.  An open gets longer: firmware
+    // uploads and SDR device setup can take tens of seconds.
+    static constexpr unsigned int command_timeout_s = 30;
+    static constexpr unsigned int open_command_timeout_s = 60;
+
+    // An open callback's reason when a newer remote connection took the source over: not a
+    // failure of the source, so the tracker doesn't log it
+    static constexpr const char *open_replaced_reason = "replaced by a newer remote capture connection";
+
     // Graceful close.  A capture binary that advertises a close grace in
     // its OPENREPORT is closed with a CLOSEREQ instead of a pipe close + SIGTERM:
     // it finishes its own teardown and exits, and anything it sends meanwhile
@@ -1017,7 +1026,8 @@ protected:
     // Tracker object for our map of commands which haven't finished
     class tracked_command {
     public:
-        tracked_command(unsigned int in_trans, uint32_t in_seq, kis_datasource *in_src) {
+        tracked_command(unsigned int in_trans, uint32_t in_seq, kis_datasource *in_src,
+                unsigned int in_timeout_s = command_timeout_s) {
             transaction = in_trans;
             command_seq = in_seq;
             command_time = Globalreg::globalreg->last_tv_sec;
@@ -1025,15 +1035,15 @@ protected:
             timetracker =
                 Globalreg::fetch_mandatory_global_as<time_tracker>();
 
-            // Generate a timeout for 30 seconds from now; it may run after this command or
-            // the source is gone, so it holds only a weak source and the sequence
+            // The deadline may run after this command or the source is gone, so it holds
+            // only a weak source and the sequence
             std::weak_ptr<kis_external_interface> src_weak = in_src->weak_from_this();
-            timer_id = timetracker->register_timer(SERVER_TIMESLICES_SEC * 30,
+            timer_id = timetracker->register_timer(SERVER_TIMESLICES_SEC * in_timeout_s,
                     NULL, 0, [src_weak, in_seq](int) -> int {
                     auto src = std::static_pointer_cast<kis_datasource>(src_weak.lock());
 
                     if (src != nullptr)
-                        src->cancel_command(in_seq, "Command did not complete");
+                        src->expire_command(in_seq);
 
                     return 0;
                 });
@@ -1066,6 +1076,11 @@ protected:
         // generation of the request it restores
         std::optional<datasource_channel_lock::request> on_success;
         std::optional<uint64_t> restore_gen;
+
+        // An open, and the connection it was sent on: only an answer on that connection
+        // completes it, and its deadline fails only that connection
+        bool open_command{false};
+        std::weak_ptr<kis_external_io> sent_io;
     };
 
     // Tracked commands we need to ack
@@ -1077,6 +1092,20 @@ protected:
 
     // Cancel a specific command; exposed as a function for easy callbacks
     virtual void cancel_command(uint32_t in_transaction, std::string in_reason);
+
+    // A command's deadline passed.  An open still on its connection fails the source and
+    // drops the connection; one whose connection was replaced, or is being replaced, fails
+    // only its callback, with open_replaced_reason.
+    void expire_command(uint32_t in_seqno);
+
+    // Records the connection an open was sent on; with ext_mutex held
+    void track_open_command(uint32_t in_seqno, unsigned int in_transaction, open_callback_t in_cb,
+            const std::shared_ptr<kis_external_io>& in_io);
+
+    // An open report for an open sent on another connection: drops it and fails the open's
+    // callback.  True when the report must be ignored.  With ext_mutex held in lock; unlocks
+    // around the callback.
+    bool drop_replaced_open_report(uint32_t in_seqno, kis_unique_lock<kis_mutex>& lock);
 
     // Kill any pending commands - we're entering error state or closing, so
     // any pending callbacks get cleared out
