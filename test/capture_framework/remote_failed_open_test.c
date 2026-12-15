@@ -30,6 +30,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -777,10 +778,11 @@ static void run_case(int use_tcp, int mode) {
 
     memset(&res, 0, sizeof(res));
 
-    lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(lfd >= 0);
     if (lfd < 0)
         return;
+    fcntl(lfd, F_SETFD, FD_CLOEXEC);
 
     memset(&sin, 0, sizeof(sin));
     sin.sin_family = AF_INET;
