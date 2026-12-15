@@ -79,7 +79,8 @@ static int list_cb(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
         _exit(97);
 
     *interfaces = (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *));
-    (*interfaces)[0] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
+    /* Zeroed: fields the test doesn't set (hw_id) are read as unset */
+    (*interfaces)[0] = (cf_params_list_interface_t *) calloc(1, sizeof(cf_params_list_interface_t));
     (*interfaces)[0]->interface = strdup("test0");
     (*interfaces)[0]->flags = strdup("opt=1");
     (*interfaces)[0]->hardware = strdup("Test Radio");
@@ -120,11 +121,11 @@ static int list_hostile_cb(kis_capture_handler_t *caph, uint32_t seqno, char *ms
     longhw[HOSTILE_LONG_LEN] = 0;
 
     *interfaces = (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) * 2);
-    (*interfaces)[0] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
+    (*interfaces)[0] = (cf_params_list_interface_t *) calloc(1, sizeof(cf_params_list_interface_t));
     (*interfaces)[0]->interface = strdup(HOSTILE_IFACE);
     (*interfaces)[0]->flags = strdup(HOSTILE_FLAGS);
     (*interfaces)[0]->hardware = strdup(HOSTILE_HW);
-    (*interfaces)[1] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
+    (*interfaces)[1] = (cf_params_list_interface_t *) calloc(1, sizeof(cf_params_list_interface_t));
     (*interfaces)[1]->interface = strdup("long0");
     (*interfaces)[1]->flags = NULL;
     (*interfaces)[1]->hardware = longhw;

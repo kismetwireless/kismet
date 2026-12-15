@@ -30,6 +30,13 @@
  * The loop's exit wakes the ipc thread, which services child programs in its own select,
  * so the join is prompt; before it the exit waited out that thread's 500 ms select timeout.
  *
+ * A server that resets the connection while the helper drains its queue after a spindown
+ * (T-372) ends the helper at once, through the failed write or lws's own close.
+ *
+ * On macOS (T-398) libwebsockets' send() calls never reach the wrapper below, so the close
+ * frame count is not checked there and the handshake case, which the wrapper triggers, is
+ * skipped.
+ *
  *   ws_close_wake_test [case...]   runs only the numbered cases
  *
  * Built without libwebsockets, the test prints SKIP and passes.
@@ -148,7 +155,19 @@ static int failures = 0;
  * so the loop's exit has to wake it; a stray byte already in the wake pipe must not
  * upset that */
 #define CASE_IPC_WAKE           13
-#define CASE_COUNT              14
+/* Messages queued and spun down with the service thread held; the server resets the
+ * connection before it is let go, so the drain writes to a reset socket (T-372) */
+#define CASE_DRAIN_RESET        14
+#define CASE_COUNT              15
+
+/* lws's own send() calls reach the wrapper below only where the library's references bind
+ * to the first definition in the process.  macOS's two-level namespace binds them to
+ * libSystem, so there the close frame count and the handshake trigger can't be seen (T-398) */
+#if defined(__APPLE__)
+#define SEND_WRAP_SEES_LWS      0
+#else
+#define SEND_WRAP_SEES_LWS      1
+#endif
 
 /* The deadline cases.  The framework's CF_PING_TIMEOUT_MS, written out so the test also
  * builds against a framework without it */
@@ -219,8 +238,10 @@ static int force_shutdown = 0;
 static uint64_t drain_start_ms = 0;
 static uint64_t drain_last_ms = 0;
 static unsigned int drain_calls = 0;
-/* CASE_DRAIN_RX: a byte here tells the server the drain has started */
+/* CASE_DRAIN_RX: a byte here tells the server the drain has started.  CASE_DRAIN_RESET: it
+ * asks the server to reset the connection, which answers on reset_ack_fd once it has. */
 static int drain_signal_fd = -1;
+static int reset_ack_fd = -1;
 
 /* The deadline cases: service calls started on a quiet link (from quiet_from_ms, before
  * any close or timeout) and after the ping timeout, and the queue when the loop first
@@ -553,6 +574,34 @@ static void capture_stuck_queued(kis_capture_handler_t *caph) {
         usleep(10000);
 }
 
+/* Queue messages and spin down with the service thread held, have the server reset the
+ * connection, then let the service thread drain into the reset socket */
+static void capture_drain_reset(kis_capture_handler_t *caph) {
+    struct pollfd pfd = { reset_ack_fd, POLLIN, 0 };
+    char msg[64], ack;
+    unsigned int i;
+
+    usleep(IDLE_MS * 1000);
+
+    gate_set(1);
+    cf_send_message(caph, "wcw wake", MSGFLAG_INFO);
+    if (!gate_wait_parked())
+        fprintf(stderr, "wcw precondition: the service thread never parked\n");
+
+    for (i = 0; i < BURST_COUNT; i++) {
+        snprintf(msg, sizeof(msg), "wcw burst %u", i);
+        cf_send_message(caph, msg, MSGFLAG_INFO);
+    }
+
+    cf_handler_spindown(caph);
+
+    if (drain_signal_fd < 0 || write(drain_signal_fd, "r", 1) != 1 ||
+            poll(&pfd, 1, GATE_MAX_MS) != 1 || read(reset_ack_fd, &ack, 1) != 1)
+        fprintf(stderr, "wcw precondition: the server never reset the connection\n");
+
+    gate_set(0);
+}
+
 /* Spin down just after the ipc thread starts a fresh select.  No child program: shutdown
  * kills children, and their EOF would end the select before the join */
 static void capture_ipc_wake(kis_capture_handler_t *caph) {
@@ -612,6 +661,9 @@ static void test_capture_cb(kis_capture_handler_t *caph) {
         case CASE_IPC_WAKE:
             capture_ipc_wake(caph);
             return;
+        case CASE_DRAIN_RESET:
+            capture_drain_reset(caph);
+            break;
         default:
             /* CASE_CLOSEREQ_NOGRACE: the service thread spins the helper down itself */
             break;
@@ -734,7 +786,29 @@ struct case_result {
     uint64_t t_last_ping;
     uint32_t pong_seen;
     unsigned int pong_bad;
+    /* CASE_DRAIN_RESET: when this side reset the connection, and when the helper had
+     * exited */
+    int reset;
+    uint64_t t_reset;
+    uint64_t t_exit;
 };
+
+/* CASE_DRAIN_RESET: the server's end of the helper's reset_ack_fd */
+static int reset_ack_wfd = -1;
+
+/* An RST instead of a FIN, as a server whose host dropped the connection */
+static void reset_connection(int fd, struct case_result *res) {
+    struct linger lg = { 1, 0 };
+
+    if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) < 0)
+        fprintf(stderr, "wcw: no SO_LINGER: %s\n", strerror(errno));
+    close(fd);
+    res->reset = 1;
+    res->t_reset = now_ms();
+
+    if (reset_ack_wfd >= 0 && write(reset_ack_wfd, "a", 1) != 1)
+        fprintf(stderr, "wcw: no reset ack: %s\n", strerror(errno));
+}
 
 static int send_all(int fd, const uint8_t *buf, size_t len) {
     while (len > 0) {
@@ -1073,10 +1147,15 @@ static void serve_connection(int fd, int drain_fd, int c, struct case_result *re
             continue;
 
         if (drain_fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP))) {
-            if (read(drain_fd, &sig, 1) != 1)
+            if (read(drain_fd, &sig, 1) != 1) {
                 drain_fd = -1;
-            else if (!res->poked && poke_drain(fd, res) < 0)
+            } else if (c == CASE_DRAIN_RESET) {
+                /* The caller doesn't close it again */
+                reset_connection(fd, res);
                 return;
+            } else if (!res->poked && poke_drain(fd, res) < 0) {
+                return;
+            }
         }
 
         if (!(pfd[0].revents & (POLLIN | POLLHUP | POLLERR)))
@@ -1255,6 +1334,8 @@ static const char *case_name(int c) {
             return "graceful close deadline with messages queued";
         case CASE_IPC_WAKE:
             return "spindown while the ipc thread waits in select";
+        case CASE_DRAIN_RESET:
+            return "server resets the connection during the drain";
         default:
             return "shutdown with no close under way";
     }
@@ -1316,12 +1397,48 @@ static void check_ping_silent(const struct case_result *res, const char *helper_
     CHECK(strstr(helper_out, "wcw precondition") == NULL);
 }
 
+/* CASE_DRAIN_RESET: the drain's first write meets the reset, or lws sees it first; either
+ * way the helper ends at once and cleanly, nothing more is sent */
+static void check_drain_reset(const struct case_result *res, const char *helper_out, int left) {
+    long long exit_ms = res->reset && res->t_exit >= res->t_reset ?
+        (long long) (res->t_exit - res->t_reset) : -1;
+    int write_failed = strstr(helper_out, "FATAL: Datasource could not write data to websocket") != NULL;
+    int ws_closed = log_line_starts(helper_out, "Datasource websocket closed");
+
+    fprintf(stderr, "RESULT %s: opened %d, reset %d, helper gone +%lld ms after, write failed %d, "
+            "websocket closed %d, bursts %u, exit %d, unreaped %d\n",
+            case_name(CASE_DRAIN_RESET), res->opened, res->reset, exit_ms, write_failed, ws_closed,
+            res->bursts, res->code, left);
+
+    CHECK(res->opened);
+    CHECK(res->reset);
+    CHECK(exit_ms >= 0 && exit_ms < EOF_MAX_MS);
+    CHECK(write_failed || ws_closed);
+    /* Held back until after the reset */
+    CHECK(res->bursts == 0);
+    CHECK(res->code == EXIT_OK);
+    CHECK(left == 0);
+    CHECK(strstr(helper_out, "wcw loop rv ") != NULL);
+    CHECK(strstr(helper_out, "wcw precondition") == NULL);
+}
+
 static void check_case(int c, const struct case_result *res, const char *helper_out, int left) {
     long long trigger, queued, cf_ms = -1, eof_ms = -1;
     unsigned int in_svc_n = 0, out_svc_n = 0;
     const char *frames;
     int stuck = c == CASE_CLOSE_STUCK || c == CASE_CLOSE_STUCK_QUEUED;
     long long close_max = stuck ? STUCK_CLOSE_MAX_MS : CLOSE_MAX_MS;
+
+    if (c == CASE_DRAIN_RESET) {
+        if (res->code == EXIT_NO_REAL) {
+            fprintf(stderr, "FAIL %s: the wrapper could not find the library's lws_service\n",
+                    case_name(c));
+            failures++;
+            return;
+        }
+        check_drain_reset(res, helper_out, left);
+        return;
+    }
 
     if (c == CASE_PING_SILENT) {
         if (res->code == EXIT_NO_REAL) {
@@ -1422,7 +1539,11 @@ static void check_case(int c, const struct case_result *res, const char *helper_
     CHECK(eof_ms >= 0 && eof_ms < close_max + TSAN_EXIT_MS);
     CHECK(res->code == EXIT_OK);
     CHECK(left == 0);
-    CHECK(frames != NULL && in_svc_n == 1 && out_svc_n == 0);
+    CHECK(frames != NULL);
+    /* Exactly one close frame, sent in a service call (T-369); off Linux the wrapper
+     * sees none of lws's sends */
+    if (SEND_WRAP_SEES_LWS)
+        CHECK(in_svc_n == 1 && out_svc_n == 0);
     CHECK(strstr(helper_out, "FATAL") == NULL);
     CHECK(strstr(helper_out, "wcw precondition") == NULL);
 
@@ -1493,7 +1614,15 @@ static void run_case(int c) {
     char helper_out[HELPER_LOG_MAX];
     int lfd, fd = -1, left;
     int sig[2] = { -1, -1 };
+    int ack[2] = { -1, -1 };
     pid_t pid;
+
+    /* Its trigger is the handshake request going out through the send wrapper */
+    if (c == CASE_HANDSHAKE && !SEND_WRAP_SEES_LWS) {
+        fprintf(stderr, "RESULT %s: SKIP, the send wrapper can't see lws's sends here\n",
+                case_name(c));
+        return;
+    }
 
     memset(&res, 0, sizeof(res));
     res.close_code = -1;
@@ -1517,10 +1646,19 @@ static void run_case(int c) {
         return;
     }
 
-    if (c == CASE_DRAIN_RX && pipe2(sig, O_CLOEXEC) < 0) {
+    if ((c == CASE_DRAIN_RX || c == CASE_DRAIN_RESET) && pipe2(sig, O_CLOEXEC) < 0) {
         fprintf(stderr, "FAIL: no drain signal pipe: %s\n", strerror(errno));
         failures++;
         close(lfd);
+        return;
+    }
+
+    if (c == CASE_DRAIN_RESET && pipe2(ack, O_CLOEXEC) < 0) {
+        fprintf(stderr, "FAIL: no reset ack pipe: %s\n", strerror(errno));
+        failures++;
+        close(lfd);
+        close(sig[0]);
+        close(sig[1]);
         return;
     }
 
@@ -1534,18 +1672,27 @@ static void run_case(int c) {
         close(lfd);
         if (sig[0] >= 0)
             close(sig[0]);
+        if (ack[1] >= 0)
+            close(ack[1]);
         drain_signal_fd = sig[1];
+        reset_ack_fd = ack[0];
         if (helper_log != NULL)
             dup2(fileno(helper_log), STDERR_FILENO);
         run_helper(ntohs(sin.sin_port), c);
     }
     if (sig[1] >= 0)
         close(sig[1]);
+    if (ack[0] >= 0)
+        close(ack[0]);
+    reset_ack_wfd = ack[1];
     CHECK(pid > 0);
     if (pid < 0) {
         close(lfd);
         if (sig[0] >= 0)
             close(sig[0]);
+        if (ack[1] >= 0)
+            close(ack[1]);
+        reset_ack_wfd = -1;
         if (helper_log != NULL)
             fclose(helper_log);
         return;
@@ -1558,12 +1705,18 @@ static void run_case(int c) {
     if (fd >= 0) {
         if (!res.eof)
             serve_connection(fd, sig[0], c, &res);
-        close(fd);
+        /* A reset closed it already */
+        if (!res.reset)
+            close(fd);
     }
     res.code = peek_exit(pid, CHILD_WAIT_MS);
+    res.t_exit = now_ms();
     close(lfd);
     if (sig[0] >= 0)
         close(sig[0]);
+    if (ack[1] >= 0)
+        close(ack[1]);
+    reset_ack_wfd = -1;
 
     left = kill_group(pid);
     read_helper_log(helper_log, helper_out, sizeof(helper_out));

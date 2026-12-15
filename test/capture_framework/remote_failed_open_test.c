@@ -23,6 +23,17 @@
  * helper during a close whose grace is longer, reported as fatal only.  Before T-363 the
  * websocket loop enforced neither.
  *
+ * A capture thread that ignores the close and keeps sending data (T-401) must not hold the
+ * close open: from the deadline every send is refused at once, with -1, so only what was
+ * queued then drains, inside the second the server allows past the grace, to a server
+ * reading slower than the thread sends.  Before, the queue never emptied and only the
+ * server ended the connection.
+ *
+ * A server that closes the connection during the close grace, before the helper spun down
+ * (T-372), ends the helper without FATAL on both transports.  A websocket connection that
+ * never comes up ends with the FATAL loop line whether the connect fails at once (nothing
+ * listening) or through lws's connection error (the upgrade refused).
+ *
  *   remote_failed_open_test [case...]   runs only the numbered cases (run_cases below)
  */
 
@@ -76,6 +87,13 @@ static int failures = 0;
 #define MODE_PING_SILENT    7
 #define MODE_CLOSE_STUCK    8
 #define MODE_PING_CLOSING   9
+/* Close busy is close stuck with a capture thread that keeps sending data; peer close
+ * grace sends CLOSEREQ to a source with a 3 s grace and closes the connection soon after;
+ * connect refused has nothing listening; upgrade reject answers the upgrade with a 403 */
+#define MODE_CLOSE_BUSY         10
+#define MODE_PEER_CLOSE_GRACE   11
+#define MODE_CONNECT_REFUSED    12
+#define MODE_UPGRADE_REJECT     13
 
 /* The tail of the helper's stderr */
 #define HELPER_LOG_MAX      16384
@@ -110,14 +128,34 @@ static int failures = 0;
 #define STUCK_WS_MAX_MS     (STUCK_GRACE_MS + 300 + TSAN_EXIT_MS)
 #define STUCK_TCP_MAX_MS    (STUCK_GRACE_MS + 700 + TSAN_EXIT_MS)
 #define CAPTURE_MAX_MS      30000
+#define PEER_GRACE_MS       3000
+/* From the CLOSEREQ to the server's close, and from that to the helper's exit */
+#define PEER_CLOSE_AFTER_MS 200
+#define PEER_EXIT_MAX_MS    (1000 + TSAN_EXIT_MS)
+/* The longest send, or wait for room, once sends are refused; they return at once */
+#define BUSY_SLOWEST_MAX_MS 50
+#define BUSY_DATA_SZ        1000
+/* After the CLOSEREQ the server reads at most 64 KB per pause, about 32 MB/s: well under
+ * the capture thread's rate, and the full 4 MB queue still drains in well under the slack */
+#define BUSY_READ_PAUSE_US  2000
+/* From the CLOSEREQ: the grace, then what was queued at the deadline drains at that rate
+ * (about 350-450 ms measured), within the 1 s the server allows past the grace */
+#define BUSY_CLOSE_MAX_MS   (STUCK_GRACE_MS + 1000 + TSAN_EXIT_MS)
 
 /* Helper side */
 
 static int open_calls = 0;
 static int helper_mode = -1;
 
+/* MODE_CLOSE_BUSY, from the capture thread */
+static unsigned int busy_sent = 0;
+static unsigned int busy_refused = 0;
+static uint64_t busy_slowest_ms = 0;
+
+/* The modes whose source opens and whose capture thread ignores a close */
 static int deadline_mode(int mode) {
-    return mode == MODE_PING_SILENT || mode == MODE_CLOSE_STUCK || mode == MODE_PING_CLOSING;
+    return mode == MODE_PING_SILENT || mode == MODE_CLOSE_STUCK || mode == MODE_PING_CLOSING ||
+        mode == MODE_CLOSE_BUSY || mode == MODE_PEER_CLOSE_GRACE;
 }
 
 static int test_probe_cb(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
@@ -145,9 +183,48 @@ static int test_open_cb(kis_capture_handler_t *caph, uint32_t seqno, char *defin
 
 static uint64_t now_ms(void);
 
+/* Sends data as fast as the queue takes it and ignores the close.  A refused send is
+ * reported and spun down once, as helpers do, then it carries on as a stuck thread would */
+static void capture_busy(kis_capture_handler_t *caph) {
+    uint8_t pkt[BUSY_DATA_SZ];
+    struct timeval tv = { 0, 0 };
+    uint64_t start = now_ms(), t, took;
+    int r;
+
+    memset(pkt, 0x5a, sizeof(pkt));
+
+    while (!caph->shutdown && now_ms() - start < CAPTURE_MAX_MS) {
+        t = now_ms();
+        r = cf_send_data(caph, NULL, 0, NULL, NULL, tv, 1, sizeof(pkt), sizeof(pkt), pkt);
+
+        if (r > 0) {
+            __atomic_add_fetch(&busy_sent, 1, __ATOMIC_RELAXED);
+        } else if (r == 0) {
+            cf_handler_wait_ringbuffer(caph);
+        } else {
+            if (__atomic_add_fetch(&busy_refused, 1, __ATOMIC_RELAXED) == 1) {
+                cf_send_error(caph, 0, "unable to send DATA frame");
+                cf_handler_spindown(caph);
+            }
+            /* A refused send says nothing about room; don't spin */
+            cf_handler_wait_ringbuffer(caph);
+            usleep(1000);
+        }
+
+        took = now_ms() - t;
+        if (r < 0 && took > __atomic_load_n(&busy_slowest_ms, __ATOMIC_RELAXED))
+            __atomic_store_n(&busy_slowest_ms, took, __ATOMIC_RELAXED);
+    }
+}
+
 /* Ignores any close request; only the loop's deadlines or the server end it */
 static void test_capture_cb(kis_capture_handler_t *caph) {
     uint64_t start = now_ms();
+
+    if (helper_mode == MODE_CLOSE_BUSY) {
+        capture_busy(caph);
+        return;
+    }
 
     while (!caph->shutdown && now_ms() - start < CAPTURE_MAX_MS)
         usleep(10000);
@@ -180,14 +257,22 @@ static void run_helper_main(int argc, char **argv) {
     cf_handler_remote_capture(caph);
 
     /* Over the 10 s the framework asks for, so the ping timeout comes first */
-    if (helper_mode == MODE_CLOSE_STUCK)
+    if (helper_mode == MODE_CLOSE_STUCK || helper_mode == MODE_CLOSE_BUSY)
         cf_handler_set_close_grace(caph, STUCK_GRACE_MS);
     else if (helper_mode == MODE_PING_CLOSING)
         cf_handler_set_close_grace(caph, LONG_GRACE_MS);
+    else if (helper_mode == MODE_PEER_CLOSE_GRACE)
+        cf_handler_set_close_grace(caph, PEER_GRACE_MS);
 
     rv = cf_handler_loop(caph);
     fprintf(stderr, "rfo loop rv %d\n", rv);
     cf_handler_shutdown(caph);
+
+    if (helper_mode == MODE_CLOSE_BUSY)
+        fprintf(stderr, "rfo busy sent %u refused %u slowest %llu ms\n",
+                __atomic_load_n(&busy_sent, __ATOMIC_RELAXED),
+                __atomic_load_n(&busy_refused, __ATOMIC_RELAXED),
+                (unsigned long long) __atomic_load_n(&busy_slowest_ms, __ATOMIC_RELAXED));
 
     /* The framework leaves the websocket context to process exit */
     _exit(open_calls);
@@ -394,6 +479,10 @@ struct case_result {
     uint64_t t_closereq;
     uint64_t t_closed;
     int sent_closereq;
+    /* MODE_PEER_CLOSE_GRACE: when this side closed, and when the helper had exited */
+    int server_closed;
+    uint64_t t_server_close;
+    uint64_t t_exit;
 };
 
 static int send_closereq(int fd, int use_ws) {
@@ -517,7 +606,8 @@ static int serve_connection(int fd, int use_ws, int mode, struct case_result *re
         ssize_t r;
         size_t pos = 0;
 
-        if ((mode == MODE_CLOSE_STUCK || mode == MODE_PING_CLOSING) && res->reports > 0 &&
+        if ((mode == MODE_CLOSE_STUCK || mode == MODE_PING_CLOSING || mode == MODE_CLOSE_BUSY ||
+                    mode == MODE_PEER_CLOSE_GRACE) && res->reports > 0 &&
                 !res->sent_closereq && now_ms() - res->t_opened >= CLOSEREQ_AFTER_MS) {
             if (send_closereq(fd, use_ws) < 0)
                 return -1;
@@ -525,8 +615,26 @@ static int serve_connection(int fd, int use_ws, int mode, struct case_result *re
             res->t_closereq = now_ms();
         }
 
+        /* Inside the grace, before the helper spins down: a normal close frame over
+         * websockets, then the caller closes the socket */
+        if (mode == MODE_PEER_CLOSE_GRACE && res->sent_closereq &&
+                now_ms() - res->t_closereq >= PEER_CLOSE_AFTER_MS) {
+            static const uint8_t ws_close[] = { 0x88, 2, 0x03, 0xe8 };
+
+            if (use_ws)
+                send_all(fd, ws_close, sizeof(ws_close));
+            res->server_closed = 1;
+            res->t_server_close = now_ms();
+            return 0;
+        }
+
         if (poll(&pfd, 1, 10) <= 0)
             continue;
+
+        /* A server slower than the capture thread, as over a real link: the queue never
+         * empties by itself while the thread keeps sending */
+        if (mode == MODE_CLOSE_BUSY && res->sent_closereq)
+            usleep(BUSY_READ_PAUSE_US);
 
         r = recv(fd, buf + used, sizeof(buf) - used, 0);
         if (r < 0 && errno == EINTR)
@@ -663,6 +771,50 @@ static int accept_peer(int lfd, int use_tcp, uint64_t deadline_ms) {
     return -1;
 }
 
+/* MODE_UPGRADE_REJECT: refuse the upgrade request with a 403 and close; the helper's
+ * reachability probe sends nothing and is skipped.  1 once one was refused. */
+static int reject_upgrade(int lfd, uint64_t deadline_ms) {
+    static const char resp[] = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+    uint64_t start = now_ms();
+
+    while (now_ms() - start < deadline_ms) {
+        struct pollfd pfd = { lfd, POLLIN, 0 };
+        char req[4096];
+        size_t used = 0;
+        int fd;
+
+        if (poll(&pfd, 1, 100) <= 0)
+            continue;
+
+        fd = accept(lfd, NULL, NULL);
+        if (fd < 0)
+            continue;
+
+        while (used < sizeof(req) - 1) {
+            ssize_t r = recv(fd, req + used, sizeof(req) - 1 - used, 0);
+
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            used += (size_t) r;
+            req[used] = 0;
+            if (strstr(req, "\r\n\r\n") != NULL)
+                break;
+        }
+
+        if (used > 0 && strstr(req, "\r\n\r\n") != NULL) {
+            send_all(fd, (const uint8_t *) resp, sizeof(resp) - 1);
+            close(fd);
+            return 1;
+        }
+
+        close(fd);
+    }
+
+    return 0;
+}
+
 static const char *mode_name(int mode) {
     switch (mode) {
         case MODE_PIPELINED:
@@ -681,6 +833,14 @@ static const char *mode_name(int mode) {
             return "close stuck";
         case MODE_PING_CLOSING:
             return "ping timeout while closing";
+        case MODE_CLOSE_BUSY:
+            return "close stuck, still sending";
+        case MODE_PEER_CLOSE_GRACE:
+            return "server closes during the grace";
+        case MODE_CONNECT_REFUSED:
+            return "connect refused";
+        case MODE_UPGRADE_REJECT:
+            return "upgrade rejected";
         default:
             return "retry";
     }
@@ -715,8 +875,60 @@ static void check_deadline(int use_tcp, int mode, const struct case_result *res,
 
     CHECK(res->reports == 1);
     CHECK(res->open_calls == 1);
-    CHECK(res->closed);
     CHECK(parsed);
+
+    if (mode == MODE_PEER_CLOSE_GRACE) {
+        long long exit_ms = res->server_closed && res->t_exit >= res->t_server_close ?
+            (long long) (res->t_exit - res->t_server_close) : -1;
+
+        fprintf(stderr, "%s %s: server closed %d, helper gone +%lld ms after\n",
+                use_tcp ? "tcp" : "ws", mode_name(mode), res->server_closed, exit_ms);
+
+        /* The server asked for the close, so its going away isn't fatal */
+        CHECK(res->sent_closereq);
+        CHECK(res->server_closed);
+        CHECK(exit_ms >= 0 && exit_ms < PEER_EXIT_MAX_MS);
+        CHECK(strstr(helper_out, "FATAL") == NULL);
+        CHECK(strstr(helper_out, "did not finish its close") == NULL);
+        if (use_tcp) {
+            CHECK(log_line_starts(helper_out, "Remote side closed read pipe during the close"));
+        } else {
+            CHECK(log_line_starts(helper_out, "Datasource websocket closed"));
+            CHECK(log_line_starts(helper_out, "Datasource exiting libwebsocket loop"));
+        }
+        return;
+    }
+
+    CHECK(res->closed);
+
+    if (mode == MODE_CLOSE_BUSY) {
+        const char *b = strstr(helper_out, "rfo busy sent ");
+        unsigned int sent = 0, refused = 0;
+        unsigned long long slowest = 0;
+        int parsed_b = b != NULL && sscanf(b, "rfo busy sent %u refused %u slowest %llu ms",
+                &sent, &refused, &slowest) == 3;
+
+        fprintf(stderr, "%s %s: data sent %u, refused %u, slowest refused send %llu ms\n",
+                use_tcp ? "tcp" : "ws", mode_name(mode), sent, refused, slowest);
+
+        /* Spun down at the grace, every later send refused at once, so the queue
+         * drains and closes as for an idle capture thread */
+        CHECK(res->sent_closereq);
+        CHECK(from_closereq >= STUCK_CLOSE_MIN_MS && from_closereq < BUSY_CLOSE_MAX_MS);
+        CHECK(strstr(helper_out, "did not finish its close within 1000 ms") != NULL);
+        CHECK(strstr(helper_out, "is past its close deadline; refused") != NULL);
+        CHECK(strstr(helper_out, "FATAL") == NULL);
+        CHECK(rv == 0);
+        CHECK(parsed_b);
+        CHECK(sent > 0);
+        CHECK(refused > 0);
+        CHECK(slowest < BUSY_SLOWEST_MAX_MS);
+        if (!use_tcp) {
+            CHECK(res->close_frame);
+            CHECK(log_line_starts(helper_out, "Datasource exiting libwebsocket loop"));
+        }
+        return;
+    }
 
     if (mode == MODE_CLOSE_STUCK) {
         /* Spun down at the grace, which sends what's queued and closes normally */
@@ -745,6 +957,24 @@ static void check_deadline(int use_tcp, int mode, const struct case_result *res,
         CHECK(strstr(helper_out, "FATAL:  Datasource exiting libwebsocket loop") != NULL);
         CHECK(!log_line_starts(helper_out, "Datasource exiting libwebsocket loop"));
     }
+}
+
+/* A websocket connection that never came up is fatal however it failed: at once (nothing
+ * listening) or through lws's connection error (the upgrade refused) */
+static void check_connect_failed(int mode, int rejected, const struct case_result *res,
+        const char *helper_out) {
+    fprintf(stderr, "ws %s: upgrade refused %d, helper exit %d\n", mode_name(mode), rejected,
+            res->open_calls);
+
+    CHECK(res->open_calls == 0);
+    if (mode == MODE_UPGRADE_REJECT) {
+        CHECK(rejected);
+        CHECK(strstr(helper_out, "FATAL: Datasource could not connect websocket") != NULL);
+    } else {
+        CHECK(strstr(helper_out, "FATAL: Could not connect to remote host") != NULL);
+    }
+    CHECK(strstr(helper_out, "FATAL:  Datasource exiting libwebsocket loop") != NULL);
+    CHECK(!log_line_starts(helper_out, "Datasource exiting libwebsocket loop"));
 }
 
 /* The end of what the helper wrote to stderr, echoed into this log */
@@ -796,22 +1026,41 @@ static void run_case(int use_tcp, int mode) {
         return;
     }
 
+    /* Nothing listening on the port the helper is given */
+    if (mode == MODE_CONNECT_REFUSED) {
+        close(lfd);
+        lfd = -1;
+    }
+
     helper_log = tmpfile();
     CHECK(helper_log != NULL);
 
     fflush(NULL);
     pid = fork();
     if (pid == 0) {
-        close(lfd);
+        if (lfd >= 0)
+            close(lfd);
         if (helper_log != NULL)
             dup2(fileno(helper_log), STDERR_FILENO);
         run_helper(ntohs(sin.sin_port), use_tcp, mode);
     }
     CHECK(pid > 0);
     if (pid < 0) {
-        close(lfd);
+        if (lfd >= 0)
+            close(lfd);
         if (helper_log != NULL)
             fclose(helper_log);
+        return;
+    }
+
+    if (mode == MODE_CONNECT_REFUSED || mode == MODE_UPGRADE_REJECT) {
+        int rejected = mode == MODE_UPGRADE_REJECT ? reject_upgrade(lfd, CASE_DEADLINE_MS) : 0;
+
+        if (lfd >= 0)
+            close(lfd);
+        res.open_calls = wait_child(pid);
+        read_helper_log(helper_log, helper_out, sizeof(helper_out));
+        check_connect_failed(mode, rejected, &res, helper_out);
         return;
     }
 
@@ -836,6 +1085,7 @@ static void run_case(int use_tcp, int mode) {
     close(lfd);
 
     res.open_calls = wait_child(pid);
+    res.t_exit = now_ms();
     read_helper_log(helper_log, helper_out, sizeof(helper_out));
 
     if (deadline_mode(mode)) {
@@ -904,6 +1154,12 @@ static const int run_cases[][2] = {
     { 1, MODE_CLOSE_STUCK },
     { 0, MODE_PING_CLOSING },
     { 1, MODE_PING_CLOSING },
+    { 0, MODE_CLOSE_BUSY },
+    { 1, MODE_CLOSE_BUSY },
+    { 0, MODE_PEER_CLOSE_GRACE },
+    { 1, MODE_PEER_CLOSE_GRACE },
+    { 0, MODE_CONNECT_REFUSED },
+    { 0, MODE_UPGRADE_REJECT },
 };
 #define CASE_COUNT ((long) (sizeof(run_cases) / sizeof(run_cases[0])))
 

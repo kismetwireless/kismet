@@ -811,6 +811,7 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     ch->lwsestablished = 0;
     ch->lwstick_due_ms = 0;
     ch->lwspingtimeout = 0;
+    ch->lwsconnfail = 0;
     ch->lwsusessl = 0;
     ch->lwssslcapath = NULL;
     ch->lwsuri = NULL;
@@ -866,6 +867,10 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     ch->close_grace_ms = 0;
     ch->close_requested = 0;
     ch->close_deadline_ms = 0;
+
+    ch->out_refuse = 0;
+    ch->out_refused = 0;
+    ch->out_refuse_log_ns = 0;
 
     pthread_mutex_init(&(ch->handler_lock), &mutexattr);
 
@@ -1070,6 +1075,7 @@ static unsigned int cf_thread_live(unsigned int *live) {
 
 static uint64_t cf_clock_ns(clockid_t clk);
 static void cf_out_ctl_drop_report(kis_capture_handler_t *caph);
+static int cf_prep_failed(kis_capture_handler_t *caph);
 
 /* Under thread_exit_lock: threads in the set still live, and with pending only
  * those no earlier wait gave up on */
@@ -1131,6 +1137,9 @@ static void cf_handler_reset_shutdown(kis_capture_handler_t *caph) {
     caph->spindown = 0;
     caph->shutdown = 0;
     caph->shutdown_done = 0;
+    caph->out_refuse = 0;
+    caph->out_refused = 0;
+    caph->out_refuse_log_ns = 0;
     pthread_mutex_unlock(&(caph->out_ringbuf_lock));
     pthread_mutex_unlock(&(caph->handler_lock));
 
@@ -2670,11 +2679,13 @@ void cf_handler_wait_ringbuffer(kis_capture_handler_t *caph) {
     /* A flush that finished before we got here leaves an empty ring and nothing
      * left to broadcast; don't wait for one.  The wait stays bounded because the
      * websocket path broadcasts without the mutex. */
-    if (caph->out_ringbuf != NULL) {
-        pthread_mutex_lock(&(caph->out_ringbuf_lock));
+    pthread_mutex_lock(&(caph->out_ringbuf_lock));
+    if (caph->out_ringbuf != NULL)
         drained = kis_simple_ringbuf_used(caph->out_ringbuf) == 0;
-        pthread_mutex_unlock(&(caph->out_ringbuf_lock));
-    }
+    /* Past the close deadline every send is refused; waiting for room is pointless */
+    if (caph->out_refuse)
+        drained = 1;
+    pthread_mutex_unlock(&(caph->out_ringbuf_lock));
 
     if (!drained) {
         struct timeval tv;
@@ -2932,7 +2943,7 @@ int cf_send_timesyncreq(kis_capture_handler_t *caph, uint64_t t1) {
             cf_get_next_seqno(caph), 0, est_len);
 
     if (meta == NULL)
-        return 0;
+        return cf_prep_failed(caph);
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
     mpack_build_map(&writer);
@@ -3035,7 +3046,7 @@ int cf_send_hopreport(kis_capture_handler_t *caph) {
             cf_get_next_seqno(caph), 0, est_len);
 
     if (meta == NULL)
-        return 0;
+        return cf_prep_failed(caph);
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
     mpack_build_map(&writer);
@@ -3284,7 +3295,7 @@ int cf_send_envreport(kis_capture_handler_t *caph, const cf_env_reading_t *readi
     if (meta == NULL) {
         __atomic_compare_exchange_n(&caph->env_last_report_ms, &now, last, 0,
                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     final_len = cf_env_encode((char *) meta->frame->data, est_len, readings, n, &tv);
@@ -5313,6 +5324,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     caph->close_deadline_ms = 0;
     caph->lwstick_due_ms = 0;
     caph->lwspingtimeout = 0;
+    caph->lwsconnfail = 0;
 
     msgstr[0] = 0;
     cpi = NULL;
@@ -5321,6 +5333,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     if (caph->probe_cb == NULL) {
         fprintf(stderr, "FATAL: unable to connect as remote source when no probe callback "
                 "provided.\n");
+        caph->lwsconnfail = 1;
         cf_handler_spindown(caph);
         return;
     }
@@ -5340,6 +5353,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     if (cbret <= 0) {
         cf_stderr_printable("FATAL: Could not probe local source prior to connecting to the "
                 "remote host: ", msgstr);
+        caph->lwsconnfail = 1;
         cf_handler_spindown(caph);
         return;
     }
@@ -5349,6 +5363,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
                     msgstr, sizeof(msgstr))) < 0) {
         fprintf(stderr, "FATAL: Could not connect to remote host '%s:%u': %s\n",
                 caph->remote_host, caph->remote_port, msgstr);
+        caph->lwsconnfail = 1;
         cf_handler_spindown(caph);
         return;
     }
@@ -5380,6 +5395,7 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     /* lws may also have raised CLIENT_CONNECTION_ERROR; both only end the loop */
     if (!lws_client_connect_via_info(&caph->lwsci)) {
         fprintf(stderr, "FATAL: Datasource could not connect websocket\n");
+        caph->lwsconnfail = 1;
         cf_handler_spindown(caph);
         return;
     }
@@ -5415,6 +5431,7 @@ int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
 
             break;
         case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+            caph->lwsconnfail = 1;
             pthread_mutex_lock(&caph->handler_lock);
             caph->lwsclientwsi = NULL;
             caph->lwsestablished = 0;
@@ -5922,8 +5939,15 @@ static enum cf_loop_due cf_loop_deadlines_locked(kis_capture_handler_t *caph,
 
     *grace_ms = caph->close_grace_ms;
 
-    if (due == CF_LOOP_DUE_CLOSE)
+    if (due == CF_LOOP_DUE_CLOSE) {
+        /* Refused from here on, in the same step as the spindown, so the queue can only
+         * shrink; a producer waiting for room wakes to find its send refused */
+        pthread_mutex_lock(&(caph->out_ringbuf_lock));
+        caph->out_refuse = 1;
+        pthread_mutex_unlock(&(caph->out_ringbuf_lock));
         cf_handler_spindown_locked(caph);
+        cf_handler_signal_flush(caph);
+    }
 
     return due;
 }
@@ -6174,7 +6198,11 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
                     }
 
                     if (amt_read == 0) {
-                        if (!cf_tcp_wrong_port(caph))
+                        /* A server that asked for the close may end it first, as over
+                         * websockets */
+                        if (__atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE))
+                            fprintf(stderr, "Remote side closed read pipe during the close\n");
+                        else if (!cf_tcp_wrong_port(caph))
                             fprintf(stderr, "FATAL: Remote side closed read pipe\n");
                         rv = -1;
                         goto cap_loop_fail;
@@ -6304,11 +6332,12 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
         }
 
         /* Always said; fatal unless this helper was spinning down or asked to close, and
-         * a ping timeout is fatal even then */
+         * a ping timeout or a failed connection attempt is fatal even then, whether it
+         * failed at once or through lws's connection error */
         pthread_mutex_lock(&(caph->handler_lock));
         if (ret < 0)
             caph->shutdown = 1;
-        int spun = !caph->lwspingtimeout && (caph->spindown ||
+        int spun = !caph->lwspingtimeout && !caph->lwsconnfail && (caph->spindown ||
             __atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE));
         pthread_mutex_unlock(&(caph->handler_lock));
 
@@ -6439,6 +6468,42 @@ static void cf_out_ctl_drop_log(unsigned int command, uint64_t dropped) {
             "control frame (%llu so far)\n", command, (unsigned long long) dropped);
 }
 
+/* Count a send refused after the close deadline; under out_ringbuf_lock.  Returns the
+ * count to log, or 0 when one was logged in the last few seconds. */
+static uint64_t cf_out_refused_locked(kis_capture_handler_t *caph) {
+    uint64_t now;
+
+    caph->out_refused++;
+
+    now = cf_clock_ns(CLOCK_MONOTONIC);
+    if (caph->out_refuse_log_ns != 0 && now - caph->out_refuse_log_ns < CF_OUT_DROP_LOG_NS)
+        return 0;
+
+    caph->out_refuse_log_ns = now;
+    return caph->out_refused;
+}
+
+/* After out_ringbuf_lock is released */
+static void cf_out_refuse_log(uint64_t refused) {
+    if (refused == 0)
+        return;
+
+    fprintf(stderr, "ERROR: Capture source %u is past its close deadline; refused %llu "
+            "frames sent since\n", getpid(), (unsigned long long) refused);
+}
+
+/* What a send whose frame couldn't be prepared returns: -1 once sends are refused,
+ * so a helper stops instead of waiting for room, else 0 for no room */
+static int cf_prep_failed(kis_capture_handler_t *caph) {
+    int refused;
+
+    pthread_mutex_lock(&(caph->out_ringbuf_lock));
+    refused = caph->out_refuse;
+    pthread_mutex_unlock(&(caph->out_ringbuf_lock));
+
+    return refused ? -1 : 0;
+}
+
 /* Tell the server about control frames refused since the last report, once a
  * pong fit again.  Called from the service thread under handler_lock. */
 static void cf_out_ctl_drop_report(kis_capture_handler_t *caph) {
@@ -6471,7 +6536,16 @@ static void cf_out_ctl_drop_report(kis_capture_handler_t *caph) {
 
 /* Raw bytes carry no command, so they get the data share */
 int cf_send_rb_raw_bytes(kis_capture_handler_t *caph, uint8_t *data, size_t len) {
+    uint64_t refused;
+
     pthread_mutex_lock(&(caph->out_ringbuf_lock));
+
+    if (caph->out_refuse) {
+        refused = cf_out_refused_locked(caph);
+        pthread_mutex_unlock(&(caph->out_ringbuf_lock));
+        cf_out_refuse_log(refused);
+        return -1;
+    }
 
     if (!cf_rb_out_fits(caph, CF_OUT_DATA, len)) {
         /* fprintf(stderr, "debug - Insufficient room in write buffer to queue data\n"); */
@@ -6519,8 +6593,16 @@ static int cf_ws_out_fits(kis_capture_handler_t *caph, enum cf_out_class cls) {
 int cf_send_ws_raw_bytes(kis_capture_handler_t *caph, uint8_t *data, size_t len) {
     int n;
     struct cf_ws_frame *frame;
+    uint64_t refused;
 
     pthread_mutex_lock(&caph->out_ringbuf_lock);
+
+    if (caph->out_refuse) {
+        refused = cf_out_refused_locked(caph);
+        pthread_mutex_unlock(&caph->out_ringbuf_lock);
+        cf_out_refuse_log(refused);
+        return -1;
+    }
 
     if (!cf_ws_ring_ready(caph)) {
         pthread_mutex_unlock(&caph->out_ringbuf_lock);
@@ -6604,6 +6686,13 @@ kismet_external_frame_v3_t *cf_prep_rb_packet(kis_capture_handler_t *caph,
 
     pthread_mutex_lock(&(caph->out_ringbuf_lock));
 
+    if (caph->out_refuse) {
+        dropped = cf_out_refused_locked(caph);
+        pthread_mutex_unlock(&(caph->out_ringbuf_lock));
+        cf_out_refuse_log(dropped);
+        return NULL;
+    }
+
     /* A helper can warn before cf_handler_loop allocates the IPC buffer, such as when
      * it can't jail itself or drop caps; the warning goes out once the loop starts */
     if (caph->out_ringbuf == NULL) {
@@ -6685,7 +6774,7 @@ int cf_send_rb_packet(kis_capture_handler_t *caph, unsigned int command,
     /* free calling data and unlock if we failed */
     if (frame == NULL) {
         free(data);
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     memcpy(frame->data, data, len);
@@ -6708,6 +6797,13 @@ static struct cf_ws_frame *cf_prepare_ws_frame(kis_capture_handler_t *caph,
     uint64_t dropped;
 
     pthread_mutex_lock(&(caph->out_ringbuf_lock));
+
+    if (caph->out_refuse) {
+        dropped = cf_out_refused_locked(caph);
+        pthread_mutex_unlock(&(caph->out_ringbuf_lock));
+        cf_out_refuse_log(dropped);
+        return NULL;
+    }
 
     if (!cf_ws_ring_ready(caph)) {
         pthread_mutex_unlock(&(caph->out_ringbuf_lock));
@@ -6795,7 +6891,7 @@ int cf_send_ws_packet(kis_capture_handler_t *caph, unsigned int command, uint32_
     wsmsg = cf_prep_ws_packet(caph, command, seqno, code, len);
     if (wsmsg == NULL) {
         free(data);
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     frame = (kismet_external_frame_v3_t *) (wsmsg->payload + LWS_PRE);
@@ -6940,7 +7036,7 @@ int cf_send_message(kis_capture_handler_t *caph, const char *msg, unsigned int f
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_CMD_MESSAGE, seqno, 0, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -6986,7 +7082,7 @@ int cf_send_error(kis_capture_handler_t *caph, uint32_t in_seqno, const char *ms
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_CMD_ERROR, in_seqno, 1, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -7089,7 +7185,7 @@ int cf_send_listresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_LISTREPORT, seqno, success ? 0 : 1, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -7199,7 +7295,7 @@ int cf_send_proberesp(kis_capture_handler_t *caph, uint32_t seq,
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_PROBEREPORT, seq, success, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -7336,7 +7432,7 @@ int cf_send_openresp(kis_capture_handler_t *caph, uint32_t seq, unsigned int suc
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_OPENREPORT, seq, success, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -7507,7 +7603,7 @@ int cf_send_data(kis_capture_handler_t *caph,
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_PACKET, seqno, 0, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -7736,7 +7832,7 @@ int cf_send_data_multi(kis_capture_handler_t *caph,
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_PACKET, seqno, 0, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -7960,7 +8056,7 @@ int cf_send_json(kis_capture_handler_t *caph,
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_PACKET, seqno, 0, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -8163,7 +8259,7 @@ int cf_send_configresp(kis_capture_handler_t *caph, unsigned int in_seqno,
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_CONFIGREPORT, in_seqno, success, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -8252,7 +8348,7 @@ int cf_send_newsource(kis_capture_handler_t *caph, const char *uuid) {
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_KDS_NEWSOURCE, seqno, 0, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
     mpack_writer_init(&writer, (char *) meta->frame->data, est_len);
@@ -8299,7 +8395,7 @@ int cf_send_pong(kis_capture_handler_t *caph, uint32_t in_seqno) {
         cf_prepare_packet(caph, KIS_EXTERNAL_V3_CMD_PONG, seqno, 0, est_len);
 
     if (meta == NULL) {
-        return 0;
+        return cf_prep_failed(caph);
     }
 
 
