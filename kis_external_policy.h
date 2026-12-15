@@ -195,9 +195,12 @@ private:
 };
 
 // The lines a datasource gates by repeat: handle_error's line, handle_source_error's line and
-// SOURCEERROR alert, the tracker's "could not connect remote source" line, and the line for an
-// ERROR a capture tool sends
-enum class kis_repeat_gate_kind : uint8_t { error_line = 0, source_error = 1, connect_error = 2, helper_error = 3 };
+// SOURCEERROR alert, the tracker's "could not connect remote source" line, the line for an
+// ERROR a capture tool sends, and the warning for a definition with strays
+// (config_definition_stray_message)
+enum class kis_repeat_gate_kind : uint8_t {
+    error_line = 0, source_error = 1, connect_error = 2, helper_error = 3, definition_warning = 4
+};
 
 // Repeat gates for remote sources, kept across reconnects.  Until an open succeeds, every
 // connect of a remote capture is a new source object, so per-object gates never see a repeat;
@@ -231,8 +234,8 @@ public:
     size_t size() const { return entries_.size(); }
 
 private:
-    static constexpr size_t gate_kinds = 4;
-    static_assert(static_cast<size_t>(kis_repeat_gate_kind::helper_error) + 1 == gate_kinds);
+    static constexpr size_t gate_kinds = 5;
+    static_assert(static_cast<size_t>(kis_repeat_gate_kind::definition_warning) + 1 == gate_kinds);
 
     struct entry {
         std::array<kis_repeat_log_gate, gate_kinds> gates;

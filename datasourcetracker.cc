@@ -1687,9 +1687,33 @@ int datasource_tracker::register_datasource(shared_datasource_builder in_builder
     return 1;
 }
 
+void datasource_tracker::warn_definition_strays(const std::string& in_definition) {
+    const auto def = config_definition::from_line(in_definition);
+    const auto msg = config_definition_stray_message(def, config_definition_local_quote_hint);
+
+    if (msg.empty())
+        return;
+
+    // Kept in memory only, with its secrets out
+    const auto key = "local:" + config_definition_secrets_redacted(in_definition);
+    std::optional<uint64_t> repeat;
+
+    {
+        kis_lock_guard<kis_mutex> lk(definition_warning_mutex, "dst warn_definition_strays");
+        repeat = definition_warning_gates.due(key, kis_repeat_gate_kind::definition_warning, msg);
+    }
+
+    if (repeat)
+        kis_log_limited_inject({}, censor::format("Source '{}': {}", config_definition_message_name(def), msg),
+                *repeat, MSGFLAG_ERROR);
+}
+
 void datasource_tracker::open_datasource(const std::string& in_source,
         const std::function<void (bool, std::string, shared_datasource)>& in_cb) {
     // fprintf(stderr, "debug - DST open source %s\n", in_source.c_str());
+
+    // Before the type is read, so a type= read into another name is explained before the probe
+    warn_definition_strays(in_source);
 
     // Open a datasource only from the string definition
 

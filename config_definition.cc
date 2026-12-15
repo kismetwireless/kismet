@@ -48,7 +48,133 @@ config_definition config_definition::from_line(std::string in_line, std::string 
 
     d.options_ok = string_to_opts(d.options_raw, ",", &d.option_elements) >= 0;
 
+    d.find_strays();
+
     return d;
+}
+
+namespace {
+
+config_definition_text_ref stray_text_ref(std::string_view in_opts, size_t in_at, size_t in_len) {
+    config_definition_text_ref r;
+    r.text = std::string{in_opts.substr(in_at, std::min(in_len, max_config_stray_text_len + 1))};
+    r.at = in_at;
+    r.len = in_len;
+    return r;
+}
+
+}
+
+void config_definition::find_strays() {
+    // Split as string_to_opts splits: a name runs to the next '=', commas and quotes included,
+    // and a value to the next ',' outside quotes.  Every ',' in a name follows a stray.
+    const std::string_view opts{options_raw};
+
+    // The option read last: its name and value spans, and whether its whole name is secret
+    bool have_prev = false;
+    size_t prev_name_at = 0;
+    size_t prev_name_len = 0;
+    size_t prev_value_at = 0;
+    size_t prev_value_len = 0;
+    bool prev_secret = false;
+    size_t runs = 0;
+
+    // Returns whether the option named there is secret
+    const auto name_done = [&](size_t in_at, size_t in_len, bool in_trailing) -> bool {
+        const auto name = opts.substr(in_at, in_len);
+        const auto last = name.rfind(',');
+
+        const bool secret = !in_trailing && config_definition_secret_option(std::string{name});
+
+        // A name with no ',' is an option, unless nothing follows it
+        if (!in_trailing && last == std::string_view::npos)
+            return secret;
+
+        config_definition_stray s;
+        s.run = runs;
+        s.trailing = in_trailing;
+        s.has_after = have_prev;
+        s.after_secret = prev_secret;
+
+        if (have_prev) {
+            const auto pname = opts.substr(prev_name_at, prev_name_len);
+            const auto pc = pname.rfind(',');
+            const size_t meant = pc == std::string_view::npos ? 0 : pc + 1;
+
+            s.after = stray_text_ref(opts, prev_name_at + meant, prev_name_len - meant);
+            s.after_value = stray_text_ref(opts, prev_value_at, prev_value_len);
+        }
+
+        if (!in_trailing)
+            s.swallowed = stray_text_ref(opts, in_at + last + 1, in_len - last - 1);
+
+        // Every part before the last ',', and the last too when nothing follows; empty parts
+        // at the end lose nothing, so only those before a name count
+        bool any = false;
+        size_t start = 0;
+
+        while (start <= name.size()) {
+            auto end = name.find(',', start);
+
+            if (end == std::string_view::npos) {
+                if (!in_trailing)
+                    break;
+                end = name.size();
+            }
+
+            if (!in_trailing || end > start) {
+                stray_total++;
+                any = true;
+
+                if (stray_list.size() < max_config_strays) {
+                    s.token = stray_text_ref(opts, in_at + start, end - start);
+                    stray_list.push_back(s);
+                }
+            }
+
+            start = end + 1;
+        }
+
+        if (any)
+            runs++;
+
+        return secret;
+    };
+
+    bool in_tag = true;
+    bool in_quote = false;
+    size_t tag_at = 0;
+
+    for (size_t x = 0; x < opts.size(); x++) {
+        const auto c = opts[x];
+
+        if (in_tag) {
+            if (c == '=') {
+                prev_secret = name_done(tag_at, x - tag_at, false);
+                have_prev = true;
+                prev_name_at = tag_at;
+                prev_name_len = x - tag_at;
+                prev_value_at = x + 1;
+                in_tag = false;
+            }
+
+            continue;
+        }
+
+        if (c == '"') {
+            in_quote = !in_quote;
+            continue;
+        }
+
+        if (!in_quote && c == ',') {
+            prev_value_len = x - prev_value_at;
+            in_tag = true;
+            tag_at = x + 1;
+        }
+    }
+
+    if (in_tag)
+        name_done(tag_at, opts.size() - tag_at, true);
 }
 
 std::string config_definition::first(const std::string& in_key, const std::string& in_dfl) const {
@@ -161,11 +287,12 @@ void mark_userinfo(std::vector<bool>& io_mask, size_t in_offset, std::string_vie
 
 }
 
-bool config_definition_secret_option(const std::string& in_name) {
-    const auto k = ascii_lowered(in_name);
+namespace {
 
-    for (const auto s : {"password", "passwd", "secret", "token", "psk", "apikey", "api_key"}) {
-        if (k.find(s) != std::string::npos)
+// in_name is lowercased
+bool secret_name(std::string_view k) {
+    for (const std::string_view s : {"password", "passwd", "secret", "token", "psk", "apikey", "api_key"}) {
+        if (k.find(s) != std::string_view::npos)
             return true;
     }
 
@@ -181,6 +308,27 @@ bool config_definition_secret_option(const std::string& in_name) {
     return false;
 }
 
+}
+
+bool config_definition_secret_option(const std::string& in_name) {
+    const auto k = ascii_lowered(in_name);
+
+    if (secret_name(k))
+        return true;
+
+    // A stray read into the name ("19,key") hides key from the exact and suffix rules
+    const std::string_view kv{k};
+    size_t start = 0;
+
+    for (auto c = kv.find(','); c != std::string_view::npos; c = kv.find(',', start)) {
+        if (secret_name(kv.substr(start, c - start)))
+            return true;
+        start = c + 1;
+    }
+
+    return start > 0 && secret_name(kv.substr(start));
+}
+
 std::string config_definition_display(const std::string& in_text) {
     return munge_to_display(in_text, in_text.size());
 }
@@ -189,18 +337,38 @@ std::string config_definition_display_value(const std::string& in_value) {
     return config_definition_display(redact_userinfo(in_value, userinfo_rule::before_at));
 }
 
-std::string config_definition_secrets_redacted(const std::string& in_line) {
-    const auto colon = in_line.find(':');
+namespace {
 
-    if (colon == std::string::npos)
-        return in_line;
+// What config_definition_secrets_redacted() removes from a line with options (in_colon is its
+// first ':'): mask marks each byte; unsecret is the line with secret values and the strays
+// after secret options blanked, and values_only the line with only the values of options whose
+// whole name is secret blanked, for userinfo searches across options
+struct secret_marks {
+    std::vector<bool> mask;
+    std::string unsecret;
+    std::string values_only;
+};
 
-    const auto base = colon + 1;
+secret_marks mark_secrets(const std::string& in_line, size_t in_colon) {
+    const auto base = in_colon + 1;
     const std::string_view opts = std::string_view{in_line}.substr(base);
-    std::vector<bool> mask(in_line.size(), false);
-    // The line with secret values blanked, for the userinfo search across options below
-    std::string unsecret{in_line};
+    secret_marks marks{std::vector<bool>(in_line.size(), false), in_line, in_line};
+    auto& mask = marks.mask;
+    auto& unsecret = marks.unsecret;
+    auto& values_only = marks.values_only;
     size_t pos = 0;
+    bool prev_secret = false;
+
+    // Strays after a secret option may be the rest of its unquoted value: the part of a name
+    // before its last ',', or the whole tail after the last option.  Masked as one run, so the
+    // count isn't shown; commas alone (empty strays) are no secret.
+    const auto mask_strays = [&](size_t in_at, size_t in_len) {
+        if (std::string_view{in_line}.substr(in_at, in_len).find_first_not_of(',') == std::string_view::npos)
+            return;
+
+        std::fill(mask.begin() + in_at, mask.begin() + in_at + in_len, true);
+        std::fill(unsecret.begin() + in_at, unsecret.begin() + in_at + in_len, '\0');
+    };
 
     // Split as string_to_opts splits: the name runs to the first '=', commas included, and the
     // value to the next ',' outside quotes
@@ -208,8 +376,18 @@ std::string config_definition_secrets_redacted(const std::string& in_line) {
         const auto eq = opts.find('=', pos);
 
         if (eq == std::string_view::npos) {
-            mark_userinfo(mask, base + pos, opts.substr(pos), userinfo_rule::before_at);
+            if (prev_secret)
+                mask_strays(base + pos, opts.size() - pos);
+            else
+                mark_userinfo(mask, base + pos, opts.substr(pos), userinfo_rule::before_at);
             break;
+        }
+
+        if (prev_secret) {
+            const auto comma = opts.substr(pos, eq - pos).rfind(',');
+
+            if (comma != std::string_view::npos)
+                mask_strays(base + pos, comma);
         }
 
         auto end = eq + 1;
@@ -228,14 +406,20 @@ std::string config_definition_secrets_redacted(const std::string& in_line) {
 
         mark_userinfo(mask, base + pos, name, userinfo_rule::before_at);
 
+        prev_secret = config_definition_secret_option(std::string{name});
+
         // Quotes aren't part of the value; one that is only quotes is empty, as in elements()
-        if (value.find_first_not_of('"') != std::string_view::npos &&
-                config_definition_secret_option(std::string{name})) {
+        const bool has_value = value.find_first_not_of('"') != std::string_view::npos;
+
+        if (has_value && prev_secret) {
             std::fill(mask.begin() + value_at, mask.begin() + value_at + value.size(), true);
             std::fill(unsecret.begin() + value_at, unsecret.begin() + value_at + value.size(), '\0');
         } else {
             mark_userinfo(mask, value_at, value, userinfo_rule::value);
         }
+
+        if (has_value && secret_name(ascii_lowered(std::string{name})))
+            std::fill(values_only.begin() + value_at, values_only.begin() + value_at + value.size(), '\0');
 
         if (end >= opts.size())
             break;
@@ -248,6 +432,24 @@ std::string config_definition_secrets_redacted(const std::string& in_line) {
     // an '@' in one never leaves its tail behind and they never move the span.  The header
     // holds no ':', so the span starts at or after the first option.
     mark_userinfo(mask, 0, unsecret, userinfo_rule::uri_only);
+
+    // Blanking strays and the values of names a stray was read into can take the last '@' or
+    // first :// out of that search, so the span found without them is redacted too: masking a
+    // stray never shows userinfo that was hidden before (T-371 audit)
+    mark_userinfo(mask, 0, values_only, userinfo_rule::uri_only);
+
+    return marks;
+}
+
+}
+
+std::string config_definition_secrets_redacted(const std::string& in_line) {
+    const auto colon = in_line.find(':');
+
+    if (colon == std::string::npos)
+        return in_line;
+
+    const auto mask = mark_secrets(in_line, colon).mask;
 
     // Every byte not marked is copied; each marked run becomes one <redacted>
     std::string r;
@@ -311,6 +513,243 @@ std::string config_definition_redacted(const std::string& in_line) {
     }
 
     return config_definition_display(r);
+}
+
+namespace {
+
+constexpr std::string_view not_shown_text{"<not shown>"};
+
+// Strays echoed in a message, before what follows them is left out; the first is always shown
+constexpr size_t stray_message_budget = 360;
+
+// The longest quoted value a suggestion spells out
+constexpr size_t max_stray_suggestion_len = 2 * max_config_stray_text_len;
+
+constexpr bool stray_char_shown(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '.' || c == '_' || c == '+' || c == '-';
+}
+
+// What a message may echo of a definition: never after a secret option, nothing the redaction
+// removes, nor anything in the options before the last '@' of userinfo, found with secrets
+// blanked so they can't move it
+class stray_echo {
+public:
+    explicit stray_echo(const config_definition& in_def) {
+        if (!in_def.has_options())
+            return;
+
+        const auto at = in_def.header().size() + 1;
+        const auto marks = mark_secrets(in_def.line(), at - 1);
+        hidden[0] = userinfo_span(std::string_view{marks.unsecret}.substr(at), userinfo_rule::value);
+        hidden[1] = userinfo_span(std::string_view{marks.values_only}.substr(at), userinfo_rule::value);
+        redacted.assign(marks.mask.begin() + at, marks.mask.end());
+    }
+
+    bool shown(const config_definition_text_ref& in_ref) const {
+        if (in_ref.len == 0 || in_ref.len > max_config_stray_text_len || in_ref.text.size() != in_ref.len)
+            return false;
+
+        if (in_ref.at > redacted.size() || in_ref.len > redacted.size() - in_ref.at)
+            return false;
+
+        for (const auto& h : hidden) {
+            if (h.has_value() && in_ref.at < h->end && in_ref.at + in_ref.len > h->begin)
+                return false;
+        }
+
+        const auto r = redacted.begin() + in_ref.at;
+
+        if (std::find(r, r + in_ref.len, true) != r + in_ref.len)
+            return false;
+
+        return std::all_of(in_ref.text.begin(), in_ref.text.end(), stray_char_shown);
+    }
+
+    // Shown, or empty
+    bool shown_or_empty(const config_definition_text_ref& in_ref) const {
+        return in_ref.len == 0 || shown(in_ref);
+    }
+
+    std::string text(const config_definition_text_ref& in_ref) const {
+        return shown(in_ref) ? in_ref.text : std::string{not_shown_text};
+    }
+
+    std::string token(const config_definition_stray& in_stray) const {
+        if (in_stray.token.len == 0)
+            return "''";
+
+        if (in_stray.after_secret || !shown(in_stray.token))
+            return std::string{not_shown_text};
+
+        return fmt::format("'{}'", in_stray.token.text);
+    }
+
+private:
+    std::array<std::optional<text_span>, 2> hidden;
+    // The bytes of the options text config_definition_secrets_redacted() removes
+    std::vector<bool> redacted;
+};
+
+// One run of strays: what they are, where, and what Kismet made of them
+std::string stray_run_text(const stray_echo& in_echo, const config_definition_stray *in_run, size_t in_n) {
+    const auto& first = in_run[0];
+    std::string r;
+
+    const bool all_empty = std::all_of(in_run, in_run + in_n,
+            [](const config_definition_stray& s) { return s.token.len == 0; });
+
+    if (all_empty) {
+        r = in_n == 1 ? "an empty option" : fmt::format("{} empty options", in_n);
+    } else {
+        for (size_t i = 0; i < in_n; i++) {
+            if (i > 0)
+                r += i + 1 == in_n ? " and " : ", ";
+            r += in_echo.token(in_run[i]);
+        }
+    }
+
+    if (first.has_after)
+        r += fmt::format(" after {}=", in_echo.text(first.after));
+    else
+        r += " at the start";
+
+    const bool one = in_n == 1;
+
+    if (first.trailing) {
+        r += one ? " has no '=' and was ignored" : " have no '=' and were ignored";
+        return r;
+    }
+
+    if (all_empty)
+        r += " made Kismet read '";
+    else
+        r += one ? " has no '=', so Kismet read '" : " have no '=', so Kismet read '";
+
+    // The name Kismet read, when every part of it may be echoed
+    std::string glued;
+    bool glue_shown = !first.after_secret && in_echo.shown_or_empty(first.swallowed);
+
+    for (size_t i = 0; glue_shown && i < in_n; i++) {
+        glue_shown = in_echo.shown_or_empty(in_run[i].token);
+        glued += in_run[i].token.text;
+        glued += ',';
+    }
+
+    glued += first.swallowed.text;
+
+    r += glue_shown && glued.size() <= max_stray_suggestion_len ? glued : std::string{not_shown_text};
+    r += "' as one option name";
+
+    if (first.swallowed.len == 0)
+        return r;
+
+    if (first.after_secret || !in_echo.shown(first.swallowed))
+        r += " and the option after it was not set";
+    else
+        r += fmt::format(" and {}= was not set", first.swallowed.text);
+
+    return r;
+}
+
+// How to quote the value of the first run that follows an option
+std::string stray_suggestion(const stray_echo& in_echo, const std::vector<config_definition_stray>& in_strays) {
+    constexpr std::string_view general{"quote a value that holds commas"};
+
+    if (std::all_of(in_strays.begin(), in_strays.end(), [](const config_definition_stray& s) { return s.token.len == 0; }))
+        return "remove the extra ','";
+
+    auto first = std::find_if(in_strays.begin(), in_strays.end(),
+            [](const config_definition_stray& s) { return s.has_after && s.token.len > 0; });
+
+    if (first == in_strays.end() || !in_echo.shown(first->after))
+        return std::string{general};
+
+    // From the start of its run, empty strays included
+    const auto run = first->run;
+    first = std::find_if(in_strays.begin(), first, [run](const config_definition_stray& s) { return s.run == run; });
+
+    if (first->after_secret)
+        return fmt::format("quote the value of {}=", first->after.text);
+
+    bool spelled = in_echo.shown(first->after_value);
+    auto value = first->after_value.text;
+
+    for (auto s = first; spelled && s != in_strays.end() && s->run == first->run; ++s) {
+        spelled = in_echo.shown_or_empty(s->token);
+        value += ',';
+        value += s->token.text;
+    }
+
+    if (!spelled || value.size() > max_stray_suggestion_len)
+        value = "...";
+
+    return fmt::format("{}, as {}=\"{}\"", general, first->after.text, value);
+}
+
+}
+
+std::string config_definition_stray_message(const config_definition& in_def, std::string_view in_hint) {
+    const auto& strays = in_def.strays();
+
+    if (strays.empty())
+        return "";
+
+    const stray_echo echo{in_def};
+    std::string body;
+    size_t described = 0;
+
+    for (size_t i = 0; i < strays.size(); ) {
+        size_t n = 1;
+
+        while (i + n < strays.size() && strays[i + n].run == strays[i].run)
+            n++;
+
+        const auto run = stray_run_text(echo, &strays[i], n);
+
+        if (i > 0 && body.size() + 2 + run.size() > stray_message_budget)
+            break;
+
+        if (i > 0)
+            body += "; ";
+
+        body += run;
+        described += n;
+        i += n;
+    }
+
+    if (in_def.stray_count() > described)
+        body += fmt::format(" (and {} more with no '=')", in_def.stray_count() - described);
+
+    body += "; ";
+    body += stray_suggestion(echo, strays);
+
+    // Everything above is ASCII, so a cut can't split a character
+    std::string_view hint{in_hint.substr(0, std::min(in_hint.size(), max_config_stray_message_len / 4))};
+    const size_t room = max_config_stray_message_len - hint.size() - 2;
+
+    if (body.size() > room)
+        body = body.substr(0, room - 3) + "...";
+
+    if (!hint.empty())
+        body.append("; ").append(hint);
+
+    return config_definition_display(body);
+}
+
+std::string config_definition_message_name(const config_definition& in_def) {
+    auto name = in_def.last_wins("name");
+
+    if (name.empty())
+        name = in_def.header();
+
+    // Cut after the redaction, so the cut can't take the '@' that ends userinfo
+    name = redact_userinfo(name, userinfo_rule::before_at);
+
+    if (name.size() > 2 * max_config_stray_text_len)
+        name.resize(2 * max_config_stray_text_len);
+
+    return config_definition_display(name);
 }
 
 std::string config_locations_text(const std::vector<config_location>& in_where, size_t in_total) {

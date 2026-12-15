@@ -51,6 +51,7 @@ namespace {
     constinit kis_log_limiter remote_source_message_log{remote_source_log_interval_s, remote_source_log_burst};
     constinit kis_log_limiter remote_source_error_log{remote_source_log_interval_s, remote_source_log_burst};
     constinit kis_log_limiter remote_source_definition_log{remote_source_log_interval_s};
+    constinit kis_log_limiter remote_source_definition_warning_log{remote_source_log_interval_s, remote_source_log_burst};
 
     // SOURCEERROR alerts from remotes, after each remote's own once-a-minute gate.  A remote
     // can connect with a new UUID every time, and raise_one_shot ignores the alert's rate, so
@@ -1043,6 +1044,21 @@ void kis_datasource::set_channel_hop_list(std::vector<std::string> in_chans,
 
 void kis_datasource::connect_remote(std::string in_definition, kis_datasource* in_remote,
         const uuid& uuid, bool in_tcp, configure_callback_t in_cb) {
+    // Values with unquoted commas, which the source can't read as meant; logged once the lock
+    // is released, by this remote's gate
+    std::string stray_warning;
+
+    {
+        const auto def = config_definition::from_line(in_definition);
+        const auto msg = config_definition_stray_message(def, config_definition_remote_quote_hint);
+
+        if (!msg.empty())
+            stray_warning = fmt::format("sent source '{}': {}", config_definition_message_name(def), msg);
+    }
+
+    std::optional<uint64_t> stray_repeat;
+    std::string peer_address;
+
     kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource connect_remote");
 
     // ext_mutex.debug = true;
@@ -1087,9 +1103,10 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
         const auto builder = get_source_builder();
         const bool have_uuid = !uuid.error && !(uuid == 0);
 
+        peer_address = peer_io != nullptr ? peer_io->remote_addresss() : std::string{};
         remote_repeat_key = kis_remote_repeat_key(have_uuid ? uuid.uuid_to_string() : std::string{},
                 builder != nullptr ? builder->get_source_type() : std::string{}, get_source_interface(),
-                peer_io != nullptr ? peer_io->remote_addresss() : std::string{});
+                peer_address);
     }
 
     if (!parsed) {
@@ -1118,6 +1135,10 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
 
         return;
     }
+
+    // Kept across reconnects, as the other lines a remote causes
+    if (!stray_warning.empty())
+        stray_repeat = repeat_due(kis_repeat_gate_kind::definition_warning, stray_warning);
 
     // A remote restarted with other hop options was re-specified there; it decides afresh.
     // Compared by this definition's own options: the merged ones keep options an earlier
@@ -1181,6 +1202,13 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
 
     // Unlock before attaching sockets
     lk.unlock();
+
+    if (stray_repeat) {
+        if (const auto suppressed = remote_source_definition_warning_log.due_after_held(*stray_repeat))
+            kis_log_limited_inject(fmt::format("Remote capture connection from {}",
+                        peer_address.empty() ? "an unknown peer" : peer_address),
+                    stray_warning, *suppressed, MSGFLAG_ERROR);
+    }
 
     // Inherit the incoming io mode and closure
     auto io = in_remote->move_io(shared_from_this());
@@ -2903,6 +2931,7 @@ std::optional<uint64_t> kis_datasource::repeat_due(kis_repeat_gate_kind in_kind,
                 return source_error_gate.due(in_reason);
             case kis_repeat_gate_kind::connect_error:
             case kis_repeat_gate_kind::helper_error:
+            case kis_repeat_gate_kind::definition_warning:
                 break;
         }
 

@@ -937,6 +937,80 @@ static void test_metagps_names(const std::shared_ptr<datasource_tracker>& dst,
     }
 }
 
+static size_t count_starting(const std::vector<std::string>& in_msgs, const std::string& in_prefix) {
+    return static_cast<size_t>(std::count_if(in_msgs.begin(), in_msgs.end(),
+                [&](const std::string& m) { return m.find(in_prefix) == 0; }));
+}
+
+static bool any_holds(const std::vector<std::string>& in_msgs, const std::string& in_text) {
+    return std::any_of(in_msgs.begin(), in_msgs.end(), [&](const std::string& m) { return m.find(in_text) != std::string::npos; });
+}
+
+// T-371: open_datasource warns once about a value with unquoted commas, before the type is
+// read, and holds back repeats of it; a definition without one gets no warning; the warning
+// and the stored definition never show a secret
+static void test_stray_warnings(const std::shared_ptr<datasource_tracker>& dst) {
+    messages.collect();
+
+    // A swallowed type=: explained before the probe it causes
+    open_source(dst, "stray0:protocols=3,19,type=rdtest,name=s0");
+    auto m = messages.collect();
+    const std::string w0 = "Source 's0': '19' after protocols= has no '=', so Kismet read '19,type' as one option name "
+        "and type= was not set; quote a value that holds commas, as protocols=\"3,19\"; on a command line, put the "
+        "whole definition in single quotes";
+    CHECK(count_starting(m, w0) == 1);
+    CHECK(!m.empty() && m[0] == w0);
+    CHECK(any_holds(m, "Probing interface 'stray0'"));
+
+    // Again, as a config source's probe retry or the API would: held back
+    open_source(dst, "stray0:protocols=3,19,type=rdtest,name=s0");
+    open_source(dst, "stray0:protocols=3,19,type=rdtest,name=s0");
+    m = messages.collect();
+    CHECK(count_starting(m, "Source 's0'") == 0);
+
+    // A trailing list on a source that opens
+    const auto r1 = open_source(dst, "stray1:type=rdtest,name=s1,channels=1,6,11");
+    m = messages.collect();
+    CHECK(r1.success);
+    CHECK(count_starting(m, "Source 's1': '6' and '11' after channels= have no '=' and were ignored; quote a value "
+                "that holds commas, as channels=\"1,6,11\"") == 1);
+    CHECK(printable_messages(m));
+
+    // Quoted, and without a list: nothing
+    const auto r2 = open_source(dst, "stray2:type=rdtest,name=s2,channels=\"1,6,11\"");
+    const auto r3 = open_source(dst, "stray3:type=rdtest,name=s3,channel=6");
+    m = messages.collect();
+    CHECK(r2.success && r3.success);
+    CHECK(count_starting(m, "Source 's2'") == 0 && count_starting(m, "Source 's3'") == 0);
+    CHECK(!any_holds(m, "has no '='"));
+
+    // Secrets: neither the key after a stray nor the tail of a password shows
+    const auto r4 = open_source(dst, "stray4:type=rdtest,name=s4,protocols=3,19,key=SECRETX");
+    const auto r5 = open_source(dst, "stray5:type=rdtest,name=s5,password=SECRETA,SECRETB,channel=1");
+    const auto r6 = open_source(dst, "stray6:type=rdtest,name=s6,password=SECRETA,SECRETB");
+    m = messages.collect();
+    CHECK(r4.success && r5.success && r6.success);
+    CHECK(count_starting(m, "Source 's4': '19' after protocols=") == 1);
+    CHECK(count_starting(m, "Source 's5': <not shown> after password=") == 1);
+    CHECK(count_starting(m, "Source 's6': <not shown> after password=") == 1);
+    CHECK(!any_holds(m, "SECRET"));
+
+    for (const auto& r : {r4, r5, r6}) {
+        if (r.ds == nullptr)
+            continue;
+
+        CHECK(r.ds->get_source_definition_redacted().find("SECRET") == std::string::npos);
+        const auto j = strict_json(r.ds);
+        CHECK(j.has_value() && j->dump().find("SECRET") == std::string::npos);
+    }
+
+    // Hostile stray text is never echoed, and the line stays printable
+    open_source(dst, "stray7:type=rdtest,name=s7,channels=1,\x01\x1b[31m,inv\xff,ls\xe2\x80\xa8x,\"q\"");
+    m = messages.collect();
+    CHECK(printable_messages(m));
+    CHECK(count_starting(m, "Source 's7': <not shown>, <not shown>, <not shown> and <not shown> after channels=") == 1);
+}
+
 int main(int argc, char **argv) {
     dump = argc > 1 && strcmp(argv[1], "--dump") == 0;
 
@@ -994,6 +1068,7 @@ int main(int argc, char **argv) {
     test_gps_driver_messages(gpstracker);
     test_gps_uuid(corpus, gpstracker);
     test_gps_duplicates(gpstracker);
+    test_stray_warnings(dst);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
