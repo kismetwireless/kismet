@@ -574,11 +574,10 @@ void kis_external_interface::close_external_io(const std::shared_ptr<kis_externa
 
 
 void kis_external_interface::trigger_error(const std::string& in_error) {
-    // Don't loop if we're already stopped
-    if (cancelled)
+    // Don't loop if we're already stopped; one test and set, as errors can come from the
+    // connection's strand and from timers at once
+    if (cancelled.exchange(true))
         return;
-
-    cancelled = true;
 
     handle_error(in_error);
 
@@ -590,10 +589,8 @@ void kis_external_interface::trigger_error_if_io(const std::shared_ptr<kis_exter
     {
         kis_lock_guard<kis_mutex> lk(ext_mutex, "kei trigger_error_if_io");
 
-        if (cancelled || in_io == nullptr || get_io() != in_io)
+        if (in_io == nullptr || get_io() != in_io || cancelled.exchange(true))
             return;
-
-        cancelled = true;
     }
 
     handle_error(in_error);

@@ -1023,8 +1023,9 @@ void datasource_tracker::trigger_deferred_startup() {
                             });
 
                     // This endpoint's mutex is held while waiting, so the wait is bounded: the
-                    // handshake deadline, the 30 s timeout of the open command, and a margin
-                    constexpr auto open_wait = std::chrono::seconds(kis_datasource::handshake_timeout_s + 30 + 15);
+                    // handshake deadline, the open command's deadline, and a margin
+                    constexpr auto open_wait = std::chrono::seconds(kis_datasource::handshake_timeout_s +
+                            kis_datasource::open_command_timeout_s + 15);
 
                     if (set_ft.wait_for(open_wait) != std::future_status::ready)
                         throw std::runtime_error("timed out waiting for the source to open");
@@ -2383,6 +2384,9 @@ std::shared_ptr<kis_datasource> datasource_tracker::open_remote_datasource(dst_i
                                 (!calculate_source_hopping(merge_target_device) &&
                                  merge_target_device->get_channel_request_kind() == datasource_channel_lock::kind::hop))
                             merge_target_device->reapply_channel_config();
+                    } else if (msg == kis_datasource::open_replaced_reason) {
+                        // A newer connection runs the source; this one's failure isn't logged
+                        return;
                     } else if (const auto repeat = merge_target_device->remote_connect_error_due(msg)) {
                         if (const auto suppressed = remote_connect_failed_log.due_after_held(*repeat))
                             kis_log_limited_inject(peer, censor::format("could not reconnect remote source "
@@ -2417,8 +2421,11 @@ std::shared_ptr<kis_datasource> datasource_tracker::open_remote_datasource(dst_i
                         merge_source(ds);
                     } else {
                         // Each failed connect is a new source object: its gate is the remote's,
-                        // kept across connects
-                        if (const auto repeat = ds->remote_connect_error_due(msg)) {
+                        // kept across connects.  One replaced by a newer connection isn't logged,
+                        // but is still cleaned up.
+                        const auto repeat = msg == kis_datasource::open_replaced_reason ? std::nullopt :
+                            ds->remote_connect_error_due(msg);
+                        if (repeat) {
                             if (const auto suppressed = remote_connect_failed_log.due_after_held(*repeat))
                                 kis_log_limited_inject(peer, censor::format("could not connect new remote "
                                             "source {} ({}) - {}", ds->get_source_name(), ds->get_source_uuid(),
