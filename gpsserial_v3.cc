@@ -713,16 +713,20 @@ void kis_gps_serial_v3::handle_port_error(const std::string& what, const boost::
 }
 
 void kis_gps_serial_v3::arm_cfg_timer(std::chrono::milliseconds delay, std::function<void ()> fn) {
+    cfg_fn = std::move(fn);
     cfg_timer.expires_after(delay);
     cfg_timer.async_wait(boost::asio::bind_executor(strand_,
-                [weak = weak_from_this(), gen = generation, step = ++cfg_step, fn = std::move(fn)]
+                [weak = weak_from_this(), gen = generation, step = ++cfg_step]
                 (const boost::system::error_code& ec) {
                     auto self = weak.lock();
 
                     if (ec || self == nullptr || gen != self->generation || step != self->cfg_step)
                         return;
 
-                    fn();
+                    // Moved out first: fn may arm the timer again, replacing cfg_fn
+                    auto step_fn = std::move(self->cfg_fn);
+                    self->cfg_fn = nullptr;
+                    step_fn();
                 }));
 }
 
