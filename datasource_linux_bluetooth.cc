@@ -162,6 +162,9 @@ bool kis_datasource_linux_bluetooth::dispatch_rx_packet(const std::string_view& 
 void kis_datasource_linux_bluetooth::handle_packet_linuxbtdevice(uint32_t in_seqno,
         const std::string_view& in_content) {
 
+    // Copied with the paused check: a remote reconnect replaces or clears it from another thread
+    std::shared_ptr<kis_gps> meta_gps;
+
     // If we're paused, throw away this packet
     {
         kis_lock_guard<kis_mutex> lk(ext_mutex,
@@ -169,6 +172,11 @@ void kis_datasource_linux_bluetooth::handle_packet_linuxbtdevice(uint32_t in_seq
 
         if (get_source_paused())
             return;
+
+        if (gpstracker == nullptr)
+            gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
+
+        meta_gps = device_gps;
     }
 
     KismetLinuxBluetooth::LinuxBluetoothDataReport report;
@@ -188,9 +196,6 @@ void kis_datasource_linux_bluetooth::handle_packet_linuxbtdevice(uint32_t in_seq
     if (report.has_warning())
         set_int_source_warning(clean_capture_text(report.warning()));
 
-    if (gpstracker == nullptr)
-        gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
-
     auto packet = packetchain->generate_packet();
 
     if (report.has_signal()) {
@@ -201,8 +206,8 @@ void kis_datasource_linux_bluetooth::handle_packet_linuxbtdevice(uint32_t in_seq
 		handle_sub_gps(report.gps(), packet->gps_info);
     } else if (suppress_gps) {
 		packet->suppress_gps = true;
-    } else if (device_gps != nullptr) {
-        auto gpsinfo = device_gps->get_location();
+    } else if (meta_gps != nullptr) {
+        auto gpsinfo = meta_gps->get_location();
 
         if (gpsinfo != nullptr)
 			packet->gps_info.set(gpsinfo);

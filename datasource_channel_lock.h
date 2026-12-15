@@ -162,6 +162,13 @@ namespace datasource_channel_lock {
         return false;
     }
 
+    // Whether a channel split run again for a source that was already split (the hop group
+    // re-split when its capture tool never syncs) may hop it: not once it was set to a fixed
+    // channel, nor when it no longer hops, or the user's lock is replaced
+    constexpr bool resplit_allowed(kind in_request, bool in_hopping) {
+        return in_request != kind::fixed && in_hopping;
+    }
+
     // Restores of one request, by its generation, that didn't work.  The request is dropped on
     // the second refusal in a row, or before a fourth attempt when three in a row went unanswered
     // (the capture tool exited, errored or timed out instead of refusing): a one-off failure keeps

@@ -1378,6 +1378,22 @@ void kis_datasource::handle_error(const std::string& in_error) {
     close_external();
 }
 
+void kis_datasource::fail_connection(const std::shared_ptr<kis_external_io>& in_io,
+        const std::string& in_reason) {
+    kis_unique_lock<kis_mutex> lk(ext_mutex, "datasource fail_connection");
+
+    if (in_io == nullptr || get_io() != in_io || cancelled.exchange(true))
+        return;
+
+    // Held through: nothing can install a new connection until the error state, the failed
+    // commands and the close of in_io are decided
+    handle_error(in_reason);
+
+    lk.unlock();
+
+    close_external_if_io(in_io);
+}
+
 void kis_datasource::close_source() {
 	set_int_source_running(false);
     set_int_source_hw_key("");
@@ -1496,16 +1512,44 @@ void kis_datasource::close_source_async(std::function<void (void)> in_callback) 
 }
 
 void kis_datasource::close_external() {
+    if (auto io = conn_scope_io()) {
+        close_external_if_io(io);
+        return;
+    }
+
+    close_external_current();
+}
+
+void kis_datasource::close_external_current() {
     auto io = get_io();
 
-    if (io == nullptr || io->strand().running_in_this_thread()) {
+    if (io == nullptr || io->strand().running_in_this_thread())
         close_external_impl();
+    else
+        close_external_if_io(io);
+}
+
+void kis_datasource::close_external_if_io(const std::shared_ptr<kis_external_io>& in_io) {
+    if (in_io == nullptr)
+        return;
+
+    // The check and the close under one ext_mutex hold, through the virtual close_external_impl
+    // so a subclass's close (wired) runs too
+    const auto close_if = [this](const std::shared_ptr<kis_external_io>& io) {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource close_external_if_io");
+
+        if (get_io() == io)
+            close_external_impl();
+    };
+
+    if (in_io->strand().running_in_this_thread()) {
+        close_if(in_io);
     } else {
         // Not waited for, so it can run after a newer open has launched a new capture tool;
         // it closes only the connection it was issued for.  Holding the io holds the source.
-        boost::asio::post(io->strand(),
-                [this, io]() {
-                    close_external_impl(&io);
+        boost::asio::post(in_io->strand(),
+                [close_if, in_io]() {
+                    close_if(in_io);
                 });
     }
 }
@@ -1577,6 +1621,11 @@ void kis_datasource::set_device_gps(std::shared_ptr<kis_gps> in_gps) {
 void kis_datasource::clear_device_gps() {
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource clear_gps");
     device_gps.reset();
+}
+
+std::shared_ptr<kis_gps> kis_datasource::get_device_gps() {
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource get_device_gps");
+    return device_gps;
 }
 
 bool kis_datasource::has_definition_opt(const std::string& in_opt) {
@@ -1972,14 +2021,16 @@ void kis_datasource::expire_command(uint32_t in_seqno) {
     const auto reason = replaced ? std::string{open_replaced_reason} :
         fmt::format("capture tool did not answer the open within {} seconds", open_command_timeout_s);
 
+    // The error logs the reason and stands for the tracker's failed-connect line, so it goes
+    // first.  Still under the hold that decided it, as fail_connection, so a connection
+    // installed after the decision is neither failed nor closed.
+    if (fail_now)
+        handle_error(reason);
+
     lk.unlock();
 
-    // The error logs the reason and stands for the tracker's failed-connect line, so it goes
-    // first
-    if (fail_now) {
-        handle_error(reason);
-        close_external();
-    }
+    if (fail_now)
+        close_external_if_io(sent_io);
 
     if (cb != nullptr)
         run_command_callback([cb, transaction, reason]() { cb(transaction, false, reason); });
@@ -2635,7 +2686,7 @@ void kis_datasource::handle_packet_probesource_report_v3(uint32_t seqno, uint16_
         if (mpack_tree_error(&tree) != mpack_ok) {
             _MSG_ERROR("Kismet datasource got malformed v3 PROBEREPORT");
             trigger_error("invalid v3 PROBEREPORT");
-            handle_probesource_report_v3_callback(report_seqno, 1, lock, "invalid v3 PROBEREPORT");
+            handle_probesource_report_v3_callback(report_seqno, 0, lock, "invalid v3 PROBEREPORT");
             return;
         }
 
@@ -2652,7 +2703,7 @@ void kis_datasource::handle_packet_probesource_report_v3(uint32_t seqno, uint16_
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 PROBEREPORT");
                 trigger_error("invalid v3 PROBEREPORT");
-                handle_probesource_report_v3_callback(report_seqno, 1, lock, "invalid v3 PROBEREPORT");
+                handle_probesource_report_v3_callback(report_seqno, 0, lock, "invalid v3 PROBEREPORT");
                 return;
             }
 
@@ -2666,7 +2717,7 @@ void kis_datasource::handle_packet_probesource_report_v3(uint32_t seqno, uint16_
                         !capture_id_ok(mpack_node_data(ch_n), ch_sz, capture_channel_max_len)) {
                     _MSG_ERROR("Kismet datasource got malformed v3 PROBEREPORT");
                     trigger_error("invalid v3 PROBEREPORT");
-                    handle_probesource_report_v3_callback(report_seqno, 1, lock, "invalid v3 PROBEREPORT");
+                    handle_probesource_report_v3_callback(report_seqno, 0, lock, "invalid v3 PROBEREPORT");
                     return;
                 }
 
@@ -2685,7 +2736,7 @@ void kis_datasource::handle_packet_probesource_report_v3(uint32_t seqno, uint16_
 
                 _MSG_ERROR("Kismet datasource got malformed v3 PROBEREPORT");
                 trigger_error("invalid v3 PROBEREPORT");
-                handle_probesource_report_v3_callback(report_seqno, 1, lock, "invalid v3 PROBEREPORT");
+                handle_probesource_report_v3_callback(report_seqno, 0, lock, "invalid v3 PROBEREPORT");
                 return;
             }
 
@@ -2699,7 +2750,7 @@ void kis_datasource::handle_packet_probesource_report_v3(uint32_t seqno, uint16_
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 PROBEREPORT");
                 trigger_error("invalid v3 PROBEREPORT");
-                handle_probesource_report_v3_callback(report_seqno, 1, lock, "invalid v3 PROBEREPORT");
+                handle_probesource_report_v3_callback(report_seqno, 0, lock, "invalid v3 PROBEREPORT");
                 return;
             }
 
@@ -3294,7 +3345,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         if (mpack_tree_error(&tree) != mpack_ok) {
             _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
             trigger_error("invalid v3 OPENREPORT");
-            handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+            handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
             return;
         }
 
@@ -3315,7 +3366,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         if (mpack_tree_error(&tree) != mpack_ok) {
             _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
             trigger_error("invalid v3 OPENREPORT");
-            handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+            handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
             return;
         }
 
@@ -3332,7 +3383,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         if (mpack_tree_error(&tree) != mpack_ok || !capture_id_ok(capif_s, capif_sz, capture_text_max_len)) {
             _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
             trigger_error("invalid v3 OPENREPORT");
-            handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+            handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
             return;
         }
 
@@ -3347,7 +3398,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         if (mpack_tree_error(&tree) != mpack_ok) {
             _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
             trigger_error("invalid v3 OPENREPORT");
-            handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+            handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
             return;
         }
 
@@ -3363,7 +3414,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
     if (mpack_tree_error(&tree) != mpack_ok) {
         _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
         trigger_error("invalid v3 OPENREPORT");
-        handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+        handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
         return;
     }
     if (!mpack_node_is_missing(hwid_n)) {
@@ -3388,7 +3439,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         if (mpack_tree_error(&tree) != mpack_ok || !capture_id_ok(chan_s, chan_sz, capture_channel_max_len)) {
             _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
             trigger_error("invalid v3 OPENREPORT");
-            handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+            handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
             return;
         }
 
@@ -3403,7 +3454,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
                 trigger_error("invalid v3 OPENREPORT");
-                handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+                handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
                 return;
             }
 
@@ -3422,7 +3473,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
                 trigger_error("invalid v3 OPENREPORT");
-                handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+                handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
                 return;
             }
 
@@ -3437,7 +3488,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
                 trigger_error("invalid v3 OPENREPORT");
-                handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+                handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
                 return;
             }
 
@@ -3450,7 +3501,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
             if (mpack_tree_error(&tree) != mpack_ok) {
                 _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
                 trigger_error("invalid v3 OPENREPORT");
-                handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+                handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
                 return;
             }
 
@@ -3466,7 +3517,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         if (mpack_tree_error(&tree) != mpack_ok) {
             _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
             trigger_error("invalid v3 OPENREPORT");
-            handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+            handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
             return;
         }
 
@@ -3481,7 +3532,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
             if (mpack_tree_error(&tree) != mpack_ok || !capture_id_ok(chan_s, chan_sz, capture_channel_max_len)) {
                 _MSG_ERROR("Kismet datasource got malformed v3 OPENREPORT");
                 trigger_error("invalid v3 OPENREPORT");
-                handle_opensource_report_v3_callback(report_seqno, 1, lock, "invalid v3 OPENREPORT");
+                handle_opensource_report_v3_callback(report_seqno, 0, lock, "invalid v3 OPENREPORT");
                 return;
             }
 
@@ -3947,7 +3998,8 @@ void kis_datasource::handle_packet_data_report_v3(uint32_t in_seqno, uint16_t co
         packet->suppress_gps = true;
     } else if (!packet->gps_info.gps_info_ok && device_gps != nullptr &&
             device_gps->get_location_valid()) {
-        // Only a current fix; a GPS that lost its fix keeps its last location
+        // Read under this handler's ext_mutex hold, which set and clear take.  Only a current
+        // fix; a GPS that lost its fix keeps its last location
         auto gpsinfo = device_gps->get_location();
 
         if (gpsinfo != nullptr) {
@@ -4778,6 +4830,9 @@ void kis_datasource::handle_packet_configure_report_v2(uint32_t in_seqno,
 
 void kis_datasource::handle_packet_data_report_v2(uint32_t in_seqno,
         const std::string_view& in_content) {
+    // Copied with the paused check: a remote reconnect replaces or clears it from another thread
+    std::shared_ptr<kis_gps> meta_gps;
+
     {
         kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource handle_packet_data_report");
 
@@ -4789,6 +4844,8 @@ void kis_datasource::handle_packet_data_report_v2(uint32_t in_seqno,
         // If we're paused, throw away this packet
         if (get_source_paused())
             return;
+
+        meta_gps = device_gps;
     }
 
     auto report = std::make_shared<KismetDatasource::DataReport>();
@@ -4854,8 +4911,8 @@ void kis_datasource::handle_packet_data_report_v2(uint32_t in_seqno,
         handle_sub_gps(report->gps(), packet->gps_info);
     } else if (suppress_gps) {
         packet->suppress_gps = true;
-    } else if (device_gps != nullptr && device_gps->get_location_valid()) {
-        auto gpsinfo = device_gps->get_location();
+    } else if (meta_gps != nullptr && meta_gps->get_location_valid()) {
+        auto gpsinfo = meta_gps->get_location();
 
         if (gpsinfo != nullptr)
             packet->gps_info.set(gpsinfo);

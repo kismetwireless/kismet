@@ -325,8 +325,7 @@ public:
     virtual ~rd_passive_datasource() { }
 
     std::shared_ptr<kis_gps> gps() {
-        kis_lock_guard<kis_mutex> lk(ext_mutex, "readers_test passive gps");
-        return device_gps;
+        return get_device_gps();
     }
 
     // As open_interface, probe_interface and connect_remote publish a definition before (or

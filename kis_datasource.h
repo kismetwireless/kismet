@@ -913,6 +913,10 @@ public:
     virtual void set_device_gps(std::shared_ptr<kis_gps> in_gps);
     virtual void clear_device_gps();
 
+    // The GPS stamped on packets that carry none, copied under ext_mutex: a remote reconnect
+    // replaces or clears it from another thread
+    std::shared_ptr<kis_gps> get_device_gps();
+
     // A new connection drops the capture tool error the last one kept
     virtual void attach_io(std::shared_ptr<kis_external_io> io) override;
     virtual bool attach_tcp_socket(tcp::socket& socket) override;
@@ -938,8 +942,11 @@ protected:
     kis_recursive_shared_mutex data_mutex;
 
 
+    // Raised by a frame of a connection, only that connection closes
     virtual void close_external() override;
     virtual void close_external_impl() override;
+
+    virtual void close_external_if_io(const std::shared_ptr<kis_external_io>& in_io) override;
 
     // The source name and address, for log lines about the peer
     virtual std::string external_peer_name() override;
@@ -983,6 +990,15 @@ protected:
     // With only_io, close only if that is still the connection; a close posted to
     // the strand of a failed connection must leave a newer open's connection alone
     void close_external_impl(const std::shared_ptr<kis_external_io> *only_io);
+
+    // close_external() on the current connection, whatever thread asks
+    void close_external_current();
+
+    // ext_mutex is held through handle_error, as the ping timer and the handshake deadline do,
+    // so a connection installed meanwhile (a remote taking the source over) is neither failed
+    // nor closed; the callbacks handle_error fails are posted
+    virtual void fail_connection(const std::shared_ptr<kis_external_io>& in_io,
+            const std::string& in_reason) override;
 
     // An open requested while a graceful close was still finishing -- the web
     // UI's close -> open restart.  It runs once the close completes, so the old

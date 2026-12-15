@@ -42,6 +42,7 @@
 #include "endian_magic.h"
 #include "globalregistry.h"
 #include "kis_databaselogfile.h"
+#include "kis_external_frame.h"
 #include "kis_external_policy.h"
 #include "kis_httpd_registry.h"
 #include "kis_mutex.h"
@@ -1275,23 +1276,74 @@ void datasource_tracker::trigger_deferred_startup() {
 
                         kis_lock_guard<kis_mutex> lk(ds_bridge->mutex, "dst websocket rx");
 
-                        if (ds_bridge->bridged_ds == nullptr) {
+                        auto ws_io = ds_bridge->io.lock();
+
+                        if (ds_bridge->bridged_ds == nullptr || ws_io == nullptr) {
                             ws->close();
                             return;
                         }
 
-                        // All remotecap protocol packets are a complete ws message, so if we didn't get enough to
-                        // constitute a full packet, throw an error - we're not going to get to build up a buffer
-                        auto cmd_ds = ds_bridge->bridged_ds;
-                        auto ret = cmd_ds->handle_packet(buf);
+                        // A message is one or more whole frames, read in order; there is no buffer
+                        // across messages, so a partial frame is an error
+                        const auto bytes = static_cast<const uint8_t *>(buf->data().data());
+                        const size_t size = buf->size();
 
-                        if (ret != kis_external_interface::result_handle_packet_ok) {
-                            // An error was reported and closed the interface already
-                            if (ret != kis_external_interface::result_handle_packet_error)
-                                cmd_ds->handle_error(fmt::format("unhandled websocket packet - {}", ret));
+                        if (kis_external_scan_message(bytes, size, dst_websocket_max_frames).status ==
+                                kis_external_frame_status::too_many_frames) {
+                            auto cmd_ds = ds_bridge->bridged_ds;
+                            kis_external_interface::conn_scope_guard scope(cmd_ds.get(), ws_io);
+                            cmd_ds->trigger_error(fmt::format("websocket message with more than {} frames",
+                                        dst_websocket_max_frames));
                             ws->close();
                             return;
                         }
+
+                        size_t off = 0;
+                        // runs once for an empty message, which drops the connection as before
+                        do {
+                            // A NEWSOURCE frame hands the connection to a new source, and another remote
+                            // can take that source over meanwhile: the rest goes nowhere then
+                            auto cmd_ds = ds_bridge->bridged_ds;
+
+                            if (cmd_ds == nullptr || ws_io->stopped() || !cmd_ds->is_current_io(ws_io)) {
+                                ws->close();
+                                return;
+                            }
+
+                            // Errors this frame raises fail and close only this connection
+                            kis_external_interface::conn_scope_guard scope(cmd_ds.get(), ws_io);
+
+                            const auto f = kis_external_scan_frame(bytes + off, size - off);
+
+                            // One frame, or bytes that aren't one: the message as it is, which
+                            // handle_packet refuses as before.  Otherwise a copy, as the stream reader
+                            // makes, which a packet may keep a reference to.
+                            std::shared_ptr<boost::asio::streambuf> frame_buf;
+                            size_t len = size - off;
+
+                            if (f.status == kis_external_frame_status::complete)
+                                len = f.length;
+
+                            if (off == 0 && len == size) {
+                                frame_buf = buf;
+                            } else {
+                                frame_buf = Globalreg::globalreg->streambuf_pool.acquire();
+                                frame_buf->commit(boost::asio::buffer_copy(frame_buf->prepare(len),
+                                            boost::asio::buffer(bytes + off, len)));
+                            }
+
+                            auto ret = cmd_ds->handle_packet(frame_buf);
+
+                            if (ret != kis_external_interface::result_handle_packet_ok) {
+                                // An error was reported and closed the interface already
+                                if (ret != kis_external_interface::result_handle_packet_error)
+                                    cmd_ds->trigger_error(fmt::format("unhandled websocket packet - {}", ret));
+                                ws->close();
+                                return;
+                            }
+
+                            off += len;
+                        } while (off < size);
 
                         });
 
@@ -1348,6 +1400,11 @@ void datasource_tracker::trigger_deferred_startup() {
                     };
 
                 auto ws_io = std::make_shared<kis_external_ws>(incoming, ws, write_cb);
+
+                {
+                    kis_lock_guard<kis_mutex> lk(ds_bridge->mutex, "dst websocket bridge io");
+                    ds_bridge->io = ws_io;
+                }
 
                 incoming->set_closure_cb(closure_cb);
 
@@ -2457,10 +2514,11 @@ class dst_chansplit_worker : public datasource_tracker_worker {
 public:
     dst_chansplit_worker(datasource_tracker *in_dst,
             std::shared_ptr<datasource_tracker_defaults> in_defaults,
-            shared_datasource in_ds, bool in_split) {
+            shared_datasource in_ds, bool in_split, bool in_resplit = false) {
         dst = in_dst;
         defaults = in_defaults;
         split = in_split;
+        resplit = in_resplit;
         target_sources.push_back(in_ds);
         initial_ds = in_ds;
         match_type = in_ds->get_source_builder()->get_source_type();
@@ -2554,6 +2612,13 @@ public:
 
         for (size_t u = 0; u < units.size(); u++) {
             for (const auto& ds : units[u]) {
+                // Checked again where it's applied: a lock to a fixed channel can land while
+                // the sources are walked
+                if (ds == initial_ds && resplit &&
+                        !datasource_channel_lock::resplit_allowed(ds->get_channel_request_kind(),
+                            ds->get_source_hopping()))
+                    continue;
+
                 // A source told a hop pattern before (a remote reconnecting) keeps its rate, order
                 // and list, sent as a restore so a capture tool refusing it can drop it; only its
                 // offset moves when it is actually split, within that list
@@ -2587,6 +2652,7 @@ public:
 protected:
     std::string match_type;
     bool split;
+    bool resplit;
     bool initial_seen = false;
 
     datasource_tracker *dst;
@@ -2726,10 +2792,14 @@ std::vector<shared_datasource> datasource_tracker::hop_group_peers(shared_dataso
     return peers;
 }
 
-bool datasource_tracker::calculate_source_hopping(shared_datasource in_ds) {
+bool datasource_tracker::calculate_source_hopping(shared_datasource in_ds, bool in_resplit) {
     // Failed sources are merged so they can be re-opened, but there's nothing to configure
     // until then; their re-open calls this through reapply_channel_config
     if (!in_ds->get_source_running())
+        return false;
+
+    if (in_resplit && !datasource_channel_lock::resplit_allowed(in_ds->get_channel_request_kind(),
+                in_ds->get_source_hopping()))
         return false;
 
     // Once hopping is decided, on or off, a re-open restores that instead of deciding again
@@ -2755,7 +2825,7 @@ bool datasource_tracker::calculate_source_hopping(shared_datasource in_ds) {
     if (in_ds->channel_control_available() &&
             in_ds->get_source_builder()->get_hop_capable()) {
         dst_chansplit_worker worker(this, config_defaults, in_ds,
-                config_defaults->get_split_same_sources());
+                config_defaults->get_split_same_sources(), in_resplit);
         iterate_datasources(&worker);
 
         // Once the helper has had time to ask for the clock, split again without it
@@ -2769,10 +2839,11 @@ bool datasource_tracker::calculate_source_hopping(shared_datasource in_ds) {
                     [this, weak_ds](int) -> int {
                         auto ds = weak_ds.lock();
 
+                        // calculate_source_hopping leaves alone a source set to a fixed channel since its split
                         if (ds != nullptr && ds->get_source_running() &&
                                 ds->get_helper_not_syncing() &&
                                 ds->get_source_hop_group_state() != "alone: helper doesn't sync")
-                            calculate_source_hopping(ds);
+                            calculate_source_hopping(ds, true);
 
                         return 0;
                     });

@@ -106,6 +106,15 @@ enum class kis_external_peer_error : uint8_t {
 };
 
 class kis_external_interface;
+class kis_external_io;
+
+// The connection whose frame (or write completion) this thread is handling for one interface.
+// Errors and closes its handlers raise on that interface act only while it is still the
+// interface's connection, so a remote that took the source over in the meantime keeps running.
+struct kis_external_conn_scope {
+    const kis_external_interface *iface = nullptr;
+    std::shared_ptr<kis_external_io> io;
+};
 
 class kis_external_io : public std::enable_shared_from_this<kis_external_io> {
 public:
@@ -399,6 +408,31 @@ public:
     void trigger_error_if_io(const std::shared_ptr<kis_external_io>& in_io,
             const std::string& in_error);
 
+    // Close in_io only, and only while it is still the connection; not waited for
+    virtual void close_external_if_io(const std::shared_ptr<kis_external_io>& in_io);
+
+    // in_io is the connection now; another remote can take it over at any time after
+    bool is_current_io(const std::shared_ptr<kis_external_io>& in_io) {
+        return in_io != nullptr && get_io() == in_io;
+    }
+
+    // Marks this thread as handling in_io's frames for in_iface until it goes out of scope;
+    // nests, restoring the scope it replaced
+    class conn_scope_guard {
+    public:
+        conn_scope_guard(const kis_external_interface *in_iface, std::shared_ptr<kis_external_io> in_io) :
+            saved{std::exchange(conn_scope, kis_external_conn_scope{in_iface, std::move(in_io)})} { }
+        ~conn_scope_guard() {
+            conn_scope = std::move(saved);
+        }
+
+        conn_scope_guard(const conn_scope_guard&) = delete;
+        conn_scope_guard& operator=(const conn_scope_guard&) = delete;
+
+    private:
+        kis_external_conn_scope saved;
+    };
+
     // The connection ended (EOF, a read error, the helper exited): trigger_error with
     // close_reason(in_transport), so an ERROR the tool sent just before it went is the reason
     void trigger_close_error(const std::string& in_transport);
@@ -459,6 +493,18 @@ protected:
     // With only_io, closes nothing unless that is still the connection, checked under
     // the ext_mutex hold that detaches it
     void close_external_io(const std::shared_ptr<kis_external_io> *only_io);
+
+    // in_io failed (or its peer did): handle_error and close it, but only while it is still
+    // the connection and not cancelled already.  The base releases ext_mutex before
+    // handle_error; a datasource holds it through.
+    virtual void fail_connection(const std::shared_ptr<kis_external_io>& in_io, const std::string& in_reason);
+
+    // The connection this thread handles a frame of for this interface, or null
+    std::shared_ptr<kis_external_io> conn_scope_io() const {
+        return conn_scope.iface == this ? conn_scope.io : nullptr;
+    }
+
+    static inline thread_local kis_external_conn_scope conn_scope;
 
     std::function<void (void)> closure_cb;
 
