@@ -1502,9 +1502,12 @@ void kis_datasource::close_source_async(std::function<void (void)> in_callback) 
         close_external_impl();
         in_callback();
     } else {
+        // Held until the close runs: the caller may drop its last reference right after this
+        auto self = std::static_pointer_cast<kis_datasource>(shared_from_this());
+
         boost::asio::post(io->strand(),
-                std::packaged_task<void()>([this, in_callback]() mutable {
-                    close_external_impl();
+                std::packaged_task<void()>([self, in_callback]() mutable {
+                    self->close_external_impl();
                     in_callback();
                 }));
     }
