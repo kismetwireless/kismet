@@ -16,17 +16,18 @@
  *    replaced (the round-1 audit's secrets_diff_fuzz), except that an '@', ':' or '/' in a
  *    stray or in the value of a name secret only through a stray ("19,key") may still move
  *    userinfo across options as before; such a stray never shows;
- *  - strays() and stray_count() are those of a separate walk of the names (T-371), and the
- *    stray warning is printable, at most max_config_stray_message_len, and present only with
- *    strays.
+ *  - strays() and stray_count() are those of a separate walk of the names (T-371), as are
+ *    spaced_names() and spaced_name_count() (T-403), and the stray warning is printable, at
+ *    most max_config_stray_message_len, and present only with strays or spaced names.
  *
- * The input also drives a definition with a marker in every secret place (secret values,
- * strays after secret options, URI userinfo split by commas); neither the warning nor either
- * redaction may hold it.
+ * The input also drives a definition with a marker in every secret place (secret values, also
+ * of names with spaces around them, strays after secret options, URI userinfo and
+ * user:pass@host split by commas); neither the warning nor either redaction may hold it.
  *
  * And it drives a definition of option names, separators and numbered markers: no marker the
- * redaction hid before strays were masked (a546b319a, copied here) may show in either redaction
- * or the warning (the round-1 audit's redact_diff).
+ * redaction hid before strays were masked (a546b319a, copied here), nor one it hid after them
+ * (T-371, 9e7dc7dd3, copied here), may show in either redaction, and the warning shows no
+ * marker the redaction hides (the round-1 audit's redact_diff; T-402 and T-403 only add masks).
  *
  * The same input as a set of config lines under kismet.source (one per '\n'; the first byte of
  * each picks a one-line value, a bare line or key=value, and its load position), assembled with
@@ -305,6 +306,34 @@ std::vector<ref_stray> ref_strays(std::string_view opts) {
     return r;
 }
 
+// The part of each name with a '=' after its last ',', with spaces or tabs (or \r\n\v\f)
+// before or after it and something else in it: where that something starts and its length
+std::vector<std::pair<size_t, size_t>> ref_spaced_names(std::string_view opts) {
+    std::vector<std::pair<size_t, size_t>> r;
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+
+    for (const auto& n : split_names(opts)) {
+        if (n.trailing)
+            continue;
+
+        const auto name = opts.substr(n.at, n.len);
+        const auto c = name.rfind(',');
+        const size_t meant = c == std::string_view::npos ? 0 : c + 1;
+        size_t b = meant;
+        size_t e = name.size();
+
+        while (b < e && space(name[b]))
+            b++;
+        while (e > b && space(name[e - 1]))
+            e--;
+
+        if (b < e && (b > meant || e < name.size()))
+            r.emplace_back(n.at + b, e - b);
+    }
+
+    return r;
+}
+
 std::string cut(const std::string& in) {
     return in.substr(0, std::min(in.size(), max_config_stray_text_len + 1));
 }
@@ -318,17 +347,28 @@ void check_strays(const std::string& in, size_t cpos, const config_definition& d
     if (msg.size() > max_config_stray_message_len || !is_printable_utf8(msg))
         fail("stray message unbounded or not printable", in);
 
-    if (msg.empty() != (d.stray_count() == 0))
-        fail("stray message without strays, or strays without one", in);
+    if (msg.empty() != (d.stray_count() == 0 && d.spaced_name_count() == 0))
+        fail("stray message without strays or spaced names, or those without one", in);
 
     if (cpos == std::string::npos) {
-        if (d.stray_count() != 0)
+        if (d.stray_count() != 0 || d.spaced_name_count() != 0)
             fail("strays without options", in);
         return;
     }
 
     const auto opts = in.substr(cpos + 1);
     const auto want = ref_strays(opts);
+    const auto spaced = ref_spaced_names(opts);
+
+    if (d.spaced_name_count() != spaced.size() || d.spaced_names().size() != std::min(spaced.size(), max_config_strays))
+        fail("spaced name count", in);
+
+    for (size_t i = 0; i < d.spaced_names().size(); i++) {
+        const auto& n = d.spaced_names()[i];
+
+        if (n.at != spaced[i].first || n.len != spaced[i].second || n.text != cut(opts.substr(n.at, n.len)))
+            fail("spaced name", in);
+    }
 
     if (d.stray_count() != want.size() || d.strays().size() != std::min(want.size(), max_config_strays))
         fail("stray count", in);
@@ -479,7 +519,8 @@ void run(const uint8_t *data, size_t size) {
 // strays after secret options, and URI userinfo split by commas.  Neither the warning nor
 // either redaction may hold the marker.
 void run_planted(const uint8_t *data, size_t size) {
-    static const char *secret_names[] = {"password", "Key", "tls_keyfile_pw", "19,key", "api_token", "ws_pass", ",pw"};
+    static const char *secret_names[] = {"password", "Key", "tls_keyfile_pw", "19,key", "api_token", "ws_pass", ",pw",
+        " key", "19, key", "pw\t", "\tKey "};
     static const char *plain_names[] = {"name", "channels", "protocols", "type", "host", "a b", "uri", ""};
     static const char *plain_values[] = {"1", "x", "\"6,11\"", "", "h.example", "a/b"};
     static const char *plain_strays[] = {"6", "", "19", "q q", "-", "\xff"};
@@ -494,7 +535,7 @@ void run_planted(const uint8_t *data, size_t size) {
         if (line.back() != ':')
             line += ',';
 
-        switch (next() % 4) {
+        switch (next() % 5) {
             case 0:
                 line += secret_names[next() % std::size(secret_names)];
                 line += '=';
@@ -516,6 +557,10 @@ void run_planted(const uint8_t *data, size_t size) {
             case 2:
                 line += "uri=tcp://u:" + mark + "," + mark + "@192.0.2.1";
                 break;
+            case 3:
+                // user:pass@host cut by unquoted commas, with or without an option after it (T-402)
+                line += "host=u:" + mark + "," + mark + "s,x@192.0.2.1";
+                break;
             default:
                 line += "uri=ws://" + mark + "," + mark + "x,y@192.0.2.1/p";
                 break;
@@ -524,8 +569,19 @@ void run_planted(const uint8_t *data, size_t size) {
 
     const auto d = config_definition::from_line(line);
 
+    // Written back from the options as a source writes it (strays lost), with the redacted
+    // values in, then redacted
+    const auto red = config_definition_redacted_values(d);
+    std::string written{"src:"};
+
+    for (const auto& [k, v] : d.last_wins_map()) {
+        const auto r = red.find(k);
+        const auto& w = r == red.end() ? v : r->second;
+        written += (written.back() == ':' ? "" : ",") + k + "=" + (w.find(',') != std::string::npos ? "\"" + w + "\"" : w);
+    }
+
     for (const auto& out : {config_definition_stray_message(d, config_definition_local_quote_hint),
-            config_definition_redacted(line), config_definition_secrets_redacted(line)}) {
+            config_definition_redacted(line), config_definition_secrets_redacted(line), config_definition_redacted(written)}) {
         if (out.find(mark) != std::string::npos)
             fail("a planted secret shows", line);
     }
@@ -674,6 +730,129 @@ std::string redacted(const std::string& in) {
 
 }
 
+// The redaction as T-371 left it (9e7dc7dd3), as the second differential reference: T-402's
+// userinfo across strays and T-403's spaced secret names may only redact more
+namespace base_t371 {
+
+using before_strays::rule;
+using before_strays::mark;
+
+bool secret_option(const std::string& in_name) {
+    if (whole_name_secret(in_name))
+        return true;
+
+    const auto k = str_lower(in_name);
+    size_t start = 0;
+
+    for (auto c = k.find(','); c != std::string::npos; c = k.find(',', start)) {
+        if (whole_name_secret(k.substr(start, c - start)))
+            return true;
+        start = c + 1;
+    }
+
+    return start > 0 && whole_name_secret(k.substr(start));
+}
+
+std::vector<bool> mask_of(const std::string& in, size_t colon) {
+    const auto base = colon + 1;
+    const std::string_view opts = std::string_view{in}.substr(base);
+    std::vector<bool> mask(in.size(), false);
+    std::string unsecret{in};
+    std::string values_only{in};
+    size_t pos = 0;
+    bool prev_secret = false;
+
+    const auto mask_strays = [&](size_t at, size_t len) {
+        if (std::string_view{in}.substr(at, len).find_first_not_of(',') == std::string_view::npos)
+            return;
+        std::fill(mask.begin() + at, mask.begin() + at + len, true);
+        std::fill(unsecret.begin() + at, unsecret.begin() + at + len, '\0');
+    };
+
+    while (true) {
+        const auto eq = opts.find('=', pos);
+
+        if (eq == std::string_view::npos) {
+            if (prev_secret)
+                mask_strays(base + pos, opts.size() - pos);
+            else
+                mark(mask, base + pos, opts.substr(pos), rule::before_at);
+            break;
+        }
+
+        if (prev_secret) {
+            const auto comma = opts.substr(pos, eq - pos).rfind(',');
+            if (comma != std::string_view::npos)
+                mask_strays(base + pos, comma);
+        }
+
+        auto end = eq + 1;
+        bool quoted = false;
+
+        for (; end < opts.size(); end++) {
+            if (opts[end] == '"')
+                quoted = !quoted;
+            else if (!quoted && opts[end] == ',')
+                break;
+        }
+
+        const auto name = std::string{opts.substr(pos, eq - pos)};
+        const auto value = opts.substr(eq + 1, end - eq - 1);
+        const auto value_at = base + eq + 1;
+
+        mark(mask, base + pos, name, rule::before_at);
+        prev_secret = secret_option(name);
+
+        const bool has_value = value.find_first_not_of('"') != std::string_view::npos;
+
+        if (has_value && prev_secret) {
+            std::fill(mask.begin() + value_at, mask.begin() + value_at + value.size(), true);
+            std::fill(unsecret.begin() + value_at, unsecret.begin() + value_at + value.size(), '\0');
+        } else {
+            mark(mask, value_at, value, rule::value);
+        }
+
+        if (has_value && whole_name_secret(name))
+            std::fill(values_only.begin() + value_at, values_only.begin() + value_at + value.size(), '\0');
+
+        if (end >= opts.size())
+            break;
+
+        pos = end + 1;
+    }
+
+    mark(mask, 0, unsecret, rule::uri_only);
+    mark(mask, 0, values_only, rule::uri_only);
+
+    return mask;
+}
+
+std::string secrets_redacted(const std::string& in) {
+    const auto colon = in.find(':');
+
+    if (colon == std::string::npos)
+        return in;
+
+    const auto mask = mask_of(in, colon);
+    std::string r;
+
+    for (size_t i = 0; i < in.size(); ) {
+        if (!mask[i]) {
+            r += in[i++];
+            continue;
+        }
+
+        r += "<redacted>";
+
+        while (i < in.size() && mask[i])
+            i++;
+    }
+
+    return r;
+}
+
+}
+
 // Markers in a text, "M<n>_"
 std::set<std::string> markers(const std::string& in) {
     std::set<std::string> r;
@@ -698,8 +877,8 @@ bool subset(const std::set<std::string>& a, const std::set<std::string>& b) {
 // redact_diff)
 void run_differential(const uint8_t *data, size_t size) {
     static const char *names[] = {"password", "key", "psk", "token", "name", "uri", "host", "user", "api_key", "my_key",
-        "Secret", "type", "channels", "x"};
-    static const char *seps[] = {",", "=", "@", "://", ":", "\"", ",", ",", "=", "/"};
+        "Secret", "type", "channels", "x", " key", "pw\t", "host=u:"};
+    static const char *seps[] = {",", "=", "@", "://", ":", "\"", ",", ",", "=", "/", " "};
 
     std::string line{"src:"};
     unsigned n = 0;
@@ -721,15 +900,22 @@ void run_differential(const uint8_t *data, size_t size) {
     }
 
     const auto before = markers(before_strays::secrets_redacted(line));
+    const auto base = markers(base_t371::secrets_redacted(line));
     const auto now = markers(config_definition_secrets_redacted(line));
 
     if (!subset(now, before))
         fail("secrets_redacted shows what it hid before", line);
+    if (!subset(now, base))
+        fail("secrets_redacted shows what T-371 hid", line);
 
     // Against the old byte classification, not the old re-parsed text: a stray odd quote left
     // in the old masked text could swallow the rest of the line on re-parse by accident
-    if (!subset(markers(config_definition_redacted(line)), before))
+    const auto redacted = markers(config_definition_redacted(line));
+
+    if (!subset(redacted, before))
         fail("redacted shows what it hid before", line);
+    if (!subset(redacted, base))
+        fail("redacted shows what T-371 hid", line);
 
     const auto warning = markers(config_definition_stray_message(config_definition::from_line(line),
                 config_definition_local_quote_hint));
@@ -969,7 +1155,7 @@ int main(int argc, char **argv) {
 
     // Lines built from tokens, so secret options, URIs, userinfo and strays meet in one definition
     static const char *tokens[] = {"x:", "tcp://", "uri=", "password=", "Key=", "name=", "host=", "u:p", "@", "@h",
-        ",", "=", "\"", "://", "h/", "a", ",19", ",,", "19,key=", ",6,11"};
+        ",", "=", "\"", "://", "h/", "a", ",19", ",,", "19,key=", ",6,11", " key=", ", ", "\t", ",x@h"};
 
     for (unsigned i = 0; i < runs / 4; i++) {
         text.clear();

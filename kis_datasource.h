@@ -1012,8 +1012,25 @@ protected:
     virtual void update_source_definition(const std::string& in_key,
             const std::string& in_data);
 
+    // Options of the parsed definition whose value its redaction changed (userinfo cut short by
+    // an unquoted comma, T-402), by lowercased name: the value as parsed and as redacted.  A
+    // definition written from the options has lost the strays that bound that userinfo.
+    std::map<std::string, std::pair<std::string, std::string>> source_definition_masked;
+
     // Re-synthesize an interface definition
     virtual std::string generate_source_definition();
+
+    // generate_source_definition() for the API, logs and messages: each option still holding its
+    // parsed value takes its value from source_definition_masked, then it is redacted
+    std::string redacted_source_definition();
+    std::string write_source_definition(bool in_masked);
+
+    // A definition about to be opened, probed or connected, before or without a parse: as
+    // redact_source_definition(), except that options still holding a value in
+    // source_definition_masked (a re-open of a definition written back from the options) take
+    // its redacted value, as do those its own redaction changes, in a definition written from
+    // its options
+    std::string redact_own_definition(const std::string& in_definition);
 
     // Grab overrides per key
     virtual std::map<std::string, std::string> get_config_overrides(const std::string& in_key);
@@ -1255,11 +1272,15 @@ protected:
     // given to us by the capture binary itself.  We use the ProxySet macros with
     // a modified function name so that we can easily set our tracker components
     // from the KV handlers
+    // Redacted with the values an earlier parse redacted (redact_own_definition)
     void set_int_source_definition(const std::string& in) {
-        auto redacted = redact_source_definition(in);
+        set_int_source_definition(in, redact_own_definition(in));
+    }
+    // A definition written from the options, tracked as redacted_source_definition() gave it
+    void set_int_source_definition(const std::string& in, const std::string& in_redacted) {
         kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
         source_definition_raw = in;
-        set_tracker_value<std::string>(source_definition, redacted);
+        set_tracker_value<std::string>(source_definition, in_redacted);
     }
     // Keep the raw text and track the displayed one
     void set_int_source_interface(const std::string& in);

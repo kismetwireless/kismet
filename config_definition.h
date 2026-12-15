@@ -143,6 +143,13 @@ public:
     const std::vector<config_definition_stray>& strays() const { return stray_list; }
     size_t stray_count() const { return stray_total; }
 
+    // The first max_config_strays option names with spaces or tabs before or after them, each
+    // without them (the part of a name after any ',' a stray left, if not all spaces), and how
+    // many there are in all.  The options keep their names as written, so neither Kismet nor
+    // a capture tool reads the option meant.
+    const std::vector<config_definition_text_ref>& spaced_names() const { return spaced_list; }
+    size_t spaced_name_count() const { return spaced_total; }
+
     // The three ways readers look options up: the first match with the key as given
     // (fetch_opt), every match of the lowercased key against the names as written
     // (fetch_opt_vec), and a map of lowercased names where the last duplicate wins (the
@@ -191,6 +198,8 @@ private:
     std::vector<opt_pair> option_elements;
     std::vector<config_definition_stray> stray_list;
     size_t stray_total = 0;
+    std::vector<config_definition_text_ref> spaced_list;
+    size_t spaced_total = 0;
 
     origin def_origin = origin::line;
     std::string group_label;
@@ -209,15 +218,18 @@ struct config_definition_set {
 };
 
 // An option name that may hold a secret: password, passwd, secret, token, psk, apikey or
-// api_key anywhere in it, or key and *_key, in any case; in a name holding ',' (a stray read
-// into it, "19,key"), any ','-separated part of it as well
+// api_key anywhere in it, or key and *_key, in any case, with spaces and tabs around it
+// ignored; in a name holding ',' (a stray read into it, "19,key"), any ','-separated part of
+// it as well
 bool config_definition_secret_option(const std::string& in_name);
 
 // A definition for logs, messages and API output: secret options become <redacted>, as do
 // strays (config_definition_stray) after a secret option, which may be the rest of an unquoted
 // value, and userinfo in a value (from the first :// to the last '@' in the value, or
 // everything before the last '@' when there's no :// before it and that part holds a ':',
-// user:pass@host), everything before the last '@' in an option name, and everything from the
+// user:pass@host), searched both in the value alone and run on through the strays and the
+// option name after it to the next '=', which may be the rest of an unquoted value
+// (host=user:pw,x@h), everything before the last '@' in an option name, and everything from the
 // first :// in the line to its last '@' outside secret values, searched both with and without
 // the strays after secret options and the values of names a stray was read into (a password
 // holding ',' or '='); options keep the order written, and the text is made printable with
@@ -229,7 +241,7 @@ std::string config_definition_redacted(const std::string& in_line);
 // with no secret option value, no stray after a secret option and no userinfo (as above) comes
 // back unchanged, and the result doesn't depend on the value of an option whose whole name is
 // secret (an '@', ':' or '/' in a stray after one, or in the value of a name secret only
-// through a stray, may still bound userinfo as above).  For identifiers computed from a
+// through a stray or the spaces around it, may still bound userinfo as above).  For identifiers computed from a
 // definition, which must not change for those.
 std::string config_definition_secrets_redacted(const std::string& in_line);
 
@@ -243,12 +255,14 @@ inline constexpr std::string_view config_definition_local_quote_hint{
 inline constexpr std::string_view config_definition_remote_quote_hint{
     "in the remote capture's --source, put the whole definition in single quotes"};
 
-// A warning naming a definition's strays, or empty when it has none: which were dropped or
-// read into another option's name, how to quote the value, then in_hint (where to quote it).
-// Stray text, option names and values are echoed only when they are 1-32 of [A-Za-z0-9._+-],
-// and never after a secret option, where config_definition_secrets_redacted() removes any byte
-// of them, or before the last '@' of userinfo in the options (as
-// config_definition_display_value); otherwise they show as <not shown>.
+// A warning naming a definition's strays and its option names with spaces around them
+// (spaced_names), or empty when it has neither: which strays were dropped or read into another
+// option's name and how to quote the value, then which names have spaces, then, with strays,
+// in_hint (where to quote it).  Stray text, option names and values are echoed only when they
+// are 1-32 of [A-Za-z0-9._+-], and never after a secret option, where
+// config_definition_secrets_redacted() removes any byte of them, or before the last '@' of
+// userinfo in the options (as config_definition_display_value); otherwise they show as
+// <not shown>.
 std::string config_definition_stray_message(const config_definition& in_def, std::string_view in_hint);
 
 // A definition's name for a message: its name= option, else its header, with userinfo
@@ -263,6 +277,22 @@ std::string config_definition_display(const std::string& in_text);
 // An option value (a host, a device) for messages: everything before its last '@' redacted, so
 // user:pass@host and scheme://user:pass@host lose the userinfo, then made printable
 std::string config_definition_display_value(const std::string& in_value);
+
+// For each option name of in_def (lowercased) whose last value config_definition_secrets_redacted()
+// changes: that value as the redaction leaves it, or <redacted> when the redaction merges an
+// option of that name into another.  For text rebuilt from the options (a source writing its
+// definition back from its option map), which loses the strays that bound userinfo cut short by
+// an unquoted comma (host=user:pw,x@h): use these values in it, then redact it.
+std::map<std::string, std::string> config_definition_redacted_values(const config_definition& in_def);
+
+// The last in_key option of in_line (names in any case) for messages, as
+// config_definition_secrets_redacted() leaves it, then as config_definition_display_value():
+// userinfo that runs on past the value through an unquoted comma (host=user:pw,x@h) is redacted
+// too, and when the redaction merges an in_key option into another it shows as <redacted>.
+// Without one in in_line, in_fallback (an option kept from an earlier definition) as
+// config_definition_display_value().
+std::string config_definition_display_option(const std::string& in_line, const std::string& in_key,
+        const std::string& in_fallback);
 
 // Messages name at most this many lines, then "and N more"
 inline constexpr size_t max_reported_config_locations = 10;

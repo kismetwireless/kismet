@@ -1348,12 +1348,12 @@ void kis_datasource::handle_error(const std::string& in_error) {
                 // add, and carry over to its next line if it holds this one
                 if (const auto suppressed = remote_source_error_log.due_after_held(*repeat))
                     kis_log_limited_inject({}, censor::format("Data source '{} / {}' ('{}') from {} encountered an error: {}",
-                                get_source_name(), redact_source_definition(generate_source_definition()),
+                                get_source_name(), redacted_source_definition(),
                                 get_source_interface(), external_peer_address(), in_error),
                             *suppressed, MSGFLAG_ERROR);
             } else {
                 _MSG_ERROR("Data source '{} / {}' ('{}') encountered an error: {}{}",
-                        get_source_name(), redact_source_definition(generate_source_definition()),
+                        get_source_name(), redacted_source_definition(),
                         get_source_interface(), in_error, kis_log_suppressed_note(*repeat));
             }
         }
@@ -1639,6 +1639,7 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
     // repeated option wins.  Only the server's appends and overrides outlive a reparse, so a
     // remote reconnecting with fewer options opens with only those.
     std::map<std::string, std::string> opts;
+    std::map<std::string, std::pair<std::string, std::string>> masked;
 
     // If there's no ':' then there are no options
     if (!def.has_options()) {
@@ -1649,6 +1650,16 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
             return false;
 
         opts = def.last_wins_map();
+
+        for (auto& [k, v] : config_definition_redacted_values(def))
+            masked.emplace(k, std::make_pair(opts[k], std::move(v)));
+
+        // A re-open parses the definition written back from the options, which has lost the
+        // strays that bounded the userinfo: values still as parsed before keep their redaction
+        for (const auto& [k, pm] : source_definition_masked) {
+            if (const auto o = opts.find(k); o != opts.end() && o->second == pm.first)
+                masked.try_emplace(k, pm);
+        }
     }
 
     // Appends fill in what the definition didn't set, overrides always win
@@ -1659,9 +1670,10 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
         opts[o.first] = o.second;
 
     source_definition_opts = std::move(opts);
+    source_definition_masked = std::move(masked);
     parsed_hop_opts = datasource_channel_lock::hop_options(source_definition_opts);
 
-    set_int_source_definition(generate_source_definition());
+    set_int_source_definition(generate_source_definition(), redacted_source_definition());
 
     // Set some basic options
 
@@ -1758,6 +1770,59 @@ void kis_datasource::update_source_definition(const std::string& in_key,
 }
 
 std::string kis_datasource::generate_source_definition() {
+    return write_source_definition(false);
+}
+
+std::string kis_datasource::redacted_source_definition() {
+    return redact_source_definition(write_source_definition(true));
+}
+
+std::string kis_datasource::redact_own_definition(const std::string& in_definition) {
+    const auto def = config_definition::from_line(in_definition);
+
+    if (!def.has_options() || !def.options_split())
+        return redact_source_definition(in_definition);
+
+    auto opts = def.last_wins_map();
+    bool carried = false;
+
+    {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource redact_own_definition");
+
+        for (auto& [k, v] : opts) {
+            const auto m = source_definition_masked.find(k);
+
+            if (m != source_definition_masked.end() && m->second.first == v) {
+                v = m->second.second;
+                carried = true;
+            }
+        }
+    }
+
+    // The line as given keeps its strays, which its own redaction needs
+    if (!carried)
+        return redact_source_definition(in_definition);
+
+    for (const auto& [k, v] : config_definition_redacted_values(def))
+        opts[k] = v;
+
+    std::string r{def.header()};
+
+    for (const auto& [k, v] : opts) {
+        r += r.size() == def.header().size() ? ':' : ',';
+        r += k;
+        r += '=';
+
+        if (v.find(',') != std::string::npos)
+            r.append("\"").append(v).append("\"");
+        else
+            r += v;
+    }
+
+    return redact_source_definition(r);
+}
+
+std::string kis_datasource::write_source_definition(bool in_masked) {
     std::stringstream ss;
 
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource generate_interface");
@@ -1775,12 +1840,17 @@ std::string kis_datasource::generate_source_definition() {
                 ss << ",";
             comma = true;
 
+            // An override or a confined path changed the value: it is no longer the parsed one
+            const auto m = in_masked ? source_definition_masked.find(o.first) : source_definition_masked.end();
+            const auto& v = m != source_definition_masked.end() && m->second.first == o.second ?
+                m->second.second : o.second;
+
             // Values with commas, such as channel lists, are quoted so the definition
             // parses the same way when the source is re-opened
-            if (o.second.find(',') != std::string::npos)
-                ss << o.first << "=\"" << o.second << "\"";
+            if (v.find(',') != std::string::npos)
+                ss << o.first << "=\"" << v << "\"";
             else
-                ss << o.first << "=" << o.second;
+                ss << o.first << "=" << v;
         }
     }
 
@@ -5518,7 +5588,7 @@ bool kis_datasource::launch_ipc() {
     }
 
     _MSG_ERROR("Data source '{} / {}' could not launch IPC helper", get_source_name(),
-            redact_source_definition(generate_source_definition()));
+            redacted_source_definition());
 
     return false;
 }

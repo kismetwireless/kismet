@@ -418,13 +418,18 @@ static void check_readers(const std::string& in) {
     CHECK_IN(master::redact_source_definition(in) == moved::redact_source_definition(in), in);
 
     // The shared redaction (T-273) is master's made printable, plus userinfo in values and names,
-    // and since T-371 strays after a secret option and secret names a stray was read into
-    // (definition_test checks those)
+    // and since T-371 strays after a secret option and secret names a stray was read into, and
+    // since T-403 secret names with spaces around them (definition_test and stray_test check those)
     const auto d = config_definition::from_line(in);
+    const auto spaced = [](const std::string& n) {
+        constexpr std::string_view sp{" \t\r\n\v\f"};
+        return !n.empty() && (sp.find(n.front()) != std::string_view::npos || sp.find(n.back()) != std::string_view::npos);
+    };
     const bool stray_secret = d.stray_count() > d.strays().size() ||
         std::any_of(d.strays().begin(), d.strays().end(), [](const config_definition_stray& s) { return s.after_secret; }) ||
-        std::any_of(d.elements().begin(), d.elements().end(), [](const opt_pair& o) {
-                return o.opt.find(',') != std::string::npos && config_definition_secret_option(o.opt) != secret_opt(o.opt);
+        std::any_of(d.elements().begin(), d.elements().end(), [&spaced](const opt_pair& o) {
+                return (o.opt.find(',') != std::string::npos || spaced(o.opt)) &&
+                    config_definition_secret_option(o.opt) != secret_opt(o.opt);
             });
 
     if (in.find("://") == std::string::npos && in.find('@') == std::string::npos && !stray_secret)

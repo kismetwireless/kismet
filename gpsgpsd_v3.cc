@@ -781,7 +781,8 @@ bool kis_gps_gpsd_v3::open_gps(std::string in_opts) {
 
     host = proto_host;
     port = proto_port;
-    where = fmt::format("{}:{}", config_definition_display_value(host), config_definition_display_value(port));
+    where = fmt::format("{}:{}", config_definition_display_option(in_opts, "host", host),
+            config_definition_display_option(in_opts, "port", port));
 
     // Reset the time counter
     last_data_time = time(0);

@@ -370,7 +370,7 @@ bool kis_datasource_cell_diag::parse_source_definition(std::string in_definition
         return false;
     }
 
-    set_int_source_definition(generate_source_definition());
+    set_int_source_definition(generate_source_definition(), redacted_source_definition());
     return true;
 }
 

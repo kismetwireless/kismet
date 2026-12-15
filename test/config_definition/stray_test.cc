@@ -9,6 +9,8 @@
 #include "config.h"
 
 #include <cstdio>
+#include <initializer_list>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -374,11 +376,129 @@ static void test_option_names() {
         CHECK_IN(config_definition_secret_option(n), std::string{n});
 }
 
+// T-402: userinfo that runs on past an option's value through unquoted commas is redacted
+// whole, in the text, the definition as written and the warning
+static void test_userinfo_across_strays() {
+    struct redaction {
+        const char *in;
+        const char *secrets;
+        const char *redacted;
+    };
+
+    for (const auto& r : std::initializer_list<redaction>{
+            {"x:host=user:pw,ss,x@h", "x:host=<redacted>@h", "x:host=<redacted>@h"},
+            {"x:host=user:pw,ss,x@h,b=2", "x:host=<redacted>@h,b=2", "x:host=<redacted>@h,b=2"},
+            {"x:host=user:pw,ss@h", "x:host=<redacted>@h", "x:host=<redacted>@h"},
+            {"x:a=1,host=u:pw,s1,s2,s3@192.0.2.1,name=n", "x:a=1,host=<redacted>@192.0.2.1,name=n",
+                "x:a=1,host=<redacted>@192.0.2.1,name=n"},
+            {"x:host=user:pw,ss@h=1", "x:host=<redacted>@h=1", "x:host=<redacted>@h=1"},
+            // The value's own userinfo stays redacted when a later URI bounds the longer span
+            {"x:host=u:p@h,ss,x://y@z", "x:host=<redacted>@h,ss,x://<redacted>@z", "x:host=<redacted>@h"}}) {
+        CHECK_IN(config_definition_secrets_redacted(r.in) == r.secrets, std::string{r.in});
+        CHECK_IN(config_definition_redacted(r.in) == r.redacted, std::string{r.in});
+    }
+
+    for (const auto& in : {"x:host=user:SECRETP,SECRETS,x@h", "x:host=user:SECRETP,SECRETS@h,b=2",
+            "x:host=\"user:SECRETP\",SECRETS@h"}) {
+        CHECK_IN(config_definition_redacted(in).find("SECRET") == std::string::npos, std::string{in});
+        CHECK_IN(config_definition_secrets_redacted(in).find("SECRET") == std::string::npos, std::string{in});
+        CHECK_IN(config_definition_stray_message(config_definition::from_line(in), "h").find("SECRET") ==
+                std::string::npos, std::string{in});
+        CHECK_IN(config_definition_display_option(in, "host", "") == "<redacted>@h", std::string{in});
+    }
+
+    // No '@' after the value: nothing more than before
+    CHECK(config_definition_redacted("x:host=a:b,c,d") == "x:host=a:b");
+    CHECK(config_definition_secrets_redacted("x:host=a:b,c,d=1") == "x:host=a:b,c,d=1");
+
+    // Option values for messages, as the redaction leaves them
+    CHECK(config_definition_display_option("gpsd:host=h,port=1", "host", "f") == "h");
+    CHECK(config_definition_display_option("gpsd:HOST=user:pw@h", "host", "f") == "<redacted>@h");
+    CHECK(config_definition_display_option("gpsd:port=1", "host", "f\x01") == "f\\u0001");
+    CHECK(config_definition_display_option("gpsd", "host", "user:pw@f") == "<redacted>@f");
+    // A value the redaction merged into userinfo shows as nothing of it
+    CHECK(config_definition_display_option("gpsd:host=a,uri=tcp://u:p,host=x@h", "host", "") == "<redacted>");
+
+    // The values a definition written back from its options takes: only those the redaction
+    // changes, by lowercased name
+    const auto rv = [](const std::string& in) { return config_definition_redacted_values(config_definition::from_line(in)); };
+    using vmap = std::map<std::string, std::string>;
+
+    CHECK(rv("x:Host=user:SECRETP,SECRETS@192.0.2.1") == (vmap{{"host", "<redacted>@192.0.2.1"}}));
+    // The name the stray was read into is merged away too
+    CHECK(rv("x:Host=user:SECRETP,SECRETS@192.0.2.1,name=n") ==
+            (vmap{{"host", "<redacted>@192.0.2.1"}, {"secrets@192.0.2.1,name", "<redacted>"}}));
+    CHECK(rv("x:host=h,name=n,channels=1,6") == vmap{});
+    CHECK(rv("x") == vmap{});
+    CHECK(rv("x:password=p,name=n") == (vmap{{"password", "<redacted>"}}));
+    CHECK(rv("x:host=a,uri=tcp://u:p,host=x@h") == (vmap{{"host", "<redacted>"}, {"uri", "tcp://<redacted>@h"}}));
+}
+
+// T-403: spaces around a secret option's name don't hide its value; the option is still read
+// as written, and the warning names the spaces
+static void test_spaced_names() {
+    for (const auto n : {" key", "key ", "\tkey", "19, key", "19,key ", " password", "x, tls_keyfile_pw\t", " pw ",
+            "19 ,key"})
+        CHECK_IN(config_definition_secret_option(n), std::string{n});
+
+    for (const auto n : {" keyword", "pass ive", " ", "", "19, "})
+        CHECK_IN(!config_definition_secret_option(n), std::string{n});
+
+    for (const auto& in : {"src:19, key=SECRETV", "src:a=1, key=SECRETV", "src: password=SECRETV,SECRETS,b=1",
+            "src:key =SECRETV", "src:a=1,\tapikey\t=\"SECRETV,SECRETS\"", "src:a=1, key=SECRETV,SECRETS"}) {
+        CHECK_IN(config_definition_redacted(in).find("SECRET") == std::string::npos, std::string{in});
+        CHECK_IN(config_definition_secrets_redacted(in).find("SECRET") == std::string::npos, std::string{in});
+        CHECK_IN(config_definition_stray_message(config_definition::from_line(in), "h").find("SECRET") ==
+                std::string::npos, std::string{in});
+    }
+
+    CHECK(config_definition_redacted("src:a=1, key=SECRETV") == "src:a=1, key=<redacted>");
+
+    // The option keeps its name as written
+    const auto d = config_definition::from_line("src:a=1, key=v,name =n");
+    CHECK(d.last_wins("key").empty() && d.last_wins(" key") == "v" && d.last_wins("name ") == "n");
+
+    const auto m = [](const std::string& in) {
+        return config_definition_stray_message(config_definition::from_line(in), "H");
+    };
+
+    CHECK(m("src:a=1, key=v") == "option name 'key' has spaces around it, so key= was not set; remove the spaces");
+    CHECK(m("src:a=1, key=v,name =n") ==
+            "option names 'key' and 'name' have spaces around them, so they were not set; remove the spaces");
+    CHECK(m("src: a=1, b=2, c=3,d =4, e=5") ==
+            "option names 'a', 'b', 'c' and 'd' have spaces around them (and 1 more), so they were not set; remove the spaces");
+    CHECK(m("src:a=1,a b =2") ==
+            "option name <not shown> has spaces around it, so it was not set; remove the spaces");
+    CHECK(m("src:a=1,\t=2").empty());
+    CHECK(m("src:a=1,b=2").empty());
+
+    // With strays: the stray part, then the spaces, then the hint
+    CHECK(m("src:19, key=SECRETV") ==
+            "'19' at the start has no '=', so Kismet read '<not shown>' as one option name and the option after it was "
+            "not set; quote a value that holds commas; option name 'key' has spaces around it, so key= was not set; "
+            "remove the spaces; H");
+
+    // A name in userinfo isn't echoed
+    CHECK(m("src:a=b, u:p@h=1").find("u:p") == std::string::npos);
+
+    // Bounded with the hint kept, whatever the strays and names
+    std::string worst{"x:"};
+    for (int r = 0; r < 8; r++)
+        worst += " " + std::string(32, 'n') + " =" + std::string(32, 'v') + "," + std::string(32, 't') + ",";
+    worst += std::string(32, 's') + "=1";
+    const auto wm = config_definition_stray_message(config_definition::from_line(worst), config_definition_remote_quote_hint);
+    CHECK(wm.size() <= max_config_stray_message_len);
+    CHECK(wm.find(config_definition_remote_quote_hint) == wm.size() - config_definition_remote_quote_hint.size());
+    CHECK(wm.find("have spaces around them (and 4 more)") != std::string::npos);
+}
+
 int main() {
     test_shapes();
     test_message();
     test_message_name();
     test_option_names();
+    test_userinfo_across_strays();
+    test_spaced_names();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
