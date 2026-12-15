@@ -35,6 +35,9 @@ public:
 
     virtual bool open_gps(std::string in_opts) override;
 
+    // Only stamps the datasources that name it with metagps=, never the global location
+    virtual bool forced_data_only() const override { return true; }
+
     virtual bool get_location_valid() override;
     virtual bool get_device_connected() override;
 
