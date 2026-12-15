@@ -995,7 +995,8 @@ protected:
 
     // Common interface parsing to set our name/uuid/interface and interface
     // config pairs.  Once this is done it will have automatically set any
-    // local variables like name, uuid, etc that needed to get set.
+    // local variables like name, uuid, etc that needed to get set.  The options
+    // replace the previous definition's; only appends and overrides persist.
     virtual bool parse_source_definition(std::string in_definition);
 
     // Split out local var-key pairs for the source definition

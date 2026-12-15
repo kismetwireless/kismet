@@ -2,8 +2,9 @@
  * (test/config_definition/reader_corpus.h), with the server's own objects:
  *
  *  - kis_datasource::redact_source_definition;
- *  - kis_datasource::parse_source_definition, on a fresh source and over an earlier definition:
- *    interface, name, uuid, the definition as stored (raw and redacted), every option;
+ *  - kis_datasource::parse_source_definition, on a fresh source and over an earlier definition
+ *    (whose options don't stay; appends and overrides do, T-373): interface, name, uuid, the
+ *    definition as stored (raw and redacted), every option;
  *  - datasource_tracker::open_datasource as given (type and uuid lookups, the probe's ','
  *    typo check, a uuid already in use) and with type=rdtest added, through a test source type
  *    that opens without a helper;
@@ -247,6 +248,21 @@ public:
         return source_definition_opts;
     }
 
+    // As the linuxwifi and openbsd constructors add dot11.sources.option
+    void append(const std::string& in_key, const std::string& in_data) {
+        append_source_definition(in_key, in_data);
+    }
+
+    std::map<std::string, std::string> hop_opts() {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "readers_test hop_opts");
+        return parsed_hop_opts;
+    }
+
+    bool uuid_from_definition() {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "readers_test local_uuid");
+        return local_uuid;
+    }
+
     // A failed open gets a random provisional UUID, which can't be compared between runs
     std::string record(bool in_uuid = true) {
         return fmt::format("iface=[{}] name=[{}] uuid=[{}] local_uuid={} def=[{}] redacted=[{}] hopgroup=[{}] "
@@ -400,13 +416,84 @@ static void test_redact(const std::vector<std::string>& corpus) {
     CHECK(kis_datasource::redact_source_definition("wlan0:") == "wlan0:");
 }
 
+using opt_map = std::map<std::string, std::string>;
+
+// A definition parsed over an earlier one, as a remote reconnecting with other options (T-373):
+// only the server's appends and overrides outlive it
+static void test_reparse(const shared_datasource_builder& in_builder) {
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        CHECK(ds->parse("rtl433-0:name=first,channel=433.920MHz,gain=auto,ppm_error=10,protocols=-55,"
+                    "uuid=BBBBBBBB-0000-0000-0000-0000000A0001"));
+        CHECK(ds->uuid_from_definition());
+        CHECK(ds->parse("rtl433-0"));
+        CHECK(ds->opts().empty());
+        CHECK(ds->get_source_name() == "rtl433-0");
+        CHECK(ds->get_source_definition() == "rtl433-0");
+        CHECK(ds->get_source_definition_redacted() == "rtl433-0");
+        CHECK(!ds->uuid_from_definition());
+    }
+
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        ds->append("ht_channels", "false");
+        CHECK(ds->parse("wlan0:ignoreprimary=true"));
+        CHECK((ds->opts() == opt_map{{"ht_channels", "false"}, {"ignoreprimary", "true"}}));
+        CHECK(ds->parse("wlan0"));
+        CHECK((ds->opts() == opt_map{{"ht_channels", "false"}}));
+        CHECK(ds->get_source_definition() == "wlan0:ht_channels=false");
+        CHECK(ds->parse("wlan0:ht_channels=true"));
+        CHECK((ds->opts() == opt_map{{"ht_channels", "true"}}));
+    }
+
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        CHECK(ds->parse("diag0:mask=0x2,foo=1"));
+        ds->set_source_definition_override("mask", "0x1");
+        CHECK(ds->parse("diag0"));
+        CHECK((ds->opts() == opt_map{{"mask", "0x1"}}));
+        CHECK(ds->get_source_definition() == "diag0:mask=0x1");
+        CHECK(ds->parse("diag0:mask=0x3,bar=2"));
+        CHECK((ds->opts() == opt_map{{"bar", "2"}, {"mask", "0x1"}}));
+    }
+
+    // What reaches the capture in the open request is the raw definition
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        CHECK(ds->parse("wlan0:name=s,password=hunter2,channel=6"));
+        CHECK(ds->parse("wlan0:channel=6"));
+        CHECK(!ds->opts().contains("password"));
+        CHECK(ds->get_source_definition() == "wlan0:channel=6");
+        CHECK(ds->get_source_definition().find("hunter2") == std::string::npos);
+        CHECK(ds->get_source_definition_redacted() == "wlan0:channel=6");
+    }
+
+    // A bad uuid fails the parse after the options are replaced: none of the earlier ones stay
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        CHECK(ds->parse("earlier:zz_held=kept,a=old"));
+        CHECK(!ds->parse("wlan0:uuid=not-a-uuid,b=2"));
+        CHECK((ds->opts() == opt_map{{"b", "2"}, {"uuid", "not-a-uuid"}}));
+    }
+
+    // The hop options the restore logic compares are this definition's own
+    {
+        auto ds = std::make_shared<rd_datasource>(in_builder);
+        CHECK(ds->parse("wlan0:channel=6,name=h"));
+        CHECK((ds->hop_opts() == opt_map{{"channel", "6"}}));
+        CHECK(ds->parse("wlan0:name=h"));
+        CHECK(datasource_channel_lock::hop_options(ds->opts()).empty());
+        CHECK(ds->hop_opts().empty());
+    }
+}
+
 static void test_parse(const std::vector<std::string>& corpus, const shared_datasource_builder& in_builder) {
     for (const auto& l : corpus) {
         auto ds = std::make_shared<rd_datasource>(in_builder);
         const bool ok = ds->parse(l);
         out("parse [{}] ok={} {}", esc(l), ok, ds->record());
 
-        // Over an earlier definition: its options stay unless this one sets them
+        // Over an earlier definition: none of its options stay
         auto ds2 = std::make_shared<rd_datasource>(in_builder);
         ds2->parse("earlier:name=earlier,zz_held=kept,a=old,hopgroup=held");
         const bool ok2 = ds2->parse(l);
@@ -427,13 +514,15 @@ static void test_parse(const std::vector<std::string>& corpus, const shared_data
         ds->parse("earlier:zz_held=kept");
         CHECK(ds->parse("wlan0"));
         CHECK(ds->get_source_name() == "wlan0");
-        CHECK(ds->opts().at("zz_held") == "kept");
+        CHECK(!ds->opts().contains("zz_held"));
     }
 
     {
         auto ds = std::make_shared<rd_datasource>(in_builder);
         CHECK(!ds->parse("wlan0:uuid=not-a-uuid"));
     }
+
+    test_reparse(in_builder);
 
     messages.collect();
 }
