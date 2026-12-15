@@ -63,6 +63,24 @@ config_definition_text_ref stray_text_ref(std::string_view in_opts, size_t in_at
     return r;
 }
 
+constexpr std::string_view name_spaces{" \t\r\n\v\f"};
+
+// Where in_text is once the spaces around it are taken off: its start and length, the length
+// 0 when it is all spaces
+std::pair<size_t, size_t> trimmed_span(std::string_view in_text) {
+    const auto first = in_text.find_first_not_of(name_spaces);
+
+    if (first == std::string_view::npos)
+        return {0, 0};
+
+    return {first, in_text.find_last_not_of(name_spaces) - first + 1};
+}
+
+std::string_view trimmed(std::string_view in_text) {
+    const auto [at, len] = trimmed_span(in_text);
+    return in_text.substr(at, len);
+}
+
 }
 
 void config_definition::find_strays() {
@@ -85,6 +103,20 @@ void config_definition::find_strays() {
         const auto last = name.rfind(',');
 
         const bool secret = !in_trailing && config_definition_secret_option(std::string{name});
+
+        // The name meant, after any stray, with spaces around it
+        if (!in_trailing) {
+            const size_t meant_at = last == std::string_view::npos ? 0 : last + 1;
+            const auto meant = name.substr(meant_at);
+            const auto [t_at, t_len] = trimmed_span(meant);
+
+            if (t_len > 0 && t_len != meant.size()) {
+                spaced_total++;
+
+                if (spaced_list.size() < max_config_strays)
+                    spaced_list.push_back(stray_text_ref(opts, in_at + meant_at + t_at, t_len));
+            }
+        }
 
         // A name with no ',' is an option, unless nothing follows it
         if (!in_trailing && last == std::string_view::npos)
@@ -289,8 +321,8 @@ void mark_userinfo(std::vector<bool>& io_mask, size_t in_offset, std::string_vie
 
 namespace {
 
-// in_name is lowercased
-bool secret_name(std::string_view k) {
+// k is lowercased, and taken as it is
+bool exact_secret_name(std::string_view k) {
     for (const std::string_view s : {"password", "passwd", "secret", "token", "psk", "apikey", "api_key"}) {
         if (k.find(s) != std::string_view::npos)
             return true;
@@ -306,6 +338,11 @@ bool secret_name(std::string_view k) {
     }
 
     return false;
+}
+
+// k is lowercased; spaces around it don't hide it (T-403)
+bool secret_name(std::string_view k) {
+    return exact_secret_name(trimmed(k));
 }
 
 }
@@ -342,7 +379,7 @@ namespace {
 // What config_definition_secrets_redacted() removes from a line with options (in_colon is its
 // first ':'): mask marks each byte; unsecret is the line with secret values and the strays
 // after secret options blanked, and values_only the line with only the values of options whose
-// whole name is secret blanked, for userinfo searches across options
+// whole name, spaces included, is secret blanked, for userinfo searches across options
 struct secret_marks {
     std::vector<bool> mask;
     std::string unsecret;
@@ -416,9 +453,19 @@ secret_marks mark_secrets(const std::string& in_line, size_t in_colon) {
             std::fill(unsecret.begin() + value_at, unsecret.begin() + value_at + value.size(), '\0');
         } else {
             mark_userinfo(mask, value_at, value, userinfo_rule::value);
+
+            // An unquoted comma may have cut the value short, so userinfo also runs on through
+            // the strays and the next name to the next '=' (host=user:pw,x@h, T-402).  Both are
+            // marked: a :// after the value's own '@' moves the longer span past it.
+            if (end < opts.size()) {
+                const auto next_eq = opts.find('=', end + 1);
+                const auto run_end = next_eq == std::string_view::npos ? opts.size() : next_eq;
+                mark_userinfo(mask, value_at, opts.substr(eq + 1, run_end - eq - 1), userinfo_rule::value);
+            }
         }
 
-        if (has_value && secret_name(ascii_lowered(std::string{name})))
+        // As T-371 blanked them, spaces and all, so the span found here is the one it redacted
+        if (has_value && exact_secret_name(ascii_lowered(std::string{name})))
             std::fill(values_only.begin() + value_at, values_only.begin() + value_at + value.size(), '\0');
 
         if (end >= opts.size())
@@ -433,9 +480,10 @@ secret_marks mark_secrets(const std::string& in_line, size_t in_colon) {
     // holds no ':', so the span starts at or after the first option.
     mark_userinfo(mask, 0, unsecret, userinfo_rule::uri_only);
 
-    // Blanking strays and the values of names a stray was read into can take the last '@' or
-    // first :// out of that search, so the span found without them is redacted too: masking a
-    // stray never shows userinfo that was hidden before (T-371 audit)
+    // Blanking strays, the values of names a stray was read into and those of names with spaces
+    // around them can take the last '@' or first :// out of that search, so the span found
+    // without them is redacted too: masking more never shows userinfo that was hidden before
+    // (T-371 audit)
     mark_userinfo(mask, 0, values_only, userinfo_rule::uri_only);
 
     return marks;
@@ -513,6 +561,59 @@ std::string config_definition_redacted(const std::string& in_line) {
     }
 
     return config_definition_display(r);
+}
+
+std::map<std::string, std::string> config_definition_redacted_values(const config_definition& in_def) {
+    std::map<std::string, std::string> r;
+
+    if (!in_def.has_options())
+        return r;
+
+    const auto red = config_definition::from_line(config_definition_secrets_redacted(in_def.line()));
+
+    const auto counts = [](const config_definition& d) {
+        std::map<std::string, size_t> n;
+        for (const auto& e : d.elements())
+            n[str_lower(e.opt)]++;
+        return n;
+    };
+
+    const auto n_def = counts(in_def);
+    const auto n_red = counts(red);
+    const auto red_map = red.last_wins_map();
+
+    for (const auto& [k, v] : in_def.last_wins_map()) {
+        const auto c = n_red.find(k);
+
+        // Merged into another option, so which one is last can't be told
+        if (c == n_red.end() || c->second != n_def.at(k)) {
+            r[k] = std::string{redacted_text};
+            continue;
+        }
+
+        const auto& rv = red_map.at(k);
+
+        if (rv != v)
+            r[k] = rv;
+    }
+
+    return r;
+}
+
+std::string config_definition_display_option(const std::string& in_line, const std::string& in_key,
+        const std::string& in_fallback) {
+    const auto def = config_definition::from_line(in_line);
+    const auto key = str_lower(in_key);
+    const auto map = def.last_wins_map();
+    const auto v = map.find(key);
+
+    if (v == map.end())
+        return config_definition_display_value(in_fallback);
+
+    const auto red = config_definition_redacted_values(def);
+    const auto rv = red.find(key);
+
+    return config_definition_display_value(rv == red.end() ? v->second : rv->second);
 }
 
 namespace {
@@ -687,15 +788,48 @@ std::string stray_suggestion(const stray_echo& in_echo, const std::vector<config
     return fmt::format("{}, as {}=\"{}\"", general, first->after.text, value);
 }
 
+// The option names with spaces around them; at most max_config_strays names of up to
+// max_config_stray_text_len, so about 260 bytes
+std::string spaced_names_text(const stray_echo& in_echo, const config_definition& in_def) {
+    const auto& names = in_def.spaced_names();
+
+    if (names.empty())
+        return "";
+
+    if (in_def.spaced_name_count() == 1) {
+        if (!in_echo.shown(names[0]))
+            return fmt::format("option name {} has spaces around it, so it was not set; remove the spaces", not_shown_text);
+
+        return fmt::format("option name '{}' has spaces around it, so {}= was not set; remove the spaces",
+                names[0].text, names[0].text);
+    }
+
+    std::string list;
+
+    for (size_t i = 0; i < names.size(); i++) {
+        if (i > 0)
+            list += i + 1 == names.size() ? " and " : ", ";
+        list += in_echo.shown(names[i]) ? fmt::format("'{}'", names[i].text) : std::string{not_shown_text};
+    }
+
+    if (in_def.spaced_name_count() > names.size())
+        list += fmt::format(" have spaces around them (and {} more)", in_def.spaced_name_count() - names.size());
+    else
+        list += " have spaces around them";
+
+    return fmt::format("option names {}, so they were not set; remove the spaces", list);
+}
+
 }
 
 std::string config_definition_stray_message(const config_definition& in_def, std::string_view in_hint) {
     const auto& strays = in_def.strays();
 
-    if (strays.empty())
+    if (strays.empty() && in_def.spaced_names().empty())
         return "";
 
     const stray_echo echo{in_def};
+    const auto spaced = spaced_names_text(echo, in_def);
     std::string body;
     size_t described = 0;
 
@@ -718,18 +852,32 @@ std::string config_definition_stray_message(const config_definition& in_def, std
         i += n;
     }
 
-    if (in_def.stray_count() > described)
-        body += fmt::format(" (and {} more with no '=')", in_def.stray_count() - described);
+    if (!strays.empty()) {
+        if (in_def.stray_count() > described)
+            body += fmt::format(" (and {} more with no '=')", in_def.stray_count() - described);
 
-    body += "; ";
-    body += stray_suggestion(echo, strays);
+        body += "; ";
+        body += stray_suggestion(echo, strays);
+    }
 
-    // Everything above is ASCII, so a cut can't split a character
-    std::string_view hint{in_hint.substr(0, std::min(in_hint.size(), max_config_stray_message_len / 4))};
-    const size_t room = max_config_stray_message_len - hint.size() - 2;
+    // Where to quote is only for strays.  Everything above is ASCII, so a cut can't split a
+    // character; only the stray part is cut, which leaves it at least 200 bytes.
+    std::string_view hint;
+
+    if (!strays.empty())
+        hint = in_hint.substr(0, std::min(in_hint.size(), max_config_stray_message_len / 4));
+
+    const size_t room = max_config_stray_message_len - (hint.empty() ? 0 : hint.size() + 2) -
+        (spaced.empty() ? 0 : spaced.size() + 2);
 
     if (body.size() > room)
         body = body.substr(0, room - 3) + "...";
+
+    if (!spaced.empty()) {
+        if (!body.empty())
+            body += "; ";
+        body += spaced;
+    }
 
     if (!hint.empty())
         body.append("; ").append(hint);

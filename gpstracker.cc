@@ -26,6 +26,7 @@
 #include "kis_gps.h"
 #include "config_definition.h"
 #include "configfile.h"
+#include "kis_external.h"
 
 #include "gpsserial_v3.h"
 #include "gpstcp_v2.h"
@@ -116,6 +117,7 @@ void gps_tracker::trigger_deferred_startup() {
 
     // Process any gps options in the config file
     for (const auto& def : Globalreg::globalreg->kismet_config->fetch_opt_definitions("kismet.gps")) {
+        warn_definition_strays(def.line());
         create_gps(def.line());
     }
 
@@ -223,6 +225,8 @@ void gps_tracker::trigger_deferred_startup() {
                     std::shared_ptr<kis_gps> new_gps;
 
                     const auto definition = kis_net_web_request_string(con->json(), "definition");
+
+                    warn_definition_strays(definition);
 
                     auto result = create_result::ok;
                     new_gps = create_gps(definition, result);
@@ -359,6 +363,27 @@ void gps_tracker::register_gps_builder(shared_gps_builder in_builder) {
     }
 
     gps_prototypes_vec->push_back(in_builder);
+}
+
+void gps_tracker::warn_definition_strays(const std::string& in_definition) {
+    const auto def = config_definition::from_line(in_definition);
+    const auto msg = config_definition_stray_message(def, "");
+
+    if (msg.empty())
+        return;
+
+    // Kept in memory only, with its secrets out
+    const auto key = "gps:" + config_definition_secrets_redacted(in_definition);
+    std::optional<uint64_t> repeat;
+
+    {
+        kis_lock_guard<kis_mutex> lk(definition_warning_mutex, "gps_tracker warn_definition_strays");
+        repeat = definition_warning_gates.due(key, kis_repeat_gate_kind::definition_warning, msg);
+    }
+
+    if (repeat)
+        kis_log_limited_inject({}, censor::format("GPS '{}': {}", config_definition_message_name(def), msg),
+                *repeat, MSGFLAG_ERROR);
 }
 
 std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {

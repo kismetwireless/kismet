@@ -29,6 +29,11 @@
  * GPS created by the corpus and UUID checks is removed again, so the same definition can be
  * created more than once.
  *
+ * Then the definition warnings: a source definition with unquoted comma lists (T-371) or option
+ * names with spaces around them (T-403), and the same for GPS definitions from the config and
+ * the API (T-404); userinfo cut short by an unquoted comma stays redacted in the stored
+ * definitions and the GPS drivers' host messages (T-402).
+ *
  *   make test/datasource_definition/readers_test && test/datasource_definition/readers_test [--dump]
  */
 
@@ -38,7 +43,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -152,6 +159,11 @@ public:
         if (seen)
             r.assign(lines.begin(), lines.end() - 1);
         lines.clear();
+
+        // READERS_SHOW=1 prints every message collected, for a failed check
+        if (getenv("READERS_SHOW") != nullptr)
+            for (const auto& l : r)
+                fprintf(stderr, "  msg [%s]\n", esc(l).c_str());
         return r;
     }
 
@@ -315,6 +327,12 @@ public:
     std::shared_ptr<kis_gps> gps() {
         kis_lock_guard<kis_mutex> lk(ext_mutex, "readers_test passive gps");
         return device_gps;
+    }
+
+    // As open_interface, probe_interface and connect_remote publish a definition before (or
+    // without) parsing it
+    void publish_definition(const std::string& in_definition) {
+        set_int_source_definition(in_definition);
     }
 };
 
@@ -1098,6 +1116,132 @@ static void test_stray_warnings(const std::shared_ptr<datasource_tracker>& dst) 
     m = messages.collect();
     CHECK(printable_messages(m));
     CHECK(count_starting(m, "Source 's7': <not shown>, <not shown>, <not shown> and <not shown> after channels=") == 1);
+
+    // T-403: spaces around an option name are named, and never hide a secret value
+    const auto r8 = open_source(dst, "stray8:type=rdtest,name=s8, key=SECRETX");
+    m = messages.collect();
+    CHECK(r8.success);
+    CHECK(count_starting(m, "Source 's8': option name 'key' has spaces around it, so key= was not set; remove the "
+                "spaces") == 1);
+    CHECK(!any_holds(m, "SECRET"));
+
+    if (r8.ds != nullptr) {
+        CHECK(r8.ds->get_source_definition_redacted() == "stray8: key=<redacted>,name=s8,type=rdtest");
+        const auto j = strict_json(r8.ds);
+        CHECK(j.has_value() && j->dump().find("SECRET") == std::string::npos);
+    }
+
+    // T-402: user:pass@host cut short by an unquoted comma
+    const auto r9 = open_source(dst, "stray9:type=rdtest,name=s9,host=user:SECRETP,SECRETS@192.0.2.1");
+    m = messages.collect();
+    CHECK(r9.success);
+    // Nothing before the last '@' of userinfo is echoed, the option name included
+    CHECK(count_starting(m, "Source 's9': <not shown> after <not shown>= has no '=' and was ignored") == 1);
+    CHECK(!any_holds(m, "SECRET"));
+
+    if (r9.ds != nullptr) {
+        // Written back from the options, which lost the stray that bounded the userinfo
+        CHECK(r9.ds->get_source_definition_redacted() == "stray9:host=<redacted>@192.0.2.1,name=s9,type=rdtest");
+        CHECK(r9.ds->get_source_definition() == "stray9:host=user:SECRETP,name=s9,type=rdtest");
+        const auto j = strict_json(r9.ds);
+        CHECK(j.has_value() && j->dump().find("SECRET") == std::string::npos);
+    }
+
+    // Re-opened from the definition Kismet wrote back, which has lost the stray: as the error
+    // timer's retry (generate_source_definition) and the tracker's re-open (get_source_definition)
+    // do.  The redaction of the first parse carries over (fix round 1).
+    const auto r10 = open_source(dst, "stray10:type=rdpassive,name=s10,host=user:SECRETP,SECRETS@192.0.2.1");
+    messages.collect();
+    CHECK(r10.success && r10.ds != nullptr);
+
+    if (r10.ds != nullptr) {
+        const std::string expect{"stray10:host=<redacted>@192.0.2.1,name=s10,type=rdpassive"};
+        CHECK(r10.ds->get_source_definition_redacted() == expect);
+
+        for (int n = 0; n < 2; n++) {
+            auto done = std::make_shared<std::promise<bool>>();
+            auto ft = done->get_future();
+            r10.ds->open_interface(r10.ds->get_source_definition(), 0,
+                    [done](unsigned int, bool ok, std::string) { done->set_value(ok); });
+            CHECK(ft.wait_for(std::chrono::seconds(10)) == std::future_status::ready && ft.get());
+            messages.collect();
+
+            CHECK(r10.ds->get_source_definition() == "stray10:host=user:SECRETP,name=s10,type=rdpassive");
+            CHECK(r10.ds->get_source_definition_redacted() == expect);
+            const auto j = strict_json(r10.ds);
+            CHECK(j.has_value() && j->dump().find("SECRET") == std::string::npos);
+        }
+
+        // The error line names the definition
+        r10.ds->handle_error("readers test error");
+        m = messages.collect();
+        CHECK(any_holds(m, "readers test error") && any_holds(m, "host=<redacted>@192.0.2.1"));
+        CHECK(!any_holds(m, "SECRET"));
+
+        // Published before (or without) a parse, as open_interface, probe_interface, the MQTT
+        // source and connect_remote do
+        const auto p = std::dynamic_pointer_cast<rd_passive_datasource>(r10.ds);
+        CHECK(p != nullptr);
+
+        if (p != nullptr) {
+            p->publish_definition(r10.ds->get_source_definition());
+            CHECK(r10.ds->get_source_definition_redacted() == expect);
+
+            // A changed value isn't the one redacted before, so it shows as any value does
+            p->publish_definition("stray10:host=other,name=s10,type=rdpassive");
+            CHECK(r10.ds->get_source_definition_redacted() == "stray10:host=other,name=s10,type=rdpassive");
+        }
+    }
+}
+
+// T-404: a GPS definition from the config or the API with strays or spaced option names is
+// warned about once, without secrets; the drivers' host messages and the definition the API
+// serves don't show userinfo cut short by an unquoted comma (T-402)
+static void test_gps_stray_warnings(const std::vector<std::string>& in_startup, const std::shared_ptr<gps_tracker>& gpstracker) {
+    // From the config, before the type is looked up
+    CHECK(count_starting(in_startup, "GPS 'cfg': <not shown> after <not shown>= has no '=', so Kismet read '<not shown>' "
+                "as one option name and the option after it was not set; quote a value that holds commas; option name "
+                "'port' has spaces around it, so port= was not set; remove the spaces") == 1);
+    CHECK(any_holds(in_startup, "Failed to find driver for gps type 'nosuchgps'"));
+    CHECK(!any_holds(in_startup, "SECRET"));
+
+    messages.collect();
+
+    // As the API would: once, then held back; a definition without strays gets nothing
+    const std::string def{"rdtest:name=gw,channels=1,6,11"};
+    gpstracker->warn_definition_strays(def);
+    auto m = messages.collect();
+    CHECK(m.size() == 1 && count_starting(m, "GPS 'gw': '6' and '11' after channels= have no '=' and were ignored; "
+                "quote a value that holds commas, as channels=\"1,6,11\"") == 1);
+    CHECK(!any_holds(m, "single quotes"));
+
+    gpstracker->warn_definition_strays(def);
+    gpstracker->warn_definition_strays("rdtest:name=gq,channels=\"1,6,11\"");
+    m = messages.collect();
+    CHECK(m.empty());
+
+    gpstracker->warn_definition_strays("rdtest:name=gs, password=SECRETA,SECRETB");
+    m = messages.collect();
+    CHECK(count_starting(m, "GPS 'gs': <not shown> after <not shown>=") == 1);
+    CHECK(any_holds(m, "option name 'password' has spaces around it"));
+    CHECK(!any_holds(m, "SECRET"));
+    CHECK(printable_messages(m));
+
+    // Driver host messages
+    for (const auto type : {"tcp", "gpsd"}) {
+        auto g = gpstracker->create_gps(fmt::format("{}:name=t402{},port=2999,host=user:SECRETP,SECRETS@192.0.2.1", type, type));
+        m = messages.collect();
+        CHECK(g != nullptr);
+        CHECK(any_holds(m, "on <redacted>@192.0.2.1:2999"));
+        CHECK(!any_holds(m, "SECRET"));
+
+        if (g != nullptr) {
+            const auto j = strict_json(g);
+            CHECK(j.has_value() && j->dump().find("SECRET") == std::string::npos);
+            g->close_gps();
+            drop_gps(gpstracker, g);
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -1135,11 +1279,16 @@ int main(int argc, char **argv) {
     dst->register_datasource(builder);
     dst->register_datasource(std::make_shared<rd_passive_builder>());
 
+    // A GPS from the config with a stray and a spaced name, of a type that doesn't exist, so it
+    // is only warned about (T-404)
+    Globalreg::globalreg->kismet_config->set_opt("kismet.gps",
+            "nosuchgps:name=cfg,host=user:SECRETP,SECRETS@192.0.2.1, port=1", 0);
+
     auto gpstracker = gps_tracker::create_gpsmanager();
     gpstracker->register_gps_builder(std::make_shared<rd_gps_builder>());
 
     Globalreg::globalreg->start_deferred();
-    messages.collect();
+    const auto startup_messages = messages.collect();
 
     const auto corpus = reader_corpus();
 
@@ -1158,6 +1307,7 @@ int main(int argc, char **argv) {
     test_gps_uuid(corpus, gpstracker);
     test_gps_duplicates(gpstracker);
     test_stray_warnings(dst);
+    test_gps_stray_warnings(startup_messages, gpstracker);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
