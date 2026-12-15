@@ -19,6 +19,16 @@
  * the first failed service call.  A shutdown while the server holds back its 101 must
  * not drain at all: no source announced, no added delay.
  *
+ * The deadline cases (T-363) check the loop wakes by itself while the link is quiet, as
+ * the TCP loop's select timeout does.  A server that stops sending PINGs ends the helper
+ * 15 s after its last one, as over TCP: the FATAL ping line, no close frame, no drain and
+ * no service call after it.  A server that keeps pinging past 15 s keeps it up, every PING
+ * answered.  A capture thread that ignores a graceful close is spun down at its grace,
+ * and the close frame follows everything it queued.  Before T-363 lws_service waited for
+ * a socket event, so none of these woke the loop.
+ *
+ *   ws_close_wake_test [case...]   runs only the numbered cases
+ *
  * Built without libwebsockets, the test prints SKIP and passes.
  *
  * The test also defines lws_service and send, reaching the library's through
@@ -86,6 +96,12 @@ static int failures = 0;
 #ifndef TSAN_EXIT_MS
 #define TSAN_EXIT_MS        0
 #endif
+/* Slack for timing bounds that TSan's slowdown reaches */
+#if TSAN_EXIT_MS > 0
+#define TSAN_SLOW_MS        300
+#else
+#define TSAN_SLOW_MS        0
+#endif
 #define EOF_MAX_MS          (CLOSE_MAX_MS + TSAN_EXIT_MS)
 /* Idle time after the open before the spindown */
 #define IDLE_MS             400
@@ -113,7 +129,46 @@ static int failures = 0;
 #define CASE_DRAIN_FAIL         7
 /* Shutdown once the handshake request is out, while the server holds back its 101 */
 #define CASE_HANDSHAKE          8
-#define CASE_COUNT              9
+/* The server opens the source and never sends a PING */
+#define CASE_PING_SILENT        9
+/* The server pings every 2 s for 18 s, then sends CLOSEREQ with no grace */
+#define CASE_PING_LIVE          10
+/* Close grace 1 s; the capture thread ignores the CLOSEREQ */
+#define CASE_CLOSE_STUCK        11
+/* As 11; the capture thread queues messages while the service thread is held past the
+ * deadline, so the loop spins down with them queued */
+#define CASE_CLOSE_STUCK_QUEUED 12
+#define CASE_COUNT              13
+
+/* The deadline cases.  The framework's CF_PING_TIMEOUT_MS, written out so the test also
+ * builds against a framework without it */
+#define PING_TIMEOUT_MS         15000
+#define PING_SILENT_DEADLINE_MS 22000
+/* The helper's ping clock starts before its connect, so a little under 15 s after the
+ * upgrade request; the exit after it joins the ipc thread (up to 500 ms) */
+#define PING_EOF_MIN_MS         (PING_TIMEOUT_MS - 100)
+#define PING_EOF_MAX_MS         (PING_TIMEOUT_MS + 1000 + TSAN_EXIT_MS)
+#define PING_LIVE_INTERVAL_MS   2000
+#define PING_LIVE_MS            18000
+#define PING_LIVE_DEADLINE_MS   24000
+#define PING_SEQ_BASE           500
+#define STUCK_GRACE_MS          1000
+/* Idle before the CLOSEREQ, long enough for at least two 500 ms ticks */
+#define STUCK_IDLE_MS           1500
+#define STUCK_CLOSE_MIN_MS      (STUCK_GRACE_MS - 50)
+#define STUCK_CLOSE_MAX_MS      (STUCK_GRACE_MS + 300 + TSAN_SLOW_MS)
+/* CASE_CLOSE_STUCK_QUEUED holds the service thread from this long before the deadline to
+ * this long after it */
+#define STUCK_QUEUE_LEAD_MS     200
+#define STUCK_HOLD_PAST_MS      100
+#define LONG_CAPTURE_MAX_MS     30000
+/* The link is quiet from this long after the capture thread starts */
+#define QUIET_START_MS          100
+#define PING_MIN_QUIET_CALLS    10
+/* lws 4.0's own once-a-second timer can add a burst of quick passes; a loop polling
+ * every ms near each deadline made over 8000 */
+#define PING_MAX_QUIET_CALLS    3000
+#define STUCK_MIN_QUIET_CALLS   2
 
 /* The framework's CF_WS_CLOSE_DRAIN_MS is 250; slack for sanitizer builds */
 #define DRAIN_MIN_MS        200
@@ -150,6 +205,14 @@ static uint64_t drain_last_ms = 0;
 static unsigned int drain_calls = 0;
 /* CASE_DRAIN_RX: a byte here tells the server the drain has started */
 static int drain_signal_fd = -1;
+
+/* The deadline cases: service calls started on a quiet link (from quiet_from_ms, before
+ * any close or timeout) and after the ping timeout, and the queue when the loop first
+ * runs spun down.  Counted by the service thread. */
+static uint64_t quiet_from_ms = 0;
+static unsigned int quiet_calls = 0;
+static unsigned int calls_after_timeout = 0;
+static int queued_at_spindown = -1;
 
 /* Holds the service thread at the start of its next lws_service call */
 static pthread_mutex_t gate_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -214,6 +277,28 @@ static int gate_wait_parked(void) {
     return parked;
 }
 
+/* Service thread, at the start of each service call.  In CASE_PING_SILENT only the ping
+ * timeout sets shutdown, until the server's own close at the case deadline. */
+static void note_service_call(kis_capture_handler_t *caph) {
+    uint64_t from = __atomic_load_n(&quiet_from_ms, __ATOMIC_ACQUIRE);
+    int spun = atomic_load(&caph->spindown);
+    int shut = atomic_load(&caph->shutdown);
+
+    if (shut)
+        calls_after_timeout++;
+
+    if (from != 0 && now_ms() >= from && !spun && !shut &&
+            !__atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE))
+        quiet_calls++;
+
+    if (spun && queued_at_spindown < 0) {
+        pthread_mutex_lock(&caph->out_ringbuf_lock);
+        queued_at_spindown = caph->lwsring != NULL ?
+            (int) lws_ring_get_count_waiting_elements(caph->lwsring, &caph->lwstail) : 0;
+        pthread_mutex_unlock(&caph->out_ringbuf_lock);
+    }
+}
+
 typedef int (*lws_service_fn)(struct lws_context *, int);
 
 int lws_service(struct lws_context *context, int timeout_ms) {
@@ -229,6 +314,9 @@ int lws_service(struct lws_context *context, int timeout_ms) {
     }
 
     gate_pass();
+
+    if (helper_caph != NULL)
+        note_service_call(helper_caph);
 
     if (__atomic_load_n(&force_shutdown, __ATOMIC_ACQUIRE) == 2) {
         drain_calls++;
@@ -355,6 +443,41 @@ static void capture_queued_other(kis_capture_handler_t *caph) {
     gate_set(0);
 }
 
+static void mark_quiet(void) {
+    __atomic_store_n(&quiet_from_ms, now_ms() + QUIET_START_MS, __ATOMIC_RELEASE);
+}
+
+/* Ignore the close; queue messages just before its deadline and hold the service thread
+ * until just after it, so the loop's own spindown finds them queued */
+static void capture_stuck_queued(kis_capture_handler_t *caph) {
+    uint64_t start = now_ms(), seen;
+    char msg[64];
+    unsigned int i;
+
+    while (!cf_handler_close_requested(caph) && now_ms() - start < LONG_CAPTURE_MAX_MS)
+        usleep(1000);
+    seen = now_ms();
+
+    usleep((STUCK_GRACE_MS - STUCK_QUEUE_LEAD_MS) * 1000);
+
+    gate_set(1);
+    cf_send_message(caph, "wcw wake", MSGFLAG_INFO);
+    if (!gate_wait_parked())
+        fprintf(stderr, "wcw precondition: the service thread never parked\n");
+
+    for (i = 0; i < BURST_COUNT; i++) {
+        snprintf(msg, sizeof(msg), "wcw burst %u", i);
+        cf_send_message(caph, msg, MSGFLAG_INFO);
+    }
+
+    while (now_ms() - seen < STUCK_GRACE_MS + STUCK_HOLD_PAST_MS)
+        usleep(5000);
+    gate_set(0);
+
+    while (!caph->shutdown && now_ms() - start < LONG_CAPTURE_MAX_MS)
+        usleep(10000);
+}
+
 static void test_capture_cb(kis_capture_handler_t *caph) {
     uint64_t start = now_ms();
 
@@ -388,6 +511,17 @@ static void test_capture_cb(kis_capture_handler_t *caph) {
             while (now_ms() - start < CAPTURE_MAX_MS)
                 usleep(10000);
             return;
+        case CASE_PING_SILENT:
+        case CASE_PING_LIVE:
+        case CASE_CLOSE_STUCK:
+            /* Ignores any close request; only the loop's deadlines or the server end it */
+            mark_quiet();
+            while (!caph->shutdown && now_ms() - start < LONG_CAPTURE_MAX_MS)
+                usleep(10000);
+            return;
+        case CASE_CLOSE_STUCK_QUEUED:
+            capture_stuck_queued(caph);
+            return;
         default:
             /* CASE_CLOSEREQ_NOGRACE: the service thread spins the helper down itself */
             break;
@@ -400,6 +534,7 @@ static void test_capture_cb(kis_capture_handler_t *caph) {
 
 static void run_helper_main(int argc, char **argv) {
     kis_capture_handler_t *caph;
+    int rv;
 
     is_helper = 1;
     helper_case = atoi(getenv(ENV_CASE));
@@ -419,10 +554,13 @@ static void run_helper_main(int argc, char **argv) {
 
     if (helper_case == CASE_CLOSEREQ_THREAD)
         cf_handler_set_close_grace(caph, 3000);
+    else if (helper_case == CASE_CLOSE_STUCK || helper_case == CASE_CLOSE_STUCK_QUEUED)
+        cf_handler_set_close_grace(caph, STUCK_GRACE_MS);
 
     helper_caph = caph;
 
-    cf_handler_loop(caph);
+    rv = cf_handler_loop(caph);
+    fprintf(stderr, "wcw loop rv %d\n", rv);
 
     if (__atomic_load_n(&force_shutdown, __ATOMIC_ACQUIRE) == 2)
         fprintf(stderr, "wcw drain calls %u span %llu ms\n", drain_calls,
@@ -434,6 +572,8 @@ static void run_helper_main(int argc, char **argv) {
             __atomic_load_n(&close_in_svc, __ATOMIC_RELAXED),
             __atomic_load_n(&close_out_svc, __ATOMIC_RELAXED),
             __atomic_load_n(&svc_calls, __ATOMIC_RELAXED));
+    fprintf(stderr, "wcw quiet calls %u, after shutdown %u, queued at spindown %d\n",
+            quiet_calls, calls_after_timeout, queued_at_spindown);
 
     /* The framework leaves the websocket context to process exit */
     _exit(EXIT_OK);
@@ -488,6 +628,11 @@ struct case_result {
     int poked;
     unsigned int pongs;
     unsigned int frames_after_poke;
+    /* CASE_PING_LIVE: Kismet PINGs sent, and their PONGs by seqno */
+    unsigned int pings_sent;
+    uint64_t t_last_ping;
+    uint32_t pong_seen;
+    unsigned int pong_bad;
 };
 
 static int send_all(int fd, const uint8_t *buf, size_t len) {
@@ -536,9 +681,6 @@ static int delay_handshake(int fd, uint64_t delay_ms, struct case_result *res) {
     uint64_t start = now_ms();
     char b;
 
-    res->got_request = 1;
-    res->t_request = start;
-
     while (now_ms() - start < delay_ms) {
         struct pollfd pfd = { fd, POLLIN, 0 };
         ssize_t r;
@@ -583,6 +725,9 @@ static int ws_accept_handshake(int fd, uint64_t delay_ms, struct case_result *re
         if (strstr(req, "\r\n\r\n") != NULL)
             break;
     }
+
+    res->got_request = 1;
+    res->t_request = now_ms();
 
     key = strcasestr(req, "Sec-WebSocket-Key:");
     if (key == NULL)
@@ -708,7 +853,72 @@ static int on_frame(int fd, int opcode, const uint8_t *pl, size_t plen, struct c
             res->opened = 1;
             res->t_opened = now_ms();
             break;
+        case KIS_EXTERNAL_V3_CMD_PONG: {
+            uint32_t s = ntohl(((const kismet_external_frame_v3_t *) pl)->seqno);
+
+            if (s >= PING_SEQ_BASE && s - PING_SEQ_BASE < res->pings_sent &&
+                    s - PING_SEQ_BASE < 32 && !(res->pong_seen & (1U << (s - PING_SEQ_BASE))))
+                res->pong_seen |= 1U << (s - PING_SEQ_BASE);
+            else
+                res->pong_bad++;
+            break;
+        }
     }
+
+    return 0;
+}
+
+static unsigned int bits_set(uint32_t v) {
+    unsigned int n = 0;
+
+    for (; v != 0; v &= v - 1)
+        n++;
+    return n;
+}
+
+static uint64_t case_deadline_ms(int c) {
+    if (c == CASE_PING_SILENT)
+        return PING_SILENT_DEADLINE_MS;
+    if (c == CASE_PING_LIVE)
+        return PING_LIVE_DEADLINE_MS;
+    return CASE_DEADLINE_MS;
+}
+
+/* How long the source is open before the server sends its CLOSEREQ; 0 for never */
+static uint64_t closereq_after_ms(int c) {
+    switch (c) {
+        case CASE_CLOSEREQ_NOGRACE:
+        case CASE_CLOSEREQ_THREAD:
+            return IDLE_MS;
+        case CASE_PING_LIVE:
+            return PING_LIVE_MS;
+        case CASE_CLOSE_STUCK:
+        case CASE_CLOSE_STUCK_QUEUED:
+            return STUCK_IDLE_MS;
+        default:
+            return 0;
+    }
+}
+
+/* CASE_PING_LIVE: a PING every interval, none in the last second before the CLOSEREQ */
+static int ping_live(int fd, struct case_result *res) {
+    uint8_t frame[64], wire[128];
+    uint64_t now = now_ms();
+
+    if (!res->opened || res->sent_closereq || res->pings_sent >= 32 ||
+            now - res->t_opened + 1000 > PING_LIVE_MS)
+        return 0;
+
+    if (res->t_last_ping == 0)
+        res->t_last_ping = res->t_opened;
+    if (now - res->t_last_ping < PING_LIVE_INTERVAL_MS)
+        return 0;
+
+    res->t_last_ping = now;
+    if (send_all(fd, wire, ws_wrap(frame, v3_empty(frame, KIS_EXTERNAL_V3_CMD_PING,
+                        PING_SEQ_BASE + res->pings_sent), wire)) < 0)
+        return -1;
+    res->pings_sent++;
 
     return 0;
 }
@@ -733,21 +943,25 @@ static int poke_drain(int fd, struct case_result *res) {
 }
 
 /* Read frames until EOF or the case deadline; the CLOSEREQ cases ask for the close
- * once the source has been open IDLE_MS, and CASE_DRAIN_RX pokes the helper when
- * drain_fd says its drain has started */
+ * once the source has been open closereq_after_ms, CASE_PING_LIVE pings until then,
+ * and CASE_DRAIN_RX pokes the helper when drain_fd says its drain has started */
 static void serve_connection(int fd, int drain_fd, int c, struct case_result *res) {
     uint8_t buf[65536], frame[64], wire[128];
     uint64_t start = now_ms();
+    uint64_t closereq_after = closereq_after_ms(c);
     size_t used = 0;
 
-    while (now_ms() - start < CASE_DEADLINE_MS) {
+    while (now_ms() - start < case_deadline_ms(c)) {
         struct pollfd pfd[2] = { { fd, POLLIN, 0 }, { drain_fd, POLLIN, 0 } };
         ssize_t r;
         size_t pos = 0;
         char sig;
 
-        if ((c == CASE_CLOSEREQ_NOGRACE || c == CASE_CLOSEREQ_THREAD) && res->opened &&
-                !res->sent_closereq && now_ms() - res->t_opened >= IDLE_MS) {
+        if (c == CASE_PING_LIVE && ping_live(fd, res) < 0)
+            return;
+
+        if (closereq_after > 0 && res->opened &&
+                !res->sent_closereq && now_ms() - res->t_opened >= closereq_after) {
             if (send_all(fd, wire, ws_wrap(frame, v3_empty(frame, KIS_EXTERNAL_V3_KDS_CLOSEREQ, 200), wire)) < 0)
                 return;
             res->sent_closereq = 1;
@@ -930,6 +1144,14 @@ static const char *case_name(int c) {
             return "service fails during the drain";
         case CASE_HANDSHAKE:
             return "shutdown during the handshake";
+        case CASE_PING_SILENT:
+            return "server never pings";
+        case CASE_PING_LIVE:
+            return "server pings past the ping timeout";
+        case CASE_CLOSE_STUCK:
+            return "capture thread ignores a graceful close";
+        case CASE_CLOSE_STUCK_QUEUED:
+            return "graceful close deadline with messages queued";
         default:
             return "shutdown with no close under way";
     }
@@ -945,12 +1167,71 @@ static long long log_value(const char *log, const char *prefix) {
     return (long long) v;
 }
 
+/* 1 when a line of the log starts with text */
+static int log_line_starts(const char *log, const char *text) {
+    const char *p = log;
+
+    while ((p = strstr(p, text)) != NULL) {
+        if (p == log || p[-1] == '\n')
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* CASE_PING_SILENT: the ping timeout ends the helper as over TCP, after the loop woke by
+ * itself on the quiet link, with no close frame, no drain and nothing serviced after it */
+static void check_ping_silent(const struct case_result *res, const char *helper_out, int left) {
+    long long eof_ms = res->got_request && res->eof ? (long long) (res->t_eof - res->t_request) : -1;
+    unsigned int quiet = 0, after = 0;
+    int queued = 0, rv = 0;
+    const char *q = strstr(helper_out, "wcw quiet calls ");
+    const char *r = strstr(helper_out, "wcw loop rv ");
+    int parsed_q = q != NULL && sscanf(q, "wcw quiet calls %u, after shutdown %u, queued at spindown %d",
+            &quiet, &after, &queued) == 3;
+    int parsed_r = r != NULL && sscanf(r, "wcw loop rv %d", &rv) == 1;
+
+    fprintf(stderr, "RESULT %s: opened %d, eof %d at +%lld ms from the upgrade request, close frame %d, "
+            "loop rv %d, quiet service calls %u, calls after shutdown %u, exit %d\n",
+            case_name(CASE_PING_SILENT), res->opened, res->eof, eof_ms, res->close_frame, rv, quiet,
+            after, res->code);
+
+    CHECK(res->opened);
+    CHECK(res->eof);
+    CHECK(eof_ms >= PING_EOF_MIN_MS && eof_ms < PING_EOF_MAX_MS);
+    CHECK(!res->close_frame);
+    CHECK(res->code == EXIT_OK);
+    CHECK(left == 0);
+    CHECK(strstr(helper_out, "did not get PING from Kismet for over 15 seconds") != NULL);
+    CHECK(strstr(helper_out, "FATAL:  Datasource exiting libwebsocket loop") != NULL);
+    CHECK(!log_line_starts(helper_out, "Datasource exiting libwebsocket loop"));
+    CHECK(parsed_r && rv == -1);
+    CHECK(parsed_q);
+    /* Woken by its ticks, about two a second, not busy polling */
+    CHECK(quiet >= PING_MIN_QUIET_CALLS && quiet <= PING_MAX_QUIET_CALLS);
+    CHECK(after == 0);
+    CHECK(strstr(helper_out, "wcw precondition") == NULL);
+}
+
 static void check_case(int c, const struct case_result *res, const char *helper_out, int left) {
     long long trigger, queued, cf_ms = -1, eof_ms = -1;
     unsigned int in_svc_n = 0, out_svc_n = 0;
     const char *frames;
+    int stuck = c == CASE_CLOSE_STUCK || c == CASE_CLOSE_STUCK_QUEUED;
+    long long close_max = stuck ? STUCK_CLOSE_MAX_MS : CLOSE_MAX_MS;
 
-    if (c == CASE_CLOSEREQ_NOGRACE || c == CASE_CLOSEREQ_THREAD)
+    if (c == CASE_PING_SILENT) {
+        if (res->code == EXIT_NO_REAL) {
+            fprintf(stderr, "FAIL %s: the wrapper could not find the library's lws_service\n",
+                    case_name(c));
+            failures++;
+            return;
+        }
+        check_ping_silent(res, helper_out, left);
+        return;
+    }
+
+    if (closereq_after_ms(c) > 0)
         trigger = res->sent_closereq ? (long long) res->t_closereq : -1;
     else if (c == CASE_HANDSHAKE)
         trigger = res->got_request ? (long long) res->t_request : -1;
@@ -1034,13 +1315,52 @@ static void check_case(int c, const struct case_result *res, const char *helper_
     CHECK(res->close_frame);
     CHECK(res->close_code == 1000);
     CHECK(res->eof);
-    CHECK(cf_ms >= 0 && cf_ms < CLOSE_MAX_MS);
-    CHECK(eof_ms >= 0 && eof_ms < EOF_MAX_MS);
+    CHECK(cf_ms >= 0 && cf_ms < close_max);
+    CHECK(eof_ms >= 0 && eof_ms < close_max + TSAN_EXIT_MS);
     CHECK(res->code == EXIT_OK);
     CHECK(left == 0);
     CHECK(frames != NULL && in_svc_n == 1 && out_svc_n == 0);
     CHECK(strstr(helper_out, "FATAL") == NULL);
     CHECK(strstr(helper_out, "wcw precondition") == NULL);
+
+    if (c == CASE_PING_LIVE) {
+        /* Up past the ping timeout, every PING answered */
+        fprintf(stderr, "RESULT %s: open %llu ms before the CLOSEREQ, pings %u, answered %u, "
+                "unexpected pongs %u\n", case_name(c),
+                res->sent_closereq ? (unsigned long long) (res->t_closereq - res->t_opened) : 0ULL,
+                res->pings_sent, bits_set(res->pong_seen), res->pong_bad);
+        CHECK(res->sent_closereq && res->t_closereq - res->t_opened >= PING_LIVE_MS);
+        CHECK(res->pings_sent >= PING_LIVE_MS / PING_LIVE_INTERVAL_MS - 1);
+        CHECK(bits_set(res->pong_seen) == res->pings_sent);
+        CHECK(res->pong_bad == 0);
+    }
+
+    if (stuck) {
+        unsigned int quiet = 0, after = 0;
+        int queued_spun = -1;
+        const char *q = strstr(helper_out, "wcw quiet calls ");
+        int parsed = q != NULL && sscanf(q, "wcw quiet calls %u, after shutdown %u, queued at "
+                "spindown %d", &quiet, &after, &queued_spun) == 3;
+
+        fprintf(stderr, "RESULT %s: quiet service calls %u, queued at spindown %d, bursts %u, "
+                "after the close frame %u\n", case_name(c), quiet, queued_spun, res->bursts,
+                res->bursts_after_close);
+
+        /* Spun down by the loop at the grace, not by the capture thread or the server */
+        CHECK(parsed);
+        CHECK(cf_ms >= STUCK_CLOSE_MIN_MS);
+        CHECK(strstr(helper_out, "did not finish its close within 1000 ms") != NULL);
+
+        if (c == CASE_CLOSE_STUCK) {
+            /* Woken by its tick while the link was quiet, before the CLOSEREQ */
+            CHECK(quiet >= STUCK_MIN_QUIET_CALLS);
+        } else {
+            /* Everything queued at the spindown goes out before the close frame */
+            CHECK(queued_spun >= 1);
+            CHECK(res->bursts == BURST_COUNT);
+            CHECK(res->bursts_after_close == 0);
+        }
+    }
 
     if (c == CASE_QUEUED_OTHER) {
         /* Everything queued at the spindown goes out before the close frame */
@@ -1151,8 +1471,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "warning: no child subreaper: %s\n", strerror(errno));
 #endif
 
-    for (c = 0; c < CASE_COUNT; c++)
-        run_case(c);
+    if (argc > 1) {
+        int i;
+
+        for (i = 1; i < argc; i++) {
+            char *end = NULL;
+            long v = strtol(argv[i], &end, 10);
+
+            if (end == argv[i] || *end != 0 || v < 0 || v >= CASE_COUNT) {
+                fprintf(stderr, "ws_close_wake_test: no case '%s'\n", argv[i]);
+                return 2;
+            }
+            run_case((int) v);
+        }
+    } else {
+        for (c = 0; c < CASE_COUNT; c++)
+            run_case(c);
+    }
 
     if (failures) {
         fprintf(stderr, "ws_close_wake_test: %d failures\n", failures);

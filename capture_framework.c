@@ -737,6 +737,8 @@ static void cf_monitor_arm_death_signal(void) {
 #endif
 }
 
+static uint64_t cf_mono_ms(void);
+
 kis_capture_handler_t *cf_handler_init(const char *in_type) {
     kis_capture_handler_t *ch;
     pthread_mutexattr_t mutexattr;
@@ -754,7 +756,7 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     if (ch == NULL)
         return NULL;
 
-    ch->last_ping = time(0);
+    ch->last_ping_ms = cf_mono_ms();
     ch->seqno = 1;
 
     /* Shutdown signals these when set */
@@ -782,6 +784,8 @@ kis_capture_handler_t *cf_handler_init(const char *in_type) {
     ch->lwswake = 0;
     ch->lwsclientwsi = NULL;
     ch->lwsestablished = 0;
+    ch->lwstick_due_ms = 0;
+    ch->lwspingtimeout = 0;
     ch->lwsusessl = 0;
     ch->lwssslcapath = NULL;
     ch->lwsuri = NULL;
@@ -4053,7 +4057,7 @@ int cf_dispatch_rx_content(kis_capture_handler_t *caph, unsigned int cmd,
     }
 
     if (cmd == KIS_EXTERNAL_V3_CMD_PING) {
-        caph->last_ping = time(0);
+        caph->last_ping_ms = cf_mono_ms();
         if (cf_send_pong(caph, seqno) > 0)
             cf_out_ctl_drop_report(caph);
         cbret = 1;
@@ -5174,9 +5178,6 @@ int cf_handler_tcp_remote_connect(kis_capture_handler_t *caph) {
         caph->tcp_fd = -1;
     }
 
-    /* Reset the last ping */
-    caph->last_ping = time(0);
-
     /* Reset spindown */
     cf_handler_reset_shutdown(caph);
     __atomic_store_n(&caph->close_requested, 0, __ATOMIC_RELEASE);
@@ -5237,6 +5238,11 @@ int cf_handler_tcp_remote_connect(kis_capture_handler_t *caph) {
     caph->tcp_fd = client_fd;
     caph->remote_rx_valid = 0;
 
+    /* The ping clock starts with the connection, not before a slow probe or connect */
+    pthread_mutex_lock(&(caph->handler_lock));
+    caph->last_ping_ms = cf_mono_ms();
+    pthread_mutex_unlock(&(caph->handler_lock));
+
     fprintf(stderr, "INFO: Connected to '%s:%u'...\n", caph->remote_host, caph->remote_port);
 
     /* Send the NEWSOURCE command to the Kismet server */
@@ -5270,13 +5276,12 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
     /* Remotes are always verbose */
     caph->verbose = 1;
 
-    /* Reset the last ping */
-    caph->last_ping = time(0);
-
     /* Reset spindown */
     cf_handler_reset_shutdown(caph);
     __atomic_store_n(&caph->close_requested, 0, __ATOMIC_RELEASE);
     caph->close_deadline_ms = 0;
+    caph->lwstick_due_ms = 0;
+    caph->lwspingtimeout = 0;
 
     msgstr[0] = 0;
     cpi = NULL;
@@ -5334,6 +5339,12 @@ void ws_connect_attempt(kis_capture_handler_t *caph) {
 
     caph->lwsci.protocol = "kismet-remote";
     caph->lwsci.pwsi = &caph->lwsclientwsi;
+
+    /* The ping clock starts with the connection, not before a slow probe or connect; it
+     * also ends a server that accepts and never answers the upgrade */
+    pthread_mutex_lock(&(caph->handler_lock));
+    caph->last_ping_ms = cf_mono_ms();
+    pthread_mutex_unlock(&(caph->handler_lock));
 
     /* lws may also have raised CLIENT_CONNECTION_ERROR; both only end the loop */
     if (!lws_client_connect_via_info(&caph->lwsci)) {
@@ -5486,6 +5497,26 @@ spun_down:
             }
 
             break;
+        case LWS_CALLBACK_TIMER:
+            /* The loop's deadline tick, which lws runs at the start of a service call
+             * only when the loop did not re-arm it first; end that call's wait so the
+             * loop checks its deadlines (cf_ws_deadline_tick) */
+            if (wsi == caph->lwsclientwsi)
+                lws_cancel_service(lws_get_context(wsi));
+            return 0;
+        case LWS_CALLBACK_WSI_DESTROY:
+            /* The loop arms its tick on this wsi between service calls; service thread
+             * only, like every other change to it.  A wsi lws frees without a CLOSED or
+             * CONNECTION_ERROR first must still end the loop, which has no deadlines left
+             * to wake it */
+            if (wsi == caph->lwsclientwsi) {
+                pthread_mutex_lock(&caph->handler_lock);
+                caph->lwsclientwsi = NULL;
+                caph->lwsestablished = 0;
+                caph->shutdown = 1;
+                pthread_mutex_unlock(&caph->handler_lock);
+            }
+            return 0;
         default:
             break;
     }
@@ -5827,6 +5858,94 @@ static void cf_ws_close_drain(kis_capture_handler_t *caph) {
 }
 #endif
 
+/* The graceful-close deadline still to enforce, 0 for none; under handler_lock */
+static uint64_t cf_close_deadline_locked(kis_capture_handler_t *caph) {
+    if (!caph->close_requested || caph->spindown)
+        return 0;
+
+    return caph->close_deadline_ms;
+}
+
+/* Act on the loop deadlines with handler_lock held.  The server stopped pinging: the
+ * caller ends its loop.  The capture thread overran its graceful close: stop waiting for
+ * it; spinning down still sends everything it queued.  grace_ms is for the report. */
+static enum cf_loop_due cf_loop_deadlines_locked(kis_capture_handler_t *caph,
+        uint64_t now_ms, unsigned int *grace_ms) {
+    enum cf_loop_due due;
+
+    due = cf_loop_deadline_due(now_ms, caph->last_ping_ms, cf_close_deadline_locked(caph));
+
+    *grace_ms = caph->close_grace_ms;
+
+    if (due == CF_LOOP_DUE_CLOSE)
+        cf_handler_spindown_locked(caph);
+
+    return due;
+}
+
+/* After handler_lock is released */
+static void cf_loop_deadline_report(enum cf_loop_due due, unsigned int grace_ms) {
+    if (due == CF_LOOP_DUE_PING)
+        fprintf(stderr, "FATAL: Capture source %u did not get PING from Kismet for "
+                "over %u seconds; shutting down\n", getpid(), CF_PING_TIMEOUT_MS / 1000);
+    else if (due == CF_LOOP_DUE_CLOSE)
+        fprintf(stderr, "ERROR: Capture source %u did not finish its close "
+                "within %u ms; closing without the rest of its teardown\n",
+                getpid(), grace_ms);
+}
+
+#ifdef HAVE_LIBWEBSOCKETS
+/* lws_service waits only for its sockets and timers, so a timer on the client wsi wakes
+ * the loop for its deadlines, as the TCP loop's select timeout does.  The tick shrinks to
+ * the nearest deadline. */
+#define CF_WS_DEADLINE_TICK_MS      500
+/* lws runs a ripe timer at the start of its next service call, before it polls, and
+ * rounds its poll down to whole ms.  The timer is set this much past the loop's due
+ * time, so the poll ends at or after it and the loop re-arms before the timer fires,
+ * without a busy pass near a deadline.  A timer that fires anyway, the loop having been
+ * held up past it, cancels the wait (LWS_CALLBACK_TIMER). */
+#define CF_WS_DEADLINE_LATE_MS      1
+
+/* Service thread only, between lws_service calls, so no lws lock is held.  -1 when the
+ * server stopped pinging: the loop ends as the TCP loop does, with no close frame. */
+static int cf_ws_deadline_tick(kis_capture_handler_t *caph) {
+    enum cf_loop_due due;
+    unsigned int wait, grace_ms = 0;
+    uint64_t now;
+
+    if (caph->lwsclientwsi == NULL)
+        return 0;
+
+    now = cf_mono_ms();
+    if (now < caph->lwstick_due_ms)
+        return 0;
+
+    pthread_mutex_lock(&(caph->handler_lock));
+    due = cf_loop_deadlines_locked(caph, now, &grace_ms);
+    if (due == CF_LOOP_DUE_PING)
+        caph->shutdown = 1;
+    wait = cf_loop_deadline_wait_ms(now, caph->last_ping_ms, cf_close_deadline_locked(caph),
+            CF_WS_DEADLINE_TICK_MS);
+    pthread_mutex_unlock(&(caph->handler_lock));
+
+    cf_loop_deadline_report(due, grace_ms);
+
+    if (due == CF_LOOP_DUE_PING) {
+        caph->lwspingtimeout = 1;
+        return -1;
+    }
+
+    /* The next service call starts the queue flush and the close frame */
+    if (due == CF_LOOP_DUE_CLOSE)
+        cf_handler_wake_loop(caph);
+
+    lws_set_timer_usecs(caph->lwsclientwsi, ((lws_usec_t) wait + CF_WS_DEADLINE_LATE_MS) * 1000);
+    caph->lwstick_due_ms = now + wait;
+
+    return 0;
+}
+#endif
+
 int cf_handler_loop(kis_capture_handler_t *caph) {
     fd_set rset, wset;
     int max_fd;
@@ -5835,6 +5954,8 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
     int spindown;
     int ret;
     int rv = 0;
+    enum cf_loop_due due;
+    unsigned int grace_ms;
 
     /* After main's privilege drop, which may have changed ids */
     cf_monitor_arm_death_signal();
@@ -5902,24 +6023,13 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
                 break;
             }
 
-            if (caph->last_ping != 0 && time(NULL) - caph->last_ping > 15) {
-                fprintf(stderr, "FATAL: Capture source %u did not get PING from Kismet for "
-                        "over 15 seconds; shutting down\n", getpid());
+            due = cf_loop_deadlines_locked(caph, cf_mono_ms(), &grace_ms);
+
+            if (due == CF_LOOP_DUE_PING) {
                 pthread_mutex_unlock(&(caph->handler_lock));
+                cf_loop_deadline_report(due, grace_ms);
                 rv = -1;
                 break;
-            }
-
-            /* Graceful-close deadline: the capture thread was asked to
-             * finish up and has not spun down in time.  Stop waiting for it;
-             * spinning down still sends everything it queued. */
-            if (caph->close_requested && !caph->spindown &&
-                    caph->close_deadline_ms != 0 &&
-                    cf_mono_ms() >= caph->close_deadline_ms) {
-                fprintf(stderr, "ERROR: Capture source %u did not finish its close "
-                        "within %u ms; closing without the rest of its teardown\n",
-                        getpid(), caph->close_grace_ms);
-                cf_handler_spindown_locked(caph);
             }
 
             /* Copy spindown state outside of lock */
@@ -5930,6 +6040,8 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
             cf_ipc_set_fds(caph, spindown, &rset, &wset, &max_fd);
 
             pthread_mutex_unlock(&(caph->handler_lock));
+
+            cf_loop_deadline_report(due, grace_ms);
 
             /* Only set read sets if we're not spinning down */
             if (spindown == 0) {
@@ -6140,18 +6252,23 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
          * it.  Never call it again after that.  lws 4.0 also returns 1 on every call once
          * its vhosts are gone, which likewise needs a destroy. */
         while (!caph->shutdown) {
+            /* Checked before each service call, so never after a failed one */
+            if (cf_ws_deadline_tick(caph) < 0)
+                break;
+
             ret = lws_service(caph->lwscontext, 0);
 
             if (ret < 0)
                 break;
         }
 
-        /* Always said; fatal unless this helper was spinning down or asked to close */
+        /* Always said; fatal unless this helper was spinning down or asked to close, and
+         * a ping timeout is fatal even then */
         pthread_mutex_lock(&(caph->handler_lock));
         if (ret < 0)
             caph->shutdown = 1;
-        int spun = caph->spindown ||
-            __atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE);
+        int spun = !caph->lwspingtimeout && (caph->spindown ||
+            __atomic_load_n(&caph->close_requested, __ATOMIC_ACQUIRE));
         pthread_mutex_unlock(&(caph->handler_lock));
 
         if (ret < 0) {
@@ -6162,14 +6279,18 @@ int cf_handler_loop(kis_capture_handler_t *caph) {
                 fprintf(stderr, "FATAL: Datasource websocket service failed\n");
         }
 
+        if (caph->lwspingtimeout)
+            rv = -1;
+
         if (spun)
             fprintf(stderr, "Datasource exiting libwebsocket loop\n");
         else
             fprintf(stderr, "FATAL:  Datasource exiting libwebsocket loop\n");
 
         /* Let a close frame lws deferred go out; a connection still in its handshake has
-         * nothing to close and must not finish it here */
-        if (ret >= 0 && caph->lwsestablished)
+         * nothing to close and must not finish it here.  After a ping timeout the server
+         * isn't reading and no close is under way, so exit as TCP does. */
+        if (ret >= 0 && caph->lwsestablished && !caph->lwspingtimeout)
             cf_ws_close_drain(caph);
 
         pthread_mutex_lock(&(caph->handler_lock));
@@ -8644,6 +8765,42 @@ unsigned int cf_remote_retry_delay_ms(unsigned int count) {
         delay *= 2;
 
     return delay < CF_REMOTE_RETRY_MAX_MS ? delay : CF_REMOTE_RETRY_MAX_MS;
+}
+
+enum cf_loop_due cf_loop_deadline_due(uint64_t now_ms, uint64_t last_ping_ms,
+        uint64_t close_deadline_ms) {
+    if (last_ping_ms != 0 && now_ms > last_ping_ms &&
+            now_ms - last_ping_ms > CF_PING_TIMEOUT_MS)
+        return CF_LOOP_DUE_PING;
+
+    if (close_deadline_ms != 0 && now_ms >= close_deadline_ms)
+        return CF_LOOP_DUE_CLOSE;
+
+    return CF_LOOP_DUE_NONE;
+}
+
+unsigned int cf_loop_deadline_wait_ms(uint64_t now_ms, uint64_t last_ping_ms,
+        uint64_t close_deadline_ms, unsigned int max_ms) {
+    uint64_t wait = max_ms;
+    uint64_t ping_due;
+
+    /* The ping timeout is due one ms past the timeout; one that can't fit in a u64 is never due */
+    if (last_ping_ms != 0 && last_ping_ms <= UINT64_MAX - CF_PING_TIMEOUT_MS - 1) {
+        ping_due = last_ping_ms + CF_PING_TIMEOUT_MS + 1;
+        if (ping_due <= now_ms)
+            return 1;
+        if (ping_due - now_ms < wait)
+            wait = ping_due - now_ms;
+    }
+
+    if (close_deadline_ms != 0) {
+        if (close_deadline_ms <= now_ms)
+            return 1;
+        if (close_deadline_ms - now_ms < wait)
+            wait = close_deadline_ms - now_ms;
+    }
+
+    return wait < 1 ? 1 : (unsigned int) wait;
 }
 
 /* A capture process whose exec failed exits with this; that many in a row and the

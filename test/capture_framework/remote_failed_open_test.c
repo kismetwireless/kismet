@@ -14,6 +14,16 @@
  * handshake, waits for NEWSOURCE and sends the OPENREQs.  The websocket transport
  * used to queue the report but never write it, keep the connection open until the
  * server's ping timeout, and run the second open.
+ *
+ * The deadline modes open a source whose capture thread ignores a close, and check the
+ * service loop's own deadlines on both transports (T-363): a server that never sends a
+ * PING ends the helper 15 s after it connected, with the FATAL ping line, a -1 from the
+ * loop and, over websockets, no close frame; a graceful close the capture thread doesn't
+ * finish is spun down at its 1 s grace, without FATAL; and the ping timeout still ends a
+ * helper during a close whose grace is longer, reported as fatal only.  Before T-363 the
+ * websocket loop enforced neither.
+ *
+ *   remote_failed_open_test [case...]   runs only the numbered cases (run_cases below)
  */
 
 #define _GNU_SOURCE 1
@@ -59,13 +69,55 @@ static int failures = 0;
 #define MODE_PEER_CLOSE     4
 #define MODE_SHORT_FRAME    5
 #define MODE_SHORT_V2       6
+/* The deadline modes open the source; its capture thread ignores a close.  Ping silent
+ * never pings; close stuck sends CLOSEREQ to a source with a 1 s grace; ping closing sends
+ * CLOSEREQ to one with a 20 s grace, past the ping timeout, and never pings */
+#define MODE_PING_SILENT    7
+#define MODE_CLOSE_STUCK    8
+#define MODE_PING_CLOSING   9
 
 /* The tail of the helper's stderr */
 #define HELPER_LOG_MAX      16384
 
+/* The socket closes at the helper's _exit, where TSan sleeps atexit_sleep_ms (1000 ms by
+ * default) while other threads are alive */
+#if defined(__SANITIZE_THREAD__)
+#define TSAN_EXIT_MS        1000
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define TSAN_EXIT_MS        1000
+#endif
+#endif
+#ifndef TSAN_EXIT_MS
+#define TSAN_EXIT_MS        0
+#endif
+
+/* The framework's CF_PING_TIMEOUT_MS, written out so the test also builds against a
+ * framework without it */
+#define PING_TIMEOUT_MS     15000
+#define PING_DEADLINE_MS    22000
+/* From the connection; the TCP loop checks every 500 ms, and the websocket exit joins
+ * its ipc thread (up to 500 ms) */
+#define PING_CLOSE_MIN_MS   (PING_TIMEOUT_MS - 200)
+#define PING_CLOSE_MAX_MS   (PING_TIMEOUT_MS + 1500 + TSAN_EXIT_MS)
+#define STUCK_GRACE_MS      1000
+#define LONG_GRACE_MS       20000
+#define CLOSEREQ_AFTER_MS   400
+/* From the CLOSEREQ: the websocket loop wakes at the deadline, the TCP loop on its next
+ * 500 ms pass */
+#define STUCK_CLOSE_MIN_MS  (STUCK_GRACE_MS - 50)
+#define STUCK_WS_MAX_MS     (STUCK_GRACE_MS + 300 + TSAN_EXIT_MS)
+#define STUCK_TCP_MAX_MS    (STUCK_GRACE_MS + 700 + TSAN_EXIT_MS)
+#define CAPTURE_MAX_MS      30000
+
 /* Helper side */
 
 static int open_calls = 0;
+static int helper_mode = -1;
+
+static int deadline_mode(int mode) {
+    return mode == MODE_PING_SILENT || mode == MODE_CLOSE_STUCK || mode == MODE_PING_CLOSING;
+}
 
 static int test_probe_cb(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         char *msg, char **uuid, cf_params_interface_t **ret_interface,
@@ -80,16 +132,37 @@ static int test_open_cb(kis_capture_handler_t *caph, uint32_t seqno, char *defin
     open_calls++;
     *dlt = 0;
 
+    if (deadline_mode(helper_mode)) {
+        *uuid = strdup("5FE308BD-0000-0000-0000-020000000001");
+        snprintf(msg, STATUS_MAX, "test open ok");
+        return 1;
+    }
+
     snprintf(msg, STATUS_MAX, "test open failure %d", open_calls);
     return -1;
+}
+
+static uint64_t now_ms(void);
+
+/* Ignores any close request; only the loop's deadlines or the server end it */
+static void test_capture_cb(kis_capture_handler_t *caph) {
+    uint64_t start = now_ms();
+
+    while (!caph->shutdown && now_ms() - start < CAPTURE_MAX_MS)
+        usleep(10000);
 }
 
 /* Set in the helper, so a capture process its retry monitor starts by running this
  * binary again runs the helper too */
 #define ENV_HELPER "RFO_HELPER"
+#define ENV_MODE "RFO_MODE"
 
 static void run_helper_main(int argc, char **argv) {
     kis_capture_handler_t *caph;
+    const char *m = getenv(ENV_MODE);
+    int rv;
+
+    helper_mode = m != NULL ? atoi(m) : -1;
 
     caph = cf_handler_init("remotefailtest");
     if (caph == NULL)
@@ -97,24 +170,37 @@ static void run_helper_main(int argc, char **argv) {
 
     cf_handler_set_probe_cb(caph, test_probe_cb);
     cf_handler_set_open_cb(caph, test_open_cb);
+    if (deadline_mode(helper_mode))
+        cf_handler_set_capture_cb(caph, test_capture_cb);
 
     if (cf_handler_parse_opts(caph, argc, argv) != 2)
         _exit(101);
 
     cf_handler_remote_capture(caph);
-    cf_handler_loop(caph);
+
+    /* Over the 10 s the framework asks for, so the ping timeout comes first */
+    if (helper_mode == MODE_CLOSE_STUCK)
+        cf_handler_set_close_grace(caph, STUCK_GRACE_MS);
+    else if (helper_mode == MODE_PING_CLOSING)
+        cf_handler_set_close_grace(caph, LONG_GRACE_MS);
+
+    rv = cf_handler_loop(caph);
+    fprintf(stderr, "rfo loop rv %d\n", rv);
     cf_handler_shutdown(caph);
 
     /* The framework leaves the websocket context to process exit */
     _exit(open_calls);
 }
 
-static void run_helper(int port, int use_tcp, int retry) {
-    char connect[64];
+static void run_helper(int port, int use_tcp, int mode) {
+    char connect[64], ms[16];
     char *argv[12];
     int argc = 0;
+    int retry = mode == MODE_RETRY;
 
     setenv(ENV_HELPER, "1", 1);
+    snprintf(ms, sizeof(ms), "%d", mode);
+    setenv(ENV_MODE, ms, 1);
 
     snprintf(connect, sizeof(connect), "127.0.0.1:%d", port);
 
@@ -260,6 +346,21 @@ static size_t v3_openreq(uint8_t *buf, size_t buf_sz, uint32_t seqno) {
     return sizeof(*f) + body;
 }
 
+/* A command with no content, such as CLOSEREQ */
+static size_t v3_empty(uint8_t *buf, uint16_t type, uint32_t seqno) {
+    kismet_external_frame_v3_t *f = (kismet_external_frame_v3_t *) buf;
+
+    memset(buf, 0, sizeof(*f));
+    f->signature = htonl(KIS_EXTERNAL_PROTO_SIG);
+    f->v3_sentinel = htons(KIS_EXTERNAL_V3_SIG);
+    f->v3_version = htons(3);
+    f->length = htonl(0);
+    f->pkt_type = htons(type);
+    f->seqno = htonl(seqno);
+
+    return sizeof(*f);
+}
+
 /* Unmasked binary frame, as a server sends */
 static size_t ws_wrap(const uint8_t *in, size_t len, uint8_t *out) {
     size_t h = 0;
@@ -286,7 +387,22 @@ struct case_result {
     int reconnected;
     int close_frame;
     int newsource;
+    /* The deadline modes, on the monotonic clock */
+    uint64_t t_accept;
+    uint64_t t_opened;
+    uint64_t t_closereq;
+    uint64_t t_closed;
+    int sent_closereq;
 };
+
+static int send_closereq(int fd, int use_ws) {
+    uint8_t frame[64], wire[128];
+    size_t flen = v3_empty(frame, KIS_EXTERNAL_V3_KDS_CLOSEREQ, 200);
+
+    if (use_ws)
+        return send_all(fd, wire, ws_wrap(frame, flen, wire));
+    return send_all(fd, frame, flen);
+}
 
 static int send_openreq(int fd, int use_ws, uint32_t seqno, int count) {
     uint8_t frame[256], wire[1024];
@@ -371,6 +487,7 @@ static int handle_v3(int fd, int use_ws, int mode, const uint8_t *f, size_t len,
     } else if (cmd == KIS_EXTERNAL_V3_KDS_OPENREPORT) {
         res->reports++;
         if (res->reports == 1) {
+            res->t_opened = now_ms();
             res->report_code = ntohs(h->code);
             res->report_seqno = report_seqno(h->data, len - sizeof(*h));
 
@@ -383,20 +500,31 @@ static int handle_v3(int fd, int use_ws, int mode, const uint8_t *f, size_t len,
     return 0;
 }
 
-/* Pull whole v3 frames out of the stream (TCP) or out of each websocket message */
+/* Pull whole v3 frames out of the stream (TCP) or out of each websocket message; the
+ * close deadline modes send CLOSEREQ once the source has been open CLOSEREQ_AFTER_MS */
 static int serve_connection(int fd, int use_ws, int mode, struct case_result *res) {
     uint8_t buf[65536];
     size_t used = 0;
     int sent_open = 0;
     uint64_t open_at = 0;
     uint64_t start = now_ms();
+    uint64_t deadline = mode == MODE_PING_SILENT || mode == MODE_PING_CLOSING ?
+        PING_DEADLINE_MS : CASE_DEADLINE_MS;
 
-    while (now_ms() - start < CASE_DEADLINE_MS) {
+    while (now_ms() - start < deadline) {
         struct pollfd pfd = { fd, POLLIN, 0 };
         ssize_t r;
         size_t pos = 0;
 
-        if (poll(&pfd, 1, 100) <= 0)
+        if ((mode == MODE_CLOSE_STUCK || mode == MODE_PING_CLOSING) && res->reports > 0 &&
+                !res->sent_closereq && now_ms() - res->t_opened >= CLOSEREQ_AFTER_MS) {
+            if (send_closereq(fd, use_ws) < 0)
+                return -1;
+            res->sent_closereq = 1;
+            res->t_closereq = now_ms();
+        }
+
+        if (poll(&pfd, 1, 10) <= 0)
             continue;
 
         r = recv(fd, buf + used, sizeof(buf) - used, 0);
@@ -404,6 +532,7 @@ static int serve_connection(int fd, int use_ws, int mode, struct case_result *re
             continue;
         if (r <= 0) {
             res->closed = 1;
+            res->t_closed = now_ms();
             res->close_ms = sent_open ? now_ms() - open_at : 0;
             return 0;
         }
@@ -449,6 +578,7 @@ static int serve_connection(int fd, int use_ws, int mode, struct case_result *re
 
                 if (opcode == 0x8) {
                     res->closed = 1;
+                    res->t_closed = now_ms();
                     res->close_frame = 1;
                     res->close_ms = sent_open ? now_ms() - open_at : 0;
                     return 0;
@@ -544,8 +674,75 @@ static const char *mode_name(int mode) {
             return "short frame";
         case MODE_SHORT_V2:
             return "short v2";
+        case MODE_PING_SILENT:
+            return "ping silent";
+        case MODE_CLOSE_STUCK:
+            return "close stuck";
+        case MODE_PING_CLOSING:
+            return "ping timeout while closing";
         default:
             return "retry";
+    }
+}
+
+/* 1 when a line of the log starts with text */
+static int log_line_starts(const char *log, const char *text) {
+    const char *p = log;
+
+    while ((p = strstr(p, text)) != NULL) {
+        if (p == log || p[-1] == '\n')
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* The deadline modes: the loop's own ping timeout and close deadline, on either transport */
+static void check_deadline(int use_tcp, int mode, const struct case_result *res,
+        const char *helper_out) {
+    const char *r = strstr(helper_out, "rfo loop rv ");
+    int rv = 0;
+    int parsed = r != NULL && sscanf(r, "rfo loop rv %d", &rv) == 1;
+    long long from_accept = res->closed ? (long long) (res->t_closed - res->t_accept) : -1;
+    long long from_closereq = res->closed && res->sent_closereq ?
+        (long long) (res->t_closed - res->t_closereq) : -1;
+
+    fprintf(stderr, "%s %s: opened %d, closed %d (close frame %d) at +%lld ms from the connection, "
+            "+%lld ms from the CLOSEREQ, loop rv %d, open calls %d\n", use_tcp ? "tcp" : "ws",
+            mode_name(mode), res->reports, res->closed, res->close_frame, from_accept,
+            from_closereq, rv, res->open_calls);
+
+    CHECK(res->reports == 1);
+    CHECK(res->open_calls == 1);
+    CHECK(res->closed);
+    CHECK(parsed);
+
+    if (mode == MODE_CLOSE_STUCK) {
+        /* Spun down at the grace, which sends what's queued and closes normally */
+        CHECK(res->sent_closereq);
+        CHECK(from_closereq >= STUCK_CLOSE_MIN_MS &&
+                from_closereq < (use_tcp ? STUCK_TCP_MAX_MS : STUCK_WS_MAX_MS));
+        CHECK(strstr(helper_out, "did not finish its close within 1000 ms") != NULL);
+        CHECK(strstr(helper_out, "FATAL") == NULL);
+        CHECK(rv == 0);
+        if (!use_tcp) {
+            CHECK(res->close_frame);
+            CHECK(log_line_starts(helper_out, "Datasource exiting libwebsocket loop"));
+        }
+        return;
+    }
+
+    /* The ping timeout, during a close or not: fatal, -1, and no close frame */
+    CHECK(from_accept >= PING_CLOSE_MIN_MS && from_accept < PING_CLOSE_MAX_MS);
+    CHECK(strstr(helper_out, "did not get PING from Kismet for over 15 seconds") != NULL);
+    CHECK(strstr(helper_out, "did not finish its close") == NULL);
+    CHECK(rv == -1);
+    if (mode == MODE_PING_CLOSING)
+        CHECK(res->sent_closereq);
+    if (!use_tcp) {
+        CHECK(!res->close_frame);
+        CHECK(strstr(helper_out, "FATAL:  Datasource exiting libwebsocket loop") != NULL);
+        CHECK(!log_line_starts(helper_out, "Datasource exiting libwebsocket loop"));
     }
 }
 
@@ -606,7 +803,7 @@ static void run_case(int use_tcp, int mode) {
         close(lfd);
         if (helper_log != NULL)
             dup2(fileno(helper_log), STDERR_FILENO);
-        run_helper(ntohs(sin.sin_port), use_tcp, mode == MODE_RETRY);
+        run_helper(ntohs(sin.sin_port), use_tcp, mode);
     }
     CHECK(pid > 0);
     if (pid < 0) {
@@ -617,6 +814,7 @@ static void run_case(int use_tcp, int mode) {
     }
 
     fd = accept_peer(lfd, use_tcp, CASE_DEADLINE_MS);
+    res.t_accept = now_ms();
     CHECK(fd >= 0);
     if (fd >= 0) {
         serve_connection(fd, !use_tcp, mode, &res);
@@ -637,6 +835,11 @@ static void run_case(int use_tcp, int mode) {
 
     res.open_calls = wait_child(pid);
     read_helper_log(helper_log, helper_out, sizeof(helper_out));
+
+    if (deadline_mode(mode)) {
+        check_deadline(use_tcp, mode, &res, helper_out);
+        return;
+    }
 
     fprintf(stderr, "%s %s: reports %d code %d seqno %u closed %d (close frame %d) after %llu ms, "
             "open calls %d, reconnected %d\n", use_tcp ? "tcp" : "ws", mode_name(mode),
@@ -682,21 +885,50 @@ static void run_case(int use_tcp, int mode) {
         CHECK(res.open_calls == 1);
 }
 
+/* { use_tcp, mode }, numbered from 0 for the command line */
+static const int run_cases[][2] = {
+    { 0, MODE_PIPELINED },
+    { 0, MODE_SEPARATE },
+    { 0, MODE_RETRY },
+    { 0, MODE_PEER_CLOSE },
+    { 0, MODE_SHORT_FRAME },
+    { 0, MODE_SHORT_V2 },
+    { 1, MODE_PIPELINED },
+    { 1, MODE_SEPARATE },
+    { 1, MODE_RETRY },
+    { 0, MODE_PING_SILENT },
+    { 1, MODE_PING_SILENT },
+    { 0, MODE_CLOSE_STUCK },
+    { 1, MODE_CLOSE_STUCK },
+    { 0, MODE_PING_CLOSING },
+    { 1, MODE_PING_CLOSING },
+};
+#define CASE_COUNT ((long) (sizeof(run_cases) / sizeof(run_cases[0])))
+
 int main(int argc, char **argv) {
+    long c;
+    int i;
+
     if (getenv(ENV_HELPER) != NULL)
         run_helper_main(argc, argv);
 
     signal(SIGPIPE, SIG_IGN);
 
-    run_case(0, MODE_PIPELINED);
-    run_case(0, MODE_SEPARATE);
-    run_case(0, MODE_RETRY);
-    run_case(0, MODE_PEER_CLOSE);
-    run_case(0, MODE_SHORT_FRAME);
-    run_case(0, MODE_SHORT_V2);
-    run_case(1, MODE_PIPELINED);
-    run_case(1, MODE_SEPARATE);
-    run_case(1, MODE_RETRY);
+    if (argc > 1) {
+        for (i = 1; i < argc; i++) {
+            char *end = NULL;
+
+            c = strtol(argv[i], &end, 10);
+            if (end == argv[i] || *end != 0 || c < 0 || c >= CASE_COUNT) {
+                fprintf(stderr, "remote_failed_open_test: no case '%s'\n", argv[i]);
+                return 2;
+            }
+            run_case(run_cases[c][0], run_cases[c][1]);
+        }
+    } else {
+        for (c = 0; c < CASE_COUNT; c++)
+            run_case(run_cases[c][0], run_cases[c][1]);
+    }
 
     if (failures) {
         fprintf(stderr, "remote_failed_open_test: %d failures\n", failures);
