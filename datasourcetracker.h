@@ -536,6 +536,13 @@ protected:
     unsigned long database_open_evt_id;
     std::atomic<bool> database_logging{false};
 
+    // Repeats of the warning for a local definition with strays (config_definition_stray_message):
+    // config sources probe again and the API can be asked again.  The mutex is a leaf, taken
+    // alone, with nothing logged under it.
+    kis_mutex definition_warning_mutex{"datasource_tracker definition warnings"};
+    kis_repeat_log_registry definition_warning_gates;
+    void warn_definition_strays(const std::string& in_definition);
+
     // Staggered launch groups for configured sources; stopped and joined before shutdown
     // closes the sources, and declared last so they're gone before anything they use
     std::mutex launch_threads_mutex;

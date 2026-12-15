@@ -189,9 +189,11 @@ kis_repeat_log_registry::entry& kis_repeat_log_registry::find_or_add(std::string
         entries_.erase(oldest);
     }
 
-    const kis_repeat_log_gate g{interval_s_, stable_s_};
+    entry e;
+    e.gates.fill(kis_repeat_log_gate{interval_s_, stable_s_});
+    e.touched_s = now_s;
 
-    return entries_.emplace(std::string{key}, entry{{g, g, g, g}, now_s}).first->second;
+    return entries_.emplace(std::string{key}, std::move(e)).first->second;
 }
 
 std::optional<uint64_t> kis_repeat_log_registry::due(std::string_view key, kis_repeat_gate_kind kind,

@@ -23,6 +23,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -416,8 +417,17 @@ static void check_readers(const std::string& in) {
     CHECK_IN(master::open_gps(in) == moved::open_gps(in), in);
     CHECK_IN(master::redact_source_definition(in) == moved::redact_source_definition(in), in);
 
-    // The shared redaction (T-273) is master's made printable, plus userinfo in values and names
-    if (in.find("://") == std::string::npos && in.find('@') == std::string::npos)
+    // The shared redaction (T-273) is master's made printable, plus userinfo in values and names,
+    // and since T-371 strays after a secret option and secret names a stray was read into
+    // (definition_test checks those)
+    const auto d = config_definition::from_line(in);
+    const bool stray_secret = d.stray_count() > d.strays().size() ||
+        std::any_of(d.strays().begin(), d.strays().end(), [](const config_definition_stray& s) { return s.after_secret; }) ||
+        std::any_of(d.elements().begin(), d.elements().end(), [](const opt_pair& o) {
+                return o.opt.find(',') != std::string::npos && config_definition_secret_option(o.opt) != secret_opt(o.opt);
+            });
+
+    if (in.find("://") == std::string::npos && in.find('@') == std::string::npos && !stray_secret)
         CHECK_IN(config_definition_redacted(in) == config_definition_display(master::redact_source_definition(in)), in);
     CHECK_IN(master::create_gps_type(in) == moved::create_gps_type(in), in);
     CHECK_IN(master::alerts_startup(in) == moved::alerts_startup(in), in);

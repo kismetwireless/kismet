@@ -68,6 +68,7 @@ test/config_definition/definition_test
 test/config_definition/definition_fuzz
 test/config_definition/group_test
 test/config_definition/reader_test
+test/config_definition/stray_test
 test/alert_config/rate_test
 test/alert_config/rate_fuzz
 test/alert_config/names_lint_test

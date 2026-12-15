@@ -132,10 +132,16 @@ static void check_equivalent(const std::string& in) {
     CHECK_IN(is_printable_utf8(config_definition_redacted(in)), in);
     CHECK_IN(is_printable_utf8(config_definition_display_value(in)), in);
 
-    // Only a secret changes the text identifiers are computed from (the GPS UUID)
+    // Only a secret changes the text identifiers are computed from (the GPS UUID), counting a
+    // stray after a secret option (the corpus has no more strays than strays() keeps)
+    CHECK_IN(d.stray_count() == d.strays().size(), in);
+
     const bool secret = in.find('@') != std::string::npos ||
         std::any_of(opts.begin(), opts.end(), [](const opt_pair& o) {
                 return !o.val.empty() && config_definition_secret_option(o.opt);
+            }) ||
+        std::any_of(d.strays().begin(), d.strays().end(), [](const config_definition_stray& s) {
+                return s.after_secret && s.token.len > 0;
             });
 
     if (!secret)
@@ -367,6 +373,82 @@ static void test_secret_options() {
     for (const auto& s : {"", "name", "uuid", "keys", "keyword", "monkey", "_key", "type", "channels", "uri", "_pw", "_pass",
             "passive", "bypass", "pwr", "tls_keyfile", "tls_certfile", "tls_ca_file"})
         CHECK_IN(!config_definition_secret_option(s), std::string{s});
+
+    // A name a stray was read into ("19,key" from protocols=3,19,key=v): any part of it
+    for (const auto& s : {"19,key", "19,KEY", ",pass", "a,b,pw", "19,wpa_key", "key,19", "a,,pass", "x,tls_keyfile_pw",
+            "19,password", "1,2,3,psk"})
+        CHECK_IN(config_definition_secret_option(s), std::string{s});
+
+    for (const auto& s : {"19,keyword", "monkey,x", "19,name", ",", ",,", "19,", "_key,a", "passive,19"})
+        CHECK_IN(!config_definition_secret_option(s), std::string{s});
+}
+
+// Unquoted lists next to secret options (T-371): neither the key after a stray nor the rest of
+// an unquoted secret value shows
+static void test_stray_redaction() {
+    const auto r = config_definition_redacted;
+    const auto s = config_definition_secrets_redacted;
+
+    CHECK(r("x:protocols=3,19,key=SECRETX") == "x:protocols=3,19,key=<redacted>");
+    CHECK(r("x:protocols=3,19,pass=SECRETX,name=n") == "x:protocols=3,19,pass=<redacted>,name=n");
+    CHECK(r("mqtt:password=ab,cd,name=x") == "mqtt:password=<redacted>,<redacted>,name=x");
+    CHECK(r("mqtt:password=ab,cd") == "mqtt:password=<redacted>");
+    CHECK(r("mqtt:password=ab,cd,ef,name=x") == "mqtt:password=<redacted>,<redacted>,name=x");
+    CHECK(r("mqtt:password=\"a,b\",cd,name=x") == "mqtt:password=<redacted>,<redacted>,name=x");
+    CHECK(r("mqtt:password=,cd,name=x") == "mqtt:password=<redacted>,<redacted>,name=x");
+    CHECK(r("mqtt:tls_keyfile_pw=ab,cd,topic=t") == "mqtt:tls_keyfile_pw=<redacted>,<redacted>,topic=t");
+
+    CHECK(s("x:protocols=3,19,key=SECRETX") == "x:protocols=3,19,key=<redacted>");
+    CHECK(s("mqtt:password=ab,cd") == "mqtt:password=<redacted>,<redacted>");
+    CHECK(s("mqtt:password=ab,cd,ef,name=x") == "mqtt:password=<redacted>,<redacted>,name=x");
+    CHECK(s("mqtt:password=,cd") == "mqtt:password=,<redacted>");
+    CHECK(s("gpsd:PassWord=\"a,b\",x,=v") == "gpsd:PassWord=<redacted>,<redacted>,=v");
+
+    // A key after a stray after a secret: both redacted, the strays as one run
+    CHECK(s("x:password=a,19,key=b,c,name=n") == "x:password=<redacted>,<redacted>,key=<redacted>,<redacted>,name=n");
+
+    // What a stray after a secret holds decides nothing else, unless it is a secret name itself:
+    // then the option it was read into is secret, as anywhere else ("19,key")
+    CHECK(s("x:password=a,foo,name=v") == "x:password=<redacted>,<redacted>,name=v");
+    CHECK(s("x:password=a,foo,name=v") == s("x:password=a,b@c:d,name=v"));
+    CHECK(r("x:password=a,foo,name=v") == r("x:password=a,zz9,name=v"));
+    CHECK(s("x:password=a,key,name=v") == "x:password=<redacted>,<redacted>,name=<redacted>");
+    CHECK(r("x:password=a,key,name=v") == "x:password=<redacted>,<redacted>,name=<redacted>");
+
+    // Strays after other options, and keys with no stray, stay as they were
+    CHECK(s("x:channels=1,6,11") == "x:channels=1,6,11");
+    CHECK(s("x:a=1,19,b=2") == "x:a=1,19,b=2");
+    CHECK(r("x:channels=1,6,11,name=w") == "x:channels=1,6,11,name=w");
+}
+
+// Masking a stray never shrinks the userinfo span across options: the '@' or :// it holds still
+// ends or starts the span (round-1 audit Medium)
+static void test_stray_uri_span() {
+    const auto r = config_definition_redacted;
+    const auto s = config_definition_secrets_redacted;
+
+    CHECK(s("src:uri=http://user:p1,password=s,x@host") == "src:uri=http://<redacted>");
+    CHECK(r("src:uri=http://user:p1,password=s,x@host") == "src:uri=http://<redacted>");
+    CHECK(s("src:uri=http://user:p1,p2,password=s,z@h") == "src:uri=http://<redacted>");
+    CHECK(r("src:uri=http://user:p1,p2,password=s,z@h") == "src:uri=http://<redacted>");
+    CHECK(s("src:uri=http://user:p1,p2,password=s,z@h,name=n") == "src:uri=http://<redacted>,name=n");
+    CHECK(r("src:uri=http://user:p1,p2,password=s,z@h,name=n") == "src:uri=http://<redacted>,name=n");
+    CHECK(s("src:uri=http://user:p1,p2,password=s,z@h,b=c") == "src:uri=http://<redacted>,b=c");
+    CHECK(r("src:uri=http://user:p1,p2,password=s,z@h,b=c") == "src:uri=http://<redacted>,b=c");
+    CHECK(s("src:password=a,http://user:pw,name=foo@bar") == "src:password=<redacted>,<redacted>@bar");
+    CHECK(r("src:password=a,http://user:pw,name=foo@bar") == "src:password=<redacted>");
+
+    // The value of a name a stray was read into ("19,key") counts as a stray does
+    CHECK(s("src:a=http://u:p,19,key=x@h") == "src:a=http://<redacted>");
+    CHECK(r("src:a=http://u:p,19,key=x@h") == "src:a=http://<redacted>");
+
+    for (const auto& l : {"src:uri=http://user:p1,password=s,x@host", "src:uri=http://user:p1,p2,password=s,z@h,b=c",
+            "src:password=a,http://user:pw,name=foo@bar", "src:a=http://u:p,19,key=x@h"}) {
+        for (const auto& out : {s(l), r(l)}) {
+            CHECK_IN(out.find("user") == std::string::npos && out.find("u:p") == std::string::npos, std::string{l});
+            CHECK_IN(out.find("p1") == std::string::npos && out.find("p2") == std::string::npos, std::string{l});
+        }
+    }
 }
 
 static void test_redaction() {
@@ -461,7 +543,7 @@ static void test_secrets_redacted() {
 
     // Secret values, in place, with the rest kept as written (quotes, case, empty options)
     CHECK(s("gpsd:host=h,password=hunter2,port=1") == "gpsd:host=h,password=<redacted>,port=1");
-    CHECK(s("gpsd:PassWord=\"a,b\",x,=v") == "gpsd:PassWord=<redacted>,x,=v");
+    CHECK(s("gpsd:PassWord=\"a,b\",x,=v") == "gpsd:PassWord=<redacted>,<redacted>,=v");
     CHECK(s("gpsd:password=\"a,b") == "gpsd:password=<redacted>");
     CHECK(s("x:tls_keyfile_pw=k,api_key=v,key=w,keys=z") == "x:tls_keyfile_pw=<redacted>,api_key=<redacted>,key=<redacted>,keys=z");
     CHECK(s("x:uri=tcp://user:pw@192.0.2.1:2947/p,n=1") == "x:uri=tcp://<redacted>@192.0.2.1:2947/p,n=1");
@@ -519,6 +601,8 @@ int main() {
     test_secret_options();
     test_redaction();
     test_secrets_redacted();
+    test_stray_redaction();
+    test_stray_uri_span();
     test_display_value();
 
     if (failures) {

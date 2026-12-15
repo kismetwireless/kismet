@@ -76,6 +76,41 @@ struct config_definition_entry {
 
 struct config_definition_set;
 
+// Stray text a message may echo is 1 to this many of [A-Za-z0-9._+-]
+inline constexpr size_t max_config_stray_text_len = 32;
+
+// Strays a definition keeps for its message; the rest are only counted
+inline constexpr size_t max_config_strays = 4;
+
+// A piece of a definition's options text a stray's message may name
+struct config_definition_text_ref {
+    // Its first max_config_stray_text_len + 1 bytes, so a longer one is seen as too long
+    std::string text;
+    // Where it starts in options_text(), and its whole length
+    size_t at = 0;
+    size_t len = 0;
+};
+
+// A ','-separated element of the options with no '=', or an empty one (",,").  string_to_opts
+// drops it at the end of the options, and elsewhere reads it as the start of the next option's
+// name: "a=1,19,b=2" sets a=1 and "19,b"=2, so b is never set.
+struct config_definition_stray {
+    config_definition_text_ref token;
+    // Strays between the same two options (or after the last one) share a run number
+    size_t run = 0;
+    // The option it follows: the part of its name after any ',' (the name the user meant), and
+    // its value as written; has_after is false at the start of the options
+    bool has_after = false;
+    config_definition_text_ref after;
+    config_definition_text_ref after_value;
+    // That option's whole name is a secret option (config_definition_secret_option)
+    bool after_secret = false;
+    // The name of the option it became part of: the part after the last ','; trailing when
+    // nothing follows and it was dropped
+    bool trailing = false;
+    config_definition_text_ref swallowed;
+};
+
 class config_definition {
 public:
     enum class origin : uint8_t { line, group };
@@ -102,6 +137,11 @@ public:
 
     // The definition to hand to the code that opens it
     const std::string& line() const { return line_text; }
+
+    // The first max_config_strays elements with no '=' (config_definition_stray), in order,
+    // and how many there are in all.  The split above is unchanged by them.
+    const std::vector<config_definition_stray>& strays() const { return stray_list; }
+    size_t stray_count() const { return stray_total; }
 
     // The three ways readers look options up: the first match with the key as given
     // (fetch_opt), every match of the lowercased key against the names as written
@@ -141,12 +181,16 @@ private:
 
     config_definition() = default;
 
+    void find_strays();
+
     std::string line_text;
     std::string header_text;
     std::string options_raw;
     bool options_present = false;
     bool options_ok = true;
     std::vector<opt_pair> option_elements;
+    std::vector<config_definition_stray> stray_list;
+    size_t stray_total = 0;
 
     origin def_origin = origin::line;
     std::string group_label;
@@ -165,24 +209,52 @@ struct config_definition_set {
 };
 
 // An option name that may hold a secret: password, passwd, secret, token, psk, apikey or
-// api_key anywhere in it, or key and *_key, in any case
+// api_key anywhere in it, or key and *_key, in any case; in a name holding ',' (a stray read
+// into it, "19,key"), any ','-separated part of it as well
 bool config_definition_secret_option(const std::string& in_name);
 
-// A definition for logs, messages and API output: secret options become <redacted>, as does
-// userinfo in a value (from the first :// to the last '@' in the value, or everything before
-// the last '@' when there's no :// before it and that part holds a ':', user:pass@host),
-// everything before the last '@' in an option name, and everything from the first :// in the
-// line to its last '@' outside secret values (a password holding ',' or '='); options keep the
-// order written, and the text is made printable with munge_to_display.  Options that don't
-// split show as <redacted>.
+// A definition for logs, messages and API output: secret options become <redacted>, as do
+// strays (config_definition_stray) after a secret option, which may be the rest of an unquoted
+// value, and userinfo in a value (from the first :// to the last '@' in the value, or
+// everything before the last '@' when there's no :// before it and that part holds a ':',
+// user:pass@host), everything before the last '@' in an option name, and everything from the
+// first :// in the line to its last '@' outside secret values, searched both with and without
+// the strays after secret options and the values of names a stray was read into (a password
+// holding ',' or '='); options keep the order written, and the text is made printable with
+// munge_to_display.  Options that don't split show as <redacted>.
 std::string config_definition_redacted(const std::string& in_line);
 
 // The definition as written with only the secrets config_definition_redacted() removes replaced
 // by <redacted> (each run of adjacent ones as one); every other byte is kept, so a definition
-// with no secret option value and no userinfo (as above) comes back unchanged, and the result
-// doesn't depend on any secret value.  For identifiers computed from a definition, which must
-// not change for those.
+// with no secret option value, no stray after a secret option and no userinfo (as above) comes
+// back unchanged, and the result doesn't depend on the value of an option whose whole name is
+// secret (an '@', ':' or '/' in a stray after one, or in the value of a name secret only
+// through a stray, may still bound userinfo as above).  For identifiers computed from a
+// definition, which must not change for those.
 std::string config_definition_secrets_redacted(const std::string& in_line);
+
+// Messages about strays are at most this long, hint included
+inline constexpr size_t max_config_stray_message_len = 640;
+
+// Where to quote a definition, for the hint of a stray's message: a shell drops the quotes
+// around a value
+inline constexpr std::string_view config_definition_local_quote_hint{
+    "on a command line, put the whole definition in single quotes"};
+inline constexpr std::string_view config_definition_remote_quote_hint{
+    "in the remote capture's --source, put the whole definition in single quotes"};
+
+// A warning naming a definition's strays, or empty when it has none: which were dropped or
+// read into another option's name, how to quote the value, then in_hint (where to quote it).
+// Stray text, option names and values are echoed only when they are 1-32 of [A-Za-z0-9._+-],
+// and never after a secret option, where config_definition_secrets_redacted() removes any byte
+// of them, or before the last '@' of userinfo in the options (as
+// config_definition_display_value); otherwise they show as <not shown>.
+std::string config_definition_stray_message(const config_definition& in_def, std::string_view in_hint);
+
+// A definition's name for a message: its name= option, else its header, with userinfo
+// redacted as config_definition_display_value() does, then cut to max_config_stray_text_len * 2
+// bytes and made printable
+std::string config_definition_message_name(const config_definition& in_def);
 
 // A name from a definition (a source or GPS name, a type) for the API and messages: valid
 // printable UTF-8 is kept as it is, anything else escaped (munge_to_display)

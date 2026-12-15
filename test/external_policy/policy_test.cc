@@ -822,6 +822,43 @@ static void test_remote_alert_limit() {
     CHECK(raised == 2);
 }
 
+// The definition warning's gate (T-371) is its own: a warning held back doesn't hold back an
+// error of the same key, nor the other way round, and it is kept across reconnects like them
+static void test_definition_warning_gate() {
+    kis_repeat_log_registry r;
+    const std::string warn = "'19' after protocols= has no '='";
+
+    CHECK(r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn, 100) == std::optional<uint64_t>(0));
+    CHECK(!r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn, 110));
+    CHECK(!r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn, 120));
+
+    for (const auto k : {kis_repeat_gate_kind::error_line, kis_repeat_gate_kind::source_error,
+            kis_repeat_gate_kind::connect_error, kis_repeat_gate_kind::helper_error}) {
+        CHECK(r.due("uuid:a", k, warn, 121) == std::optional<uint64_t>(0));
+        CHECK(!r.due("uuid:a", k, warn, 122));
+    }
+
+    CHECK(!r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn, 130));
+
+    // Another key, or another warning, is logged at once
+    CHECK(r.due("uuid:b", kis_repeat_gate_kind::definition_warning, warn, 130) == std::optional<uint64_t>(0));
+    CHECK(r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn + "x", 131) == std::optional<uint64_t>(0));
+
+    // After the interval, the line carries the count held back for that warning
+    CHECK(r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn, 200) == std::optional<uint64_t>(0));
+    CHECK(!r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn, 201));
+    CHECK(r.due("uuid:a", kis_repeat_gate_kind::definition_warning, warn, 261) == std::optional<uint64_t>(1));
+
+    // An entry holding only a warning count isn't dropped as idle
+    kis_repeat_log_registry small{4};
+    CHECK(small.due("k0", kis_repeat_gate_kind::definition_warning, warn, 10) == std::optional<uint64_t>(0));
+    CHECK(small.due("k1", kis_repeat_gate_kind::definition_warning, warn, 10) == std::optional<uint64_t>(0));
+    CHECK(!small.due("k1", kis_repeat_gate_kind::definition_warning, warn, 11));
+    CHECK(small.due("k2", kis_repeat_gate_kind::error_line, "e", 80) == std::optional<uint64_t>(0));
+    CHECK(small.size() == 2);
+    CHECK(small.due("k1", kis_repeat_gate_kind::definition_warning, warn, 81) == std::optional<uint64_t>(1));
+}
+
 int main() {
     test_commands();
     test_routes();
@@ -837,6 +874,7 @@ int main() {
     test_remote_repeat_key();
     test_repeat_registry_threads();
     test_remote_alert_limit();
+    test_definition_warning_gate();
 
     if (failures != 0) {
         fprintf(stderr, "%d failures\n", failures);
