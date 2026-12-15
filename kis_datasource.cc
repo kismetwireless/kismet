@@ -1140,13 +1140,14 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
     if (!stray_warning.empty())
         stray_repeat = repeat_due(kis_repeat_gate_kind::definition_warning, stray_warning);
 
-    // A remote restarted with other hop options was re-specified there; it decides afresh.
-    // Compared by this definition's own options: the merged ones keep options an earlier
-    // definition had and this one dropped.
+    // A remote restarted with other hop options was re-specified there; it decides afresh
     if (datasource_channel_lock::hop_options_changed(previous_hop_opts, parsed_hop_opts))
         clear_channel_request();
 
-    if (has_definition_opt("metagps")) {
+    // A reconnect without metagps= stops stamping the meta GPS an earlier connect attached
+    if (!has_definition_opt("metagps")) {
+        clear_device_gps();
+    } else {
         auto gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
         auto metaname = get_definition_opt("metagps");
 
@@ -1634,43 +1635,31 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
 
     set_int_source_interface(def.header());
 
+    // This definition's options replace the last one's; lowercased names, the last of a
+    // repeated option wins.  Only the server's appends and overrides outlive a reparse, so a
+    // remote reconnecting with fewer options opens with only those.
+    std::map<std::string, std::string> opts;
+
     // If there's no ':' then there are no options
     if (!def.has_options()) {
         set_source_name(def.header());
     } else {
-        // Blow up if we fail parsing
+        // Blow up if we fail parsing; the previous options stay
         if (!def.options_split())
             return false;
 
-        // Merged into the keyed dictionary other elements of the DS use; lowercased names,
-        // the last of a repeated option wins, and options from an earlier definition stay
-        for (const auto& [k, v] : def.last_wins_map())
-            source_definition_opts[k] = v;
+        opts = def.last_wins_map();
     }
 
-    // Append and override
-    for (const auto& o : source_append_opts) {
-        if (source_definition_opts.find(o.first) == source_definition_opts.end()) {
-            source_definition_opts[o.first] = o.second;
-        }
-    }
+    // Appends fill in what the definition didn't set, overrides always win
+    for (const auto& o : source_append_opts)
+        opts.emplace(o.first, o.second);
 
-    for (const auto& o : source_override_opts) {
-        source_definition_opts[o.first] = o.second;
-    }
+    for (const auto& o : source_override_opts)
+        opts[o.first] = o.second;
 
-    // The same fold over this definition alone, without what earlier ones left in the merge
-    {
-        auto fresh = def.has_options() ? def.last_wins_map() : std::map<std::string, std::string>{};
-
-        for (const auto& o : source_append_opts)
-            fresh.emplace(o.first, o.second);
-
-        for (const auto& o : source_override_opts)
-            fresh[o.first] = o.second;
-
-        parsed_hop_opts = datasource_channel_lock::hop_options(fresh);
-    }
+    source_definition_opts = std::move(opts);
+    parsed_hop_opts = datasource_channel_lock::hop_options(source_definition_opts);
 
     set_int_source_definition(generate_source_definition());
 
