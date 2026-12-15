@@ -294,6 +294,18 @@ static void test_restore_attempts() {
     CHECK(e.attempt(8));
 }
 
+// T-391: the hop group re-split for a capture tool that never syncs must not hop a source set to
+// a fixed channel since its first split
+static void test_resplit_allowed() {
+    CHECK(!resplit_allowed(kind::fixed, false));
+    CHECK(!resplit_allowed(kind::fixed, true));
+    CHECK(resplit_allowed(kind::hop, true));
+    CHECK(resplit_allowed(kind::none, true));
+    CHECK(!resplit_allowed(kind::none, false));
+    CHECK(!resplit_allowed(kind::hop, false));
+    static_assert(!resplit_allowed(kind::fixed, true));
+}
+
 static void test_hop_options() {
     const std::map<std::string, std::string> opts{
         {"name", "a"}, {"channels", "1,6"}, {"uuid", "x"}, {"channel_hop", "true"}, {"CHANNEL", "11"}
@@ -322,6 +334,7 @@ int main() {
     test_restore_refusals();
     test_restore_attempts();
     test_hop_options();
+    test_resplit_allowed();
 
     if (failures != 0) {
         fprintf(stderr, "lock_test: %d failures\n", failures);

@@ -154,6 +154,8 @@ test/external_policy/policy_test
 test/external_error/error_text_test
 test/external_error/error_slot_test
 test/external_error/error_text_fuzz
+test/external_frame/frame_scan_test
+test/external_frame/frame_scan_fuzz
 test/datasource_channel_lock/lock_test
 test/external_listreport/listreport_test
 test/external_listreport/listreport_fuzz

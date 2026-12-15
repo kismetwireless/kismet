@@ -37,6 +37,7 @@
 #include "json_adapter.h"
 
 #include "kis_external.h"
+#include "kis_external_frame.h"
 #include "kis_external_frame_text.h"
 #include "kis_external_packet.h"
 #include "kis_external_policy.h"
@@ -86,10 +87,13 @@ std::string kis_external_ipc::remote_addresss() {
 // unread data in the stream with no read outstanding), so an ERROR sent before the tool
 // closed its end is already kept for the close reason
 void kis_external_io::handle_read_error(const boost::system::error_code& ec) {
+    // This connection's error, which fails the interface only while it is still its connection
+    const auto self = shared_from_this();
+
     if (ec.value() == boost::asio::error::operation_aborted) {
         if (!stopped_) {
             close();
-            interface_->trigger_close_error("IPC connection aborted");
+            interface_->trigger_close_error_if_io(self, "IPC connection aborted");
         }
 
         return;
@@ -99,14 +103,14 @@ void kis_external_io::handle_read_error(const boost::system::error_code& ec) {
         if (!stopped_) {
             close();
             stopped_ = true;
-            interface_->trigger_close_error("IPC connection closed");
+            interface_->trigger_close_error_if_io(self, "IPC connection closed");
         }
 
         return;
     }
 
     close();
-    interface_->trigger_close_error(fmt::format("IPC connection error: {}", ec.message()));
+    interface_->trigger_close_error_if_io(self, fmt::format("IPC connection error: {}", ec.message()));
 }
 
 int kis_external_io::dispatch_frames() {
@@ -116,43 +120,47 @@ int kis_external_io::dispatch_frames() {
 int kis_external_io::dispatch_frames(bool allow_pause) {
     size_t dispatched_bytes = 0;
     while (!stopped_ && rx_buf_.size() >= sizeof(kismet_external_frame_stub_t)) {
-        const auto frame = static_cast<const kismet_external_frame_stub_t *>(rx_buf_.data().data());
+        // Errors and closes raised for this frame act only on this connection; per frame, as
+        // a NEWSOURCE frame hands the connection to a datasource
+        kis_external_interface::conn_scope_guard scope(interface_.get(), shared_from_this());
 
-        if (kis_ntoh32(frame->signature) != KIS_EXTERNAL_PROTO_SIG) {
-            interface_->handle_frame_error(kis_external_frame_error::bad_signature, 0);
-            return -1;
+        const auto scan = kis_external_scan_frame(rx_buf_.data().data(), rx_buf_.size());
+
+        switch (scan.status) {
+            case kis_external_frame_status::need_more:
+                return 1;
+            case kis_external_frame_status::bad_signature:
+                interface_->handle_frame_error(kis_external_frame_error::bad_signature, 0);
+                return -1;
+            case kis_external_frame_status::oversized:
+                // The lines a peer got before the scanner: a frame the old reader would have
+                // buffered was refused by handle_packet as a command too large
+                if (static_cast<uint64_t>(scan.data_sz) + (scan.v2 ? sizeof(kismet_external_frame_v2_t) :
+                            sizeof(kismet_external_frame_v3_t)) - sizeof(kismet_external_frame_stub_t) <=
+                        MAX_EXTERNAL_FRAME_LEN)
+                    interface_->handle_peer_error(kis_external_peer_error::oversized_command,
+                            oversized_command_line, "command frame too large for buffer");
+                else
+                    interface_->handle_frame_error(kis_external_frame_error::oversized, scan.data_sz);
+                return -1;
+            case kis_external_frame_status::unknown_protocol:
+            case kis_external_frame_status::too_many_frames:
+                interface_->handle_peer_error(kis_external_peer_error::unknown_protocol, unknown_protocol_line,
+                        "Unsupported Kismet protocol");
+                return -1;
+            case kis_external_frame_status::complete:
+                break;
         }
 
-        const size_t data_sz = kis_ntoh32(frame->data_sz);
-        size_t total_length = data_sz;
-
-        const auto sentinel = kis_ntoh16(frame->proto_sentinel);
-        const auto version = kis_ntoh16(frame->proto_version);
-        const bool v2 = sentinel == KIS_EXTERNAL_V2_SIG && version == 2;
-        if (v2) {
-            total_length += sizeof(kismet_external_frame_v2_t);
-        } else if (sentinel == KIS_EXTERNAL_V3_SIG) {
-            total_length += sizeof(kismet_external_frame_v3_t);
-        }
-
-        // Test data_sz too; adding the header can wrap total_length on 32-bit
-        if (data_sz > MAX_EXTERNAL_FRAME_LEN ||
-                total_length < sizeof(kismet_external_frame_stub_t) ||
-                total_length - sizeof(kismet_external_frame_stub_t) > MAX_EXTERNAL_FRAME_LEN) {
-            interface_->handle_frame_error(kis_external_frame_error::oversized, data_sz);
-            return -1;
-        }
-
-        // Wait for the rest of the frame
-        if (rx_buf_.size() < total_length)
-            break;
+        const size_t total_length = scan.length;
+        const bool v2 = scan.v2;
 
         bool packet_report = false;
         const auto bytes = rx_buf_.data().data();
-        if (sentinel == KIS_EXTERNAL_V3_SIG && version == 3) {
+        if (!v2) {
             const auto v3_frame = static_cast<const kismet_external_frame_v3_t *>(bytes);
             packet_report = kis_ntoh16(v3_frame->pkt_type) == KIS_EXTERNAL_V3_KDS_PACKET;
-        } else if (v2) {
+        } else {
             const auto v2_frame = static_cast<const kismet_external_frame_v2_t *>(bytes);
             packet_report = std::memcmp(v2_frame->command, "KDSDATAREPORT", sizeof("KDSDATAREPORT")) == 0;
         }
@@ -273,6 +281,7 @@ void kis_external_ipc::write_impl() {
                     self->close();
 
                     _MSG_ERROR("Kismet external interface got an error writing to external IPC: {}", ec.message());
+                    kis_external_interface::conn_scope_guard scope(self->interface_.get(), self);
                     self->interface_->trigger_error("write failure");
 
                     return;
@@ -394,6 +403,7 @@ void kis_external_tcp::write_impl() {
 
                     self->close();
 
+                    kis_external_interface::conn_scope_guard scope(self->interface_.get(), self);
                     self->interface_->handle_peer_error(kis_external_peer_error::write_failed,
                             fmt::format("Kismet external interface got an error writing to external TCP: {}",
                                 ec.message()), "write failure");
@@ -442,6 +452,7 @@ void kis_external_ws::write_impl() {
 
                             // self->interface_->handle_packet(self->in_buf_);
 
+                            kis_external_interface::conn_scope_guard scope(self->interface_.get(), self);
                             self->interface_->handle_peer_error(kis_external_peer_error::write_failed,
                                     fmt::format("Kismet external interface got an error writing to ws callback: {}",
                                         errc.message()), "write failure");
@@ -574,6 +585,12 @@ void kis_external_interface::close_external_io(const std::shared_ptr<kis_externa
 
 
 void kis_external_interface::trigger_error(const std::string& in_error) {
+    // Raised by a frame of a connection: only that connection fails
+    if (auto io = conn_scope_io()) {
+        fail_connection(io, in_error);
+        return;
+    }
+
     // Don't loop if we're already stopped; one test and set, as errors can come from the
     // connection's strand and from timers at once
     if (cancelled.exchange(true))
@@ -586,19 +603,15 @@ void kis_external_interface::trigger_error(const std::string& in_error) {
 
 void kis_external_interface::trigger_error_if_io(const std::shared_ptr<kis_external_io>& in_io,
         const std::string& in_error) {
-    {
-        kis_lock_guard<kis_mutex> lk(ext_mutex, "kei trigger_error_if_io");
-
-        if (in_io == nullptr || get_io() != in_io || cancelled.exchange(true))
-            return;
-    }
-
-    handle_error(in_error);
-
-    close_external();
+    fail_connection(in_io, in_error);
 }
 
 void kis_external_interface::trigger_close_error(const std::string& in_transport) {
+    if (auto io = conn_scope_io()) {
+        fail_connection(io, close_reason(in_transport));
+        return;
+    }
+
     if (cancelled.exchange(true))
         return;
 
@@ -609,16 +622,38 @@ void kis_external_interface::trigger_close_error(const std::string& in_transport
 
 void kis_external_interface::trigger_close_error_if_io(const std::shared_ptr<kis_external_io>& in_io,
         const std::string& in_transport) {
+    fail_connection(in_io, close_reason(in_transport));
+}
+
+void kis_external_interface::fail_connection(const std::shared_ptr<kis_external_io>& in_io,
+        const std::string& in_reason) {
     {
-        kis_lock_guard<kis_mutex> lk(ext_mutex, "kei trigger_close_error_if_io");
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "kei fail_connection");
 
         if (in_io == nullptr || get_io() != in_io || cancelled.exchange(true))
             return;
     }
 
-    handle_error(close_reason(in_transport));
+    handle_error(in_reason);
 
-    close_external();
+    close_external_if_io(in_io);
+}
+
+void kis_external_interface::close_external_if_io(const std::shared_ptr<kis_external_io>& in_io) {
+    if (in_io == nullptr)
+        return;
+
+    if (in_io->strand().running_in_this_thread()) {
+        close_external_io(&in_io);
+        return;
+    }
+
+    // Weak: an interface gone by then closed everything in its destructor
+    boost::asio::post(in_io->strand(),
+            [weak = weak_from_this(), in_io]() {
+                if (auto self = weak.lock())
+                    self->close_external_io(&in_io);
+            });
 }
 
 std::string kis_external_interface::frame_error_reason(kis_external_frame_error in_error) {

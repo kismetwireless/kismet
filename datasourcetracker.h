@@ -444,8 +444,9 @@ public:
     std::string replace_source_uuid(shared_datasource in_source, const uuid& in_prev_uuid);
 
     // Work out channel hopping and the channel split for a running source; true when it was
-    // told to hop.  Takes dst_lock: never call it with ext_mutex held.
-    bool calculate_source_hopping(shared_datasource in_ds);
+    // told to hop.  Takes dst_lock: never call it with ext_mutex held.  in_resplit, for a
+    // source split before, leaves it alone once it was set to a fixed channel or stopped hopping.
+    bool calculate_source_hopping(shared_datasource in_ds, bool in_resplit = false);
 
     // Remote capture info
     bool remote_enabled() const {
@@ -563,8 +564,13 @@ protected:
 // an incoming remote to a full datasource
 struct dst_websocket_ds_bridge {
     std::shared_ptr<kis_datasource> bridged_ds;
+    // The websocket's connection, which a source keeps only until another remote takes it over
+    std::weak_ptr<kis_external_io> io;
     kis_mutex mutex;
 };
+
+// Frames one websocket message may carry; a message over it is refused whole
+inline constexpr size_t dst_websocket_max_frames = 256;
 
 // Intermediary buffer handler which is responsible for parsing the incoming
 // simple packet protocol enough to get a NEWSOURCE command; The resulting source
@@ -621,6 +627,18 @@ public:
 
 protected:
     virtual void handle_error(const std::string& error) override;
+
+    // handle_error kills the error timer, which waits for a running callback, so it can't run
+    // under ext_mutex: the base check, released before handle_error
+    virtual void fail_connection(const std::shared_ptr<kis_external_io>& in_io,
+            const std::string& in_reason) override {
+        kis_external_interface::fail_connection(in_io, in_reason);
+    }
+
+    // kill() closes whatever this still holds, once NEWSOURCE moved the connection on too
+    virtual void close_external() override {
+        close_external_current();
+    }
 
     // Where the connection came from, for log lines about it
     std::string peer_address() {

@@ -478,6 +478,15 @@ TEST_EXTERNAL_ERROR_TEXT_FUZZ = test/external_error/error_text_fuzz
 TEST_EXTERNAL_ERROR_TEXT_FUZZ_O = \
 	test/external_error/error_text_fuzz.cc.o kis_external_frame_text.cc.o util.cc.o mpack/mpack.c.o
 
+# Splitting a capture stream or websocket message into frames; built on request
+TEST_EXTERNAL_FRAME_SCAN = test/external_frame/frame_scan_test
+TEST_EXTERNAL_FRAME_SCAN_O = \
+	test/external_frame/frame_scan_test.cc.o
+# Seeded random frames through the frame scanner (a libFuzzer target under unit.sh)
+TEST_EXTERNAL_FRAME_SCAN_FUZZ = test/external_frame/frame_scan_fuzz
+TEST_EXTERNAL_FRAME_SCAN_FUZZ_O = \
+	test/external_frame/frame_scan_fuzz.cc.o
+
 # The channel request a datasource restores on re-open and remote reconnect; built on request
 TEST_DATASOURCE_CHANNEL_LOCK = test/datasource_channel_lock/lock_test
 TEST_DATASOURCE_CHANNEL_LOCK_O = \
@@ -1089,6 +1098,12 @@ $(TEST_EXTERNAL_ERROR_SLOT):	$(TEST_EXTERNAL_ERROR_SLOT_O)
 
 $(TEST_EXTERNAL_ERROR_TEXT_FUZZ):	$(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_EXTERNAL_FRAME_SCAN):	$(TEST_EXTERNAL_FRAME_SCAN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_FRAME_SCAN_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_FRAME_SCAN_FUZZ):	$(TEST_EXTERNAL_FRAME_SCAN_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_FRAME_SCAN_FUZZ_O) $(CXXLIBS)
 
 $(TEST_DATASOURCE_CHANNEL_LOCK):	$(TEST_DATASOURCE_CHANNEL_LOCK_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_CHANNEL_LOCK) $(TEST_DATASOURCE_CHANNEL_LOCK_O) $(CXXLIBS)
@@ -1960,6 +1975,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
 	@-rm -f test/external_error/*.o $(TEST_EXTERNAL_ERROR_TEXT) $(TEST_EXTERNAL_ERROR_SLOT) $(TEST_EXTERNAL_ERROR_TEXT_FUZZ)
+	@-rm -f test/external_frame/*.o $(TEST_EXTERNAL_FRAME_SCAN) $(TEST_EXTERNAL_FRAME_SCAN_FUZZ)
 	@-rm -f test/datasource_channel_lock/*.o $(TEST_DATASOURCE_CHANNEL_LOCK)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
 	@-rm -f test/datasource_hwid/*.o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_FUZZ)
