@@ -168,6 +168,14 @@ const char *diag_stats_verdict(const diag_stats_t *s, time_t now,
  * Returns 1 if due, 0 otherwise. */
 int diag_stats_due(const diag_stats_t *s, time_t interval, time_t now);
 
+/* Longest stats_interval= accepted: one status line a day */
+#define DIAG_STATS_INTERVAL_MAX_SEC 86400
+
+/* A stats_interval= value: `vl` bytes of `v` (not terminated), decimal digits
+ * only, 0 (off) to DIAG_STATS_INTERVAL_MAX_SEC.  0 and *out set, or -1 and
+ * *out untouched. */
+int diag_stats_parse_interval(const char *v, size_t vl, time_t *out);
+
 /* Format the one-line KEY=VALUE status into buf. `stall_after` selects the
  * verdict thresholds (typically the status interval). Returns the strlen
  * written (>=0), or -1 if buf/buflen is unusable. Does NOT mutate `s`.
