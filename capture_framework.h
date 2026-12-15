@@ -298,8 +298,9 @@ struct kis_capture_handler {
     /* Does this driver support remote capture?  Most should, and it defaults to true. */
     int remote_capable;
 
-    /* Last time we got a ping */
-    time_t last_ping;
+    /* Last PING from the server, CLOCK_MONOTONIC ms; loop/service thread only (connect
+     * sets it before the loop starts) */
+    uint64_t last_ping_ms;
 
     /* Sequence number counter */
     uint32_t seqno;
@@ -346,6 +347,11 @@ struct kis_capture_handler {
     struct lws *lwsclientwsi;
 
     int lwsestablished;
+
+    /* Service thread only: when the loop next checks its deadlines (CLOCK_MONOTONIC
+     * ms), and whether the ping timeout ended the loop */
+    uint64_t lwstick_due_ms;
+    int lwspingtimeout;
 
     char *lwsuri;
 
@@ -819,7 +825,9 @@ void cf_handler_spindown(kis_capture_handler_t *caph);
  * grace_ms, and the server then stops it with a CLOSEREQ instead of closing the
  * pipe.  Call it before cf_handler_loop().  grace_ms must cover the source's
  * whole teardown; it is also the helper-side deadline after which the loop
- * spins down on its own.
+ * spins down on its own.  Keep it under 10 s: the server caps the grace at 10 s
+ * and stops pinging once it asks for the close, and the loop's 15 s ping
+ * timeout still runs during a close.
  *
  * cf_handler_close_requested() is what a capture loop polls, next to
  * caph->shutdown: once it is true, leave the loop, run the teardown (anything
@@ -1056,6 +1064,26 @@ unsigned int cf_remote_retry_count(unsigned int count, uint64_t lived_ms);
 
 /* The retry monitor's wait before the next capture child, after count such children */
 unsigned int cf_remote_retry_delay_ms(unsigned int count);
+
+/* A service loop ends when the server has sent no PING for longer than this */
+#define CF_PING_TIMEOUT_MS          15000U
+
+/* What a service loop owes its deadlines at now_ms; exposed for tests.  last_ping_ms 0
+ * means no ping clock yet, close_deadline_ms 0 no close pending.  A ping timeout wins
+ * over a close deadline. */
+enum cf_loop_due {
+    CF_LOOP_DUE_NONE = 0,
+    CF_LOOP_DUE_PING,
+    CF_LOOP_DUE_CLOSE
+};
+
+enum cf_loop_due cf_loop_deadline_due(uint64_t now_ms, uint64_t last_ping_ms,
+        uint64_t close_deadline_ms);
+
+/* How long a loop may wait before its next deadline check: the time to the nearest
+ * pending deadline, at most max_ms and at least 1 ms */
+unsigned int cf_loop_deadline_wait_ms(uint64_t now_ms, uint64_t last_ping_ms,
+        uint64_t close_deadline_ms, unsigned int max_ms);
 
 /* The daemon fork cf_handler_remote_capture starts with, for a capture tool which
  * has to fork its own processes after it and before the remote capture; only the
