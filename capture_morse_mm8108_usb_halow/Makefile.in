@@ -38,7 +38,7 @@ endif
 all: $(MONITOR_BIN)
 
 $(MONITOR_BIN): $(OBJS) $(UWIFI_LIBS) ../libkismetdatasource.a
-	$(CC) $(LDFLAGS) -pthread -o $@ $(OBJS) $(WHOLE_ARCHIVE) ../libkismetdatasource.a \
+	$(CC) $(KC_LDFLAGS) -pthread -o $@ $(OBJS) $(WHOLE_ARCHIVE) ../libkismetdatasource.a \
 		$(LIBUSBLIBS) $(FIRMWARELIBS) $(DATASOURCE_LIBS) -lm
 
 capture_mm8108.o: capture_mm8108.c

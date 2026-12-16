@@ -241,17 +241,17 @@ $(LIB_MM8108): $(MM8108_OBJS)
 	$(AR) rcs $@ $^
 
 $(MONITOR_BIN): capture_usbwifi.o $(LIB) $(LIB_WIFI) ../libkismetdatasource.a
-	$(CC) $(LDFLAGS) -pthread -o $@ capture_usbwifi.o $(call whole_archive,$(LIB) $(LIB_WIFI)) \
+	$(CC) $(KC_LDFLAGS) -pthread -o $@ capture_usbwifi.o $(call whole_archive,$(LIB) $(LIB_WIFI)) \
 		../libkismetdatasource.a $(LIBUSBLIBS) $(FIRMWARELIBS) $(DATASOURCE_LIBS) -lm
 
 # The core as a plain archive, so no driver is linked
 $(MODESWITCH_BIN): $(MODESWITCH_OBJS) $(LIB) ../libkismetdatasource.a
-	$(CC) $(LDFLAGS) -pthread -o $@ $(MODESWITCH_OBJS) $(LIB) ../libkismetdatasource.a \
+	$(CC) $(KC_LDFLAGS) -pthread -o $@ $(MODESWITCH_OBJS) $(LIB) ../libkismetdatasource.a \
 		$(LIBUSBLIBS) $(FIRMWARELIBS) -lm
 
 # Only the firmware file reader comes from the datasource library
 $(TOOL): $(V)/tools/uwifi.o $(HWSIM_OBJS) $(LIBS) ../libkismetdatasource.a
-	$(CC) $(LDFLAGS) -pthread -o $@ $(V)/tools/uwifi.o $(HWSIM_OBJS) $(call whole_archive,$(LIBS)) \
+	$(CC) $(KC_LDFLAGS) -pthread -o $@ $(V)/tools/uwifi.o $(HWSIM_OBJS) $(call whole_archive,$(LIBS)) \
 		../libkismetdatasource.a $(LIBUSBLIBS) $(FIRMWARELIBS) -lm
 
 capture_usbwifi.o: capture_usbwifi.c

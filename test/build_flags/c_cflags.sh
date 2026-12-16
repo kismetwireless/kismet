@@ -126,8 +126,21 @@ check_kc() {
 
 check_kc capture_userspace_usb_wifi KC_CFLAGS
 check_kc capture_morse_mm8108_usb_halow GLUE_CFLAGS
+# Their links too: with -flto the code is generated there
+check_kc capture_userspace_usb_wifi KC_LDFLAGS
+check_kc capture_morse_mm8108_usb_halow KC_LDFLAGS
+ld_want=$(cd "$K" && echo '@LDFLAGS@' | ./config.status -q --file=-:-)
+for dir in capture_userspace_usb_wifi capture_morse_mm8108_usb_halow; do
+    line=$(print_var "$dir" KC_LDFLAGS)
+    for tok in $ld_want; do
+        case " $line " in
+            *" $tok "*) ;;
+            *) echo "FAIL: $dir KC_LDFLAGS missing configure LDFLAGS '$tok'"; fail=1 ;;
+        esac
+    done
+done
 check_wno_order capture_userspace_usb_wifi OWN_CFLAGS
 check_wno_order capture_morse_mm8108_usb_halow GLUE_CFLAGS
 
-[ $fail -eq 0 ] && echo "PASS: configure CFLAGS ($want) reach C compiles; kcompat code gets ($kc_want) without include paths"
+[ $fail -eq 0 ] && echo "PASS: configure CFLAGS ($want) reach C compiles; kcompat code and its links get ($kc_want) without include paths"
 exit $fail
