@@ -146,9 +146,6 @@ protected:
     // Transaction ID
     std::atomic<unsigned int> transaction_id{0};
 
-    // Finish cancelling a source
-    void probe_cancel_complete(unsigned int sid);
-
     std::string definition;
 
     std::function<void (unsigned long, shared_datasource_builder)> probe_cb;
@@ -204,9 +201,6 @@ protected:
 
     // Transaction ID
     unsigned int transaction_id;
-
-    // Finish completing a source
-    void list_cancel_complete(unsigned int sid);
 
     std::string definition;
 
