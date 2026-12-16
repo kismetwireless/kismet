@@ -34,18 +34,6 @@ bool kis_gps_cellmodem::open_gps(std::string in_opts) {
     return true;
 }
 
-bool kis_gps_cellmodem::valid_name(const std::string& in_name) {
-    if (in_name.empty() || in_name.length() > 64)
-        return false;
-
-    for (auto c : in_name) {
-        if (!(isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.'))
-            return false;
-    }
-
-    return true;
-}
-
 void kis_gps_cellmodem::feed_nmea(const std::string& in_source,
         const std::vector<std::string>& in_sentences) {
     kis_lock_guard<kis_mutex> lk(gps_mutex, "gps_cellmodem feed_nmea");

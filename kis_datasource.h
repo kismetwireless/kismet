@@ -913,6 +913,15 @@ public:
     virtual void set_device_gps(std::shared_ptr<kis_gps> in_gps);
     virtual void clear_device_gps();
 
+    // Attach the GPS named by metagps=, or create a meta GPS of that name.  False, attaching
+    // nothing, when there is no such GPS and the name isn't a kis_gps::valid_name: it would go
+    // into the new GPS definition, where a quoted comma adds options.  The source is refused
+    // with metagps_refused.  meta_gps_usable is the same decision without attaching.
+    bool attach_meta_gps();
+    static bool meta_gps_usable(const std::string& in_name);
+    static constexpr auto metagps_refused =
+        "metagps= is not a usable GPS name (letters, digits, '-', '_' and '.', at most 64)";
+
     // The GPS stamped on packets that carry none, copied under ext_mutex: a remote reconnect
     // replaces or clears it from another thread
     std::shared_ptr<kis_gps> get_device_gps();

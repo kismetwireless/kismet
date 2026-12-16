@@ -24,6 +24,8 @@
 #include "timetracker.h"
 #include "gpstracker.h"
 
+#include <cctype>
+
 namespace {
     template<typename T>
     struct elem_tag {
@@ -86,6 +88,18 @@ std::optional<uuid> kis_gps::definition_uuid(const std::string& in_definition, c
             adler32_checksum(id.c_str(), id.length()) & 0xFFFFFFFF);
 
     return uuid(ubuf);
+}
+
+bool kis_gps::valid_name(const std::string& in_name) {
+    if (in_name.empty() || in_name.length() > 64)
+        return false;
+
+    for (auto c : in_name) {
+        if (!(isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.'))
+            return false;
+    }
+
+    return true;
 }
 
 bool kis_gps::open_gps(std::string in_definition) {

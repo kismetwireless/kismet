@@ -267,7 +267,7 @@ void kis_datasource_cell_at::bind_cell_gps() {
     std::string name = (opt == "true" || opt == "1" || opt == "yes" || opt == "on") ?
         get_source_name() : opt;
 
-    if (!kis_gps_cellmodem::valid_name(name)) {
+    if (!kis_gps::valid_name(name)) {
         _MSG_ERROR("Data source '{}': gps={} is not a usable GPS name (letters, digits, "
                 "'-', '_' and '.', at most 64); the modem's GNSS is not used.  Name one "
                 "with gps=<name>.", get_source_name(), name);

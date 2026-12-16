@@ -50,10 +50,6 @@ public:
     // The source closed; the GPS has no data until it opens again
     void detach(const std::string& in_source);
 
-    // A GPS name a source definition may use: it becomes part of a GPS definition,
-    // so nothing that could add an option
-    static bool valid_name(const std::string& in_name);
-
 protected:
     // Location older than this is not current; the modem sends a fix every second
     static constexpr time_t location_expire = 10;
