@@ -89,24 +89,17 @@ void datasource_tracker_source_probe::cancel() {
 
     // Cancel any other competing probing sources; this may trigger the callbacks
     // which will call the completion function, but we'll ignore them because
-    // we're already cancelled
-    for (auto i : ipc_probe_map) {
-        i.second->close_source_async([self = shared_from_this(), sid=i.first]() -> void {
-                self->probe_cancel_complete(sid);
-                });
-    }
+    // we're already cancelled.  A posted close holds its source, and the close
+    // callback doesn't take this: cancel() also runs from the destructor.
+    // Closed from a local copy, released after probe_lock: an inline close can
+    // leave it the last reference, and a source must not be destroyed under probe_lock.
+    std::map<unsigned int, shared_datasource> closing;
+    closing.swap(ipc_probe_map);
 
-    ipc_probe_map.clear();
-}
+    for (const auto& i : closing)
+        i.second->close_source_async([]() {});
 
-void datasource_tracker_source_probe::probe_cancel_complete(unsigned int sid) {
-    kis_unique_lock<kis_mutex> lk(probe_lock, "dstprobe cancel complete");
-
-    auto mk = ipc_probe_map.find(sid);
-    if (mk != ipc_probe_map.end()) {
-        // Move them to the completed vec
-        complete_vec.push_back(mk->second);
-    }
+    lk.unlock();
 }
 
 shared_datasource_builder datasource_tracker_source_probe::get_proto() {
@@ -295,23 +288,16 @@ void datasource_tracker_source_list::cancel() {
         cb(listed_sources);
     }
 
-    // Abort anything already underway
-    for (auto i : ipc_list_map) {
-        i.second->close_source_async([self = shared_from_this(), sid=i.first]() -> void {
-                self->list_cancel_complete(sid);
-            });
-    }
+    // Abort anything already underway; as in the probe, the close callback doesn't
+    // take this, since cancel() also runs from the destructor, and the sources are
+    // released after list_lock
+    std::map<unsigned int, shared_datasource> closing;
+    closing.swap(ipc_list_map);
 
-    ipc_list_map.clear();
-}
+    for (const auto& i : closing)
+        i.second->close_source_async([]() {});
 
-void datasource_tracker_source_list::list_cancel_complete(unsigned int sid) {
-    kis_unique_lock<kis_mutex> lk(list_lock, "dstlist cancel complete");
-
-    auto mk = ipc_list_map.find(sid);
-    if (mk != ipc_list_map.end()) {
-        complete_vec.push_back(mk->second);
-    }
+    lk.unlock();
 }
 
 void datasource_tracker_source_list::complete_list(std::shared_ptr<kis_datasource> source,
