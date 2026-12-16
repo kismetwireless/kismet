@@ -162,6 +162,7 @@ test/ipc_child/terminate_test
 test/external_frame/frame_scan_test
 test/external_frame/frame_scan_fuzz
 test/datasource_channel_lock/lock_test
+test/datasource_def_override/override_test
 test/external_listreport/listreport_test
 test/external_listreport/listreport_fuzz
 test/datasource_hwid/hwid_key_test
