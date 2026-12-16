@@ -45,6 +45,12 @@ std::string kis_ipc_exit_text(int wait_status);
 // "IPC connection error: ..."
 bool kis_ipc_bare_close_reason(std::string_view reason);
 
+// Gives SIGCHLD a no-op handler (SA_RESTART | SA_NOCLDSTOP) when it is SIG_DFL or SIG_IGN, so a
+// blocked SIGCHLD reaches sigwait (macOS discards a SIG_DFL SIGCHLD even while blocked) and an
+// inherited SIG_IGN doesn't reap the helpers behind waitpid's back.  A handler someone else set
+// is kept.  True if it installed the handler.  exec resets it to SIG_DFL in the helpers.
+bool kis_ipc_install_sigchld_handler();
+
 // The server's helper processes, from fork until reaped: a PID in the table and not reaped is
 // a child or a zombie, so its PID can't have been reused and is safe to signal.  Not thread
 // safe; the IPC tracker holds its mutex around every call, and around waitpid.

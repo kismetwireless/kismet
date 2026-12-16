@@ -441,6 +441,10 @@ void signal_thread_handler() {
             case SIGCHLD:
                 // Flag that we need to do a waitpid to reap child processes
                 Globalreg::globalreg->reap_child_procs = true;
+
+                // The helpers' exits are reaped on the io context, not here
+                if (auto ipct = Globalreg::fetch_global_as<ipc_tracker_v2>())
+                    ipct->notify_sigchld();
                 break;
         }
     }
@@ -551,6 +555,10 @@ int main(int argc, char *argv[], char *envp[]) {
     sigaddset(&core_signal_mask, SIGCHLD);
     sigaddset(&core_signal_mask, SIGSEGV);
     sigaddset(&core_signal_mask, SIGPIPE);
+
+    // A blocked SIGCHLD on SIG_DFL never reaches sigwait on macOS, and an inherited SIG_IGN
+    // reaps the helpers before the IPC tracker can
+    kis_ipc_install_sigchld_handler();
 
     // Set thread mask for all new threads
     pthread_sigmask(SIG_BLOCK, &core_signal_mask, nullptr);

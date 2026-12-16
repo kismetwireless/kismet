@@ -18,6 +18,7 @@
 
 #include "config.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -25,6 +26,8 @@
 #include "kis_ipc_child.h"
 
 namespace {
+    void sigchld_noop(int) { }
+
     constexpr std::string_view exited_prefix = "Process exited with status ";
     constexpr std::string_view signal_prefix = "Process killed by signal ";
     constexpr std::string_view ended_prefix = "Process ended (wait status 0x";
@@ -95,6 +98,24 @@ bool kis_ipc_bare_close_reason(std::string_view reason) {
     }
 
     return false;
+}
+
+bool kis_ipc_install_sigchld_handler() {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+
+    if (sigaction(SIGCHLD, nullptr, &sa) != 0)
+        return false;
+
+    if ((sa.sa_flags & SA_SIGINFO) || (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN))
+        return false;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigchld_noop;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+
+    return sigaction(SIGCHLD, &sa, nullptr) == 0;
 }
 
 bool kis_ipc_child_table::add(pid_t pid) {

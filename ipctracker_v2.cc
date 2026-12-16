@@ -214,14 +214,45 @@ void ipc_tracker_v2::shutdown_all(int in_soft_delay, int in_max_delay) {
     }
 }
 
+void ipc_tracker_v2::notify_sigchld() {
+    if (reap_posted.exchange(true))
+        return;
+
+    boost::asio::post(Globalreg::globalreg->io, [weak = self_weak]() {
+        if (auto self = weak.lock())
+            self->service_from_io();
+    });
+}
+
+// A throw (a lock timeout) must not leave io.run()
+void ipc_tracker_v2::service_from_io() {
+    try {
+        service();
+    } catch (const std::exception& e) {
+        try {
+            _MSG_ERROR("IPC helper reaping failed: {}", e.what());
+        } catch (...) { }
+    } catch (...) { }
+}
+
+// Also the safety net for a SIGCHLD taken by a thread that unblocked it
 int ipc_tracker_v2::dead_ipc_reaper_event() {
+    service_from_io();
+    return 1;
+}
+
+void ipc_tracker_v2::service() {
     std::vector<std::pair<kis_ipc_child_table::handler_t, std::string>> exits;
 
     {
-        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 dead_ipc_reaper_event");
+        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 service");
 
         int pid_status;
         pid_t caught_pid;
+
+        // Any pass serves a queued SIGCHLD, so a post that never runs (io stopped) can't block
+        // later ones; cleared before waitpid, so an exit during the pass queues another
+        reap_posted = false;
 
         while ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
             auto e = children.reaped(caught_pid, kis_ipc_exit_text(pid_status),
@@ -234,6 +265,4 @@ int ipc_tracker_v2::dead_ipc_reaper_event() {
     // The handlers post to the helper's connection; they never wait on it
     for (const auto& e : exits)
         e.first(e.second);
-
-    return 1;
 }

@@ -486,6 +486,8 @@ TEST_IPC_CHILD_EXIT_TEXT = test/ipc_child/exit_text_test
 TEST_IPC_CHILD_EXIT_TEXT_O = test/ipc_child/exit_text_test.cc.o kis_ipc_child.cc.o
 TEST_IPC_CHILD_EXIT_STATE = test/ipc_child/exit_state_test
 TEST_IPC_CHILD_EXIT_STATE_O = test/ipc_child/exit_state_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_SIGCHLD = test/ipc_child/sigchld_test
+TEST_IPC_CHILD_SIGCHLD_O = test/ipc_child/sigchld_test.cc.o kis_ipc_child.cc.o
 
 # Splitting a capture stream or websocket message into frames; built on request
 TEST_EXTERNAL_FRAME_SCAN = test/external_frame/frame_scan_test
@@ -1116,6 +1118,9 @@ $(TEST_IPC_CHILD_EXIT_TEXT):	$(TEST_IPC_CHILD_EXIT_TEXT_O)
 
 $(TEST_IPC_CHILD_EXIT_STATE):	$(TEST_IPC_CHILD_EXIT_STATE_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_EXIT_STATE_O) $(CXXLIBS)
+
+$(TEST_IPC_CHILD_SIGCHLD):	$(TEST_IPC_CHILD_SIGCHLD_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_SIGCHLD_O) $(CXXLIBS) -lpthread
 
 $(TEST_EXTERNAL_FRAME_SCAN):	$(TEST_EXTERNAL_FRAME_SCAN_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_FRAME_SCAN_O) $(CXXLIBS)
@@ -1993,7 +1998,8 @@ clean: all-plugins-clean depclean
 	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
 	@-rm -f test/external_error/*.o $(TEST_EXTERNAL_ERROR_TEXT) $(TEST_EXTERNAL_ERROR_SLOT) $(TEST_EXTERNAL_ERROR_TEXT_FUZZ)
-	@-rm -f test/ipc_child/*.o $(TEST_IPC_CHILD_TABLE) $(TEST_IPC_CHILD_EXIT_TEXT) $(TEST_IPC_CHILD_EXIT_STATE)
+	@-rm -f test/ipc_child/*.o $(TEST_IPC_CHILD_TABLE) $(TEST_IPC_CHILD_EXIT_TEXT) $(TEST_IPC_CHILD_EXIT_STATE) \
+		$(TEST_IPC_CHILD_SIGCHLD)
 	@-rm -f test/external_frame/*.o $(TEST_EXTERNAL_FRAME_SCAN) $(TEST_EXTERNAL_FRAME_SCAN_FUZZ)
 	@-rm -f test/datasource_channel_lock/*.o $(TEST_DATASOURCE_CHANNEL_LOCK)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)

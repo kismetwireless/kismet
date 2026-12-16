@@ -24,7 +24,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -32,8 +34,9 @@
 #include "kis_ipc_child.h"
 #include "kis_mutex.h"
 
-// The helper processes Kismet launched, reaped once a second.  A helper's error_func gets its
-// exit text and close_func a shutdown; both are called with no lock held and must not block.
+// The helper processes Kismet launched, reaped when SIGCHLD arrives and once a second regardless.
+// A helper's error_func gets its exit text and close_func a shutdown; both are called with no
+// lock held and must not block.
 class kis_ipc_record {
 public:
     using error_func_t = std::function<void (const std::string& errmsg)>;
@@ -60,6 +63,7 @@ public:
 
     static std::shared_ptr<ipc_tracker_v2> create_ipctracker() {
         std::shared_ptr<ipc_tracker_v2> mon(new ipc_tracker_v2());
+        mon->self_weak = mon;
         Globalreg::globalreg->register_lifetime_global(mon);
         Globalreg::globalreg->insert_global(global_name(), mon);
         return mon;
@@ -98,13 +102,30 @@ public:
 
     void shutdown_all(int in_soft_delay, int in_max_delay);
 
+    // From the signal thread on SIGCHLD: queues one reap pass on the io context however many
+    // signals arrive before it runs; never blocks
+    void notify_sigchld();
+
 protected:
     void kill_all(int sig);
+
+    // One reap pass: every exited child, handlers called after unlocking
+    void service();
+
+    // service for io and timer handlers: exceptions are logged, never thrown into io.run()
+    void service_from_io();
 
     // Guards children and every waitpid, so a PID in children is never reused
     kis_mutex mutex;
 
     kis_ipc_child_table children;
+
+    // Set once by create_ipctracker before the tracker is published
+    std::weak_ptr<ipc_tracker_v2> self_weak;
+
+    // A SIGCHLD pass is queued; every pass clears it before it reaps, so an exit during a pass
+    // queues another and a queued pass that never runs can't hold it
+    std::atomic<bool> reap_posted{false};
 
     int dead_reaper_event_id;
     int dead_ipc_reaper_event();
