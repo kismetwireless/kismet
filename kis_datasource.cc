@@ -2048,10 +2048,24 @@ void kis_datasource::track_open_command(uint32_t in_seqno, unsigned int in_trans
     command_ack_map.insert(std::make_pair(in_seqno, cmd));
 }
 
-bool kis_datasource::drop_replaced_open_report(uint32_t in_seqno, kis_unique_lock<kis_mutex>& lock) {
+bool kis_datasource::drop_stale_open_report(uint32_t in_seqno, kis_unique_lock<kis_mutex>& lock) {
+    // A report for an open that is no longer pending (a close or error cancelled it, or it
+    // expired) or was never sent answers nothing here, and must not set up the source
     auto ci = command_ack_map.find(in_seqno);
-    if (ci == command_ack_map.end() || !ci->second->open_command ||
-            ci->second->sent_io.lock() == get_io())
+    if (ci == command_ack_map.end() || !ci->second->open_command) {
+        // Once per source: a remote can send these as fast as it likes
+        if (!stale_open_report_logged) {
+            stale_open_report_logged = true;
+            const auto src_uuid = get_source_uuid();
+            lock.unlock();
+            _MSG_DEBUG("Data source {} ignored an open report for request {}, which has no pending open",
+                    src_uuid, in_seqno);
+            lock.lock();
+        }
+        return true;
+    }
+
+    if (ci->second->sent_io.lock() == get_io())
         return false;
 
     const auto cb = ci->second->open_cb;
@@ -3261,7 +3275,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         return;
     }
 
-    if (drop_replaced_open_report(report_seqno, lock))
+    if (drop_stale_open_report(report_seqno, lock))
         return;
 
     std::string msg;
@@ -4457,9 +4471,6 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
     if (cancelled)
         return;
 
-    // v2 capture tools never advertise channel control
-    helper_chanctl = false;
-
     KismetDatasource::OpenSourceReport report;
 
     if (!report.ParseFromArray(in_content.data(), in_content.length())) {
@@ -4479,8 +4490,11 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
         return;
     }
 
-    if (drop_replaced_open_report(report.success().seqno(), lock))
+    if (drop_stale_open_report(report.success().seqno(), lock))
         return;
+
+    // v2 capture tools never advertise channel control
+    helper_chanctl = false;
 
     std::string msg;
 
