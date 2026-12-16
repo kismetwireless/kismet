@@ -29,6 +29,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "globalregistry.h"
 #include "kis_ipc_child.h"
@@ -75,9 +77,15 @@ private:
 public:
     virtual ~ipc_tracker_v2();
 
+    // How long a closed helper has to exit before SIGKILL; it gets SIGTERM
+    // kis_ipc_child_table::term_lead_ms before that.  Covers the capture framework's own exit
+    // budget (1 s) after its pipes close
+    static constexpr unsigned int terminate_grace_ms = 2000;
+
     // Run do_fork (which forks; the child execs or _exits) under the tracker lock and track the
-    // PID it returns, so the reaper can't reap the child before it is tracked
-    pid_t spawn(const std::function<pid_t ()>& do_fork);
+    // PID it returns, so the reaper can't reap the child before it is tracked; label names it
+    // in the log
+    pid_t spawn(const std::function<pid_t ()>& do_fork, const std::string& label = {});
 
     // The handlers for a spawned pid; its exit text if it already exited (then the handlers
     // are not kept and the caller reports the exit)
@@ -106,14 +114,42 @@ public:
     // signals arrive before it runs; never blocks
     void notify_sigchld();
 
+    // A closed helper, its pipes closed by the caller: detached, then SIGTERM and SIGKILL at its
+    // deadlines unless it is reaped first.  A second call changes nothing.  Takes only the
+    // tracker lock and calls nothing back, so it is safe under a connection's lock
+    void terminate(pid_t pid, unsigned int grace_ms = terminate_grace_ms);
+
+    // terminate every live helper not terminating yet: at exit, for closes still queued on their
+    // strands and for probe or list helpers in flight
+    void terminate_all(unsigned int grace_ms = terminate_grace_ms);
+
+    // At exit, with the io running or stopped: reap and send the due signals until no helper is
+    // terminating, or margin_ms past the last kill deadline (a child stuck in the kernel)
+    void finish_terminating(unsigned int margin_ms);
+
 protected:
     void kill_all(int sig);
 
-    // One reap pass: every exited child, handlers called after unlocking
-    void service();
+    struct pass_result {
+        std::vector<std::pair<kis_ipc_child_table::handler_t, std::string>> exits;
+        // A due signal and kill()'s errno, 0 when it was sent
+        std::vector<std::pair<kis_ipc_child_table::due_signal, int>> signalled;
+    };
+
+    // One pass: reap every exited child, send the due signals, re-arm the deadline timer;
+    // handlers and log lines after unlocking.  fired: the deadline the timer was armed for
+    void service(std::optional<int64_t> fired = std::nullopt);
 
     // service for io and timer handlers: exceptions are logged, never thrown into io.run()
-    void service_from_io();
+    void service_from_io(std::optional<int64_t> fired = std::nullopt);
+
+    // Under mutex
+    void reap_locked(pass_result& r);
+    void signal_due_locked(pass_result& r, int64_t now);
+    void arm_deadline_locked();
+
+    static void report(const pass_result& r);
+    static int64_t now_ms();
 
     // Guards children and every waitpid, so a PID in children is never reused
     kis_mutex mutex;
@@ -126,6 +162,10 @@ protected:
     // A SIGCHLD pass is queued; every pass clears it before it reaps, so an exit during a pass
     // queues another and a queued pass that never runs can't hold it
     std::atomic<bool> reap_posted{false};
+
+    // The next terminating helper's deadline; touched only under mutex
+    boost::asio::steady_timer deadline_timer{Globalreg::globalreg->io};
+    std::optional<int64_t> deadline_armed;
 
     int dead_reaper_event_id;
     int dead_ipc_reaper_event();
