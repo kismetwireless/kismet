@@ -507,6 +507,9 @@ protected:
     // Sub-workers slated for being removed
     std::vector<shared_dst_source_list> listing_complete_vec;
 
+    // Set by the deferred shutdown: probes it cancels fail without a log line
+    std::atomic<bool> shutting_down{false};
+
     // Sources which could not be opened in any way and which do not have a UUID
     // assignment (mis-defined startup sources, for instance)
     std::vector<shared_datasource> broken_source_vec;

@@ -18,13 +18,18 @@
 
 #include "config.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
 
+#include <algorithm>
+
 #include "kis_ipc_child.h"
 
 namespace {
+    void sigchld_noop(int) { }
+
     constexpr std::string_view exited_prefix = "Process exited with status ";
     constexpr std::string_view signal_prefix = "Process killed by signal ";
     constexpr std::string_view ended_prefix = "Process ended (wait status 0x";
@@ -97,7 +102,25 @@ bool kis_ipc_bare_close_reason(std::string_view reason) {
     return false;
 }
 
-bool kis_ipc_child_table::add(pid_t pid) {
+bool kis_ipc_install_sigchld_handler() {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+
+    if (sigaction(SIGCHLD, nullptr, &sa) != 0)
+        return false;
+
+    if ((sa.sa_flags & SA_SIGINFO) || (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN))
+        return false;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigchld_noop;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+
+    return sigaction(SIGCHLD, &sa, nullptr) == 0;
+}
+
+bool kis_ipc_child_table::add(pid_t pid, std::string label) {
     auto it = children.find(pid);
 
     if (it != children.end()) {
@@ -107,8 +130,137 @@ bool kis_ipc_child_table::add(pid_t pid) {
         children.erase(it);
     }
 
-    children.emplace(pid, entry{});
+    entry e;
+    e.label = std::move(label);
+    children.emplace(pid, std::move(e));
     return true;
+}
+
+int64_t kis_ipc_child_table::clock(int64_t now_ms) {
+    if (now_ms > last_now)
+        last_now = now_ms;
+    return last_now;
+}
+
+void kis_ipc_child_table::start_terminate(entry& e, int64_t grace_ms, int64_t now) {
+    const int64_t grace = std::clamp<int64_t>(grace_ms, 0, max_grace_ms);
+
+    e.detached = true;
+    e.attached = false;
+    e.close_h = nullptr;
+    e.exit_h = nullptr;
+
+    e.kill_at = now + grace;
+    e.term_at = now + std::max<int64_t>(grace - term_lead_ms, 0);
+}
+
+bool kis_ipc_child_table::terminate(pid_t pid, int64_t grace_ms, int64_t now_ms) {
+    const auto now = clock(now_ms);
+    auto it = children.find(pid);
+
+    if (it == children.end() || it->second.kill_at.has_value())
+        return false;
+
+    // Reaped already and nobody will claim the text, as detach
+    if (it->second.exit_text.has_value()) {
+        children.erase(it);
+        return false;
+    }
+
+    start_terminate(it->second, grace_ms, now);
+    return true;
+}
+
+size_t kis_ipc_child_table::terminate_all(int64_t grace_ms, int64_t now_ms) {
+    const auto now = clock(now_ms);
+    size_t n = 0;
+
+    for (auto& c : children) {
+        if (c.second.exit_text.has_value() || c.second.kill_at.has_value())
+            continue;
+
+        start_terminate(c.second, grace_ms, now);
+        n++;
+    }
+
+    return n;
+}
+
+std::vector<kis_ipc_child_table::due_signal> kis_ipc_child_table::due_signals(int64_t now_ms) {
+    const auto now = clock(now_ms);
+    std::vector<due_signal> r;
+
+    for (auto& c : children) {
+        auto& e = c.second;
+
+        if (e.exit_text.has_value() || !e.kill_at.has_value() || e.killed)
+            continue;
+
+        if (now >= *e.kill_at) {
+            e.killed = true;
+            e.term_sent = true;
+            r.push_back(due_signal{c.first, SIGKILL, e.label});
+        } else if (!e.term_sent && now >= *e.term_at) {
+            e.term_sent = true;
+            r.push_back(due_signal{c.first, SIGTERM, e.label});
+        }
+    }
+
+    return r;
+}
+
+void kis_ipc_child_table::give_up(pid_t pid) {
+    auto it = children.find(pid);
+
+    if (it == children.end() || !it->second.kill_at.has_value())
+        return;
+
+    it->second.term_sent = true;
+    it->second.killed = true;
+}
+
+std::optional<int64_t> kis_ipc_child_table::next_deadline() const {
+    std::optional<int64_t> r;
+
+    for (const auto& c : children) {
+        const auto& e = c.second;
+
+        if (e.exit_text.has_value() || !e.kill_at.has_value() || e.killed)
+            continue;
+
+        const int64_t d = e.term_sent ? *e.kill_at : *e.term_at;
+        if (!r.has_value() || d < *r)
+            r = d;
+    }
+
+    return r;
+}
+
+std::optional<int64_t> kis_ipc_child_table::last_kill_at() const {
+    std::optional<int64_t> r;
+
+    for (const auto& c : children) {
+        const auto& e = c.second;
+
+        if (e.exit_text.has_value() || !e.kill_at.has_value())
+            continue;
+
+        if (!r.has_value() || *e.kill_at > *r)
+            r = e.kill_at;
+    }
+
+    return r;
+}
+
+size_t kis_ipc_child_table::terminating_count() const {
+    size_t n = 0;
+
+    for (const auto& c : children) {
+        if (!c.second.exit_text.has_value() && c.second.kill_at.has_value())
+            n++;
+    }
+
+    return n;
 }
 
 std::optional<std::string> kis_ipc_child_table::set_handlers(pid_t pid, handler_t close_h, handler_t exit_h) {

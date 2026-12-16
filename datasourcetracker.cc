@@ -1589,17 +1589,35 @@ void datasource_tracker::trigger_deferred_shutdown() {
     // Nothing new opens once shutdown starts
     stop_launch_threads();
 
+    shutting_down = true;
+
     std::vector<std::shared_ptr<kis_datasource>> sources;
+    std::vector<shared_dst_source_probe> probes;
+    std::vector<shared_dst_source_list> lists;
 
     {
         kis_lock_guard<kis_mutex> lk(dst_lock, "dst trigger_deferred_shutdown");
 
         for (auto i : *datasource_vec)
             sources.push_back(std::static_pointer_cast<kis_datasource>(i));
+
+        for (const auto& p : probing_map)
+            probes.push_back(p.second);
+
+        for (const auto& l : listing_map)
+            lists.push_back(l.second);
     }
 
     // Unlocked from here: a source finishing its close reports back through
     // the IO threads, and nothing here may hold what they need.
+
+    // Probe and list helpers still running get their pipes closed now, like the sources'
+    // (cancel calls back into the tracker, which takes dst_lock)
+    for (const auto& p : probes)
+        p->cancel();
+
+    for (const auto& l : lists)
+        l->cancel();
 
     unsigned int wait_ms = 0;
 
@@ -1888,7 +1906,12 @@ void datasource_tracker::open_datasource(const std::string& in_source,
 
             auto probe_ref = i->second;
 
-            if (builder == nullptr) {
+            // Cancelled by the shutdown: nothing opens and nothing is logged
+            if (shutting_down) {
+                lock.unlock();
+                in_cb(false, "Kismet is shutting down", NULL);
+                lock.lock();
+            } else if (builder == nullptr) {
                 // We couldn't find a type, return an error to our initial open CB
                 auto ss = fmt::format("Unable to find driver for '{}'.  Make sure that any required plugins "
                         "are loaded, the interface is available, and any required Kismet helper packages are "

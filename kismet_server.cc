@@ -182,6 +182,19 @@ global_registry *globalregistry = NULL;
 // Threads running the shared io context; joined at shutdown before the globals go
 std::vector<std::thread> io_threads;
 
+// No helper outlives the server: each gets its close grace, then SIGKILL; the wait ends when
+// the last one is reaped, at most the grace plus this margin
+static void finish_ipc_helpers() {
+    constexpr unsigned int reap_margin_ms = 200;
+
+    auto ipctracker = Globalreg::fetch_global_as<ipc_tracker_v2>();
+    if (ipctracker == nullptr)
+        return;
+
+    ipctracker->terminate_all();
+    ipctracker->finish_terminating(reap_margin_ms);
+}
+
 void SpindownKismet() {
     // Give the terminal back before the shutdown messages
     console_tui::stop();
@@ -205,6 +218,10 @@ void SpindownKismet() {
     // shutdown everything
     globalregistry->shutdown_deferred();
     globalregistry->spindown = 1;
+
+    // The closed sources' helpers get their grace to exit, with the io still running; so do
+    // closes still queued on a strand and probe or list helpers in flight
+    finish_ipc_helpers();
 
     // When draining, the log tracker normally drained and stopped the packet threads
     // above, and this is a no-op; stop them here regardless before the globals go
@@ -255,6 +272,9 @@ void SpindownKismet() {
     }
 
     globalregistry->delete_lifetime_globals();
+
+    // Helpers whose connections closed only now, or never did
+    finish_ipc_helpers();
 
     globalregistry->complete = true;
 
@@ -441,6 +461,10 @@ void signal_thread_handler() {
             case SIGCHLD:
                 // Flag that we need to do a waitpid to reap child processes
                 Globalreg::globalreg->reap_child_procs = true;
+
+                // The helpers' exits are reaped on the io context, not here
+                if (auto ipct = Globalreg::fetch_global_as<ipc_tracker_v2>())
+                    ipct->notify_sigchld();
                 break;
         }
     }
@@ -551,6 +575,10 @@ int main(int argc, char *argv[], char *envp[]) {
     sigaddset(&core_signal_mask, SIGCHLD);
     sigaddset(&core_signal_mask, SIGSEGV);
     sigaddset(&core_signal_mask, SIGPIPE);
+
+    // A blocked SIGCHLD on SIG_DFL never reaches sigwait on macOS, and an inherited SIG_IGN
+    // reaps the helpers before the IPC tracker can
+    kis_ipc_install_sigchld_handler();
 
     // Set thread mask for all new threads
     pthread_sigmask(SIG_BLOCK, &core_signal_mask, nullptr);

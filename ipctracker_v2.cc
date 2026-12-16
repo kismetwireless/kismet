@@ -45,15 +45,26 @@ ipc_tracker_v2::ipc_tracker_v2() :
 }
 
 ipc_tracker_v2::~ipc_tracker_v2() {
-    auto timetracker = 
+    auto timetracker =
         Globalreg::fetch_global_as<time_tracker>();
 
     if (timetracker != nullptr) {
         timetracker->remove_timer(dead_reaper_event_id);
     }
+
+    // A lock timeout or the timer cancel can throw; never out of a destructor
+    try {
+        kis_lock_guard<kis_mutex> lk(mutex, "~ipc_tracker_v2");
+        deadline_timer.cancel();
+    } catch (...) { }
 }
 
-pid_t ipc_tracker_v2::spawn(const std::function<pid_t ()>& do_fork) {
+int64_t ipc_tracker_v2::now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+pid_t ipc_tracker_v2::spawn(const std::function<pid_t ()>& do_fork, const std::string& label) {
     pid_t pid;
     bool added = true;
 
@@ -63,7 +74,7 @@ pid_t ipc_tracker_v2::spawn(const std::function<pid_t ()>& do_fork) {
         pid = do_fork();
 
         if (pid > 0)
-            added = children.add(pid);
+            added = children.add(pid, label);
     }
 
     if (!added)
@@ -214,26 +225,166 @@ void ipc_tracker_v2::shutdown_all(int in_soft_delay, int in_max_delay) {
     }
 }
 
+void ipc_tracker_v2::notify_sigchld() {
+    if (reap_posted.exchange(true))
+        return;
+
+    boost::asio::post(Globalreg::globalreg->io, [weak = self_weak]() {
+        if (auto self = weak.lock())
+            self->service_from_io();
+    });
+}
+
+// A throw (a lock timeout) must not leave io.run()
+void ipc_tracker_v2::service_from_io(std::optional<int64_t> fired) {
+    try {
+        service(fired);
+    } catch (const std::exception& e) {
+        try {
+            _MSG_ERROR("IPC helper reaping failed: {}", e.what());
+        } catch (...) { }
+    } catch (...) { }
+}
+
+// Also the safety net for a SIGCHLD taken by a thread that unblocked it
 int ipc_tracker_v2::dead_ipc_reaper_event() {
-    std::vector<std::pair<kis_ipc_child_table::handler_t, std::string>> exits;
+    service_from_io();
+    return 1;
+}
+
+void ipc_tracker_v2::service(std::optional<int64_t> fired) {
+    pass_result r;
 
     {
-        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 dead_ipc_reaper_event");
+        kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 service");
 
-        int pid_status;
-        pid_t caught_pid;
+        if (fired.has_value() && deadline_armed == fired)
+            deadline_armed.reset();
 
-        while ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
-            auto e = children.reaped(caught_pid, kis_ipc_exit_text(pid_status),
-                    kis_ipc_child_table::pick::exit_handler);
-            if (e.has_value())
-                exits.push_back(std::move(*e));
-        }
+        reap_locked(r);
+        signal_due_locked(r, now_ms());
+        arm_deadline_locked();
     }
 
+    report(r);
+}
+
+void ipc_tracker_v2::reap_locked(pass_result& r) {
+    int pid_status;
+    pid_t caught_pid;
+
+    // Any pass serves a queued SIGCHLD, so a post that never runs (io stopped) can't block
+    // later ones; cleared before waitpid, so an exit during the pass queues another
+    reap_posted = false;
+
+    while ((caught_pid = waitpid(-1, &pid_status, WNOHANG)) > 0) {
+        auto e = children.reaped(caught_pid, kis_ipc_exit_text(pid_status),
+                kis_ipc_child_table::pick::exit_handler);
+        if (e.has_value())
+            r.exits.push_back(std::move(*e));
+    }
+}
+
+// Only live table entries are due, and waitpid runs under the same lock, so the PID is ours
+void ipc_tracker_v2::signal_due_locked(pass_result& r, int64_t now) {
+    for (auto& s : children.due_signals(now)) {
+        const int err = kill(s.pid, s.sig) == 0 ? 0 : errno;
+
+        // A helper running as another user (setuid, real uid changed) can't be signalled at
+        // all; its closed pipes are its only exit path, so stop trying
+        if (err == EPERM)
+            children.give_up(s.pid);
+
+        r.signalled.emplace_back(std::move(s), err);
+    }
+}
+
+void ipc_tracker_v2::arm_deadline_locked() {
+    const auto next = children.next_deadline();
+
+    if (next == deadline_armed)
+        return;
+
+    deadline_armed = next;
+
+    if (!next.has_value()) {
+        deadline_timer.cancel();
+        return;
+    }
+
+    // Replacing the expiry cancels the earlier wait, whose handler sees operation_aborted
+    deadline_timer.expires_at(std::chrono::steady_clock::time_point(std::chrono::milliseconds(*next)));
+    deadline_timer.async_wait([weak = self_weak, at = *next](const boost::system::error_code& ec) {
+        if (ec)
+            return;
+
+        if (auto self = weak.lock())
+            self->service_from_io(at);
+    });
+}
+
+void ipc_tracker_v2::report(const pass_result& r) {
     // The handlers post to the helper's connection; they never wait on it
-    for (const auto& e : exits)
+    for (const auto& e : r.exits)
         e.first(e.second);
 
-    return 1;
+    for (const auto& [s, err] : r.signalled) {
+        const std::string name = s.label.empty() ? "IPC helper" : s.label;
+        const char *signame = s.sig == SIGKILL ? "SIGKILL" : "SIGTERM";
+
+        if (err == EPERM)
+            _MSG_DEBUG("{} (PID {}) is still running after it was closed and is not ours to signal; "
+                    "leaving it to exit on its closed pipes.", name, s.pid);
+        else if (err != 0)
+            _MSG_ERROR("Could not send {} to {} (PID {}) after it was closed: {}", signame, name, s.pid,
+                    kis_strerror_r(err));
+        else if (s.sig == SIGKILL)
+            _MSG_INFO("{} (PID {}) did not exit after it was closed; killed it.", name, s.pid);
+        else
+            _MSG_DEBUG("{} (PID {}) is still running after it was closed; sent SIGTERM.", name, s.pid);
+    }
+}
+
+void ipc_tracker_v2::terminate(pid_t pid, unsigned int grace_ms) {
+    if (pid <= 0)
+        return;
+
+    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 terminate");
+
+    children.terminate(pid, grace_ms, now_ms());
+    arm_deadline_locked();
+}
+
+void ipc_tracker_v2::terminate_all(unsigned int grace_ms) {
+    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 terminate_all");
+
+    children.terminate_all(grace_ms, now_ms());
+    arm_deadline_locked();
+}
+
+void ipc_tracker_v2::finish_terminating(unsigned int margin_ms) {
+    constexpr auto poll = std::chrono::milliseconds(10);
+
+    while (true) {
+        pass_result r;
+        bool done;
+
+        {
+            kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 finish_terminating");
+
+            const auto now = now_ms();
+            reap_locked(r);
+            signal_due_locked(r, now);
+
+            const auto last = children.last_kill_at();
+            done = !last.has_value() || now > *last + static_cast<int64_t>(margin_ms);
+        }
+
+        report(r);
+
+        if (done)
+            return;
+
+        std::this_thread::sleep_for(poll);
+    }
 }

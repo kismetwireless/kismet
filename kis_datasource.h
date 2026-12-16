@@ -602,7 +602,7 @@ public:
     static constexpr const char *open_replaced_reason = "replaced by a newer remote capture connection";
 
     // Graceful close.  A capture binary that advertises a close grace in
-    // its OPENREPORT is closed with a CLOSEREQ instead of a pipe close + SIGTERM:
+    // its OPENREPORT is closed with a CLOSEREQ instead of a plain pipe close:
     // it finishes its own teardown and exits, and anything it sends meanwhile
     // (end-of-capture records) is still processed.  Its EOF completes the close
     // cleanly; if it has not closed by the grace plus a margin, it is closed

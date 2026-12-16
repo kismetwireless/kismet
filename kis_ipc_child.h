@@ -45,9 +45,20 @@ std::string kis_ipc_exit_text(int wait_status);
 // "IPC connection error: ..."
 bool kis_ipc_bare_close_reason(std::string_view reason);
 
+// Gives SIGCHLD a no-op handler (SA_RESTART | SA_NOCLDSTOP) when it is SIG_DFL or SIG_IGN, so a
+// blocked SIGCHLD reaches sigwait (macOS discards a SIG_DFL SIGCHLD even while blocked) and an
+// inherited SIG_IGN doesn't reap the helpers behind waitpid's back.  A handler someone else set
+// is kept.  True if it installed the handler.  exec resets it to SIG_DFL in the helpers.
+bool kis_ipc_install_sigchld_handler();
+
 // The server's helper processes, from fork until reaped: a PID in the table and not reaped is
 // a child or a zombie, so its PID can't have been reused and is safe to signal.  Not thread
 // safe; the IPC tracker holds its mutex around every call, and around waitpid.
+//
+// A closed helper is terminating: its pipes are closed (the capture framework's clean exit), it
+// gets SIGTERM term_lead_ms before its kill deadline, for helpers that ignore the closed pipes,
+// then SIGKILL at it.  Times are a steady clock in ms; one that goes backwards counts as no
+// time passed.
 class kis_ipc_child_table {
 public:
     using handler_t = std::function<void (const std::string&)>;
@@ -58,9 +69,44 @@ public:
         close_handler,
     };
 
-    // A forked child.  A stale entry for a reaped PID (its text kept for a set_handlers that
-    // never came) is replaced; false if a live entry has the PID
-    bool add(pid_t pid);
+    // SIGTERM this long before SIGKILL; a grace shorter than this sends SIGTERM at once
+    static constexpr int64_t term_lead_ms = 500;
+    // Longer graces are cut to this, so no deadline can overflow
+    static constexpr int64_t max_grace_ms = 3600 * 1000;
+
+    struct due_signal {
+        pid_t pid{0};
+        int sig{0};
+        std::string label;
+    };
+
+    // A forked child, labelled for the log (its binary).  A stale entry for a reaped PID (its
+    // text kept for a set_handlers that never came) is replaced; false if a live entry has the PID
+    bool add(pid_t pid, std::string label = {});
+
+    // Start terminating a live child: detached as by detach, SIGKILL due grace_ms from now and
+    // SIGTERM term_lead_ms before that.  True only for the first call on a live child; a later
+    // call never moves its deadlines; a reaped child's kept text is dropped.  Sends nothing itself
+    bool terminate(pid_t pid, int64_t grace_ms, int64_t now_ms);
+
+    // terminate every live child not terminating yet; how many it started
+    size_t terminate_all(int64_t grace_ms, int64_t now_ms);
+
+    // The signals due now, each SIGTERM and SIGKILL handed out once per child (a child whose
+    // kill deadline passed first gets only SIGKILL); only live children, never a reaped PID
+    std::vector<due_signal> due_signals(int64_t now_ms);
+
+    // No more signals for a terminating child we may not signal (EPERM); it still counts as
+    // terminating until reaped.  No effect on other children
+    void give_up(pid_t pid);
+
+    // The earliest deadline with a signal still to send
+    std::optional<int64_t> next_deadline() const;
+
+    // The latest kill deadline of a terminating child not reaped yet
+    std::optional<int64_t> last_kill_at() const;
+
+    size_t terminating_count() const;
 
     // The handlers for pid.  If it was reaped already its exit text is returned and the entry
     // removed; nullopt otherwise (also for a PID not in the table)
@@ -95,9 +141,20 @@ private:
         bool detached{false};
         // Reaped before its handlers were set
         std::optional<std::string> exit_text;
+
+        std::string label;
+        // Set together by terminate
+        std::optional<int64_t> term_at;
+        std::optional<int64_t> kill_at;
+        bool term_sent{false};
+        bool killed{false};
     };
 
+    int64_t clock(int64_t now_ms);
+    void start_terminate(entry& e, int64_t grace_ms, int64_t now);
+
     std::unordered_map<pid_t, entry> children;
+    int64_t last_now{0};
 };
 
 // How one local helper's end is reported, on its connection's strand: its exit status when it

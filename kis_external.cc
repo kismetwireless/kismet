@@ -71,12 +71,9 @@ namespace {
         "capture tool (kismet_cap_...) or install a build of the Kismet server with protobufs enabled.";
 }
 
+// The tracker kills the helper at its close deadline if it is still running then
 kis_external_ipc::~kis_external_ipc() {
     close_impl();
-
-    if (pid_ > 0) {
-        ipctracker_->signal_live(pid_, SIGKILL);
-    }
 }
 
 std::string kis_external_ipc::remote_addresss() {
@@ -322,9 +319,11 @@ void kis_external_ipc::close_impl() {
     exit_timer_gen_++;
     exit_timer_.cancel();
 
-    // Still reaped later, but nothing is reported to this io any more
+    // Still reaped later, but nothing is reported to this io any more.  Closing the pipes is
+    // the helper's signal to exit and run its own shutdown; one still running later gets
+    // SIGTERM, then SIGKILL, from the tracker
     if (pid_ > 0) {
-        ipctracker_->detach(pid_);
+        ipctracker_->terminate(pid_);
     }
 
     if (ipc_in_.is_open()) {
@@ -339,10 +338,6 @@ void kis_external_ipc::close_impl() {
             ipc_out_.cancel();
             ipc_out_.close();
         } catch (...) { }
-    }
-
-    if (pid_ > 0) {
-        ipctracker_->signal_live(pid_, SIGTERM);
     }
 
     out_bufs_.clear();
@@ -364,8 +359,8 @@ int64_t kis_external_ipc::exit_clock_ms() {
 }
 
 // The pipe closes a moment before the helper becomes a zombie: look for its exit status for
-// a short while, and only stop reading until then; closing now would SIGTERM a helper that is
-// still exiting and detach the record its exit is reported through
+// a short while, and only stop reading until then; closing now would detach the record its
+// exit is reported through
 void kis_external_ipc::handle_stream_end(const std::string& transport) {
     if (stopped_)
         return;
@@ -416,6 +411,7 @@ void kis_external_ipc::finish_exit(const std::string& transport) {
     const auto self = shared_from_this();
 
     close();
+
     interface_->trigger_close_error_if_io(self, transport);
 }
 
@@ -997,7 +993,7 @@ bool kis_external_interface::run_ipc() {
         execvp(cmdarg[0], cmdarg.data());
 
         _exit(255);
-    });
+    }, external_binary);
 
     if (child_pid < 0) {
         _MSG_ERROR("IPC could not fork(): {}", kis_strerror_r(fork_errno));
