@@ -479,17 +479,19 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
         return;
     }
 
-    if (has_definition_opt("metagps")) {
-        auto gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
-        auto metaname = get_definition_opt("metagps");
+    if (has_definition_opt("metagps") && !attach_meta_gps()) {
+        // A refused reopen doesn't keep stamping the meta GPS an earlier open attached
+        clear_device_gps();
+        set_int_source_running(0);
+        set_int_source_error(1);
+        set_int_source_error_reason(metagps_refused);
+        lock.unlock();
 
-        auto gps = gpstracker->find_gps_by_name(metaname);
-        if (gps != nullptr) {
-            set_device_gps(gps);
-        } else {
-            auto gpsdef = fmt::format("meta:name={}", metaname);
-            set_device_gps(gpstracker->create_gps(gpsdef));
+        if (in_cb != NULL) {
+            in_cb(in_transaction, false, metagps_refused);
         }
+
+        return;
     }
 
 
@@ -1109,10 +1111,15 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
                 peer_address);
     }
 
-    if (!parsed) {
+    const bool meta_refused = parsed && has_definition_opt("metagps") &&
+        !meta_gps_usable(get_definition_opt("metagps"));
+
+    if (!parsed || meta_refused) {
+        clear_device_gps();
         set_int_source_running(false);
         set_int_source_error(true);
-        set_int_source_error_reason("Unable to parse interface definition of remote source");
+        set_int_source_error_reason(meta_refused ? metagps_refused :
+                "Unable to parse interface definition of remote source");
 
         // This line stands for the tracker's, by this remote's gate, then the limit across remotes
         const auto repeat = repeat_due(kis_repeat_gate_kind::connect_error, get_source_error_reason());
@@ -1126,12 +1133,13 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
                 auto io = in_remote->get_io();
                 kis_log_limited_inject(fmt::format("Remote capture connection from {}",
                             io != nullptr ? io->remote_addresss() : "an unknown peer"),
-                        "sent a source definition Kismet can't parse.", *suppressed, MSGFLAG_ERROR);
+                        meta_refused ? fmt::format("sent a source definition Kismet refuses: {}.", metagps_refused) :
+                        std::string("sent a source definition Kismet can't parse."), *suppressed, MSGFLAG_ERROR);
             }
         }
 
         if (in_cb)
-            in_cb(0, false, "Unable to parse definition of remote source");
+            in_cb(0, false, meta_refused ? metagps_refused : "Unable to parse definition of remote source");
 
         return;
     }
@@ -1145,20 +1153,10 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
         clear_channel_request();
 
     // A reconnect without metagps= stops stamping the meta GPS an earlier connect attached
-    if (!has_definition_opt("metagps")) {
+    if (!has_definition_opt("metagps"))
         clear_device_gps();
-    } else {
-        auto gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
-        auto metaname = get_definition_opt("metagps");
-
-        auto gps = gpstracker->find_gps_by_name(metaname);
-        if (gps != nullptr) {
-            set_device_gps(gps);
-        } else {
-            auto gpsdef = fmt::format("meta:name={}", metaname);
-            set_device_gps(gpstracker->create_gps(gpsdef));
-        }
-    }
+    else if (!attach_meta_gps())
+        clear_device_gps();
 
     last_pong = (time_t) Globalreg::globalreg->last_tv_sec;
 
@@ -1624,6 +1622,32 @@ void kis_datasource::set_device_gps(std::shared_ptr<kis_gps> in_gps) {
 void kis_datasource::clear_device_gps() {
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource clear_gps");
     device_gps.reset();
+}
+
+bool kis_datasource::meta_gps_usable(const std::string& in_name) {
+    if (kis_gps::valid_name(in_name))
+        return true;
+
+    return Globalreg::fetch_mandatory_global_as<gps_tracker>()->find_gps_by_name(in_name) != nullptr;
+}
+
+bool kis_datasource::attach_meta_gps() {
+    auto metaname = get_definition_opt("metagps");
+
+    // The member is cached on the packet path; a local here, as the open path never shares it
+    auto gpst = Globalreg::fetch_mandatory_global_as<gps_tracker>();
+
+    // Any existing GPS may be named; only a new one is built from the name
+    auto gps = gpst->find_gps_by_name(metaname);
+    if (gps == nullptr) {
+        if (!kis_gps::valid_name(metaname))
+            return false;
+
+        gps = gpst->create_gps(fmt::format("meta:name={}", metaname));
+    }
+
+    set_device_gps(gps);
+    return true;
 }
 
 std::shared_ptr<kis_gps> kis_datasource::get_device_gps() {

@@ -295,17 +295,15 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
     }
 
 
-    if (has_definition_opt("metagps")) {
-        auto gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
-        auto metaname = get_definition_opt("metagps");
-
-        auto gps = gpstracker->find_gps_by_name(metaname);
-        if (gps != nullptr) {
-            set_device_gps(gps);
-        } else {
-            auto gpsdef = fmt::format("meta:name={}", metaname);
-            set_device_gps(gpstracker->create_gps(gpsdef));
-        }
+    if (has_definition_opt("metagps") && !attach_meta_gps()) {
+        clear_device_gps();
+        set_int_source_running(0);
+        set_int_source_error(1);
+        set_int_source_error_reason(metagps_refused);
+        lock.unlock();
+        if (in_cb != NULL)
+            in_cb(in_transaction, false, metagps_refused);
+        return;
     }
 
     if (mosquitto_ == nullptr) {

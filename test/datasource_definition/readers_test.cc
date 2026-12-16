@@ -18,8 +18,9 @@
  * Then the follow-ups to T-271, which fail on 254d4d737: the tracker's uuid check reads the
  * uuid the source uses (the last one, any case) and the type in any case (T-272); the GPS
  * definition the API serves is redacted (T-273); hostile source and GPS names give JSON that
- * parses strictly with every string printable, and printable messages, and a metagps name
- * with an escaped byte finds its own meta GPS on every open (T-277).
+ * parses strictly with every string printable, and printable messages (T-277); a metagps name
+ * opens only when it is a plain GPS name, so it can't add options to the meta GPS, and finds
+ * its own meta GPS on every open (T-277, T-410, which fails on 9d065925d).
  *
  * Then their twins, which fail on 653555f50: names set by the REST handlers, the interface and
  * capture interface (displayed for the API, raw for the open), the tcp and gpsd drivers' host
@@ -1020,15 +1021,19 @@ static std::shared_ptr<kis_gps> passive_gps(const open_result& in_r) {
     return p == nullptr ? nullptr : p->gps();
 }
 
-// T-277: GPS names are stored as displayed; a metagps name written with a byte that is
-// escaped still finds its own meta GPS instead of making '<name>1' on every open
+// T-277, T-410: a new meta GPS is built from the metagps name, so only kis_gps::valid_name names
+// create one, and both sources naming one find the same meta GPS.  Any other name not already a
+// GPS refuses the source, with the reason in its record, and creates no GPS: bytes that are
+// escaped for display, quoted commas that would add uuid= or priority= to the definition,
+// spaces, ':' and '=', a name over 64.  A GPS that exists is found whatever its name.
 static void test_metagps_names(const std::shared_ptr<datasource_tracker>& dst,
         const std::shared_ptr<gps_tracker>& gpstracker) {
-    const std::vector<std::string> names{"mctl\x01", "minv\xff", "mls\xe2\x80\xa8", "mplain"};
+    const std::string longest(64, 'm');
+    const std::vector<std::string> good{"mplain", "m-1.a_B", longest};
 
     unsigned int n = 0;
 
-    for (const auto& m : names) {
+    for (const auto& m : good) {
         const auto a = open_source(dst, fmt::format("metaa{}:type=rdpassive,metagps={}", n, m));
         const auto b = open_source(dst, fmt::format("metab{}:type=rdpassive,metagps={}", n, m));
         CHECK(printable_messages(messages.collect()));
@@ -1037,10 +1042,52 @@ static void test_metagps_names(const std::shared_ptr<datasource_tracker>& dst,
         const auto ga = passive_gps(a);
         CHECK(ga != nullptr && ga == passive_gps(b));
         CHECK(ga != nullptr && ga == gpstracker->find_gps_by_name(m));
-        CHECK(gpstracker->find_gps_by_name(munge_to_display(m, m.size()) + "1") == nullptr);
+        CHECK(gpstracker->find_gps_by_name(m + "1") == nullptr);
 
         n++;
     }
+
+    const uuid injected{"00000000-0000-0000-0000-00000000A410"};
+    const std::vector<std::pair<std::string, std::string>> bad{
+        {"mctl\x01", "mctl\x01"}, {"minv\xff", "minv\xff"}, {"mls\xe2\x80\xa8", "mls\xe2\x80\xa8"},
+        {"\"minj,uuid=00000000-0000-0000-0000-00000000A410,priority=99\"", "minj"},
+        {"\"minq,uuid=00000000-0000-0000-0000-00000000A410\",reconnect=false", "minq"},
+        {"\"msp ace\"", "msp ace"}, {"m:colon", "m:colon"}, {"m=eq", "m=eq"},
+        {longest + "m", longest + "m"}};
+
+    n = 0;
+
+    for (const auto& [opt, name] : bad) {
+        const auto u = uuid(fmt::format("DDDDDDDD-0000-0000-0000-0000000004{:02X}", n));
+        const auto r = open_source(dst, fmt::format("metabad{}:type=rdpassive,uuid={},metagps={}",
+                    n, u.uuid_to_string(), opt));
+        CHECK(printable_messages(messages.collect()));
+        CHECK(!r.success && r.reason.find("metagps= is not a usable GPS name") != std::string::npos);
+        CHECK(passive_gps(r) == nullptr);
+        CHECK(gpstracker->find_gps_by_name(name) == nullptr);
+        CHECK(gpstracker->find_gps(injected) == nullptr);
+
+        // The source record says why
+        const auto ds = dst->find_datasource(u);
+        CHECK(ds != nullptr && !ds->get_source_running() && ds->get_source_error() &&
+                ds->get_source_error_reason() == kis_datasource::metagps_refused);
+
+        n++;
+    }
+
+    // An empty value isn't kept as an option, so the source opens without a meta GPS
+    const auto empty = open_source(dst, "metaempty:type=rdpassive,metagps=");
+    CHECK(printable_messages(messages.collect()));
+    CHECK(empty.success && passive_gps(empty) == nullptr);
+
+    // A GPS that exists may be named whatever its name; nothing is built from the name
+    const auto truck = gpstracker->create_gps("rdtest:name=\"Truck GPS\"");
+    messages.collect();
+    CHECK(truck != nullptr && gpstracker->find_gps_by_name("Truck GPS") == truck);
+
+    const auto ta = open_source(dst, "metatruck:type=rdpassive,metagps=\"Truck GPS\"");
+    CHECK(printable_messages(messages.collect()));
+    CHECK(ta.success && truck != nullptr && passive_gps(ta) == truck);
 }
 
 static size_t count_starting(const std::vector<std::string>& in_msgs, const std::string& in_prefix) {

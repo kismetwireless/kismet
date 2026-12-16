@@ -232,6 +232,10 @@ public:
     // in_uuid_opt isn't a valid UUID.
     static std::optional<uuid> definition_uuid(const std::string& in_definition, const std::string& in_uuid_opt);
 
+    // A GPS name a source definition may use (metagps=, cellat gps=): it becomes part of a GPS
+    // definition, so nothing that could add an option
+    static bool valid_name(const std::string& in_name);
+
     // Stop the device when the GPS is removed; it won't reconnect
     virtual void close_gps() { }
 
