@@ -1145,10 +1145,12 @@ protected:
     void track_open_command(uint32_t in_seqno, unsigned int in_transaction, open_callback_t in_cb,
             const std::shared_ptr<kis_external_io>& in_io);
 
-    // An open report for an open sent on another connection: drops it and fails the open's
-    // callback.  True when the report must be ignored.  With ext_mutex held in lock; unlocks
-    // around the callback.
-    bool drop_replaced_open_report(uint32_t in_seqno, kis_unique_lock<kis_mutex>& lock);
+    // An open report that answers no pending open on this connection: one sent on another
+    // connection (dropped, failing the open's callback), or one already cancelled by a close
+    // or error, expired, or never sent (logged once at debug).  True when the report must be
+    // ignored.  With ext_mutex held in lock; unlocks around the callback and the log.
+    bool drop_stale_open_report(uint32_t in_seqno, kis_unique_lock<kis_mutex>& lock);
+    bool stale_open_report_logged = false;
 
     // Kill any pending commands - we're entering error state or closing, so
     // any pending callbacks get cleared out

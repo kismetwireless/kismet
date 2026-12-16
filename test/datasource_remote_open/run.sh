@@ -23,7 +23,8 @@ if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT;
 ORDER="tcp-new-noreply ws-new-noreply tcp-known-noreply ws-known-noreply local-noreply
        tcp-new-fail ws-new-fail tcp-known-fail ws-known-fail
        tcp-known-slow25 tcp-known-slow45 tcp-known-late65 tcp-known-edge60
-       tcp-known-replaced ws-known-stale tcp-known-cycles"
+       tcp-known-replaced ws-known-stale tcp-known-stale-closed ws-known-stale-closed
+       tcp-known-cycles"
 
 fail=0
 for sc in ${@:-$ORDER}; do

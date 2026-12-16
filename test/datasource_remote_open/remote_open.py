@@ -327,6 +327,30 @@ def sc_stale(srv, helpers):
     return 'stale report dropped, own open %s' % (st,)
 
 
+def sc_stale_closed(srv, kind, helpers):
+    """A report for an open whose connection closed, which cancelled the open, sent on the
+    next connection.  The live takeover (ws-known-stale) reaches this state only when the
+    close lands first, so there a regression shows only in some runs under load."""
+    uuid = uuid_for('%s-stale-closed' % kind)
+    first_run(srv, kind, uuid, helpers)
+    a = Helper(srv, kind, uuid, 'a', open='noreply')
+    helpers.append(a)
+    check(wait_for(lambda: a.open_seq() is not None, 5), 'first connection got no open')
+    a.stop()
+    check(wait_for(lambda: (srv.source(uuid) or (1,))[0] == 0, 10), 'source still running after its tool went away')
+    b = Helper(srv, kind, uuid, 'b', open='after:6', hw='freshhw', stale_seq=a.open_seq(), stale_hw='stalehw')
+    helpers.append(b)
+    check(wait_for(lambda: any(e.startswith('opened seq %d' % a.open_seq()) for e in b.events()), 10),
+          'second connection never sent the stale report')
+    time.sleep(3)
+    st = srv.source(uuid)
+    check(st is not None and st[3] != 'stalehw', 'stale report applied: %s' % (st,))
+    st = wait_for(lambda: (srv.source(uuid) or (0, 0, '', ''))[3] == 'freshhw' and srv.source(uuid), 8)
+    check(st and st[0] == 1 and st[1] == 0, 'second connection\'s own open: %s' % (srv.source(uuid),))
+    check(b.alive(), 'second connection dropped')
+    return 'stale report dropped, own open %s' % (st,)
+
+
 def sc_cycles(srv, helpers, cycles=3):
     """A capture tool that reconnects and never answers: one failure line per cycle at most"""
     uuid = uuid_for('cycles')
@@ -404,6 +428,8 @@ SCENARIOS = {
     'tcp-known-edge60': sc_edge,
     'tcp-known-replaced': sc_replaced,
     'ws-known-stale': sc_stale,
+    'tcp-known-stale-closed': lambda s, h: sc_stale_closed(s, 'tcp', h),
+    'ws-known-stale-closed': lambda s, h: sc_stale_closed(s, 'ws', h),
     'tcp-known-cycles': sc_cycles,
 }
 
