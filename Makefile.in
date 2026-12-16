@@ -501,6 +501,11 @@ TEST_DATASOURCE_CHANNEL_LOCK = test/datasource_channel_lock/lock_test
 TEST_DATASOURCE_CHANNEL_LOCK_O = \
 	test/datasource_channel_lock/lock_test.cc.o
 
+# Clearing update_definition overrides: what each key reverts to; built on request
+TEST_DATASOURCE_DEF_OVERRIDE = test/datasource_def_override/override_test
+TEST_DATASOURCE_DEF_OVERRIDE_O = \
+	test/datasource_def_override/override_test.cc.o
+
 # The LISTREPORT decoder and the hardware id rules it uses, for links without the server's objects
 LISTREPORT_O = kis_external_listreport.cc.o datasource_hwid.cc.o
 
@@ -1125,6 +1130,9 @@ $(TEST_EXTERNAL_FRAME_SCAN_FUZZ):	$(TEST_EXTERNAL_FRAME_SCAN_FUZZ_O)
 
 $(TEST_DATASOURCE_CHANNEL_LOCK):	$(TEST_DATASOURCE_CHANNEL_LOCK_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_CHANNEL_LOCK) $(TEST_DATASOURCE_CHANNEL_LOCK_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_DEF_OVERRIDE):	$(TEST_DATASOURCE_DEF_OVERRIDE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_DEF_OVERRIDE) $(TEST_DATASOURCE_DEF_OVERRIDE_O) $(CXXLIBS)
 
 $(TEST_DATASOURCE_HWID):	$(TEST_DATASOURCE_HWID_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_O) $(CXXLIBS)
@@ -1996,6 +2004,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/ipc_child/*.o $(TEST_IPC_CHILD_TABLE) $(TEST_IPC_CHILD_EXIT_TEXT) $(TEST_IPC_CHILD_EXIT_STATE)
 	@-rm -f test/external_frame/*.o $(TEST_EXTERNAL_FRAME_SCAN) $(TEST_EXTERNAL_FRAME_SCAN_FUZZ)
 	@-rm -f test/datasource_channel_lock/*.o $(TEST_DATASOURCE_CHANNEL_LOCK)
+	@-rm -f test/datasource_def_override/*.o $(TEST_DATASOURCE_DEF_OVERRIDE)
 	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
 	@-rm -f test/datasource_hwid/*.o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_FUZZ)
 	@-rm -f test/fd_close/*.o $(TEST_FD_CLOSE)

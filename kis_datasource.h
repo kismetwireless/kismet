@@ -28,6 +28,7 @@
 #include <optional>
 
 #include "datasource_channel_lock.h"
+#include "datasource_def_override.h"
 #include "globalregistry.h"
 #include "kis_mutex.h"
 #include "uuid.h"
@@ -523,11 +524,34 @@ public:
     // The override is STICKY: parse_source_definition() folds
     // source_override_opts over the parsed definition on every open, so an
     // operator's choice survives subsequent reopens (including retry reopens)
-    // rather than silently reverting to the definition the source started with.
+    // rather than silently reverting to the definition the source started with,
+    // until update_definition's "clear" list drops it
+    // (apply_source_definition_overrides).
     virtual void set_source_definition_override(const std::string& in_key,
             const std::string& in_data) {
         update_source_definition(in_key, in_data);
     }
+
+    struct definition_override_update {
+        // False when the source was running or opening: nothing changed
+        bool applied = false;
+        // Keys without an override are skipped, a no-op
+        std::vector<datasource_def_override::cleared> cleared;
+    };
+
+    // update_definition as one step under ext_mutex (then data_mutex): refuse a running or
+    // opening source, drop the overrides of in_clear's keys (lowercased; an empty list drops every
+    // one; nullopt clears nothing), then set in_set's.  A cleared key reverts to its value
+    // from before the override (the configured one, or the remote helper's own), or leaves the
+    // definition if it had none.  The stored definition is written again; all of it takes
+    // effect on the next open.  Returns what each cleared key reverted to, for the caller to
+    // log after the locks are released.
+    definition_override_update apply_source_definition_overrides(
+            const std::optional<std::vector<std::string>>& in_clear,
+            const std::map<std::string, std::string>& in_set);
+
+    // The keys with an override, sorted
+    std::vector<std::string> get_source_definition_overrides();
 
     // Set the channel hop rate and list of channels to hop on, using a string vector
     virtual void set_channel_hop(double in_rate, std::vector<std::string> in_chans,
@@ -1018,7 +1042,22 @@ protected:
     // Split out local var-key pairs for the source definition
     std::map<std::string, std::string> source_definition_opts;
     std::map<std::string, std::string> source_append_opts;
-    std::map<std::string, std::string> source_override_opts;
+    datasource_def_override::override_map source_override_opts;
+    // Set by connect_remote, for the length of its parse of the helper's own definition;
+    // ext_mutex
+    bool parsing_remote_definition = false;
+
+    // ext_mutex held: a changed hop option makes the next open decide hopping again
+    void definition_hop_option_changed(const std::string& in_key, const std::optional<std::string>& in_before,
+            const std::optional<std::string>& in_after);
+    // Set one override, ext_mutex held, without writing the stored definition
+    void set_one_definition_override(const std::string& in_key, const std::string& in_data);
+    // After setting or clearing, ext_mutex held: the stored definition and the
+    // definition_overrides field
+    void rewrite_overridden_definition();
+
+    // Mirror the override keys into the definition_overrides field; ext_mutex held
+    void sync_source_definition_overrides();
 
     // Append a new key pair to a definition; do not replace existing values
     virtual bool append_source_definition(const std::string& in_key,
@@ -1346,6 +1385,9 @@ protected:
     // Definition with secrets redacted, and the full definition kept out of the tracked record
     std::shared_ptr<tracker_element_string> source_definition;
     std::string source_definition_raw;
+
+    // Keys overridden through update_definition (source_override_opts)
+    std::shared_ptr<tracker_element_vector_string> source_definition_overrides;
 
     // Network interface / filename, displayed, and as written
     std::shared_ptr<tracker_element_string> source_interface;

@@ -1058,7 +1058,16 @@ void datasource_tracker::trigger_deferred_startup() {
      * Refuses while the source is RUNNING rather than silently deferring. A
      * 200 on a request whose effect does not appear until some later reopen is
      * an acknowledgement that is not a measurement; the operator is told to
-     * close the source first. */
+     * close the source first.
+     *
+     * "clear": [keys] drops those overrides, and an empty list drops them all:
+     * each key reverts to its value before the override (the configured one,
+     * or a remote helper's own) or leaves the definition, on the next open.
+     * Clearing a key with no override is a no-op.  A request with both runs
+     * the clear first, then sets "options", so {"clear": [], "options": {...}}
+     * leaves exactly those overrides; both happen in one step under the
+     * source's lock, which also refuses a source that started or began opening
+     * since the running check.  The definition returned shows the result. */
     httpd->register_route("/datasource/by-uuid/:uuid/update_definition", {"POST"}, httpd->LOGON_ROLE, {"cmd"},
             std::make_shared<kis_net_web_tracked_endpoint>(
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
@@ -1080,22 +1089,25 @@ void datasource_tracker::trigger_deferred_startup() {
                     if (ds_type != "cellat" && ds_type != "celldiag")
                         throw std::runtime_error("update_definition only applies to cell sources");
 
-                    if (ds->get_source_running())
-                        throw std::runtime_error("source is running; close_source "
-                                "first, then update_definition, then open_source "
-                                "-- an option applied at bring-up cannot take "
-                                "effect on a live source");
+                    constexpr auto running_refusal = "source is running; close_source "
+                        "first, then update_definition, then open_source "
+                        "-- an option applied at bring-up cannot take "
+                        "effect on a live source";
 
-                    if (con->json()["options"].is_null())
-                        throw std::runtime_error("expected an 'options' object of "
-                                "definition key/value pairs");
+                    if (ds->get_source_running())
+                        throw std::runtime_error(running_refusal);
 
                     auto opts = con->json()["options"];
+                    auto clear = con->json()["clear"];
 
-                    if (!opts.is_object())
+                    if (opts.is_null() && clear.is_null())
+                        throw std::runtime_error("expected an 'options' object of "
+                                "definition key/value pairs, or a 'clear' list of keys");
+
+                    if (!opts.is_null() && !opts.is_object())
                         throw std::runtime_error("'options' must be an object");
 
-                    if (opts.size() == 0)
+                    if (!opts.is_null() && opts.size() == 0)
                         throw std::runtime_error("'options' is empty; an update "
                                 "that changes nothing would report success");
 
@@ -1108,18 +1120,48 @@ void datasource_tracker::trigger_deferred_startup() {
 
                     auto is_at = ds_type == "cellat";
 
-                    // Validate everything before applying anything
-                    for (auto& kv : opts.items()) {
-                        auto ok = is_at ?
-                            std::find(at_opts.begin(), at_opts.end(), kv.key()) != at_opts.end() :
-                            std::find(diag_opts.begin(), diag_opts.end(), kv.key()) != diag_opts.end();
+                    auto supported = [is_at](std::string_view k) {
+                        return is_at ?
+                            std::find(at_opts.begin(), at_opts.end(), k) != at_opts.end() :
+                            std::find(diag_opts.begin(), diag_opts.end(), k) != diag_opts.end();
+                    };
 
-                        if (!ok)
-                            throw std::runtime_error(is_at ?
-                                    "unsupported option; update_definition accepts "
-                                    "enabled, strategy, debug, bandlock, clock_anchor_sec" :
-                                    "unsupported option; update_definition accepts "
-                                    "enabled, mask, f3, qsh, nas, rawpackets, clock_anchor_sec");
+                    const auto unsupported = is_at ?
+                        "unsupported option; update_definition accepts "
+                        "enabled, strategy, debug, bandlock, clock_anchor_sec" :
+                        "unsupported option; update_definition accepts "
+                        "enabled, mask, f3, qsh, nas, rawpackets, clock_anchor_sec";
+
+                    // Validate everything before applying anything; clear keys are never echoed.
+                    // Duplicate names are cleared once.
+                    std::optional<std::vector<std::string>> clear_keys;
+                    std::map<std::string, std::string> set_opts;
+
+                    if (!clear.is_null()) {
+                        if (!clear.is_array())
+                            throw std::runtime_error("'clear' must be a list of option names");
+
+                        if (clear.size() > (is_at ? at_opts.size() : diag_opts.size()))
+                            throw std::runtime_error("'clear' lists too many options");
+
+                        clear_keys.emplace();
+
+                        for (const auto& k : clear) {
+                            if (!k.is_string())
+                                throw std::runtime_error("'clear' must be a list of option names");
+
+                            const auto& ks = k.get_ref<const std::string&>();
+
+                            if (!datasource_def_override::valid_clear_key(ks) || !supported(ks))
+                                throw std::runtime_error(unsupported);
+
+                            clear_keys->push_back(ks);
+                        }
+                    }
+
+                    for (auto& kv : opts.items()) {
+                        if (!supported(kv.key()))
+                            throw std::runtime_error(unsupported);
 
                         if (!kv.value().is_string())
                             throw std::runtime_error(fmt::format("option '{}' must "
@@ -1137,18 +1179,39 @@ void datasource_tracker::trigger_deferred_startup() {
                                 throw std::runtime_error(fmt::format("option '{}' has an "
                                             "invalid value", kv.key()));
                         }
+
+                        set_opts.emplace(kv.key(), v);
                     }
 
-                    for (auto& kv : opts.items()) {
+                    // Clear, then set, in one step that refuses a source started since the
+                    // check above
+                    const auto update = ds->apply_source_definition_overrides(clear_keys, set_opts);
 
+                    if (!update.applied)
+                        throw std::runtime_error(running_refusal);
+
+                    // The value reverted to may be a remote helper's own
+                    static constexpr size_t reverted_log_max_len = 64;
+
+                    for (const auto& c : update.cleared) {
+                        std::string to = "<unset>";
+
+                        if (c.restored.has_value())
+                            to = kis_datasource::is_secret_definition_opt(c.key) ?
+                                std::string("<redacted>") :
+                                munge_to_printable(c.restored->substr(0, reverted_log_max_len));
+
+                        _MSG_INFO("Source '{}' ({}) definition override {} cleared; reverts "
+                                "to {} (applies on next open)",
+                                ds->get_source_name(), ds->get_source_uuid(), c.key, to);
+                    }
+
+                    for (const auto& [k, v] : set_opts) {
                         _MSG_INFO("Source '{}' ({}) definition override {}={} "
                                 "(applies on next open)",
                                 ds->get_source_name(), ds->get_source_uuid(),
-                                kv.key(), kis_datasource::is_secret_definition_opt(kv.key()) ?
-                                    std::string("<redacted>") : kv.value().get<std::string>());
-
-                        ds->set_source_definition_override(kv.key(),
-                                kv.value().get<std::string>());
+                                k, kis_datasource::is_secret_definition_opt(k) ?
+                                    std::string("<redacted>") : v);
                     }
 
                     return ds;

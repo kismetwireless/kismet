@@ -30,6 +30,7 @@
 #include "kis_external_listreport.h"
 #include "packetchain.h"
 #include "timetracker.h"
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -1095,7 +1096,20 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
     const auto previous_hop_opts = parsed_hop_opts;
 
     // Populate our local info about the interface; a failed parse still sets the interface
-    const bool parsed = parse_source_definition(in_definition);
+    // Reset however the parse returns, a subclass's early return or an exception included
+    struct remote_parse_scope {
+        bool& flag;
+        explicit remote_parse_scope(bool& in_flag) : flag(in_flag) { flag = true; }
+        ~remote_parse_scope() { flag = false; }
+        remote_parse_scope(const remote_parse_scope&) = delete;
+        remote_parse_scope& operator=(const remote_parse_scope&) = delete;
+    };
+
+    bool parsed;
+    {
+        remote_parse_scope rps(parsing_remote_definition);
+        parsed = parse_source_definition(in_definition);
+    }
 
     {
         // Its repeat gates outlive this object, which a failed open or parse discards
@@ -1683,6 +1697,8 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
 
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource parse_interface");
 
+    const bool remote_definition = parsing_remote_definition;
+
     local_uuid = false;
 
     set_int_source_interface(def.header());
@@ -1718,8 +1734,13 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
     for (const auto& o : source_append_opts)
         opts.emplace(o.first, o.second);
 
-    for (const auto& o : source_override_opts)
-        opts[o.first] = o.second;
+    // A connecting remote helper's definition is its own, so a cleared override reverts to it;
+    // any other parse (a re-open, open_source on a disconnected remote) is of the definition
+    // the overrides were already folded into
+    if (remote_definition)
+        datasource_def_override::refresh_bases(source_override_opts, opts);
+
+    datasource_def_override::fold(opts, source_override_opts);
 
     source_definition_opts = std::move(opts);
     source_definition_masked = std::move(masked);
@@ -1809,16 +1830,87 @@ void kis_datasource::update_source_definition(const std::string& in_key,
         const std::string& in_data) {
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource update_interface");
 
-    const auto key = str_lower(in_key);
+    set_one_definition_override(str_lower(in_key), in_data);
+    rewrite_overridden_definition();
+}
 
-    // A changed hop option makes the next open decide hopping again, instead of restoring the
-    // channel or hop pattern set before; any other override keeps them
-    if (datasource_channel_lock::is_hop_definition_key(key) && get_definition_opt(key) != in_data) {
+void kis_datasource::definition_hop_option_changed(const std::string& in_key,
+        const std::optional<std::string>& in_before, const std::optional<std::string>& in_after) {
+    // Instead of restoring the channel or hop pattern set before; any other option keeps them
+    if (datasource_channel_lock::is_hop_definition_key(in_key) && in_before != in_after) {
         hop_calculated = false;
         clear_channel_request();
     }
+}
 
-    source_override_opts[key] = in_data;
+void kis_datasource::set_one_definition_override(const std::string& in_key, const std::string& in_data) {
+    definition_hop_option_changed(in_key, datasource_def_override::lookup(source_definition_opts, in_key), in_data);
+    datasource_def_override::set(source_override_opts, source_definition_opts, in_key, in_data);
+}
+
+void kis_datasource::rewrite_overridden_definition() {
+    set_int_source_definition(generate_source_definition(), redacted_source_definition());
+    sync_source_definition_overrides();
+}
+
+kis_datasource::definition_override_update kis_datasource::apply_source_definition_overrides(
+        const std::optional<std::vector<std::string>>& in_clear,
+        const std::map<std::string, std::string>& in_set) {
+    definition_override_update r;
+
+    // A source starts under ext_mutex (connect_remote, and open_interface's handshake, which
+    // sends the stored definition), so it can't start between this check and the changes
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource apply_source_definition_overrides");
+
+    if (get_source_running() || deferred_event != nullptr || pending_open != nullptr)
+        return r;
+
+    r.applied = true;
+
+    if (in_clear.has_value() && in_clear->empty()) {
+        r.cleared = datasource_def_override::clear_all(source_override_opts, source_definition_opts);
+    } else if (in_clear.has_value()) {
+        std::vector<std::string> keys;
+
+        for (const auto& k : *in_clear)
+            keys.push_back(str_lower(k));
+
+        for (const auto& k : datasource_def_override::unique_keys(std::move(keys))) {
+            if (auto c = datasource_def_override::clear(source_override_opts, source_definition_opts, k))
+                r.cleared.push_back(std::move(*c));
+        }
+    }
+
+    for (const auto& c : r.cleared)
+        definition_hop_option_changed(c.key, c.previous, c.restored);
+
+    for (const auto& [k, v] : in_set)
+        set_one_definition_override(str_lower(k), v);
+
+    if (!r.cleared.empty() || !in_set.empty())
+        rewrite_overridden_definition();
+
+    return r;
+}
+
+void kis_datasource::sync_source_definition_overrides() {
+    auto k = datasource_def_override::keys(source_override_opts);
+
+    kis_lock_guard<kis_recursive_shared_mutex> lk(data_mutex, __func__);
+
+    if (std::equal(source_definition_overrides->begin(), source_definition_overrides->end(), k.begin(), k.end()))
+        return;
+
+    source_definition_overrides->clear();
+
+    for (auto& s : k)
+        source_definition_overrides->push_back(std::move(s));
+}
+
+std::vector<std::string> kis_datasource::get_source_definition_overrides() {
+    kis_shared_lock<kis_recursive_shared_mutex> lk(data_mutex, "datasource get definition overrides");
+
+    return std::vector<std::string>(source_definition_overrides->begin(), source_definition_overrides->end());
 }
 
 std::string kis_datasource::generate_source_definition() {
@@ -5388,6 +5480,9 @@ void kis_datasource::register_fields() {
 
     register_field("kismet.datasource.definition",
             "Source definition as opened (options merged, secrets redacted)", &source_definition);
+    register_field("kismet.datasource.definition_overrides",
+            "Definition options overridden through update_definition, until cleared",
+            &source_definition_overrides);
     register_field("kismet.datasource.interface", "Interface", &source_interface);
     register_field("kismet.datasource.capture_interface", "Interface", &source_cap_interface);
     register_field("kismet.datasource.hardware", "Hardware / chipset", &source_hardware);
