@@ -35,6 +35,10 @@
  * the API (T-404); userinfo cut short by an unquoted comma stays redacted in the stored
  * definitions and the GPS drivers' host messages (T-402).
  *
+ * Then T-420: two sources opening at once with one new metagps name share its meta GPS; and,
+ * failing on 174d88a21, a meta GPS that can't be created refuses the source with the reason, and
+ * (built with libmosquitto) an MQTT source opened without a callback stops at every invalid option.
+ *
  *   make test/datasource_definition/readers_test && test/datasource_definition/readers_test [--dump]
  */
 
@@ -53,12 +57,14 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "alertracker.h"
 #include "config_definition.h"
 #include "configfile.h"
+#include "datasource_mqtt.h"
 #include "datasourcetracker.h"
 #include "dlttracker.h"
 #include "entrytracker.h"
@@ -1090,6 +1096,154 @@ static void test_metagps_names(const std::shared_ptr<datasource_tracker>& dst,
     CHECK(ta.success && truck != nullptr && passive_gps(ta) == truck);
 }
 
+// The tracker's own mutex, held to line up attaches that run at once
+struct gps_tracker_peek : public gps_tracker {
+    static kis_mutex& mutex(gps_tracker& in_tracker) {
+        return in_tracker.*(&gps_tracker_peek::gpsmanager_mutex);
+    }
+};
+
+// T-420: two sources opening at once with the same new metagps= name both get the one meta GPS
+// of that name.  The tracker's mutex is held while both opens start, so both look the name up
+// at once.  On 174d88a21 a lookup and the create were two lock holds: when the second source's
+// lookup fell between the first's, its create found the UUID in use and the source opened with
+// no GPS.  That window is a few instructions wide and this never hit it there (80 rounds); it
+// guards the single hold, and gives TSan both opens at once.
+static void test_metagps_concurrent(const std::shared_ptr<datasource_tracker>& dst,
+        const std::shared_ptr<gps_tracker>& gpstracker) {
+    constexpr unsigned int rounds = 40;
+    unsigned int split = 0;
+
+    for (unsigned int n = 0; n < rounds; n++) {
+        const auto name = fmt::format("mrace{}", n);
+        open_result a, b;
+
+        {
+            kis_unique_lock<kis_mutex> hold(gps_tracker_peek::mutex(*gpstracker), "readers_test metagps race");
+
+            std::thread ta([&]() { a = open_source(dst, fmt::format("mracea{}:type=rdpassive,metagps={}", n, name)); });
+            std::thread tb([&]() { b = open_source(dst, fmt::format("mraceb{}:type=rdpassive,metagps={}", n, name)); });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            hold.unlock();
+
+            ta.join();
+            tb.join();
+        }
+
+        const auto ga = passive_gps(a);
+        const auto gb = passive_gps(b);
+        const bool ok = a.success && b.success && ga != nullptr && ga == gb &&
+            ga == gpstracker->find_gps_by_name(name) && gpstracker->find_gps_by_name(name + "1") == nullptr;
+
+        if (!ok)
+            split++;
+    }
+
+    messages.collect();
+
+    if (split != 0)
+        fprintf(stderr, "metagps race: %u of %u rounds gave the two sources different GPSes or none\n", split, rounds);
+    CHECK(split == 0);
+}
+
+// T-420: a meta GPS that can't be created refuses the source with the reason, instead of opening
+// it with no GPS and no word why.  Another GPS holding the UUID the meta GPS would get is one
+// way it fails.
+static void test_metagps_create_failure(const std::shared_ptr<datasource_tracker>& dst,
+        const std::shared_ptr<gps_tracker>& gpstracker) {
+    const auto mu = kis_gps::definition_uuid("meta:name=mdup", "");
+    CHECK(mu.has_value());
+    if (!mu.has_value())
+        return;
+
+    const auto holder = gpstracker->create_gps(fmt::format("rdtest:name=mdupholder,uuid={}", mu->uuid_to_string()));
+    messages.collect();
+    CHECK(holder != nullptr);
+
+    const uuid u{"DDDDDDDD-0000-0000-0000-000000000420"};
+    const auto r = open_source(dst, fmt::format("mdupsrc:type=rdpassive,uuid={},metagps=mdup", u.uuid_to_string()));
+    CHECK(printable_messages(messages.collect()));
+    CHECK(!r.success && r.reason.find("metagps= GPS 'mdup' could not be created") != std::string::npos);
+    CHECK(r.reason.find("already uses its UUID") != std::string::npos);
+    CHECK(passive_gps(r) == nullptr);
+    CHECK(gpstracker->find_gps_by_name("mdup") == nullptr);
+
+    const auto ds = dst->find_datasource(u);
+    CHECK(ds != nullptr && !ds->get_source_running() && ds->get_source_error() &&
+            ds->get_source_error_reason() == r.reason);
+
+    drop_gps(gpstracker, holder);
+}
+
+#ifdef HAVE_LIBMOSQUITTO
+// An MQTT source opened without a callback, as a reopen can be
+class mqtt_peek : public kis_datasource_mqtt {
+public:
+    using kis_datasource_mqtt::kis_datasource_mqtt;
+
+    void open(const std::string& in_definition) {
+        open_interface(in_definition, 0, nullptr);
+    }
+
+    // The open went on to start the broker connection
+    bool connecting() {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "readers_test mqtt connecting");
+        return thread_started_;
+    }
+
+    std::shared_ptr<kis_gps> gps() {
+        return get_device_gps();
+    }
+};
+
+// T-420: every check of an MQTT definition stops the open when there is no callback, as it does
+// with one; on 174d88a21 the open went on with the invalid definition and connected.
+static void test_mqtt_null_callback(const std::shared_ptr<gps_tracker>& gpstracker) {
+    const auto builder = std::make_shared<datasource_mqtt_builder>();
+
+    // Port 1 on loopback refuses at once, should an open go on to connect
+    const std::string base = "mqtt:host=127.0.0.1,port=1,topic=t,mapping=m";
+    const std::vector<std::pair<std::string, std::string>> bad{
+        {"mqtt:port=1,topic=t,mapping=m", "Missing 'host' option"},
+        {"mqtt:host=127.0.0.1,port=x,topic=t,mapping=m", "Invalid 'port' option"},
+        {"mqtt:host=127.0.0.1,port=1,mapping=m", "Missing 'topic' option"},
+        {"mqtt:host=127.0.0.1,port=1,topic=t", "Missing 'mapping' option"},
+        {base + ",frequency=x", "Invalid 'frequency' option"},
+        {base + ",tls_psk=00,tls_certfile=/nonexistent/c.pem", "Can not combine 'tls_psk' and 'tls_certfile' mqtt options"},
+        {base + ",tls_keyfile=/nonexistent/k.pem", "'tls_keyfile' requires 'tls_certfile' mqtt option"},
+        {base + ",user=u", "'user' requires 'password' mqtt option"},
+        {base + ",user=u,password=p", "MQTT logins require TLS"},
+        {base + ",tls_ca_file=/nonexistent/ca.pem", "error configuring TLS"},
+        {base + ",metagps=\"mq,uuid=00000000-0000-0000-0000-00000000A420\"", kis_datasource::metagps_refused},
+    };
+
+    for (const auto& [def, reason] : bad) {
+        auto ds = std::make_shared<mqtt_peek>(builder);
+        ds->open(def);
+
+        CHECK_IN(!ds->get_source_running() && ds->get_source_error() && ds->get_source_error_reason() == reason, def);
+        CHECK_IN(!ds->connecting(), def);
+    }
+
+    // A meta GPS that can't be created stops it too
+    const auto mu = kis_gps::definition_uuid("meta:name=mqdup", "");
+    const auto holder = mu.has_value() ?
+        gpstracker->create_gps(fmt::format("rdtest:name=mqdupholder,uuid={}", mu->uuid_to_string())) : nullptr;
+    CHECK(holder != nullptr);
+
+    auto ds = std::make_shared<mqtt_peek>(builder);
+    ds->open(base + ",metagps=mqdup");
+    CHECK(!ds->get_source_running() && ds->get_source_error() &&
+            ds->get_source_error_reason().find("metagps= GPS 'mqdup' could not be created") == 0);
+    CHECK(!ds->connecting() && ds->gps() == nullptr);
+    CHECK(gpstracker->find_gps_by_name("mqdup") == nullptr);
+
+    drop_gps(gpstracker, holder);
+    CHECK(printable_messages(messages.collect()));
+}
+#endif
+
 static size_t count_starting(const std::vector<std::string>& in_msgs, const std::string& in_prefix) {
     return static_cast<size_t>(std::count_if(in_msgs.begin(), in_msgs.end(),
                 [&](const std::string& m) { return m.find(in_prefix) == 0; }));
@@ -1296,6 +1450,10 @@ int main(int argc, char **argv) {
     Globalreg::globalreg = new global_registry;
     Globalreg::globalreg->kismet_config = new config_file;
 
+#ifdef HAVE_LIBMOSQUITTO
+    mosquitto_lib_init();
+#endif
+
     // No listeners, logs or remote capture in a test
     Globalreg::globalreg->kismet_config->set_opt("kismet.remote_capture.enabled", "false", 0);
     Globalreg::globalreg->kismet_config->set_opt("logging.kismetdb.datasources", "false", 0);
@@ -1347,6 +1505,11 @@ int main(int argc, char **argv) {
     test_gps_redaction(gpstracker);
     test_hostile_names(dst, gpstracker);
     test_metagps_names(dst, gpstracker);
+    test_metagps_concurrent(dst, gpstracker);
+    test_metagps_create_failure(dst, gpstracker);
+#ifdef HAVE_LIBMOSQUITTO
+    test_mqtt_null_callback(gpstracker);
+#endif
     test_name_setters(dst);
     test_hostile_interface(dst);
     test_gps_driver_messages(gpstracker);

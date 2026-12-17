@@ -275,15 +275,14 @@ void kis_datasource_cell_at::bind_cell_gps() {
     }
 
     auto gpstracker = Globalreg::fetch_mandatory_global_as<gps_tracker>();
-    auto gps = gpstracker->find_gps_by_name(name);
-    if (gps == nullptr)
-        gps = gpstracker->create_gps(fmt::format("cellmodem:name={}", name));
+    std::string error;
+    auto gps = gpstracker->find_or_create_gps(name, fmt::format("cellmodem:name={}", name), error);
 
     auto cgps = std::dynamic_pointer_cast<kis_gps_cellmodem>(gps);
     if (cgps == nullptr) {
         _MSG_ERROR("Data source '{}': GPS '{}' {}; the modem's GNSS is not used.",
-                get_source_name(), name, gps == nullptr ? "could not be created" :
-                "is not a cellmodem GPS");
+                get_source_name(), name, gps == nullptr ? fmt::format("could not be created ({})", error) :
+                std::string("is not a cellmodem GPS"));
         return;
     }
 

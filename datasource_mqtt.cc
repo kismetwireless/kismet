@@ -121,32 +121,30 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
         return;
     }
 
+    // Every invalid option stops the open, with or without a callback to tell
+    auto refuse = [&](const std::string& in_error, const std::string& in_reason) {
+        set_int_source_running(0);
+        set_int_source_error(1);
+        set_int_source_error_reason(in_error);
+        lock.unlock();
+
+        if (in_cb != nullptr)
+            in_cb(in_transaction, false, in_reason);
+    };
+
     if (has_definition_opt("host")) {
         host_ = get_definition_opt("host");
     } else {
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason("Missing 'host' option");
-
-        if (in_cb != NULL) {
-            lock.unlock();
-            in_cb(in_transaction, false, "Missing 'host' option in mqtt source definition");
-            return;
-        }
+        refuse("Missing 'host' option", "Missing 'host' option in mqtt source definition");
+        return;
     }
 
     if (has_definition_opt("port")) {
         try {
             port_ = string_to_uint(get_definition_opt("port"));
         } catch (...) {
-            set_int_source_running(0);
-            set_int_source_error(1);
-            set_int_source_error_reason("Invalid 'port' option");
-            if (in_cb != NULL) {
-                lock.unlock();
-                in_cb(in_transaction, false, "Invalid 'port' option in mqtt source definition, expected port number");
-                return;
-            }
+            refuse("Invalid 'port' option", "Invalid 'port' option in mqtt source definition, expected port number");
+            return;
         }
     } else {
         port_ = 1883;
@@ -156,15 +154,8 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
         topic_ = get_definition_opt("topic");
         set_int_source_cap_interface(topic_);
     } else {
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason("Missing 'topic' option");
-
-        if (in_cb != NULL) {
-            lock.unlock();
-            in_cb(in_transaction, false, "Missing 'topic' option in mqtt source definition");
-            return;
-        }
+        refuse("Missing 'topic' option", "Missing 'topic' option in mqtt source definition");
+        return;
     }
 
     // Read by the mosquitto thread; set under msg_mutex_ once the definition is validated
@@ -175,15 +166,8 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
     if (has_definition_opt("mapping")) {
         json_type = get_definition_opt("mapping");
     } else {
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason("Missing 'mapping' option");
-        if (in_cb != NULL) {
-            lock.unlock();
-            in_cb(in_transaction, false, "Missing 'mapping' option in mqtt source definition, this is required");
-            return;
-        }
-
+        refuse("Missing 'mapping' option", "Missing 'mapping' option in mqtt source definition, this is required");
+        return;
     }
 
     if (get_source_uuid().error && !local_uuid) {
@@ -209,14 +193,8 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
         try {
             freq_khz = human_to_freq_khz(get_definition_opt("frequency"));
         } catch (...) {
-            set_int_source_running(0);
-            set_int_source_error(1);
-            set_int_source_error_reason("Invalid 'frequency' option");
-            if (in_cb != NULL) {
-                lock.unlock();
-                in_cb(in_transaction, false, "Invalid 'frequency' option in mqtt source definition, expected number");
-                return;
-            }
+            refuse("Invalid 'frequency' option", "Invalid 'frequency' option in mqtt source definition, expected number");
+            return;
         }
     }
 
@@ -251,58 +229,30 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
     }
 
     if (tls_psk_.length() != 0 && tls_certfile_.length() != 0) {
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason("Can not combine 'tls_psk' and 'tls_certfile' mqtt options");
-        if (in_cb != NULL) {
-            lock.unlock();
-            in_cb(in_transaction, false, "Can not combine 'tls_psk' and 'tls_certfile' mqtt options");
-            return;
-        }
+        refuse("Can not combine 'tls_psk' and 'tls_certfile' mqtt options",
+                "Can not combine 'tls_psk' and 'tls_certfile' mqtt options");
+        return;
     }
 
     if (tls_certfile_.length() == 0 && tls_keyfile_.length() != 0) {
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason("'tls_keyfile' requires 'tls_certfile' mqtt option");
-        if (in_cb != NULL) {
-            lock.unlock();
-            in_cb(in_transaction, false, "'tls_keyfile' option requires a 'tls_certfile' mqtt option");
-            return;
-        }
+        refuse("'tls_keyfile' requires 'tls_certfile' mqtt option",
+                "'tls_keyfile' option requires a 'tls_certfile' mqtt option");
+        return;
     }
 
     if (user_.length() != 0 && password_.length() == 0) {
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason("'user' requires 'password' mqtt option");
-        if (in_cb != NULL) {
-            lock.unlock();
-            in_cb(in_transaction, false, "'user' option requires a 'password' mqtt option");
-            return;
-        }
+        refuse("'user' requires 'password' mqtt option", "'user' option requires a 'password' mqtt option");
+        return;
     }
 
     if (user_.length() != 0 && !tls_) {
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason("MQTT logins require TLS");
-        if (in_cb != NULL) {
-            lock.unlock();
-            in_cb(in_transaction, false, "MQTT logins require TLS");
-            return;
-        }
+        refuse("MQTT logins require TLS", "MQTT logins require TLS");
+        return;
     }
 
-
-    if (has_definition_opt("metagps") && !attach_meta_gps()) {
+    if (std::string meta_reason; has_definition_opt("metagps") && !attach_meta_gps(meta_reason)) {
         clear_device_gps();
-        set_int_source_running(0);
-        set_int_source_error(1);
-        set_int_source_error_reason(metagps_refused);
-        lock.unlock();
-        if (in_cb != NULL)
-            in_cb(in_transaction, false, metagps_refused);
+        refuse(meta_reason, meta_reason);
         return;
     }
 
@@ -472,14 +422,10 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
                 });
 
         if (rc != MOSQ_ERR_SUCCESS) {
-            set_int_source_running(0);
-            set_int_source_error(1);
-            set_int_source_error_reason("error configuring TLS");
-            if (in_cb != NULL) {
-                lock.unlock();
-                in_cb(in_transaction, false, "error configuring TLS");
-                return;
-            }
+            // Answered here; the mosquitto thread mustn't answer this open again
+            open_cb_ = nullptr;
+            refuse("error configuring TLS", "error configuring TLS");
+            return;
         }
     }
 
@@ -492,14 +438,9 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
         auto rc = mosquitto_loop_start(mosquitto_);
 
         if (rc != MOSQ_ERR_SUCCESS) {
-            set_int_source_running(0);
-            set_int_source_error(1);
-            set_int_source_error_reason("could not start mosquitto handler thread");
-            if (in_cb != NULL) {
-                lock.unlock();
-                in_cb(in_transaction, false, "could not start mosquitto handler thread");
-                return;
-            }
+            open_cb_ = nullptr;
+            refuse("could not start mosquitto handler thread", "could not start mosquitto handler thread");
+            return;
         }
 
         thread_started_ = true;
