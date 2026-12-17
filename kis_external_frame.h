@@ -109,6 +109,26 @@ inline kis_external_frame_scan kis_external_scan_frame(const void *data, size_t 
     return ret;
 }
 
+// Complete v3 packet reports already waiting behind a validated packet report.
+// Never wait to fill a buffer or include a control command. Bound the storage
+// one retained packet can pin, even when the stream contains a much longer run.
+inline size_t kis_external_packet_run(const void *data, size_t avail, size_t first_length) {
+    constexpr size_t limit = 8192;
+    const auto p = static_cast<const uint8_t *>(data);
+    const size_t end = avail < limit ? avail : limit;
+    size_t off = first_length;
+
+    while (off < end) {
+        const auto f = kis_external_scan_frame(p + off, end - off);
+        if (f.status != kis_external_frame_status::complete || f.v2 ||
+                kis_external_frame::read_be16(p + off + offsetof(kismet_external_frame_v3_t, pkt_type)) != KIS_EXTERNAL_V3_KDS_PACKET)
+            break;
+        off += f.length;
+    }
+
+    return off;
+}
+
 struct kis_external_message_scan {
     // complete when the message is whole frames end to end; otherwise why it isn't, where
     // need_more is a partial frame (or an empty message), which can't be completed

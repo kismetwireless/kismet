@@ -2533,7 +2533,7 @@ bool kis_datasource::dispatch_rx_packet_v3(std::shared_ptr<boost::asio::streambu
             handle_packet_configure_report_v3(seqno, code, content);
             return true;
         case KIS_EXTERNAL_V3_KDS_PACKET:
-            handle_packet_data_report_v3(seqno, code, content, buffer);
+            handle_packet_data_report_v3(seqno, code, content, std::move(buffer));
             return true;
         case KIS_EXTERNAL_V3_KDS_LISTREPORT:
             handle_packet_interfaces_report_v3(seqno, code, content);
@@ -4093,19 +4093,26 @@ void kis_datasource::handle_packet_data_report_v3(uint32_t in_seqno, uint16_t co
         return;
     }
 
+    // Ordinary data reports fit in a small node pool, independent of the
+    // captured byte count. Fall back to the growable tree for larger maps.
+    mpack_node_data_t nodes[64];
     mpack_tree_raii tree;
-    mpack_node_t root;
+    mpack_tree_init_pool(&tree, in_packet.data(), in_packet.length(), nodes, std::size(nodes));
+    bool parsed = mpack_tree_try_parse(&tree);
+    if (!parsed && mpack_tree_error(&tree) == mpack_error_too_big) {
+        mpack_tree_destroy(&tree);
+        mpack_tree_init_data(&tree, in_packet.data(), in_packet.length());
+        parsed = mpack_tree_try_parse(&tree);
+    }
 
-    mpack_tree_init_data(&tree, in_packet.data(), in_packet.length());
-
-    if (!mpack_tree_try_parse(&tree)) {
+    if (!parsed) {
         _MSG_ERROR("Kismet external interface got unparseable v3 DATAREPORT");
         trigger_error("invalid v3 DATAREPORT");
         inc_source_num_error_packets(1);
         return;
     }
 
-    root = mpack_tree_root(&tree);
+    auto root = mpack_tree_root(&tree);
 
     // acquire and remember the gpstracker on the first packet, if we haven't done so
     if (gpstracker == nullptr) {
@@ -4116,7 +4123,7 @@ void kis_datasource::handle_packet_data_report_v3(uint32_t in_seqno, uint16_t co
 
     // use the buffer alias if we can, copy the packet content if we can't
     if (buffer != nullptr) {
-        packet->set_streambuf(buffer);
+        packet->set_streambuf(std::move(buffer));
     } else {
         packet->set_data(std::string(in_packet));
     }

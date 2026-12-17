@@ -190,6 +190,7 @@ public:
     std::shared_ptr<kis_external_interface> interface_;
     boost::asio::io_context::strand strand_;
 
+    // Strand only. A pause can split a run; reuse its immutable copy on resume.
     std::shared_ptr<boost::asio::streambuf> in_buf_;
     std::list<std::shared_ptr<std::string>> out_bufs_;
 
@@ -222,6 +223,8 @@ public:
     bool backlog_paused_{false};
 
 private:
+    size_t in_offset_ = 0;
+
     void dispatch_read(bool newly_read);
     // Returns 1 when another read is needed, 0 when paused, or -1 on error.
     int dispatch_frames(bool allow_pause);
@@ -843,10 +846,10 @@ public:
 
     std::shared_ptr<KismetExternal::Command> cached_cmd;
 
-    // handle a kis_external with a dedicated buffer to be contained in
-    // any longer-lifespan data like packet records; this is allocated from
-    // the global buffer pool and will be recycled there automatically
+    // Packets keep the pooled buffer alive. Stream reads may share it across
+    // consecutive packet reports, each starting at its own frame offset.
     int handle_packet(std::shared_ptr<boost::asio::streambuf> buffer);
+    int handle_packet(std::shared_ptr<boost::asio::streambuf> buffer, size_t offset);
 };
 
 #endif

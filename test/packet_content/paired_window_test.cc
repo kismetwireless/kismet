@@ -73,5 +73,50 @@ int main() {
     window.record_pair(*other, &a);
     if (count(&b) != 1 || candidates.front() != other || count(&c) != capacity - 3)
         return 1;
+    // A third and fourth receiver advance independently, including when the
+    // original rotates. A fifth still sees every possible match.
+    test_chain::dedupe_window many;
+    int receivers[5]{};
+    auto matches = [&](size_t i) {
+        query.dedupe_source = &receivers[i];
+        candidates.clear();
+        many.find_candidates(query, candidates);
+        return candidates.size();
+    };
+    for (size_t n = 0; n < 2 * capacity; ++n) {
+        auto p = std::make_shared<kis_packet>();
+        const size_t first = n % 4;
+        p->dedupe_source = &receivers[first];
+        many.insert(p);
+        for (size_t i = 0; i < 4; ++i) {
+            if (i == first)
+                continue;
+            if (matches(i) != 1 || candidates.front() != p)
+                return 1;
+            many.record_pair(*p, &receivers[i]);
+            if (matches(i) != 0)
+                return 1;
+        }
+        many.record_pair(*p, &receivers[4]);
+    }
+    if (matches(4) != capacity)
+        return 1;
+
+    // One receiver misses a transmission. Only the others can skip it.
+    auto missed = std::make_shared<kis_packet>();
+    missed->dedupe_source = &receivers[0];
+    many.insert(missed);
+    many.record_pair(*missed, &receivers[1]);
+    auto later = std::make_shared<kis_packet>();
+    later->dedupe_source = &receivers[0];
+    many.insert(later);
+    many.record_pair(*later, &receivers[1]);
+    many.record_pair(*later, &receivers[2]);
+    if (matches(1) != 0 || matches(2) != 2 || candidates.back() != missed)
+        return 1;
+    many.remove_slot(1);
+    if (matches(1) != 0 || matches(2) != 1 || candidates.front() != missed)
+        return 1;
+
     std::puts("paired window passed");
 }

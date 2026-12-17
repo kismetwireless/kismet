@@ -166,15 +166,23 @@ int kis_external_io::dispatch_frames(bool allow_pause) {
             packet_report = std::memcmp(v2_frame->command, "KDSDATAREPORT", sizeof("KDSDATAREPORT")) == 0;
         }
 
-        // Each frame gets its own buffer, which the packet may keep a reference to
-        std::shared_ptr<boost::asio::streambuf> frame_buf = Globalreg::globalreg->streambuf_pool.acquire();
-        frame_buf->commit(boost::asio::buffer_copy(frame_buf->prepare(total_length),
-                    rx_buf_.data(), total_length));
+        // One immutable copy per run. Only consume dispatched frames, so a
+        // backlog pause leaves the unread tail in rx_buf_ for the next call.
+        if (!in_buf_) {
+            const size_t len = packet_report && !v2 ?
+                kis_external_packet_run(bytes, rx_buf_.size(), total_length) : total_length;
+            in_buf_ = Globalreg::globalreg->streambuf_pool.acquire();
+            in_buf_->commit(boost::asio::buffer_copy(in_buf_->prepare(len), rx_buf_.data(), len));
+            in_offset_ = 0;
+        }
         rx_buf_.consume(total_length);
 
-        if (interface_->handle_packet(frame_buf) < 0)
+        if (interface_->handle_packet(in_buf_, in_offset_) < 0)
             return -1;
 
+        in_offset_ += total_length;
+        if (in_offset_ == in_buf_->size())
+            in_buf_.reset();
         progress_bytes_ += total_length;
 
         // Asio sizes reads from the buffer's spare capacity. Grow it once
@@ -1078,13 +1086,17 @@ bool kis_external_interface::run_ipc() {
 }
 
 int kis_external_interface::handle_packet(std::shared_ptr<boost::asio::streambuf> buffer) {
+    return handle_packet(std::move(buffer), 0);
+}
+
+int kis_external_interface::handle_packet(std::shared_ptr<boost::asio::streambuf> buffer, size_t offset) {
     const kismet_external_frame_t *frame = nullptr;
     const kismet_external_frame_v2_t *frame_v2 = nullptr;
     const kismet_external_frame_v3_t *frame_v3 = nullptr;
     size_t frame_sz, data_sz;
 
     // See if we have enough to get a frame header
-    size_t buffamt = buffer->size();
+    const size_t buffamt = offset <= buffer->size() ? buffer->size() - offset : 0;
 
     // Only a websocket message can be short; the stream reader waits for a whole frame
     if (buffamt < sizeof(kismet_external_frame_t)) {
@@ -1093,9 +1105,10 @@ int kis_external_interface::handle_packet(std::shared_ptr<boost::asio::streambuf
         return result_handle_packet_error;
     }
 
-    frame = static_cast<const kismet_external_frame_t *>(buffer->data().data());
-    frame_v2 = static_cast<const kismet_external_frame_v2_t *>(buffer->data().data());
-    frame_v3 = static_cast<const kismet_external_frame_v3_t *>(buffer->data().data());
+    const auto bytes = static_cast<const uint8_t *>(buffer->data().data()) + offset;
+    frame = reinterpret_cast<const kismet_external_frame_t *>(bytes);
+    frame_v2 = reinterpret_cast<const kismet_external_frame_v2_t *>(bytes);
+    frame_v3 = reinterpret_cast<const kismet_external_frame_v3_t *>(bytes);
 
     // Check the frame signature; the stream reader checked it already, websocket messages not
     if (kis_ntoh32(frame->signature) != KIS_EXTERNAL_PROTO_SIG) {
@@ -1193,7 +1206,7 @@ int kis_external_interface::handle_packet(std::shared_ptr<boost::asio::streambuf
 
         // Dispatch the received command
         try {
-            dispatch_rx_packet_v3(buffer, command, code, seqno, content);
+            dispatch_rx_packet_v3(std::move(buffer), command, code, seqno, content);
         } catch (const std::exception& e) {
             handle_peer_error(kis_external_peer_error::failed_command,
                     fmt::format("Kismet external interface could not handle a type {} packet: {}",

@@ -129,6 +129,33 @@ int main() {
     CHECK(scan(v2(max2 + 1, 0)).status == st::oversized, "v2 one past the limit");
     CHECK(scan(v2(10, 9)).status == st::need_more, "v2 frame one byte short");
 
+    // Packet storage ends at the last complete report, even on a short read.
+    {
+        const auto a = v3(3);
+        const auto b = v3(17);
+        const auto packets = a + b + a;
+        for (size_t n = a.size(); n <= packets.size(); ++n) {
+            const size_t expected = n == packets.size() ? n :
+                (n < a.size() + b.size() ? a.size() : a.size() + b.size());
+            CHECK(kis_external_packet_run(packets.data(), n, a.size()) == expected, "packet run prefix");
+        }
+
+        auto ping = v3(0);
+        ping[offsetof(kismet_external_frame_v3_t, pkt_type) + 1] = KIS_EXTERNAL_V3_CMD_PING;
+        for (const auto& stop : {ping, v2(0), v3(0xffffffff, 0), v3(0, 0, 4), v3(0, 0, 3, 0)}) {
+            const auto stream = a + b + stop + a;
+            CHECK(kis_external_packet_run(stream.data(), stream.size(), a.size()) == a.size() + b.size(),
+                    "stop before control, legacy or malformed frame");
+        }
+        const auto full = a + v3(8192 - a.size() - v3h) + b;
+        CHECK(kis_external_packet_run(full.data(), full.size(), a.size()) == 8192, "exact storage limit");
+        const auto large = v3(max3);
+        const auto stream = a + large + b;
+        CHECK(kis_external_packet_run(stream.data(), stream.size(), a.size()) == a.size(), "overshoots limit");
+        CHECK(kis_external_packet_run(stream.data() + a.size(), stream.size() - a.size(), large.size()) == large.size(),
+                "large report has its own buffer");
+    }
+
     // Websocket messages
     CHECK(msg("").status == st::need_more && msg("").frames == 0, "empty message");
     {
