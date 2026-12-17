@@ -514,7 +514,8 @@ void kis_datasource_cell_at::open_interface(std::string in_definition, unsigned 
     //     callback runs.
     //
     // Everything is decided at success time, never here.  An open that meets
-    // a graceful close still in flight is parked in pending_open and re-enters
+    // a graceful close still in flight is parked in pending_open (one whose
+    // previous capture tool hasn't exited, in exit_wait_open) and re-enters
     // this virtual later with the callback built here.  Deciding at entry
     // would consume explicit_close on the first pass and make the second pass
     // an "error reopen" that re-locks an explicitly reopened modem, but only

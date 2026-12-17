@@ -10,9 +10,15 @@ TW_TERM=ignore: ignore SIGTERM; TW_TERM=default: the default action (dies at onc
 TW_SLEEPER=secs: fork a child that keeps the IPC pipes open for that long, so the server
   notices the helper's exit from its exit status, not from the pipes closing
 TW_STATUS=n: exit status for TW_EOF=exit (default 0)
+TW_LOCK=file: hold an exclusive lock on file until exit, as a helper holds its device; a helper
+  that finds it held records "busy" and fails its open (FC_OPEN=fail)
+TW_CLOSE=1: close the IPC pipes once fakecap returns, before TW_EOF applies
+TW_EXEC=path: after start (and TW_LOCK, kept across the exec), exec that real helper instead
+  of fakecap; no later marks
 Run with python3 -I.
 """
 
+import fcntl
 import os
 import runpy
 import signal
@@ -50,6 +56,23 @@ def main():
 
     note('start')
 
+    # Kept open (and locked) until this process exits
+    lockfd = None
+    if os.environ.get('TW_LOCK', ''):
+        lockfd = os.open(os.environ['TW_LOCK'], os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            note('locked')
+        except OSError:
+            note('busy')
+            os.environ['FC_OPEN'] = 'fail'
+
+    real = os.environ.get('TW_EXEC', '')
+    if real:
+        if lockfd is not None:
+            os.set_inheritable(lockfd, True)
+        os.execv(real, [real] + sys.argv[1:])
+
     sleeper = os.environ.get('TW_SLEEPER', '')
     if sleeper and os.fork() == 0:
         time.sleep(float(sleeper))
@@ -61,6 +84,16 @@ def main():
     except SystemExit:
         pass
     note('eof')
+
+    # A helper that closes its pipes but keeps running (fakecap leaves them open when it exits
+    # on its own, as with FC_EXIT_AFTER)
+    if os.environ.get('TW_CLOSE', '') == '1':
+        for a in sys.argv[1:]:
+            if a.startswith('--in-fd=') or a.startswith('--out-fd='):
+                try:
+                    os.close(int(a.split('=', 1)[1]))
+                except (OSError, ValueError):
+                    pass
 
     if os.environ.get('TW_EOF', 'exit') == 'stay':
         note('stay')

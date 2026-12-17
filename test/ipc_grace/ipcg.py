@@ -3,7 +3,11 @@
   ipcg.py up URL CREDS PID SECS                wait for the API (PID must stay alive)
   ipcg.py running URL CREDS N SECS             wait for N running sources; prints "uuid pid" lines
   ipcg.py close URL CREDS UUID...              close the sources; prints the monotonic time
-  ipcg.py closed URL CREDS UUID SECS           poll every 20 ms until the source stops; prints
+  ipcg.py open URL CREDS UUID SECS             open the source; prints "http-code monotonic-time"
+                                               when the answer came (code 0: no answer)
+  ipcg.py update URL CREDS UUID JSON           update_definition with JSON; prints the http code
+  ipcg.py def URL CREDS UUID                   prints the source's definition
+  ipcg.py closed URL CREDS UUID SECS          poll every 20 ms until the source stops; prints
                                                "monotonic-time error_reason"
   ipcg.py error URL CREDS UUID SECS            wait for an error reason; prints it
   ipcg.py gone PID SECS                        poll every 20 ms until PID is reaped (no /proc
@@ -19,14 +23,27 @@ import os
 import struct
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 
-def req(url, creds, path, data=None):
+def req(url, creds, path, data=None, timeout=5):
     r = urllib.request.Request(url + path, data=data)
     r.add_header('Authorization', 'Basic ' + base64.b64encode(creds.encode()).decode())
-    with urllib.request.urlopen(r, timeout=5) as f:
+    with urllib.request.urlopen(r, timeout=timeout) as f:
         return f.read()
+
+
+# The http code of a POST, 0 if there was no answer
+def post_code(url, creds, path, data, timeout):
+    try:
+        req(url, creds, path, data=data, timeout=timeout)
+        return 200
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
 
 
 def sources(url, creds):
@@ -83,6 +100,24 @@ def cmd_close(url, creds, *uuids):
     for u in uuids:
         req(url, creds, '/datasource/by-uuid/%s/close_source.cmd' % u, data=b'')
     print('%.6f' % t)
+    return 0
+
+
+def cmd_open(url, creds, uuid, secs):
+    code = post_code(url, creds, '/datasource/by-uuid/%s/open_source.cmd' % uuid, b'', float(secs))
+    print('%d %.6f' % (code, time.monotonic()))
+    return 0
+
+
+def cmd_update(url, creds, uuid, change):
+    body = urllib.parse.urlencode({'json': change}).encode()
+    print(post_code(url, creds, '/datasource/by-uuid/%s/update_definition.cmd' % uuid, body, 5))
+    return 0
+
+
+def cmd_def(url, creds, uuid):
+    s = find(url, creds, uuid)
+    print(s.get('kismet.datasource.definition', '') if s is not None else 'no source')
     return 0
 
 
@@ -168,7 +203,8 @@ def cmd_pcap(path, n):
 
 
 def main():
-    cmds = {'up': cmd_up, 'running': cmd_running, 'close': cmd_close, 'closed': cmd_closed,
+    cmds = {'up': cmd_up, 'running': cmd_running, 'close': cmd_close, 'open': cmd_open,
+            'update': cmd_update, 'def': cmd_def, 'closed': cmd_closed,
             'error': cmd_error, 'gone': cmd_gone, 'zombies': cmd_zombies, 'marks': cmd_marks,
             'pcap': cmd_pcap}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:

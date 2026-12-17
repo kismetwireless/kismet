@@ -160,6 +160,7 @@ test/ipc_child/exit_text_test
 test/ipc_child/exit_state_test
 test/ipc_child/sigchld_test
 test/ipc_child/terminate_test
+test/ipc_child/exit_wait_test
 test/external_frame/frame_scan_test
 test/external_frame/frame_scan_fuzz
 test/datasource_channel_lock/lock_test

@@ -1037,10 +1037,33 @@ protected:
     // An open requested while a graceful close was still finishing -- the web
     // UI's close -> open restart.  It runs once the close completes, so the old
     // capture binary's end-of-capture records are not cut off and a late event
-    // from it can never land on the new one.  Called with true to run
-    // the open, false to fail it (Kismet is shutting down) -- never dropped, or
-    // its caller waits forever.
-    std::function<void (bool)> pending_open;
+    // from it can never land on the new one.  Called with nullopt to run the
+    // open, or a reason to fail it (Kismet is shutting down, a remote took the
+    // source over) -- never dropped, or its caller waits forever.
+    std::function<void (std::optional<std::string>)> pending_open;
+
+    // A local open waiting for the previous capture tool to be gone, which may still hold the
+    // device after its close: the IPC tracker calls back once it is reaped, or once its kill
+    // deadline has passed.  At most one waits; a newer open takes its place and the older one
+    // is failed as replaced.  Run with nullopt, or failed with the reason; ext_mutex
+    std::function<void (std::optional<std::string>)> exit_wait_open;
+    // Bumped per wait and when the parked open is taken, so a stale callback does nothing; the
+    // launch being waited for, and the last one waited out so a re-entered open launches even
+    // if that one is still running; ext_mutex
+    uint64_t exit_wait_gen{0};
+    kis_ipc_child_id exit_wait_child;
+    uint64_t exit_waited_gen{0};
+
+    // ext_mutex held by lock.  Parks the open until the capture tool this source launched last
+    // is gone; true if it was parked (lock is released then)
+    bool park_open_for_helper_exit(const std::string& in_definition, unsigned int in_transaction,
+            const open_callback_t& in_cb, kis_unique_lock<kis_mutex>& lock);
+
+    // The parked open, under ext_mutex; nullptr if none
+    std::function<void (std::optional<std::string>)> take_exit_wait_open();
+
+    // From the IPC tracker: run the parked open of wait gen
+    void run_exit_wait_open(uint64_t in_gen);
 
 
     // Common interface parsing to set our name/uuid/interface and interface

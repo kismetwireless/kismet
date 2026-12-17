@@ -130,6 +130,17 @@ public:
     // strands and for probe or list helpers in flight
     void terminate_all(unsigned int grace_ms = terminate_grace_ms);
 
+    // A waiter for a closed helper still gets this long past its kill deadline before it is
+    // treated as gone (one stuck in the kernel, or one we may not signal)
+    static constexpr unsigned int exit_wait_margin_ms = 500;
+
+    // Call cb once the child is gone: reaped, or exit_wait_margin_ms past its kill deadline
+    // (terminate_grace_ms plus the margin from now while it isn't terminating yet).  cb is posted
+    // to the io context, never called from here or under a lock; it doesn't run if the io has
+    // stopped.  False if the child isn't live (nothing to wait for) or too many waits are pending;
+    // cb is not kept then
+    bool when_gone(const kis_ipc_child_id& id, std::function<void ()> cb);
+
     // At exit, with the io running or stopped: reap and send the due signals until no helper is
     // terminating, or margin_ms past the last kill deadline (a child stuck in the kernel)
     void finish_terminating(unsigned int margin_ms);
@@ -154,6 +165,8 @@ protected:
     void reap_locked(pass_result& r);
     void signal_due_locked(pass_result& r, int64_t now);
     void arm_deadline_locked();
+    // Posts the exit waiters that are due
+    void post_gone_locked(int64_t now);
 
     static void report(const pass_result& r);
     static int64_t now_ms();
@@ -162,6 +175,7 @@ protected:
     kis_mutex mutex;
 
     kis_ipc_child_table children;
+    kis_ipc_exit_waiters exit_waiters;
 
     // Set once by create_ipctracker before the tracker is published
     std::weak_ptr<ipc_tracker_v2> self_weak;
@@ -170,7 +184,7 @@ protected:
     // queues another and a queued pass that never runs can't hold it
     std::atomic<bool> reap_posted{false};
 
-    // The next terminating helper's deadline; touched only under mutex
+    // The next terminating helper's or exit waiter's deadline; touched only under mutex
     boost::asio::steady_timer deadline_timer{Globalreg::globalreg->io};
     std::optional<int64_t> deadline_armed;
 
