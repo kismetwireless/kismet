@@ -8,12 +8,19 @@ Local:            openfake.py --make-bin DIR NAME  writes DIR/NAME, which the se
                   with --in-fd/--out-fd; it reads OF_* from the server's environment.
 
 Behaviour, from the environment:
-  OF_OPEN=ok | fail | noreply | after:SECS   answer to OPENREQ (default ok); after: answers ok
-                       SECS after the request, answering pings meanwhile
+  OF_OPEN=ok | fail | noreply | after:SECS | bad   answer to OPENREQ (default ok); after:
+                       answers ok SECS after the request, answering pings meanwhile; bad answers
+                       with a cut-off v3 report (the frame header still names the request)
   OF_HW=name           hardware in a successful OPENREPORT (default fakehw)
   OF_STALE_SEQ=N       on OPENREQ, first send a successful OPENREPORT for request N, with
                        hardware OF_STALE_HW (default stalehw): an answer to an open sent on an
                        earlier connection
+  OF_STALE_BAD=how     make that stale report malformed, as in OF_IDLE_BAD
+  OF_IDLE_BAD=how      2 s after its own open is answered, send a malformed open report for a
+                       request that was never sent; how: v3trunc (cut-off msgpack), v3noseq (no
+                       seqno field; the frame header names the request), v2chan (v2 report with
+                       an unprintable capture interface), v2garbage (v2 report that isn't
+                       protobuf); the v2 ones need a server built with protobuf
   OF_RETRY=N           remote: connect again 1 s after the connection ends, up to N times
   OF_LOG=file          one line per event: "<time> <pid> <event>"; "open seq N" for each OPENREQ
   OF_MAX_S=300         exit after this long whatever happens
@@ -69,6 +76,45 @@ def frame(ptype, code, seqno, payload):
     return struct.pack('>IHHIHHI', SIG, V3, 3, len(payload), ptype, code, seqno) + payload
 
 
+def frame_v2(command, seqno, payload):
+    return struct.pack('>IHHI32sI', SIG, V2, 2, len(payload), command.encode(), seqno) + payload
+
+
+def pb_varint(n):
+    out = b''
+    while True:
+        b = n & 0x7f
+        n >>= 7
+        if n:
+            out += bytes([b | 0x80])
+        else:
+            return out + bytes([b])
+
+
+def pb_field(num, v):
+    """protobuf field: ints as varints, bytes length-delimited"""
+    if isinstance(v, int):
+        return pb_varint(num << 3) + pb_varint(v)
+    return pb_varint((num << 3) | 2) + pb_varint(len(v)) + v
+
+
+def bad_open_report(how, seqno, hw):
+    """A malformed open report for request seqno, as a whole frame"""
+    if how == 'v3trunc':
+        body = mp({1: seqno, 2: DLT_IEEE802_11, 3: 'fake0', 7: hw, 9: 'cut off'})
+        return frame(OPENREPORT, 1, seqno, body[:-4])
+    if how == 'v3noseq':
+        return frame(OPENREPORT, 1, seqno, mp({2: DLT_IEEE802_11, 3: 'fake0', 7: hw, 9: 'no seqno'}))
+    if how == 'v2chan':
+        # OpenSourceReport: success {success, seqno}, capture_interface, hardware
+        body = pb_field(1, pb_field(1, 1) + pb_field(2, seqno)) + pb_field(3, b'\x01fake0') + pb_field(7, hw.encode())
+        return frame_v2('KDSOPENSOURCEREPORT', seqno, body)
+    if how == 'v2garbage':
+        # Field 1 length-delimited, with a length running past the end
+        return frame_v2('KDSOPENSOURCEREPORT', seqno, b'\x0a\x7f\x08')
+    raise SystemExit('openfake: unknown malformed report %s' % how)
+
+
 class Peer:
     def __init__(self, write, uuid):
         self.write = write
@@ -76,6 +122,7 @@ class Peer:
         self.buf = b''
         self.seq = 1000
         self.pending = None
+        self.idle_bad_at = None
 
     def send(self, ptype, code, seqno, d):
         if seqno is None:
@@ -116,9 +163,18 @@ class Peer:
             return
         log('open seq %d' % seqno)
         if env('STALE_SEQ'):
-            self.open_report(int(env('STALE_SEQ')), env('STALE_HW', 'stalehw'))
+            stale = int(env('STALE_SEQ'))
+            if env('STALE_BAD'):
+                self.write(bad_open_report(env('STALE_BAD'), stale, env('STALE_HW', 'stalehw')))
+                log('opened seq %d bad %s' % (stale, env('STALE_BAD')))
+            else:
+                self.open_report(stale, env('STALE_HW', 'stalehw'))
         mode = env('OPEN', 'ok')
         if mode == 'noreply':
+            return
+        if mode == 'bad':
+            self.write(bad_open_report('v3trunc', seqno, env('HW', 'fakehw')))
+            log('bad answer seq %d' % seqno)
             return
         if mode == 'fail':
             self.send(OPENREPORT, 0, seqno, {1: seqno, 9: 'openfake open failed'})
@@ -127,7 +183,12 @@ class Peer:
         if mode.startswith('after:'):
             self.pending = (time.time() + float(mode[6:]), seqno)
             return
+        self.own_open_report(seqno)
+
+    def own_open_report(self, seqno):
         self.open_report(seqno, env('HW', 'fakehw'))
+        if env('IDLE_BAD') and self.idle_bad_at is None:
+            self.idle_bad_at = time.time() + 2
 
     def tick(self):
         if time.time() - started > float(env('MAX_S', '300')):
@@ -136,7 +197,12 @@ class Peer:
         if self.pending is not None and time.time() >= self.pending[0]:
             seqno = self.pending[1]
             self.pending = None
-            self.open_report(seqno, env('HW', 'fakehw'))
+            self.own_open_report(seqno)
+        if self.idle_bad_at and time.time() >= self.idle_bad_at:
+            self.idle_bad_at = 0
+            # A request number the server never sent
+            self.write(bad_open_report(env('IDLE_BAD'), 0x7ffffff0, 'idlehw'))
+            log('idle bad %s' % env('IDLE_BAD'))
 
 
 def run(peer, recv):
