@@ -2161,33 +2161,45 @@ void kis_datasource::track_open_command(uint32_t in_seqno, unsigned int in_trans
     command_ack_map.insert(std::make_pair(in_seqno, cmd));
 }
 
-bool kis_datasource::drop_stale_open_report(uint32_t in_seqno, kis_unique_lock<kis_mutex>& lock) {
-    // A report for an open that is no longer pending (a close or error cancelled it, or it
-    // expired) or was never sent answers nothing here, and must not set up the source
-    auto ci = command_ack_map.find(in_seqno);
-    if (ci == command_ack_map.end() || !ci->second->open_command) {
-        // Once per source: a remote can send these as fast as it likes
-        if (!stale_open_report_logged) {
-            stale_open_report_logged = true;
-            const auto src_uuid = get_source_uuid();
+bool kis_datasource::drop_stale_open_report(std::optional<uint32_t> in_seqno, kis_unique_lock<kis_mutex>& lock) {
+    if (!in_seqno.has_value()) {
+        // A report that can't name its open answers the open waiting on this connection, if any
+        const auto io = get_io();
+        for (const auto& ci : command_ack_map) {
+            if (ci.second->open_command && io != nullptr && ci.second->sent_io.lock() == io)
+                return false;
+        }
+    } else if (auto ci = command_ack_map.find(*in_seqno);
+            ci != command_ack_map.end() && ci->second->open_command) {
+        if (ci->second->sent_io.lock() == get_io())
+            return false;
+
+        const auto cb = ci->second->open_cb;
+        const auto transaction = ci->second->transaction;
+        command_ack_map.erase(ci);
+
+        if (cb != nullptr) {
             lock.unlock();
-            _MSG_DEBUG("Data source {} ignored an open report for request {}, which has no pending open",
-                    src_uuid, in_seqno);
+            run_command_callback([cb, transaction]() { cb(transaction, false, open_replaced_reason); });
             lock.lock();
         }
+
         return true;
     }
 
-    if (ci->second->sent_io.lock() == get_io())
-        return false;
-
-    const auto cb = ci->second->open_cb;
-    const auto transaction = ci->second->transaction;
-    command_ack_map.erase(ci);
-
-    if (cb != nullptr) {
+    // A report for an open that is no longer pending (a close or error cancelled it, or it
+    // expired) or was never sent answers nothing here, and must not set up the source.
+    // Once per source: a remote can send these as fast as it likes
+    if (!stale_open_report_logged) {
+        stale_open_report_logged = true;
+        const auto src_uuid = get_source_uuid();
         lock.unlock();
-        run_command_callback([cb, transaction]() { cb(transaction, false, open_replaced_reason); });
+        if (in_seqno.has_value())
+            _MSG_DEBUG("Data source {} ignored an open report for request {}, which has no pending open",
+                    src_uuid, *in_seqno);
+        else
+            _MSG_DEBUG("Data source {} ignored an open report it could not read, with no open pending",
+                    src_uuid);
         lock.lock();
     }
 
@@ -3358,7 +3370,7 @@ bool kis_datasource::settle_provisional_uuid(const std::optional<uuid>& in_repor
     return false;
 }
 
-void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t code,
+void kis_datasource::handle_packet_opensource_report_v3(uint32_t in_seqno, uint16_t code,
         const std::string_view& in_packet) {
     kis_unique_lock<kis_mutex> lock(ext_mutex, std::defer_lock, "datasource handle_packet_opensource_report_v3");
     lock.lock();
@@ -3369,27 +3381,33 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t seqno, uint16_t
         return;
 
     mpack_tree_raii tree;
-    mpack_node_t root;
+    mpack_node_t root{};
 
     mpack_tree_init_data(&tree, in_packet.data(), in_packet.length());
 
-    if (!mpack_tree_try_parse(&tree)) {
+    // The open this answers is found before any check that can fail the connection, so a
+    // malformed report for an open sent on an earlier connection doesn't fail the one that
+    // took the source over.  Every v3 capture tool puts the request's seqno in the frame
+    // header as well, which stands in when the report can't be read.
+    std::optional<uint32_t> body_seqno;
+    if (mpack_tree_try_parse(&tree)) {
+        root = mpack_tree_root(&tree);
+
+        auto s = mpack_node_u32(mpack_node_map_uint(root, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_SEQNO));
+        if (mpack_tree_error(&tree) == mpack_ok)
+            body_seqno = s;
+    }
+
+    if (drop_stale_open_report(body_seqno.value_or(in_seqno), lock))
+        return;
+
+    if (!body_seqno.has_value()) {
         _MSG_ERROR("Kismet external interface got unparseable v3 OPENREPORT");
         trigger_error("invalid v3 OPENREPORT");
         return;
     }
 
-    root = mpack_tree_root(&tree);
-
-    auto report_seqno = mpack_node_u32(mpack_node_map_uint(root, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_SEQNO));
-    if (mpack_tree_error(&tree) != mpack_ok) {
-        _MSG_ERROR("Kismet external interface got unparseable v3 OPENREPORT");
-        trigger_error("invalid v3 OPENREPORT");
-        return;
-    }
-
-    if (drop_stale_open_report(report_seqno, lock))
-        return;
+    const auto report_seqno = *body_seqno;
 
     std::string msg;
     auto msg_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_MSG);
@@ -4586,7 +4604,18 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
 
     KismetDatasource::OpenSourceReport report;
 
-    if (!report.ParseFromArray(in_content.data(), in_content.length())) {
+    // The open this answers is found first, as on the v3 path.  v2 capture tools number their
+    // frames on their own, so a report whose seqno can't be read answers whatever open is
+    // waiting on this connection.
+    const bool parsed = report.ParsePartialFromArray(in_content.data(), in_content.length());
+    std::optional<uint32_t> report_seqno;
+    if (parsed && report.has_success() && report.success().has_seqno())
+        report_seqno = report.success().seqno();
+
+    if (drop_stale_open_report(report_seqno, lock))
+        return;
+
+    if (!parsed || !report.IsInitialized()) {
         _MSG(std::string("Kismet datasource driver ") + get_source_builder()->get_source_type() +
                 std::string(" could not parse the open report, something is wrong with "
                     "the remote capture tool"), MSGFLAG_ERROR);
@@ -4602,9 +4631,6 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
         trigger_error("Invalid KDSOPENSOURCEREPORT");
         return;
     }
-
-    if (drop_stale_open_report(report.success().seqno(), lock))
-        return;
 
     // v2 capture tools never advertise channel control
     helper_chanctl = false;

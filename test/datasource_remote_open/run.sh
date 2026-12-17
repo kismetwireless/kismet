@@ -24,7 +24,15 @@ ORDER="tcp-new-noreply ws-new-noreply tcp-known-noreply ws-known-noreply local-n
        tcp-new-fail ws-new-fail tcp-known-fail ws-known-fail
        tcp-known-slow25 tcp-known-slow45 tcp-known-late65 tcp-known-edge60
        tcp-known-replaced ws-known-stale tcp-known-stale-closed ws-known-stale-closed
-       tcp-known-cycles"
+       tcp-known-cycles
+       ws-known-stale-v3trunc tcp-known-stale-v3noseq tcp-idle-v3trunc ws-idle-v3noseq
+       tcp-known-badopen ws-known-badopen local-idle-v3trunc"
+
+# v2 (protobuf) capture tools: a server built with --enable-protobuf only; RUN_V2=1 adds them
+# to the default list (shard.sh: --order-var ORDER_V2)
+ORDER_V2="tcp-known-stale-v2chan ws-known-stale-v2chan tcp-known-stale-v2garbage
+          tcp-idle-v2garbage ws-idle-v2chan"
+[ -n "$RUN_V2" ] && ORDER="$ORDER $ORDER_V2"
 
 fail=0
 for sc in ${@:-$ORDER}; do

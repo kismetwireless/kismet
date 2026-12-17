@@ -351,6 +351,73 @@ def sc_stale_closed(srv, kind, helpers):
     return 'stale report dropped, own open %s' % (st,)
 
 
+def sc_stale_bad(srv, kind, how, helpers):
+    """As ws-known-stale, with the stale report malformed: dropped as well, and neither the
+    connection that took the source over nor its own open fails"""
+    uuid = uuid_for('%s-stale-%s' % (kind, how))
+    first_run(srv, kind, uuid, helpers)
+    a = Helper(srv, kind, uuid, 'a', open='noreply')
+    helpers.append(a)
+    check(wait_for(lambda: a.open_seq() is not None, 5), 'first connection got no open')
+    b = Helper(srv, kind, uuid, 'b', open='after:6', hw='freshhw', stale_seq=a.open_seq(), stale_bad=how)
+    helpers.append(b)
+    check(wait_for(lambda: any(e.startswith('opened seq %d bad' % a.open_seq()) for e in b.events()), 10),
+          'second connection never sent the stale report')
+    time.sleep(3)
+    st = srv.source(uuid)
+    check(b.alive(), 'second connection dropped %.1f s after it connected: %s' % (b.exited or 0, st))
+    check(st is not None and st[1] == 0 and st[3] != 'stalehw', 'state after the stale report %s' % (st,))
+    st = wait_for(lambda: (srv.source(uuid) or (0, 0, '', ''))[3] == 'freshhw' and srv.source(uuid), 8)
+    check(st and st[0] == 1 and st[1] == 0, 'second connection\'s own open: %s' % (srv.source(uuid),))
+    check(b.alive(), 'second connection dropped')
+    return 'malformed stale report dropped, own open %s' % (st,)
+
+
+def sc_stale_unreadable(srv, kind, how, helpers):
+    """A stale v2 report with no readable request number, while the new connection's own open
+    is pending, can't be told from that open's answer: it fails that open, as before"""
+    uuid = uuid_for('%s-stale-%s' % (kind, how))
+    first_run(srv, kind, uuid, helpers)
+    a = Helper(srv, kind, uuid, 'a', open='noreply')
+    helpers.append(a)
+    check(wait_for(lambda: a.open_seq() is not None, 5), 'first connection got no open')
+    b = Helper(srv, kind, uuid, 'b', open='after:6', hw='freshhw', stale_seq=a.open_seq(), stale_bad=how)
+    helpers.append(b)
+    check(wait_for(lambda: not b.alive(), 5), 'second connection not dropped after an unreadable report')
+    st = srv.source(uuid)
+    check(st is not None and st[0] == 0 and st[1] == 1 and st[3] != 'freshhw', 'state %s' % (st,))
+    return 'unreadable report failed the pending open at %.1f s, state %s' % (b.exited, st)
+
+
+def sc_idle_bad(srv, kind, how, helpers):
+    """A malformed report for an open never sent, on a running source's connection: ignored"""
+    uuid = uuid_for('%s-idle-%s' % (kind, how))
+    h = Helper(srv, kind, uuid, 'idle', hw='freshhw', idle_bad=how)
+    helpers.append(h)
+    st = wait_for(lambda: (srv.source(uuid) or (0, 0, '', ''))[3] == 'freshhw' and srv.source(uuid), 10)
+    check(st and st[0] == 1 and st[1] == 0, 'never opened: %s' % (srv.source(uuid),))
+    check(wait_for(lambda: 'idle bad %s' % how in h.events(), 5), 'malformed report never sent')
+    time.sleep(3)
+    st = srv.source(uuid)
+    check(h.alive(), 'connection dropped after the malformed report: %s' % (st,))
+    check(st[0] == 1 and st[1] == 0 and st[3] == 'freshhw', 'state after the malformed report %s' % (st,))
+    return 'malformed report ignored, state %s' % (st,)
+
+
+def sc_badopen(srv, kind, helpers):
+    """The pending open answered with a report the server can't read: that open fails"""
+    uuid = uuid_for('%s-badopen' % kind)
+    first_run(srv, kind, uuid, helpers)
+    h = Helper(srv, kind, uuid, 'bad', open='bad', hw='badhw')
+    helpers.append(h)
+    check(wait_for(lambda: not h.alive(), 5), 'capture tool not dropped after an unreadable answer')
+    st = srv.source(uuid)
+    check(st is not None and st[0] == 0 and st[1] == 1 and 'OPENREPORT' in st[2] and st[3] != 'badhw',
+          'state %s' % (st,))
+    check(TIMEOUT_TEXT not in srv.log_text(), 'failed by the deadline, not the answer')
+    return 'dropped at %.1f s, state %s' % (h.exited, st)
+
+
 def sc_cycles(srv, helpers, cycles=3):
     """A capture tool that reconnects and never answers: one failure line per cycle at most"""
     uuid = uuid_for('cycles')
@@ -413,6 +480,35 @@ def sc_local(tree, work, port, rport, helpers):
         srv.stop()
 
 
+def sc_local_idle(tree, work, port, rport, helpers):
+    """sc_idle_bad over local IPC: the capture tool keeps running, and isn't launched again"""
+    bindir = os.path.join(work, 'bin')
+    os.makedirs(bindir)
+    subprocess.run(['python3', '-I', FAKE, '--make-bin', bindir, 'kismet_cap_pcapfile'], check=True)
+    oflog = os.path.join(work, 'of-local.log')
+    srv = Server(tree, work, port, rport, ['helper_binary_path=%s' % bindir,
+                                           'source=fake0:type=pcapfile,name=localidle,retry=true'],
+                 env={'OF_IDLE_BAD': 'v3trunc', 'OF_LOG': oflog})
+    try:
+        def events(what):
+            try:
+                with open(oflog) as f:
+                    return [l for l in f if l.split(' ', 2)[2].startswith(what)]
+            except (OSError, IndexError):
+                return []
+
+        st = wait_for(lambda: (srv.source(name='localidle') or (0,))[0] == 1 and srv.source(name='localidle'), 30)
+        check(st and st[1] == 0, 'never opened: %s' % (srv.source(name='localidle'),))
+        check(wait_for(lambda: events('idle bad'), 5), 'malformed report never sent')
+        time.sleep(3)
+        st = srv.source(name='localidle')
+        check(st[0] == 1 and st[1] == 0, 'state after the malformed report %s' % (st,))
+        check(len(events('local start')) == 1, 'capture tool launched %d times' % len(events('local start')))
+        return 'malformed report ignored, state %s' % (st,)
+    finally:
+        srv.stop()
+
+
 SCENARIOS = {
     'tcp-new-noreply': lambda s, h: sc_noreply(s, 'tcp', 'new', h),
     'ws-new-noreply': lambda s, h: sc_noreply(s, 'ws', 'new', h),
@@ -431,6 +527,23 @@ SCENARIOS = {
     'tcp-known-stale-closed': lambda s, h: sc_stale_closed(s, 'tcp', h),
     'ws-known-stale-closed': lambda s, h: sc_stale_closed(s, 'ws', h),
     'tcp-known-cycles': sc_cycles,
+    'ws-known-stale-v3trunc': lambda s, h: sc_stale_bad(s, 'ws', 'v3trunc', h),
+    'tcp-known-stale-v3noseq': lambda s, h: sc_stale_bad(s, 'tcp', 'v3noseq', h),
+    'tcp-idle-v3trunc': lambda s, h: sc_idle_bad(s, 'tcp', 'v3trunc', h),
+    'ws-idle-v3noseq': lambda s, h: sc_idle_bad(s, 'ws', 'v3noseq', h),
+    'tcp-known-badopen': lambda s, h: sc_badopen(s, 'tcp', h),
+    'ws-known-badopen': lambda s, h: sc_badopen(s, 'ws', h),
+    # Server built with protobuf (configure --enable-protobuf) only
+    'tcp-known-stale-v2chan': lambda s, h: sc_stale_bad(s, 'tcp', 'v2chan', h),
+    'ws-known-stale-v2chan': lambda s, h: sc_stale_bad(s, 'ws', 'v2chan', h),
+    'tcp-known-stale-v2garbage': lambda s, h: sc_stale_unreadable(s, 'tcp', 'v2garbage', h),
+    'tcp-idle-v2garbage': lambda s, h: sc_idle_bad(s, 'tcp', 'v2garbage', h),
+    'ws-idle-v2chan': lambda s, h: sc_idle_bad(s, 'ws', 'v2chan', h),
+}
+
+LOCAL = {
+    'local-noreply': sc_local,
+    'local-idle-v3trunc': sc_local_idle,
 }
 
 
@@ -443,8 +556,15 @@ def main():
     try:
         for p in (port, rport):
             check(not port_busy(p), 'port %d already listening; refusing' % p)
-        if sc == 'local-noreply':
-            res = sc_local(tree, work, port, rport, helpers)
+        if '-v2' in sc:
+            try:
+                with open(os.path.join(tree, 'config.h')) as f:
+                    v2 = '#define HAVE_PROTOBUF_CPP 1' in f.read()
+            except OSError:
+                v2 = False
+            check(v2, 'needs a server built with protobuf (configure --enable-protobuf)')
+        if sc in LOCAL:
+            res = LOCAL[sc](tree, work, port, rport, helpers)
         elif sc in SCENARIOS:
             srv = Server(tree, work, port, rport)
             res = SCENARIOS[sc](srv, helpers)
