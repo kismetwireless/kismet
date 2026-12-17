@@ -22,7 +22,9 @@
 #include "config.h"
 
 #include <optional>
+#include <type_traits>
 
+#include "entrytracker.h"
 #include "globalregistry.h"
 #include "trackedelement.h"
 #include "devicetracker_component.h"
@@ -35,14 +37,75 @@ namespace json_adapter {
 std::string sanitize_string(const std::string& in) noexcept;
 std::size_t sanitize_extra_space(const std::string& in) noexcept;
 
-// Basic packer with some defaulted options - prettyprint and depth used for
-// recursive indenting and prettifying the output
-template <typename Permuter = std::string (*)(const std::string &)>
-void pack(std::ostream &stream, shared_tracker_element e,
-        std::shared_ptr<tracker_element_serializer::rename_map> name_map = nullptr,
-        bool prettyprint = false, unsigned int depth = 0,
-        Permuter name_permuter = 
-            [](const std::string& s) -> std::string { return s; },
+namespace detail {
+
+using rename_map = tracker_element_serializer::rename_map;
+using key_cache = ankerl::unordered_dense::map<uint16_t, std::string>;
+
+inline std::string original_name(const std::string& name) {
+    return name;
+}
+
+inline std::string translated_name(const std::string& name) {
+    return multi_replace_all(name, ".", "_");
+}
+
+// Maps and summaries use the same naming rules. Only registered names are
+// stable by id. Aliases, placeholders and renames can differ in every row.
+template <typename Permuter>
+void write_key(std::ostream& stream, key_cache& keys, uint16_t id, const shared_tracker_element& field,
+        const std::shared_ptr<rename_map>& names, Permuter& permute, bool pretty, const std::string& indent) {
+    std::string name;
+    if (names) {
+        auto it = names->find(field);
+        if (it != names->end())
+            name = it->second->rename;
+    }
+
+    if (name.empty()) {
+        if (field->get_type() == tracker_type::tracker_placeholder_missing)
+            name = static_cast<tracker_element_placeholder *>(field.get())->get_name();
+        else if (field->get_type() == tracker_type::tracker_alias)
+            name = static_cast<tracker_element_alias *>(field.get())->get_alias_name();
+    }
+
+    if (name.empty()) {
+        auto tracker = Globalreg::globalreg->entrytracker;
+        // A caller-supplied transform may be stateful. Apply it on every occurrence.
+        if constexpr (std::is_same_v<Permuter, decltype(&original_name)>) {
+            if (!pretty && (permute == original_name || permute == translated_name)) {
+                auto it = keys.find(id);
+                if (it != keys.end()) {
+                    stream << it->second;
+                    return;
+                }
+
+                name = tracker->get_field_name(id);
+                auto key = fmt::format("\"{}\": ", sanitize_string(permute(name)));
+                stream << key;
+                // A plugin can register this id before the next row.
+                if (name != entry_tracker::unknown_field_name)
+                    keys.emplace(id, std::move(key));
+                return;
+            }
+        }
+        name = tracker->get_field_name(id);
+    }
+
+    name = sanitize_string(permute(name));
+    if (pretty) {
+        stream << indent << "\"description." << name << "\": \""
+               << sanitize_string(field->get_type_as_string()) << ", "
+               << sanitize_string(Globalreg::globalreg->entrytracker->get_field_description(id)) << "\",\r\n";
+    }
+    stream << indent << "\"" << name << "\": ";
+}
+
+void write_numbers(std::ostream& stream, const tracker_element_vector_double& values);
+
+template <typename Permuter>
+void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element e,
+        std::shared_ptr<rename_map> name_map, bool prettyprint, unsigned int depth, Permuter name_permuter,
         bool summary_field = false) {
 
     std::string indent;
@@ -64,10 +127,6 @@ void pack(std::ostream &stream, shared_tracker_element e,
     // an alias, and must keep its own name there, so don't pass the renames further down.
     auto sub_map = summary_field ? nullptr : name_map;
     
-    uuid euuid;
-
-    std::string tname;
-
     bool prepend_comma = false;
 
     bool as_vector, as_key_vector;
@@ -113,11 +172,16 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     if (prettyprint)
                         stream << indent;
 
-                    json_adapter::pack(stream, i, sub_map, prettyprint, depth + 1, name_permuter);
+                    pack_element(stream, keys, i, sub_map, prettyprint, depth + 1, name_permuter);
                 }
                 stream << ppendl << indent << "]";
                 break;
             case tracker_type::tracker_vector_double:
+                // Unformatted writes would skip any padding on the first insertion.
+                if (!prettyprint && stream.width() == 0) {
+                    write_numbers(stream, *static_cast<tracker_element_vector_double *>(e.get()));
+                    break;
+                }
                 stream << ppendl << indent << "[" << ppendl;
 
                 prepend_comma = false;
@@ -168,8 +232,6 @@ void pack(std::ostream &stream, shared_tracker_element e,
 
                 prepend_comma = false;
                 for (auto i : *static_cast<tracker_element_map *>(e.get())) {
-                    bool named = false;
-
                     if (i.second == NULL)
                         continue;
 
@@ -182,50 +244,10 @@ void pack(std::ostream &stream, shared_tracker_element e,
 
                     prepend_comma = true;
 
-                    if (!as_vector) {
-                        if (sub_map != NULL) {
-                            tracker_element_serializer::rename_map::iterator nmi = sub_map->find(i.second);
-                            if (nmi != sub_map->end() && nmi->second->rename.length() != 0) {
-                                tname = nmi->second->rename;
-                                named = true;
-                            }
-                        }
+                    if (!as_vector)
+                        write_key(stream, keys, i.first, i.second, sub_map, name_permuter, prettyprint, indent);
 
-                        if (!named) {
-                            if (i.second == NULL) {
-                                tname = Globalreg::globalreg->entrytracker->get_field_name(i.first);
-                            } else {
-                                if (i.second->get_type() == tracker_type::tracker_placeholder_missing) {
-                                    tname = static_cast<tracker_element_placeholder *>(i.second.get())->get_name();
-                                } else if (i.second->get_type() == tracker_type::tracker_alias) {
-                                    tname = static_cast<tracker_element_alias *>(i.second.get())->get_alias_name();
-                                } else {
-                                    tname = Globalreg::globalreg->entrytracker->get_field_name(i.first);
-                                }
-
-                                // Default to the defined name if we got a blank
-                                if (tname == "")
-                                    tname = Globalreg::globalreg->entrytracker->get_field_name(i.first);
-                            }
-                        }
-
-                        tname = json_adapter::sanitize_string(name_permuter(tname));
-
-                        if (prettyprint) {
-                            stream << indent << "\"description." << tname << "\": ";
-                            stream << "\"";
-                            if (i.second != nullptr) {
-                                stream << sanitize_string(i.second->get_type_as_string());
-                                stream << ", ";
-                            }
-                            stream << sanitize_string(Globalreg::globalreg->entrytracker->get_field_description(i.first));
-                            stream << "\"," << ppendl;
-                        }
-
-                        stream << indent << "\"" << tname << "\": ";
-                    }
-
-                    json_adapter::pack(stream, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                    pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
 
                 }
 
@@ -262,7 +284,7 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     }
 
                     if (!as_key_vector) {
-                        json_adapter::pack(stream, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -299,7 +321,7 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     }
 
                     if (!as_key_vector) {
-                        json_adapter::pack(stream, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -336,7 +358,7 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     }
 
                     if (!as_key_vector) {
-                        json_adapter::pack(stream, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -372,7 +394,7 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     }
 
                     if (!as_key_vector) {
-                        json_adapter::pack(stream, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -416,7 +438,7 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     }
 
                     if (!as_key_vector) {
-                        json_adapter::pack(stream, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -453,7 +475,7 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     }
 
                     if (!as_key_vector) {
-                        json_adapter::pack(stream, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -539,7 +561,7 @@ void pack(std::ostream &stream, shared_tracker_element e,
                     }
 
                     if (!as_key_vector) {
-                        json_adapter::pack(stream,i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -562,8 +584,6 @@ void pack(std::ostream &stream, shared_tracker_element e,
 
                 prepend_comma = false;
                 for (auto i : *static_cast<tracker_element_mapvec*>(e.get())) {
-                    bool named = false;
-
                     if (i == NULL) {
                         // _MSG_DEBUG("mapvec skipping null");
                         continue;
@@ -578,44 +598,9 @@ void pack(std::ostream &stream, shared_tracker_element e,
 
                     prepend_comma = true;
 
-                    if (name_map != NULL) {
-                        tracker_element_serializer::rename_map::iterator nmi = name_map->find(i);
-                        if (nmi != name_map->end() && nmi->second->rename.length() != 0) {
-                            tname = nmi->second->rename;
-                            named = true;
-                        }
-                    }
+                    write_key(stream, keys, i->get_id(), i, name_map, name_permuter, prettyprint, indent);
 
-                    if (!named) {
-                        if (i->get_type() == tracker_type::tracker_placeholder_missing) {
-                            tname = static_cast<tracker_element_placeholder *>(i.get())->get_name();
-                        } else if (i->get_type() == tracker_type::tracker_alias) {
-                            tname = static_cast<tracker_element_alias *>(i.get())->get_alias_name();
-                        } else {
-                            tname = Globalreg::globalreg->entrytracker->get_field_name(i->get_id());
-                        }
-
-                        // Default to the defined name if we got a blank
-                        if (tname == "")
-                            tname = Globalreg::globalreg->entrytracker->get_field_name(i->get_id());
-                    }
-
-                    tname = json_adapter::sanitize_string(name_permuter(tname));
-
-                    if (prettyprint) {
-                        stream << indent << "\"description." << tname << "\": ";
-                        stream << "\"";
-
-                        stream << sanitize_string(i->get_type_as_string());
-                        stream << ", ";
-
-                        stream << sanitize_string(Globalreg::globalreg->entrytracker->get_field_description(i->get_id()));
-                        stream << "\"," << ppendl;
-                    }
-
-                    stream << indent << "\"" << tname << "\": ";
-
-                    json_adapter::pack(stream, i, name_map, prettyprint, depth + 1, name_permuter, true);
+                    pack_element(stream, keys, i, name_map, prettyprint, depth + 1, name_permuter, true);
                 }
 
                 stream << ppendl << indent << "}";
@@ -628,16 +613,26 @@ void pack(std::ostream &stream, shared_tracker_element e,
 
 }
 
+}
+
+// Each serialization owns its encoded keys. No values, locks or rename data
+// are shared between responses.
+template <typename Permuter = decltype(&detail::original_name)>
+void pack(std::ostream &stream, shared_tracker_element e,
+        std::shared_ptr<tracker_element_serializer::rename_map> name_map = nullptr,
+        bool prettyprint = false, unsigned int depth = 0, Permuter name_permuter = detail::original_name,
+        bool summary_field = false) {
+    detail::key_cache keys;
+    detail::pack_element(stream, keys, e, name_map, prettyprint, depth, name_permuter, summary_field);
+}
+
 class serializer : public tracker_element_serializer {
 public:
     serializer() :
         tracker_element_serializer() { }
 
     virtual int serialize(shared_tracker_element in_elem, std::ostream &stream,
-            std::shared_ptr<rename_map> name_map = nullptr) override {
-        pack(stream, in_elem, name_map);
-        return 0;
-    }
+            std::shared_ptr<rename_map> name_map = nullptr) override;
 };
 
 };
@@ -651,10 +646,7 @@ public:
 
     virtual int serialize(shared_tracker_element in_elem, std::ostream &stream,
             std::shared_ptr<rename_map> name_map = nullptr) override {
-        json_adapter::pack(stream, in_elem, name_map, false, 0,
-                           [](const std::string& s) { 
-                               return multi_replace_all(s, ".", "_");
-                           });
+        json_adapter::pack(stream, in_elem, name_map, false, 0, json_adapter::detail::translated_name);
         return 0;
     }
 };
@@ -681,22 +673,17 @@ public:
             std::shared_ptr<rename_map> name_map = nullptr) override {
         kis_lock_guard<kis_mutex> lk(mutex, "ek_json serialize");
 
+        json_adapter::detail::key_cache keys;
         if (in_elem->get_type() == tracker_type::tracker_vector) {
             for (auto i : *(std::static_pointer_cast<tracker_element_vector>(in_elem))) {
                 if (i == nullptr)
                     continue;
 
-                json_adapter::pack(stream, i, name_map, false, 0,
-                        [](const std::string& s) { 
-                            return multi_replace_all(s, ".", "_");
-                        });
+                json_adapter::detail::pack_element(stream, keys, i, name_map, false, 0, json_adapter::detail::translated_name);
                 stream << "\n";
             }
         } else {
-            json_adapter::pack(stream, in_elem, name_map, false, 0,
-                    [](const std::string& s) { 
-                    return multi_replace_all(s, ".", "_");
-                    });
+            json_adapter::detail::pack_element(stream, keys, in_elem, name_map, false, 0, json_adapter::detail::translated_name);
             stream << "\n";
         }
 
@@ -719,13 +706,14 @@ public:
             std::shared_ptr<rename_map> name_map = nullptr) override {
         kis_lock_guard<kis_mutex> lk(mutex, "it_json serialize");
 
+        json_adapter::detail::key_cache keys;
         if (in_elem->get_type() == tracker_type::tracker_vector) {
             for (auto i : *(std::static_pointer_cast<tracker_element_vector>(in_elem))) {
-                json_adapter::pack(stream, i, name_map);
+                json_adapter::detail::pack_element(stream, keys, i, name_map, false, 0, json_adapter::detail::original_name);
                 stream << "\n";
             }
         } else {
-            json_adapter::pack(stream, in_elem, name_map);
+            json_adapter::detail::pack_element(stream, keys, in_elem, name_map, false, 0, json_adapter::detail::original_name);
             stream << "\n";
         }
 

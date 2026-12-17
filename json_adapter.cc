@@ -34,7 +34,93 @@
 #include "entrytracker.h"
 #include "uuid.h"
 #include "devicetracker_component.h"
+#include "future_chainbuf.h"
 #include "json_adapter.h"
+
+// The HTTP chain takes a lock on every insertion. Give the serializer its
+// own put area, checking for a disconnected client at each block boundary.
+namespace {
+class json_chain_buffer : public std::streambuf {
+public:
+    explicit json_chain_buffer(std::ostream& out) : destination(out) {
+        setp(block, block + sizeof(block));
+    }
+
+    // Finish explicitly, never from a destructor during exception unwinding.
+    bool drain() {
+        if (pptr() != pbase()) {
+            destination.write(pbase(), pptr() - pbase());
+            setp(block, block + sizeof(block));
+        }
+        return destination.good();
+    }
+
+protected:
+    int_type overflow(int_type ch) override {
+        if (!drain())
+            return traits_type::eof();
+        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+            *pptr() = traits_type::to_char_type(ch);
+            pbump(1);
+        }
+        return traits_type::not_eof(ch);
+    }
+
+private:
+    std::ostream& destination;
+    char block[16384];
+};
+}
+
+int json_adapter::serializer::serialize(shared_tracker_element in_elem, std::ostream& stream,
+        std::shared_ptr<rename_map> name_map) {
+    if (!dynamic_cast<future_chainbuf *>(stream.rdbuf()) || !stream.good() || (stream.flags() & std::ios::unitbuf)) {
+        pack(stream, in_elem, name_map);
+        return 0;
+    }
+
+    json_chain_buffer buffer(stream);
+    std::ostream out(&buffer);
+    out.imbue(stream.getloc());
+    out.flags(stream.flags());
+    out.precision(stream.precision());
+    out.fill(stream.fill());
+    out.width(stream.width());
+    out.exceptions(stream.exceptions());
+    pack(out, in_elem, name_map);
+    stream.width(out.width());
+    buffer.drain();
+    return 0;
+}
+
+// RRDs contain long runs of small integer samples. Format a bounded batch
+// at a time, including for log writers backed by a string stream.
+void json_adapter::detail::write_numbers(std::ostream& stream, const tracker_element_vector_double& values) {
+    fmt::memory_buffer block;
+    block.push_back('[');
+    bool comma = false;
+    for (double value : values) {
+        if (comma)
+            block.push_back(',');
+        comma = true;
+
+        if (value == 0 || !std::isfinite(value)) {
+            block.push_back('0');
+        } else if (std::floor(value) == value && std::fabs(value) < 9.2e18) {
+            fmt::format_int number(static_cast<long long>(value));
+            block.append(number.data(), number.data() + number.size());
+        } else {
+            fmt::format_to(std::back_inserter(block), "{:f}", value);
+        }
+
+        if (block.size() >= 448) {
+            stream.write(block.data(), block.size());
+            block.clear();
+        }
+    }
+    block.push_back(']');
+    stream.write(block.data(), block.size());
+}
 
 /* sanitize_extra_space and sanitize_string taken from nlohmann's jsonhpp library,
    Copyright 2013-2015 Niels Lohmann. and under the MIT license */

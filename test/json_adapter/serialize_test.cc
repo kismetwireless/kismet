@@ -1,0 +1,184 @@
+// make test/json_adapter/serialize_test && test/json_adapter/serialize_test
+#include "config.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+#include <sstream>
+
+#include "entrytracker.h"
+#include "future_chainbuf.h"
+#include "json_adapter.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char *what) {
+    if (!ok) {
+        std::fprintf(stderr, "failed: %s\n", what);
+        ++failures;
+    }
+}
+
+std::string encode(shared_tracker_element e,
+        std::shared_ptr<tracker_element_serializer::rename_map> names = nullptr, bool pretty = false) {
+    std::ostringstream os;
+    json_adapter::pack(os, e, names, pretty);
+    return os.str();
+}
+
+void keys(entry_tracker& tracker) {
+    auto id = tracker.register_field("a.\"b", std::make_shared<tracker_element_string>(), "test\nfield");
+    auto value = std::make_shared<tracker_element_string>(id, "v\n");
+    auto alias = std::make_shared<tracker_element_alias>(id, value);
+    alias->set_name("c.\\d");
+    auto missing = std::make_shared<tracker_element_placeholder>(id, "missing");
+    auto rows = std::make_shared<tracker_element_vector>();
+    for (shared_tracker_element e : std::vector<shared_tracker_element>{value, alias, missing, value}) {
+        auto row = std::make_shared<tracker_element_map>();
+        row->insert(e);
+        rows->push_back(row);
+    }
+    check(encode(rows) == R"([{"a.\"b": "v\n"},{"c.\\d": "v\n"},{"missing": 0},{"a.\"b": "v\n"}])",
+            "aliases and placeholders sharing a registered id");
+
+    std::ostringstream translated;
+    translated_adapter::serializer().serialize(rows, translated);
+    check(translated.str() == R"([{"a_\"b": "v\n"},{"c_\\d": "v\n"},{"missing": 0},{"a_\"b": "v\n"}])",
+            "translated keys");
+    int calls = 0;
+    std::ostringstream custom;
+    json_adapter::pack(custom, rows, nullptr, false, 0, [&](const std::string&) { return std::to_string(++calls); });
+    check(custom.str() == R"([{"1": "v\n"},{"2": "v\n"},{"3": 0},{"4": "v\n"}])", "custom key transform");
+
+    alias->set_name("");
+    missing->set_name("");
+    std::ostringstream iterative, ek;
+    it_json_adapter::serializer().serialize(rows, iterative);
+    ek_json_adapter::serializer().serialize(rows, ek);
+    check(iterative.str() == "{\"a.\\\"b\": \"v\\n\"}\n{\"a.\\\"b\": \"v\\n\"}\n"
+            "{\"a.\\\"b\": 0}\n{\"a.\\\"b\": \"v\\n\"}\n", "iterative keys and newlines");
+    check(ek.str() == "{\"a_\\\"b\": \"v\\n\"}\n{\"a_\\\"b\": \"v\\n\"}\n"
+            "{\"a_\\\"b\": 0}\n{\"a_\\\"b\": \"v\\n\"}\n", "ELK keys and newlines");
+
+    auto summary = std::make_shared<tracker_element_mapvec>();
+    summary->push_back(alias);
+    summary->push_back(value);
+    summary->push_back(missing);
+    auto names = std::make_shared<tracker_element_serializer::rename_map>();
+    auto rename = std::make_shared<tracker_element_summary>();
+    rename->rename = "renamed\t";
+    (*names)[value] = rename;
+    check(encode(summary, names) == R"({"a.\"b": "v\n","renamed\t": "v\n","a.\"b": 0})",
+            "summary rename and blank name fallback");
+    auto map = std::make_shared<tracker_element_map>();
+    map->insert(value);
+    auto nested = std::make_shared<tracker_element_mapvec>();
+    nested->push_back(value);
+    nested->push_back(std::make_shared<tracker_element_alias>(id, map));
+    check(encode(nested, names) == R"({"renamed\t": "v\n","a.\"b": {"a.\"b": "v\n"}})",
+            "renames stop at the summary field");
+    check(encode(map, nullptr, true) == "\r\n{\r\n\"description.a.\\\"b\": \"" +
+            value->get_type_as_string() + ", test\\nfield\",\r\n\"a.\\\"b\": \"v\\n\"\r\n}", "pretty description");
+}
+
+// Simulate a new field registered between two rows of one response.
+class late_field : public tracker_element_string {
+public:
+    using tracker_element_string::tracker_element_string;
+    void post_serialize() override {
+        Globalreg::globalreg->entrytracker->register_field("later", std::make_shared<tracker_element_string>(), "");
+    }
+};
+
+void registration(entry_tracker& tracker) {
+    auto id = tracker.register_field("before", std::make_shared<tracker_element_string>(), "");
+    auto row = std::make_shared<tracker_element_map>();
+    row->insert(std::make_shared<late_field>(id + 1, "v"));
+    auto rows = std::make_shared<tracker_element_vector>();
+    rows->push_back(row);
+    rows->push_back(row);
+    check(encode(rows) == R"([{"field.unknown.not.registered": "v"},{"later": "v"}])", "registration during output");
+}
+
+class counting_chain : public future_chainbuf {
+public:
+    std::streamsize xsputn(const char *data, std::streamsize n) override {
+        ++writes;
+        return future_chainbuf::xsputn(data, n);
+    }
+    size_t writes = 0;
+};
+
+void output() {
+    auto values = std::make_shared<tracker_element_vector_double>();
+    std::ostringstream padded;
+    padded.width(3);
+    json_adapter::pack(padded, values);
+    check(padded.str() == "   []" && padded.width() == 0, "first insertion consumes the stream width");
+
+    for (double i : {0., -0., 1., -12., 1.25, 1e19, std::numeric_limits<double>::infinity(),
+                std::numeric_limits<double>::quiet_NaN()})
+        values->push_back(i);
+    check(encode(values) == "[0,0,1,-12,1.250000,10000000000000000000.000000,0,0]", "numeric formats");
+    auto edges = std::make_shared<tracker_element_vector_double>();
+    for (double i : {-9.2e18, 9.2e18, -1.e-8, std::numeric_limits<double>::max()})
+        edges->push_back(i);
+    // The pretty path formats each number independently.
+    auto pretty = encode(edges, nullptr, true);
+    pretty.erase(std::remove_if(pretty.begin(), pretty.end(), [](char c) { return c == '\r' || c == '\n'; }), pretty.end());
+    check(encode(edges) == pretty, "compact and pretty number formatting agree");
+    for (int i = 0; i < 16000; ++i)
+        values->push_back(i);
+    auto rows = std::make_shared<tracker_element_vector>();
+    rows->push_back(values);
+    rows->push_back(std::make_shared<tracker_element_string>(std::string(50000, 'z')));
+    rows->push_back(values);
+    auto expected = encode(rows);
+
+    counting_chain chain;
+    std::ostream os(&chain);
+    json_adapter::serializer serializer;
+    serializer.serialize(rows, os);
+    std::string result;
+    while (chain.size()) {
+        char *data;
+        auto n = chain.get(&data);
+        if (!n)
+            break;
+        result.append(data, n);
+        chain.consume(n);
+    }
+    check(result == expected, "complete output across chunk boundaries and final partial write");
+    std::printf("%zu bytes in %zu chain writes\n", result.size(), chain.writes);
+    check(chain.writes < 100, "batch small chain writes");
+
+    chain.cancel();
+    os.exceptions(std::ios::badbit);
+    try {
+        serializer.serialize(rows, os);
+        check(false, "cancelled chain must throw");
+    } catch (const future_chainbuf::cancelled_error&) {
+        check(os.bad(), "cancellation sets badbit");
+    }
+    os.exceptions(std::ios::goodbit);
+    os.clear();
+    serializer.serialize(std::make_shared<tracker_element_string>("short"), os);
+    check(os.bad(), "final write failure without exceptions");
+}
+
+}
+
+int main() {
+    global_registry registry;
+    Globalreg::globalreg = &registry;
+    auto tracker = entry_tracker::create_entrytracker();
+    keys(*tracker);
+    registration(*tracker);
+    output();
+    registry.shutdown_deferred();
+    registry.delete_lifetime_globals();
+    registry.remove_global(entry_tracker::global_name());
+    return failures ? 1 : 0;
+}
