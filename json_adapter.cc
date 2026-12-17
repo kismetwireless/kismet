@@ -42,7 +42,7 @@
 namespace {
 class json_chain_buffer : public std::streambuf {
 public:
-    explicit json_chain_buffer(std::ostream& out) : destination(out) {
+    json_chain_buffer(std::ostream& out, future_chainbuf& in_chain) : destination(out), chain(in_chain) {
         setp(block, block + sizeof(block));
     }
 
@@ -57,6 +57,9 @@ public:
 
 protected:
     int_type overflow(int_type ch) override {
+        // Small replies never overflow the local buffer. Keep their usual
+        // allocation size, including on the single-device endpoint.
+        chain.use_bulk_chunks();
         if (!drain())
             return traits_type::eof();
         if (!traits_type::eq_int_type(ch, traits_type::eof())) {
@@ -68,18 +71,20 @@ protected:
 
 private:
     std::ostream& destination;
+    future_chainbuf& chain;
     char block[16384];
 };
 }
 
 int json_adapter::serializer::serialize(shared_tracker_element in_elem, std::ostream& stream,
         std::shared_ptr<rename_map> name_map) {
-    if (!dynamic_cast<future_chainbuf *>(stream.rdbuf()) || !stream.good() || (stream.flags() & std::ios::unitbuf)) {
+    auto chain = dynamic_cast<future_chainbuf *>(stream.rdbuf());
+    if (!chain || !stream.good() || (stream.flags() & std::ios::unitbuf)) {
         pack(stream, in_elem, name_map);
         return 0;
     }
 
-    json_chain_buffer buffer(stream);
+    json_chain_buffer buffer(stream, *chain);
     std::ostream out(&buffer);
     out.imbue(stream.getloc());
     out.flags(stream.flags());

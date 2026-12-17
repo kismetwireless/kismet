@@ -385,6 +385,14 @@ public:
         packet_ = true;
     }
 
+    // Each HTTP chunk costs a separate timed write. Once a producer knows
+    // the response is large, grow subsequent allocations without moving
+    // the chunk a consumer may be sending or changing the wake threshold.
+    void use_bulk_chunks() {
+        if (chunk_sz_ == 4096)
+            chunk_sz_ = 64 * 1024;
+    }
+
     size_t wait() {
         std::unique_lock<std::recursive_mutex> lk(mutex_);
         if (waiting_)

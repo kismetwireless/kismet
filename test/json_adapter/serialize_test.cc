@@ -108,7 +108,23 @@ public:
         ++writes;
         return future_chainbuf::xsputn(data, n);
     }
+
+    std::string drain() {
+        std::string result;
+        while (size()) {
+            char *data;
+            auto n = get(&data);
+            if (!n)
+                break;
+            result.append(data, n);
+            consume(n);
+            ++chunks;
+        }
+        return result;
+    }
+
     size_t writes = 0;
+    size_t chunks = 0;
 };
 
 void output() {
@@ -141,18 +157,30 @@ void output() {
     std::ostream os(&chain);
     json_adapter::serializer serializer;
     serializer.serialize(rows, os);
-    std::string result;
-    while (chain.size()) {
-        char *data;
-        auto n = chain.get(&data);
-        if (!n)
-            break;
-        result.append(data, n);
-        chain.consume(n);
-    }
+    auto result = chain.drain();
     check(result == expected, "complete output across chunk boundaries and final partial write");
-    std::printf("%zu bytes in %zu chain writes\n", result.size(), chain.writes);
+    std::printf("%zu bytes in %zu chain writes and %zu HTTP chunks\n", result.size(), chain.writes, chain.chunks);
     check(chain.writes < 100, "batch small chain writes");
+    check(chain.chunks <= 5, "large responses reach the HTTP writer in large chunks");
+
+    // A short reply should still use the original chunk size. If the caller
+    // has already started a response, the first chunk can be in use when
+    // the producer switches sizes. Its bytes and address must remain valid.
+    counting_chain prefixed;
+    std::ostream other(&prefixed);
+    serializer.serialize(std::make_shared<tracker_element_string>(std::string(5000, 'a')), other);
+    char *first;
+    auto first_size = prefixed.get(&first);
+    check(first_size == 4096, "short reply uses default chunks");
+    serializer.serialize(rows, other);
+    char *current;
+    check(prefixed.get(&current) == first_size && first == current, "outstanding read remains valid");
+    check(prefixed.drain() == "\"" + std::string(5000, 'a') + "\"" + expected, "exact bytes across a change of chunk size");
+
+    future_chainbuf custom(8192);
+    std::ostream sized(&custom);
+    serializer.serialize(rows, sized);
+    check(custom.get(&current) == 8192, "preserve a custom chunk size");
 
     chain.cancel();
     os.exceptions(std::ios::badbit);
