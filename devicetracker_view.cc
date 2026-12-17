@@ -18,6 +18,9 @@
 
 #include "config.h"
 
+#include <algorithm>
+#include <optional>
+
 #ifdef HAVE_CPP17_PARALLEL
 #include <execution>
 #endif
@@ -857,16 +860,46 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     // Next vector we do work on
     auto next_work_vec = std::make_shared<tracker_element_vector>();
 
-    // Copy the entire vector list, under lock, to the next work vector; this makes it an independent copy
-    // we can sort and manipulate
-    {
+    auto snapshot = [&](std::optional<uint64_t> exact_mac) {
+        if (exact_mac) {
+            mac_addr mac;
+            mac.longmac = *exact_mac;
+
+            // Keep the MAC index and view membership consistent across removal
+            // and reinsertion. Release both locks before evaluating any device.
+            kis_lock_guard<kis_mutex> lk(devicetracker->get_devicelist_mutex(), "view filter by MAC");
+            const auto candidates = devicetracker->fetch_devices(mac);
+            kis_view_lock vlk(view_mutex, true);
+            total_sz_elem->set(device_list->size() - list_holes);
+
+            // The same MAC can occur on several PHYs. View join order is the
+            // default output order and breaks ties in a requested sort.
+            std::vector<uint32_t> slots;
+            slots.reserve(candidates.size());
+            for (const auto& d : candidates) {
+                const auto it = device_presence_map.find(d->get_key());
+                if (it != device_presence_map.end() && (*device_list)[it->second.slot] == d)
+                    slots.push_back(it->second.slot);
+            }
+            std::sort(slots.begin(), slots.end());
+            for (auto slot : slots)
+                next_work_vec->push_back((*device_list)[slot]);
+            return;
+        }
+
         kis_view_lock vlk(view_mutex, true);
         next_work_vec->reserve(device_list->size() - list_holes);
         for (const auto& d : *device_list)
             if (d != nullptr)
                 next_work_vec->push_back(d);
-    }
-    total_sz_elem->set(next_work_vec->size());
+        total_sz_elem->set(next_work_vec->size());
+    };
+
+    // Keep earlier filters and their errors in the same order. When the rule
+    // is first, take the snapshot after compiling it, before evaluating it.
+    const bool filter_first = !filter.empty() && timestamp_min <= 0 && search_term.empty() && regex.is_null();
+    if (!filter_first)
+        snapshot(std::nullopt);
 
     // If we have a time filter, apply that first, it's the fastest.
     if (timestamp_min > 0) {
@@ -939,7 +972,10 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
         }
 
         try {
-            rules->filter_devices(filter, filter_sort, text_fields, search_fields, next_work_vec, sort_first);
+            auto query = rules->compile_query(filter, filter_sort, text_fields, search_fields);
+            if (filter_first)
+                snapshot(query->filter_mac());
+            rules->filter_devices(*query, next_work_vec, sort_first);
         } catch (const devicerules::parse_error& e) {
             con->set_status(400);
             con->set_mime_type("application/json");

@@ -59,6 +59,14 @@
 #include "zstr.hpp"
 
 namespace {
+    // Scan reports can carry a mask. mac_addr orders by the left operand's
+    // mask, so mixing masks in the index can hide a device from equal_range.
+    // Index the same full value device rules compare, leaving the device alone.
+    mac_addr mac_index_key(mac_addr mac) {
+        mac.maskbits = 64;
+        return mac;
+    }
+
     // Keys of modified devices; a leaf lock, taken with a device locked
     std::mutex mod_queue_mutex;
     std::vector<device_key> mod_queue;
@@ -1521,7 +1529,7 @@ std::shared_ptr<kis_tracked_device_base>
 
                 // Add it before releasing the list so other threads find this device
                 tracked_map[key] = device;
-                tracked_mac_multimap.insert(std::make_pair(in_mac, device));
+                tracked_mac_multimap.emplace(mac_index_key(in_mac), device);
                 phy_device_counts[in_phy->fetch_phy_id()]++;
 
                 new_device = true;
@@ -1847,7 +1855,7 @@ void device_tracker::forget_device(const std::shared_ptr<kis_tracked_device_base
             ci->second--;
     }
 
-    auto mmp = tracked_mac_multimap.equal_range(d->get_macaddr());
+    auto mmp = tracked_mac_multimap.equal_range(mac_index_key(d->get_macaddr()));
 
     for (auto mmpi = mmp.first; mmpi != mmp.second; ++mmpi) {
         if (mmpi->second->get_key() == d->get_key()) {
@@ -2054,8 +2062,7 @@ void device_tracker::add_device(std::shared_ptr<kis_tracked_device_base> device)
     tracked_map[device->get_key()] = device;
     phy_device_counts[device->get_phyid()]++;
 
-    auto mm_pair = std::make_pair(device->get_macaddr(), device);
-    tracked_mac_multimap.emplace(mm_pair);
+    tracked_mac_multimap.emplace(mac_index_key(device->get_macaddr()), device);
 
     // Modified before it was listed, so its queued key couldn't be found
     if (device->mod_queued.load(std::memory_order_acquire)) {

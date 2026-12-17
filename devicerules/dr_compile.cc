@@ -1233,6 +1233,37 @@ void ruleset::compile(resolver& r) {
     compiled_ok = true;
 }
 
+namespace {
+std::optional<uint64_t> required_mac(const node& n, const std::vector<field_slot>& fields) {
+    if (n.kind != nkind::binary)
+        return std::nullopt;
+
+    // Both sides of an AND must hold. Don't descend through OR or NOT.
+    if (n.o == op::land) {
+        if (auto mac = required_mac(*n.a, fields))
+            return mac;
+        return required_mac(*n.b, fields);
+    }
+
+    // Type checking put the literal on the right and resolved field aliases.
+    if (n.o != op::eq || n.a->kind != nkind::field || n.b->kind != nkind::literal ||
+            n.b->type != vtype::mac || n.b->mask != UINT64_MAX)
+        return std::nullopt;
+
+    const auto& f = fields[n.a->slot];
+    if (f.how != derive::none || f.multi || f.text != "kismet.device.base.macaddr")
+        return std::nullopt;
+
+    return n.b->lit.m;
+}
+}
+
+std::optional<uint64_t> ruleset::filter_mac() const {
+    if (!compiled_ok || rules.size() != 1 || !rules.front()->request_filter)
+        return std::nullopt;
+    return required_mac(*rules.front()->expr, fields);
+}
+
 eval_ctx::eval_ctx() :
     rs{nullptr},
     e{nullptr},

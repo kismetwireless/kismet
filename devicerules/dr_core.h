@@ -30,6 +30,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -548,6 +549,10 @@ public:
 
     size_t size() const { return rules.size(); }
     const rule_def& rule(size_t i) const { return *rules[i]; }
+
+    // A device MAC required by the compiled list filter, if there's an exact
+    // equality we can use to look up candidates. Still evaluate the whole filter.
+    std::optional<uint64_t> filter_mac() const;
 
     const std::vector<field_slot>& slots() const { return fields; }
     bool uses_now() const { return any_now; }

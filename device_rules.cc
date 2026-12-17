@@ -1435,7 +1435,7 @@ bool device_rules::sort_devices(const std::string& sort, std::shared_ptr<tracker
     return true;
 }
 
-std::shared_ptr<devicerules::ruleset> device_rules::compile_query(const std::string& filter,
+std::shared_ptr<const devicerules::ruleset> device_rules::compile_query(const std::string& filter,
         const std::string& sort, const std::vector<std::string>& text_fields,
         const std::vector<std::string>& search_fields) {
     if (filter.size() > max_query_text || sort.size() > max_query_text) {
@@ -1539,19 +1539,25 @@ std::shared_ptr<devicerules::ruleset> device_rules::compile_query(const std::str
 void device_rules::filter_devices(const std::string& filter, const std::string& sort,
         const std::vector<std::string>& text_fields, const std::vector<std::string>& search_fields,
         std::shared_ptr<tracker_element_vector>& devices, size_t first) {
-    if (filter.empty() && sort.empty())
-        return;
+    if (!filter.empty() || !sort.empty())
+        filter_devices(*compile_query(filter, sort, text_fields, search_fields), devices, first);
+}
 
-    auto rs = compile_query(filter, sort, text_fields, search_fields);
-    bool has_filter = rs->size() > 0;
+void device_rules::filter_devices(const devicerules::ruleset& rs,
+        std::shared_ptr<tracker_element_vector>& devices, size_t first) {
+    // eval_all writes one byte per compiled rule. Only accept a complete
+    // device list query, with at most one filter and a single output byte.
+    if (!rs.compiled_ok || rs.compiled.size() != rs.size() || rs.size() > 1)
+        throw std::invalid_argument("expected a compiled device list query");
+    const bool has_filter = rs.size() == 1;
 
     kismet_env env;
     devicerules::eval_ctx ctx;
-    ctx.bind(rs.get(), &env);
+    ctx.bind(&rs, &env);
 
     std::unique_ptr<devicerules::sort_table> table;
-    if (rs->sort_count() > 0) {
-        table = std::make_unique<devicerules::sort_table>(*rs, 0);
+    if (rs.sort_count() > 0) {
+        table = std::make_unique<devicerules::sort_table>(rs, 0);
         table->reserve(devices->size());
     }
 
@@ -1579,7 +1585,7 @@ void device_rules::filter_devices(const std::string& filter, const std::string& 
         ctx.next_device(now);
 
         if (has_filter)
-            rs->eval_all(ctx, nullptr, &hit);
+            rs.eval_all(ctx, nullptr, &hit);
 
         if (hit) {
             kept->push_back(d);
