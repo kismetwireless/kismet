@@ -51,9 +51,20 @@ bool kis_ipc_bare_close_reason(std::string_view reason);
 // is kept.  True if it installed the handler.  exec resets it to SIG_DFL in the helpers.
 bool kis_ipc_install_sigchld_handler();
 
+// One launch of a helper: its PID and the table's generation for that launch.  An owner holds
+// this, not the bare PID, so once its child is reaped and the PID is reused by a newer child,
+// the old owner's calls match nothing.  Generation 0 never matches.
+struct kis_ipc_child_id {
+    pid_t pid{-1};
+    uint64_t gen{0};
+};
+
 // The server's helper processes, from fork until reaped: a PID in the table and not reaped is
 // a child or a zombie, so its PID can't have been reused and is safe to signal.  Not thread
 // safe; the IPC tracker holds its mutex around every call, and around waitpid.
+//
+// Calls from a child's owner take its kis_ipc_child_id; the reaper's calls take the PID
+// waitpid returned, which is always the current child's.
 //
 // A closed helper is terminating: its pipes are closed (the capture framework's clean exit), it
 // gets SIGTERM term_lead_ms before its kill deadline, for helpers that ignore the closed pipes,
@@ -80,14 +91,15 @@ public:
         std::string label;
     };
 
-    // A forked child, labelled for the log (its binary).  A stale entry for a reaped PID (its
-    // text kept for a set_handlers that never came) is replaced; false if a live entry has the PID
-    bool add(pid_t pid, std::string label = {});
+    // A forked child, labelled for the log (its binary), and the id its owner uses.  A stale
+    // entry for a reaped PID (its text kept for a set_handlers that never came) is replaced;
+    // nullopt if a live entry has the PID
+    std::optional<kis_ipc_child_id> add(pid_t pid, std::string label = {});
 
     // Start terminating a live child: detached as by detach, SIGKILL due grace_ms from now and
     // SIGTERM term_lead_ms before that.  True only for the first call on a live child; a later
     // call never moves its deadlines; a reaped child's kept text is dropped.  Sends nothing itself
-    bool terminate(pid_t pid, int64_t grace_ms, int64_t now_ms);
+    bool terminate(const kis_ipc_child_id& id, int64_t grace_ms, int64_t now_ms);
 
     // terminate every live child not terminating yet; how many it started
     size_t terminate_all(int64_t grace_ms, int64_t now_ms);
@@ -108,23 +120,23 @@ public:
 
     size_t terminating_count() const;
 
-    // The handlers for pid.  If it was reaped already its exit text is returned and the entry
-    // removed; nullopt otherwise (also for a PID not in the table)
-    std::optional<std::string> set_handlers(pid_t pid, handler_t close_h, handler_t exit_h);
+    // The handlers for id.  If it was reaped already its exit text is returned and the entry
+    // removed; nullopt otherwise (also for an id not in the table)
+    std::optional<std::string> set_handlers(const kis_ipc_child_id& id, handler_t close_h, handler_t exit_h);
 
     // pid was reaped with text: the picked handler and the text to call it with, entry
     // removed.  nullopt for a PID not in the table, a detached one (removed) and one with no
     // handlers yet (the text is kept for set_handlers)
     std::optional<std::pair<handler_t, std::string>> reaped(pid_t pid, std::string text, pick which);
 
-    // No handler is called for pid any more; the entry stays until it is reaped
-    void detach(pid_t pid);
+    // No handler is called for id any more; the entry stays until it is reaped
+    void detach(const kis_ipc_child_id& id);
 
-    // Forget pid (reaped by its owner directly, or by someone else)
-    void remove(pid_t pid);
+    // Forget id (reaped by its owner directly, or by someone else)
+    void remove(const kis_ipc_child_id& id);
 
     // In the table and not reaped
-    bool live(pid_t pid) const;
+    bool live(const kis_ipc_child_id& id) const;
 
     // The close handlers of the live, attached children
     std::vector<handler_t> close_handlers() const;
@@ -135,6 +147,7 @@ public:
 
 private:
     struct entry {
+        uint64_t gen{0};
         handler_t close_h;
         handler_t exit_h;
         bool attached{false};
@@ -153,8 +166,14 @@ private:
     int64_t clock(int64_t now_ms);
     void start_terminate(entry& e, int64_t grace_ms, int64_t now);
 
+    // The entry for exactly this launch of id.pid
+    std::unordered_map<pid_t, entry>::iterator find(const kis_ipc_child_id& id);
+    std::unordered_map<pid_t, entry>::const_iterator find(const kis_ipc_child_id& id) const;
+
     std::unordered_map<pid_t, entry> children;
     int64_t last_now{0};
+    // 64 bits never wrap at any launch rate
+    uint64_t next_gen{1};
 };
 
 // How one local helper's end is reported, on its connection's strand: its exit status when it

@@ -49,12 +49,17 @@ public:
         close_func{nullptr},
         error_func{nullptr} { }
 
-    kis_ipc_record(pid_t pid, close_func_t closecb, error_func_t errorcb) :
-        pid{pid},
+    kis_ipc_record(const kis_ipc_child_id& id, close_func_t closecb, error_func_t errorcb) :
+        pid{id.pid},
+        gen{id.gen},
         close_func{closecb},
         error_func{errorcb} { }
 
+    kis_ipc_child_id id() const { return kis_ipc_child_id{pid, gen}; }
+
     pid_t pid;
+    // The tracker's generation for this launch of pid; 0 until it is tracked
+    uint64_t gen{0};
     close_func_t close_func;
     error_func_t error_func;
 };
@@ -84,26 +89,28 @@ public:
 
     // Run do_fork (which forks; the child execs or _exits) under the tracker lock and track the
     // PID it returns, so the reaper can't reap the child before it is tracked; label names it
-    // in the log
-    pid_t spawn(const std::function<pid_t ()>& do_fork, const std::string& label = {});
+    // in the log.  The id is what every later call for this child takes: once the child is
+    // reaped it matches nothing, even if its PID is reused.  A failed fork's id has its
+    // negative PID; a child the table could not track has generation 0
+    kis_ipc_child_id spawn(const std::function<pid_t ()>& do_fork, const std::string& label = {});
 
-    // The handlers for a spawned pid; its exit text if it already exited (then the handlers
+    // The handlers for a spawned child; its exit text if it already exited (then the handlers
     // are not kept and the caller reports the exit)
-    std::optional<std::string> set_handlers(pid_t pid, kis_ipc_record::close_func_t close_func,
+    std::optional<std::string> set_handlers(const kis_ipc_child_id& id, kis_ipc_record::close_func_t close_func,
             kis_ipc_record::error_func_t error_func);
 
-    // spawn's PID is reaped now if it has exited: its exit text; no handler is called
-    std::optional<std::string> reap_now(pid_t pid);
+    // A spawned child is reaped now if it has exited: its exit text; no handler is called
+    std::optional<std::string> reap_now(const kis_ipc_child_id& id);
 
-    // No more handlers for pid; it is still reaped (and signalled only while live)
-    void detach(pid_t pid);
+    // No more handlers for the child; it is still reaped (and signalled only while live)
+    void detach(const kis_ipc_child_id& id);
 
-    // Signal pid only if it is ours and not reaped, so a reused PID never is
-    bool signal_live(pid_t pid, int sig);
+    // Signal the child only if it is still ours and not reaped, so a reused PID never is
+    bool signal_live(const kis_ipc_child_id& id, int sig);
 
-    // An already forked process; prefer spawn
-    void register_ipc(const kis_ipc_record& ipc);
-    void remove_ipc(pid_t pid);
+    // An already forked process; prefer spawn.  Its id, generation 0 if it was not added
+    kis_ipc_child_id register_ipc(const kis_ipc_record& ipc);
+    void remove_ipc(const kis_ipc_child_id& id);
 
     void soft_kill_all();
     void hard_kill_all();
@@ -117,7 +124,7 @@ public:
     // A closed helper, its pipes closed by the caller: detached, then SIGTERM and SIGKILL at its
     // deadlines unless it is reaped first.  A second call changes nothing.  Takes only the
     // tracker lock and calls nothing back, so it is safe under a connection's lock
-    void terminate(pid_t pid, unsigned int grace_ms = terminate_grace_ms);
+    void terminate(const kis_ipc_child_id& id, unsigned int grace_ms = terminate_grace_ms);
 
     // terminate every live helper not terminating yet: at exit, for closes still queued on their
     // strands and for probe or list helpers in flight

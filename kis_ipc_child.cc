@@ -120,20 +120,42 @@ bool kis_ipc_install_sigchld_handler() {
     return sigaction(SIGCHLD, &sa, nullptr) == 0;
 }
 
-bool kis_ipc_child_table::add(pid_t pid, std::string label) {
+std::optional<kis_ipc_child_id> kis_ipc_child_table::add(pid_t pid, std::string label) {
     auto it = children.find(pid);
 
     if (it != children.end()) {
         if (!it->second.exit_text.has_value())
-            return false;
+            return std::nullopt;
 
         children.erase(it);
     }
 
     entry e;
+    e.gen = next_gen++;
     e.label = std::move(label);
+    const kis_ipc_child_id id{pid, e.gen};
     children.emplace(pid, std::move(e));
-    return true;
+    return id;
+}
+
+std::unordered_map<pid_t, kis_ipc_child_table::entry>::iterator
+kis_ipc_child_table::find(const kis_ipc_child_id& id) {
+    auto it = children.find(id.pid);
+
+    if (it == children.end() || id.gen == 0 || it->second.gen != id.gen)
+        return children.end();
+
+    return it;
+}
+
+std::unordered_map<pid_t, kis_ipc_child_table::entry>::const_iterator
+kis_ipc_child_table::find(const kis_ipc_child_id& id) const {
+    auto it = children.find(id.pid);
+
+    if (it == children.end() || id.gen == 0 || it->second.gen != id.gen)
+        return children.end();
+
+    return it;
 }
 
 int64_t kis_ipc_child_table::clock(int64_t now_ms) {
@@ -154,9 +176,9 @@ void kis_ipc_child_table::start_terminate(entry& e, int64_t grace_ms, int64_t no
     e.term_at = now + std::max<int64_t>(grace - term_lead_ms, 0);
 }
 
-bool kis_ipc_child_table::terminate(pid_t pid, int64_t grace_ms, int64_t now_ms) {
+bool kis_ipc_child_table::terminate(const kis_ipc_child_id& id, int64_t grace_ms, int64_t now_ms) {
     const auto now = clock(now_ms);
-    auto it = children.find(pid);
+    auto it = find(id);
 
     if (it == children.end() || it->second.kill_at.has_value())
         return false;
@@ -263,8 +285,9 @@ size_t kis_ipc_child_table::terminating_count() const {
     return n;
 }
 
-std::optional<std::string> kis_ipc_child_table::set_handlers(pid_t pid, handler_t close_h, handler_t exit_h) {
-    auto it = children.find(pid);
+std::optional<std::string> kis_ipc_child_table::set_handlers(const kis_ipc_child_id& id, handler_t close_h,
+        handler_t exit_h) {
+    auto it = find(id);
 
     if (it == children.end() || it->second.detached)
         return std::nullopt;
@@ -308,8 +331,8 @@ kis_ipc_child_table::reaped(pid_t pid, std::string text, pick which) {
     return std::make_pair(std::move(h), std::move(text));
 }
 
-void kis_ipc_child_table::detach(pid_t pid) {
-    auto it = children.find(pid);
+void kis_ipc_child_table::detach(const kis_ipc_child_id& id) {
+    auto it = find(id);
 
     if (it == children.end())
         return;
@@ -326,12 +349,15 @@ void kis_ipc_child_table::detach(pid_t pid) {
     it->second.exit_h = nullptr;
 }
 
-void kis_ipc_child_table::remove(pid_t pid) {
-    children.erase(pid);
+void kis_ipc_child_table::remove(const kis_ipc_child_id& id) {
+    auto it = find(id);
+
+    if (it != children.end())
+        children.erase(it);
 }
 
-bool kis_ipc_child_table::live(pid_t pid) const {
-    auto it = children.find(pid);
+bool kis_ipc_child_table::live(const kis_ipc_child_id& id) const {
+    auto it = find(id);
     return it != children.end() && !it->second.exit_text.has_value();
 }
 

@@ -64,89 +64,95 @@ int64_t ipc_tracker_v2::now_ms() {
             std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-pid_t ipc_tracker_v2::spawn(const std::function<pid_t ()>& do_fork, const std::string& label) {
-    pid_t pid;
+kis_ipc_child_id ipc_tracker_v2::spawn(const std::function<pid_t ()>& do_fork, const std::string& label) {
+    kis_ipc_child_id id;
     bool added = true;
 
     {
         kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 spawn");
 
-        pid = do_fork();
+        id.pid = do_fork();
 
-        if (pid > 0)
-            added = children.add(pid, label);
+        if (id.pid > 0) {
+            const auto r = children.add(id.pid, label);
+            added = r.has_value();
+            if (added)
+                id = *r;
+        }
     }
 
     if (!added)
-        _MSG_ERROR("Launched IPC PID {}, but it is already tracked.", pid);
+        _MSG_ERROR("Launched IPC PID {}, but it is already tracked.", id.pid);
 
-    return pid;
+    return id;
 }
 
-std::optional<std::string> ipc_tracker_v2::set_handlers(pid_t pid, kis_ipc_record::close_func_t close_func,
-        kis_ipc_record::error_func_t error_func) {
+std::optional<std::string> ipc_tracker_v2::set_handlers(const kis_ipc_child_id& id,
+        kis_ipc_record::close_func_t close_func, kis_ipc_record::error_func_t error_func) {
     kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 set_handlers");
-    return children.set_handlers(pid, std::move(close_func), std::move(error_func));
+    return children.set_handlers(id, std::move(close_func), std::move(error_func));
 }
 
-std::optional<std::string> ipc_tracker_v2::reap_now(pid_t pid) {
+std::optional<std::string> ipc_tracker_v2::reap_now(const kis_ipc_child_id& id) {
     kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 reap_now");
 
-    if (!children.live(pid))
+    if (!children.live(id))
         return std::nullopt;
 
     int pid_status;
-    const auto r = waitpid(pid, &pid_status, WNOHANG);
+    const auto r = waitpid(id.pid, &pid_status, WNOHANG);
 
-    if (r == pid) {
-        children.remove(pid);
+    if (r == id.pid) {
+        children.remove(id);
         return kis_ipc_exit_text(pid_status);
     }
 
     // Reaped without us; nothing left to signal or report
     if (r < 0 && errno == ECHILD)
-        children.remove(pid);
+        children.remove(id);
 
     return std::nullopt;
 }
 
-void ipc_tracker_v2::detach(pid_t pid) {
+void ipc_tracker_v2::detach(const kis_ipc_child_id& id) {
     kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 detach");
-    children.detach(pid);
+    children.detach(id);
 }
 
-bool ipc_tracker_v2::signal_live(pid_t pid, int sig) {
+bool ipc_tracker_v2::signal_live(const kis_ipc_child_id& id, int sig) {
     kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 signal_live");
 
-    if (pid <= 0 || !children.live(pid))
+    if (id.pid <= 0 || !children.live(id))
         return false;
 
-    return kill(pid, sig) == 0;
+    return kill(id.pid, sig) == 0;
 }
 
-void ipc_tracker_v2::register_ipc(const kis_ipc_record& ipc) {
+kis_ipc_child_id ipc_tracker_v2::register_ipc(const kis_ipc_record& ipc) {
     std::optional<std::string> exited;
-    bool added;
+    std::optional<kis_ipc_child_id> id;
 
     {
         kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 register_ipc");
 
-        added = children.add(ipc.pid);
-        if (added)
-            exited = children.set_handlers(ipc.pid, ipc.close_func, ipc.error_func);
+        id = children.add(ipc.pid);
+        if (id.has_value())
+            exited = children.set_handlers(*id, ipc.close_func, ipc.error_func);
     }
 
-    if (!added) {
+    if (!id.has_value()) {
         _MSG_ERROR("Attempted to register IPC PID {}, but it already exists.", ipc.pid);
-        return;
+        return kis_ipc_child_id{ipc.pid, 0};
     }
 
     if (exited.has_value() && ipc.error_func != nullptr)
         ipc.error_func(*exited);
+
+    return *id;
 }
 
-void ipc_tracker_v2::remove_ipc(pid_t pid) {
-    detach(pid);
+void ipc_tracker_v2::remove_ipc(const kis_ipc_child_id& id) {
+    detach(id);
 }
 
 void ipc_tracker_v2::kill_all(int sig) {
@@ -345,13 +351,13 @@ void ipc_tracker_v2::report(const pass_result& r) {
     }
 }
 
-void ipc_tracker_v2::terminate(pid_t pid, unsigned int grace_ms) {
-    if (pid <= 0)
+void ipc_tracker_v2::terminate(const kis_ipc_child_id& id, unsigned int grace_ms) {
+    if (id.pid <= 0)
         return;
 
     kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 terminate");
 
-    children.terminate(pid, grace_ms, now_ms());
+    children.terminate(id, grace_ms, now_ms());
     arm_deadline_locked();
 }
 
