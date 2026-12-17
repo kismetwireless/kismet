@@ -729,6 +729,13 @@ TEST_DATASOURCE_DEFINITION_READERS_O = \
 	test/datasource_definition/readers_test.cc.o \
 	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
 
+# Source probes free themselves and their probing sources when they finish; built on request,
+# with the server's objects but not its main
+TEST_DATASOURCE_PROBE_FREE = test/datasource_probe_free/probe_free_test
+TEST_DATASOURCE_PROBE_FREE_O = \
+	test/datasource_probe_free/probe_free_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
 # Saving and reading back the web login config; built on request, with the same objects
 TEST_HTTPD_LOGIN_CONF = test/httpd_login_conf/login_conf_test
 TEST_HTTPD_LOGIN_CONF_O = \
@@ -1278,6 +1285,9 @@ $(TEST_DATASOURCE_BUILTIN):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(
 
 $(TEST_DATASOURCE_DEFINITION_READERS):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_DEFINITION_READERS_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_DEFINITION_READERS_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_PROBE_FREE):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_PROBE_FREE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_PROBE_FREE_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 $(TEST_HTTPD_LOGIN_CONF):	$(TEST_HTTPD_LOGIN_CONF_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_CONF) $(TEST_HTTPD_LOGIN_CONF_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1972,6 +1982,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
 	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
 	@-rm -f test/datasource_definition/*.o $(TEST_DATASOURCE_DEFINITION_READERS)
+	@-rm -f test/datasource_probe_free/*.o $(TEST_DATASOURCE_PROBE_FREE)
 	@-rm -f test/httpd_login_conf/*.o $(TEST_HTTPD_LOGIN_CONF)
 	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
 	@-rm -f test/util_regex/*.o $(TEST_UTIL_REGEX)
