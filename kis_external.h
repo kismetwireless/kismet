@@ -236,7 +236,7 @@ public:
         kis_external_io{iface},
         ipc_in_{std::move(ipc_in)},
         ipc_out_{std::move(ipc_out)},
-        pid_{ipc.pid},
+        child_{ipc.id()},
         ipctracker_{Globalreg::fetch_mandatory_global_as<ipc_tracker_v2>()} { }
 
     virtual ~kis_external_ipc() override;
@@ -265,8 +265,10 @@ public:
 
     boost::asio::posix::stream_descriptor ipc_in_, ipc_out_;
 
-    // This io's own helper; the interface's record moves on to the next one it launches
-    const pid_t pid_;
+    // This io's own helper; the interface's record moves on to the next one it launches.  Once
+    // the helper is reaped the id matches nothing, so a later close or exit poll never reaches
+    // a newer helper that got the same PID
+    const kis_ipc_child_id child_;
 
     std::shared_ptr<ipc_tracker_v2> ipctracker_;
 

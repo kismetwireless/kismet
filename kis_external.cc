@@ -77,7 +77,7 @@ kis_external_ipc::~kis_external_ipc() {
 }
 
 std::string kis_external_ipc::remote_addresss() {
-    return fmt::format("PID {}", pid_);
+    return fmt::format("PID {}", child_.pid);
 }
 
 // On the strand, after every frame read before it was dispatched (a backlog pause leaves
@@ -322,8 +322,8 @@ void kis_external_ipc::close_impl() {
     // Still reaped later, but nothing is reported to this io any more.  Closing the pipes is
     // the helper's signal to exit and run its own shutdown; one still running later gets
     // SIGTERM, then SIGKILL, from the tracker
-    if (pid_ > 0) {
-        ipctracker_->terminate(pid_);
+    if (child_.pid > 0) {
+        ipctracker_->terminate(child_);
     }
 
     if (ipc_in_.is_open()) {
@@ -365,7 +365,7 @@ void kis_external_ipc::handle_stream_end(const std::string& transport) {
     if (stopped_)
         return;
 
-    run_exit_action(exit_state_.stream_end(transport, ipctracker_->reap_now(pid_), exit_clock_ms()));
+    run_exit_action(exit_state_.stream_end(transport, ipctracker_->reap_now(child_), exit_clock_ms()));
 }
 
 void kis_external_ipc::helper_exited(const std::string& text) {
@@ -381,7 +381,7 @@ void kis_external_ipc::exit_tick(uint64_t gen) {
 
     std::optional<std::string> reaped;
     if (exit_state_.stream_end_pending())
-        reaped = ipctracker_->reap_now(pid_);
+        reaped = ipctracker_->reap_now(child_);
 
     run_exit_action(exit_state_.tick(progress_bytes_, backlog_paused_, std::move(reaped), exit_clock_ms()));
 }
@@ -847,7 +847,7 @@ bool kis_external_interface::check_ipc(const std::string& in_binary) {
 bool kis_external_interface::run_ipc() {
     // Close using the strand & wait for it to complete, then fork and launch.
 
-    pid_t child_pid;
+    kis_ipc_child_id child;
 
     cancelled = true;
 
@@ -967,7 +967,7 @@ bool kis_external_interface::run_ipc() {
 
     // Forked under the tracker's lock, so the child is tracked before the reaper can see it exit
     int fork_errno = 0;
-    child_pid = ipctracker->spawn([&]() -> pid_t {
+    child = ipctracker->spawn([&]() -> pid_t {
         const pid_t pid = fork();
 
         if (pid < 0)
@@ -995,7 +995,7 @@ bool kis_external_interface::run_ipc() {
         _exit(255);
     }, external_binary);
 
-    if (child_pid < 0) {
+    if (child.pid < 0) {
         _MSG_ERROR("IPC could not fork(): {}", kis_strerror_r(fork_errno));
         ::close(inpipepair[0]);
         ::close(inpipepair[1]);
@@ -1007,19 +1007,30 @@ bool kis_external_interface::run_ipc() {
 
     // Parent process
 
+    // Not tracked (spawn logged why), so nothing could close or signal it later; its closed
+    // pipes are its signal to exit
+    if (child.gen == 0) {
+        ::close(inpipepair[0]);
+        ::close(inpipepair[1]);
+        ::close(outpipepair[0]);
+        ::close(outpipepair[1]);
+
+        return false;
+    }
+
     // Until its io has the child, a failed launch must not leave it running or tracked
     struct unclaimed_child {
         std::shared_ptr<ipc_tracker_v2> tracker;
-        pid_t pid;
+        kis_ipc_child_id id;
         bool claimed{false};
 
         ~unclaimed_child() {
             if (claimed)
                 return;
-            tracker->detach(pid);
-            tracker->signal_live(pid, SIGKILL);
+            tracker->detach(id);
+            tracker->signal_live(id, SIGKILL);
         }
-    } unclaimed{ipctracker, child_pid};
+    } unclaimed{ipctracker, child};
 
     // close the remote side of the pipes from the parent, they're open in the child
     ::close(inpipepair[0]);
@@ -1048,14 +1059,14 @@ bool kis_external_interface::run_ipc() {
 
     // The record handlers belong to this connection, not the interface: a helper reaped after
     // the interface moved on to another connection must not fail that one
-    ipc = kis_ipc_record(child_pid, nullptr, nullptr);
+    ipc = kis_ipc_record(child, nullptr, nullptr);
 
     auto io = std::make_shared<kis_external_ipc>(shared_from_this(), ipc, ipc_in, ipc_out);
     std::weak_ptr<kis_external_ipc> weak_io = io;
 
     swap_io(io);
 
-    auto exited = ipctracker->set_handlers(child_pid,
+    auto exited = ipctracker->set_handlers(child,
             [weak_io, weak_self = weak_from_this()](const std::string&) {
                 auto helper_io = weak_io.lock();
                 auto self = weak_self.lock();
