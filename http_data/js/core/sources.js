@@ -4,6 +4,7 @@
 //   await sources.lock(uuid, '6');
 //   await sources.hop(uuid, ['1', '6', '11'], 5);
 //   await sources.reopenWith(uuid, { mask: 'full' });
+//   await sources.resetOptions(uuid, ['mask']);
 //
 // Each resolves with the source as the server reports it afterwards, when
 // the server sends it back, and throws ApiError with the server's reason when
@@ -70,14 +71,16 @@ export function hop(uuid, channels = null, rate = null) {
 // cell modem, say), which some helpers read as runtime settings
 export const setting = (uuid, value) => cmd(`${base(uuid)}/set_channel.cmd`, { channel: value });
 
-// Re-open a source with changed bring-up options.  The server only changes a
+const updateDefinition = (uuid, change) => cmd(`${base(uuid)}/update_definition.cmd`, change);
+
+// Re-open a source with its definition changed.  The server only changes a
 // closed source's definition, so this closes it first, and re-opens it even
 // when the change is refused, so the source is never left down.
-export async function reopenWith(uuid, options) {
+async function reopenChanged(uuid, change) {
     await close(uuid);
     let failure = null;
     try {
-        await cmd(`${base(uuid)}/update_definition.cmd`, { options });
+        await updateDefinition(uuid, change);
     } catch (err) {
         failure = err;
     }
@@ -86,6 +89,15 @@ export async function reopenWith(uuid, options) {
         throw failure;
     return reopened;
 }
+
+// Re-open a source with changed bring-up options
+export const reopenWith = (uuid, options) => reopenChanged(uuid, { options });
+
+// Put options changed through reopenWith back to the configured ones (or a
+// remote helper's own): the option names, or [] for all of them.  A running
+// source is re-opened so it takes effect; a closed one takes it at its next open.
+export const resetOptions = (uuid, keys, { reopen = true } = {}) =>
+    (reopen ? reopenChanged(uuid, { clear: keys }) : updateDefinition(uuid, { clear: keys }));
 
 // Close, then open once the close has answered, so a helper is never
 // re-opened while it's still shutting down
