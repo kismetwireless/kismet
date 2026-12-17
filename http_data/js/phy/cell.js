@@ -184,6 +184,22 @@ const f3Notes = {
     all: 'Every subsystem at every level: a flood, for diagnosis only.',
 };
 
+// The options the cell sources can change and reset (update_definition)
+const overrideLabels = new Map([
+    ['enabled', 'Capture'],
+    ['strategy', 'Scan profile'],
+    ['debug', 'Debug output'],
+    ['bandlock', 'Band / RAT lock'],
+    ['clock_anchor_sec', 'Clock anchors'],
+    ['mask', 'DIAG mask'],
+    ['f3', 'Firmware debug'],
+    ['qsh', 'QSH trace'],
+    ['nas', 'NAS security checks'],
+    ['rawpackets', 'Raw DIAG kept'],
+]);
+const overrideLabel = (k) => overrideLabels.get(k) ?? k;
+const overrideKey = /^[a-z0-9_]{1,32}$/;
+
 // The slowest full band scan any supported modem is given (AT#CSURVC: 180 s)
 const fullScanMaxSeconds = 180;
 
@@ -845,6 +861,56 @@ export function register(kismet) {
             s[`${ds}.hopping`] ? span('muted', `, hopping ${(s[`${ds}.hop_channels`] ?? []).length} locks, ` +
                 `${Math.round(1 / (s[`${ds}.hop_rate`] || 1))} s each`) : null,
             atField(s, 'lock_error') ? el('div', { class: 'error-text' }, atField(s, 'lock_error')) : null);
+    }
+
+    // ---- options changed from the configuration ------------------------
+
+    // Options this window changed (update_definition) until reset; older
+    // servers don't send the list, and then nothing is offered
+    const overrides = (s) => {
+        const v = s[`${ds}.definition_overrides`];
+        return Array.isArray(v) ? v.filter((k) => typeof k === 'string' && overrideKey.test(k)) : [];
+    };
+
+    ui.sourceSections.add({
+        id: 'celloverrides', title: 'Changed from the configuration', priority: 7, drivers: cellDrivers,
+        match: (s) => overrides(s).length > 0,
+        fields: [
+            { id: 'overrides', title: 'Options', wide: true, draw: (cell, v, s, state, ctx) => overrideList(cell, s, state, ctx),
+                help: 'Options changed in this window, which replace the source\'s configured ones (its kismet.source line, ' +
+                    'or a remote helper\'s own) until they are reset or Kismet restarts.' },
+        ],
+    });
+
+    function overrideList(cell, s, state, ctx) {
+        const keys = overrides(s);
+        const opts = definitionOptions(s);
+        // A running source (or one waiting to re-open after an error) is
+        // re-opened so the reset takes effect; a closed one takes it when opened
+        const reopen = !!s[`${ds}.running`] || !!s[`${ds}.error`];
+        const key = keys.map((k) => `${k}=${opts[k] ?? ''}`).join('|') + `|${reopen}`;
+        if (state.key === key)
+            return;
+        state.key = key;
+        const uuid = s[`${ds}.uuid`];
+        const when = reopen ? 'The source is closed and opened again; capture stops for a few seconds, and a modem that ' +
+            'doesn\'t come back leaves the source down.' : 'The source is closed; this applies when it\'s opened again.';
+        const reset = async (list, title, what) => {
+            if (await confirm({ title, ok: 'Reset', text: `${what} goes back to the configured value, or is left to the ` +
+                `capture helper when the configuration doesn't set it.\n\n${when}` }))
+                ctx.busy(sources.resetOptions(uuid, list, { reopen }), 'Resetting to the configured options...');
+        };
+        replace(cell,
+            el('table', { class: 'ds-census ds-overrides' },
+                keys.map((k) => el('tr', {},
+                    el('td', {}, overrideLabel(k)),
+                    el('td', { class: 'mono' }, Object.hasOwn(opts, k) ? `${k}=${opts[k]}` : `${k} (not set)`),
+                    el('td', {}, el('button', { type: 'button', onclick: () => reset([k], `Reset ${k} to the configured value?`,
+                        `${overrideLabel(k)} (${k})`) }, 'Reset'))))),
+            el('span', { class: 'ds-buttons', style: { marginTop: '0.3rem' } },
+                el('button', { type: 'button', onclick: () => reset([], 'Reset every changed option?',
+                    `Each option listed (${keys.join(', ')})`) }, 'Reset all to configured')),
+            hint(reopen ? 'Resetting re-opens the source.' : 'The source is closed; a reset applies when it\'s opened again.'));
     }
 
     // ---- the modem as a whole ------------------------------------------

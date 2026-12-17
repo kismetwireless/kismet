@@ -1821,6 +1821,7 @@ body.ov-no-messages #split, body.ov-no-messages #bottom { display: none; }
 .ds-census th, .ds-census td { text-align: left; padding: 0.1rem 0.7rem 0.1rem 0; }
 .ds-census th { color: var(--muted); font-weight: 500; }
 .ds-census th, .ds-census td:not(:last-child) { white-space: nowrap; }
+.ds-overrides td.mono { white-space: normal; overflow-wrap: anywhere; }
 
 /* Ethernet phy (js/phy/ethernet.js) */
 .eth-table { max-width: 100%; overflow-x: auto; }
