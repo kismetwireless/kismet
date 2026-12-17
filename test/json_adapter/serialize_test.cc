@@ -127,6 +127,121 @@ public:
     size_t chunks = 0;
 };
 
+// Two devices may point to the same source. Change a tracked field, an
+// independent counter and a child with serialization hooks between reads.
+class live_value : public tracker_element_string {
+public:
+    using tracker_element_string::tracker_element_string;
+    void pre_serialize() override { set(std::to_string(++reads)); }
+    unsigned reads = 0;
+};
+
+class test_source : public tracker_element_map {
+public:
+    void pre_serialize() override {
+        ++reads;
+        if (reads == 3) {
+            name->set("other\n");
+            count->set(42);
+        }
+    }
+    void post_serialize() override { ++releases; }
+    std::shared_ptr<tracker_element_string> name;
+    std::shared_ptr<tracker_element_atomic_uint64> count;
+    unsigned reads = 0, releases = 0;
+};
+
+void seenby(entry_tracker& tracker) {
+    auto id = tracker.register_field("kismet.common.seenby.source", std::make_shared<tracker_element_alias>(), "");
+    auto src = std::make_shared<test_source>();
+    auto add = [&](const std::string& name, auto field) {
+        field->set_id(tracker.register_field(name, field, ""));
+        src->insert(field);
+        return field;
+    };
+    src->name = add("name", std::make_shared<tracker_element_string>("first"));
+    add("stable", std::make_shared<tracker_element_string>("quoted\""));
+    src->count = add("count", std::make_shared<tracker_element_atomic_uint64>());
+    src->count->set(1);
+    add("live", std::make_shared<live_value>());
+    auto rows = std::make_shared<tracker_element_vector>();
+    for (int i = 0; i < 3; ++i)
+        rows->push_back(std::make_shared<tracker_element_alias>(id, src));
+    check(encode(rows) == R"([{"name": "first","stable": "quoted\"","count": 1,"live": "1"},)"
+            R"({"name": "first","stable": "quoted\"","count": 1,"live": "2"},)"
+            R"({"name": "other\n","stable": "quoted\"","count": 42,"live": "3"}])",
+            "source fields, counters and hooks stay live");
+    check(src->reads == 3 && src->releases == 3, "each source alias takes and releases its lock");
+
+    auto names = std::make_shared<tracker_element_serializer::rename_map>();
+    auto rename = std::make_shared<tracker_element_summary>();
+    rename->rename = "renamed";
+    (*names)[src->name] = rename;
+    check(encode(rows, names) == R"([{"renamed": "other\n","stable": "quoted\"","count": 42,"live": "4"},)"
+            R"({"renamed": "other\n","stable": "quoted\"","count": 42,"live": "5"},)"
+            R"({"renamed": "other\n","stable": "quoted\"","count": 42,"live": "6"}])",
+            "source field rename on every row");
+}
+
+// Like an RRD, update the history under its own serialization scope. The
+// fourth read happens after both the source and its child have been cached.
+class live_history : public tracker_element_map {
+public:
+    explicit live_history(uint16_t id) : tracker_element_map(id) { }
+    void pre_serialize() override {
+        ++reads;
+        if (reads == 4)
+            values->get()[1] = 4.5;
+        if (reads == 5)
+            erase(values);
+        if (reads == 6)
+            insert(values);
+    }
+    void post_serialize() override { ++releases; }
+    std::shared_ptr<tracker_element_vector_double> values;
+    unsigned reads = 0, releases = 0;
+};
+
+void source_histories(entry_tracker& tracker) {
+    auto alias = tracker.get_field_id("kismet.common.seenby.source");
+    auto history = tracker.register_field("history", std::make_shared<tracker_element_map>(), "");
+    auto series = tracker.register_field("series", std::make_shared<tracker_element_vector_double>(), "");
+    auto counter = tracker.register_field("counter", std::make_shared<tracker_element_uint32>(), "");
+    auto label = tracker.register_field("label", std::make_shared<tracker_element_string>(), "");
+    auto rows = std::make_shared<tracker_element_vector>();
+    std::vector<std::shared_ptr<live_history>> histories;
+    // Also exercise falling back after the per-response record limit.
+    for (unsigned i = 0; i < 36; ++i) {
+        auto src = std::make_shared<tracker_element_map>();
+        auto h = std::make_shared<live_history>(history);
+        h->values = std::make_shared<tracker_element_vector_double>(series);
+        h->values->set({double(i), 1.25});
+        h->insert(h->values);
+        h->insert(std::make_shared<tracker_element_uint32>(counter, i));
+        src->insert(std::make_shared<tracker_element_string>(label, std::string(i == 0 ? 513 : 12, 'z')));
+        src->insert(h);
+        histories.push_back(h);
+        for (int n = 0; n < 6; ++n)
+            rows->push_back(std::make_shared<tracker_element_alias>(alias, src));
+    }
+    auto actual = encode(rows);
+    for (auto& h : histories) {
+        check(h->reads == 6 && h->releases == 6, "every nested history hook runs");
+        h->reads = 0;
+        h->erase(h->values);
+        h->values->get()[1] = 1.25;
+        // Restore the original insertion order for the reference walk.
+        auto count = h->get_sub(counter);
+        h->erase(count);
+        h->insert(h->values);
+        h->insert(count);
+    }
+    // Caller-supplied key transforms take the ordinary recursive path.
+    std::ostringstream reference;
+    json_adapter::pack(reference, rows, nullptr, false, 0, [](const std::string& s) { return s; });
+    check(actual == reference.str(), "live series, layout changes and capacity fallback match uncached output");
+}
+
 void output() {
     auto values = std::make_shared<tracker_element_vector_double>();
     std::ostringstream padded;
@@ -204,6 +319,8 @@ int main() {
     auto tracker = entry_tracker::create_entrytracker();
     keys(*tracker);
     registration(*tracker);
+    seenby(*tracker);
+    source_histories(*tracker);
     output();
     registry.shutdown_deferred();
     registry.delete_lifetime_globals();

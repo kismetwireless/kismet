@@ -40,7 +40,11 @@ std::size_t sanitize_extra_space(const std::string& in) noexcept;
 namespace detail {
 
 using rename_map = tracker_element_serializer::rename_map;
-using key_cache = ankerl::unordered_dense::map<uint16_t, std::string>;
+struct seenby_cache;
+struct serialization_cache {
+    ankerl::unordered_dense::map<uint16_t, std::string> keys;
+    std::shared_ptr<seenby_cache> seenby;
+};
 
 inline std::string original_name(const std::string& name) {
     return name;
@@ -53,7 +57,7 @@ inline std::string translated_name(const std::string& name) {
 // Maps and summaries use the same naming rules. Only registered names are
 // stable by id. Aliases, placeholders and renames can differ in every row.
 template <typename Permuter>
-void write_key(std::ostream& stream, key_cache& keys, uint16_t id, const shared_tracker_element& field,
+void write_key(std::ostream& stream, serialization_cache& cache, uint16_t id, const shared_tracker_element& field,
         const std::shared_ptr<rename_map>& names, Permuter& permute, bool pretty, const std::string& indent) {
     std::string name;
     if (names) {
@@ -74,8 +78,8 @@ void write_key(std::ostream& stream, key_cache& keys, uint16_t id, const shared_
         // A caller-supplied transform may be stateful. Apply it on every occurrence.
         if constexpr (std::is_same_v<Permuter, decltype(&original_name)>) {
             if (!pretty && (permute == original_name || permute == translated_name)) {
-                auto it = keys.find(id);
-                if (it != keys.end()) {
+                auto it = cache.keys.find(id);
+                if (it != cache.keys.end()) {
                     stream << it->second;
                     return;
                 }
@@ -85,7 +89,7 @@ void write_key(std::ostream& stream, key_cache& keys, uint16_t id, const shared_
                 stream << key;
                 // A plugin can register this id before the next row.
                 if (name != entry_tracker::unknown_field_name)
-                    keys.emplace(id, std::move(key));
+                    cache.keys.emplace(id, std::move(key));
                 return;
             }
         }
@@ -102,11 +106,13 @@ void write_key(std::ostream& stream, key_cache& keys, uint16_t id, const shared_
 }
 
 void write_numbers(std::ostream& stream, const tracker_element_vector_double& values);
+bool write_seenby(std::ostream& stream, serialization_cache& cache, uint16_t alias_id,
+        const shared_tracker_element& source);
 
 template <typename Permuter>
-void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element e,
+void pack_element(std::ostream &stream, serialization_cache& cache, shared_tracker_element e,
         std::shared_ptr<rename_map> name_map, bool prettyprint, unsigned int depth, Permuter name_permuter,
-        bool summary_field = false) {
+        bool summary_field = false, bool source_child = false) {
 
     std::string indent;
     std::string ppendl;
@@ -138,8 +144,10 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
     // fields with its own lock; its pre_serialize takes that lock.  Lock order is the
     // device, then the aliased object, so its lock must never be held while taking a device.
     std::optional<serializer_scope> alias_scope;
+    uint16_t alias_id = 0;
 
     if (e->get_type() == tracker_type::tracker_alias) {
+        alias_id = e->get_id();
         e = static_cast<tracker_element_alias *>(e.get())->get();
 
         if (e == nullptr) {
@@ -172,7 +180,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     if (prettyprint)
                         stream << indent;
 
-                    pack_element(stream, keys, i, sub_map, prettyprint, depth + 1, name_permuter);
+                    pack_element(stream, cache, i, sub_map, prettyprint, depth + 1, name_permuter);
                 }
                 stream << ppendl << indent << "]";
                 break;
@@ -222,6 +230,14 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                 stream << ppendl << indent << "]";
                 break;
             case tracker_type::tracker_map:
+                // Check the source or its immediate children only after their
+                // normal serialization hooks have locked and refreshed them.
+                if constexpr (std::is_same_v<Permuter, decltype(&original_name)>) {
+                    if ((alias_id || source_child) && name_permuter == original_name &&
+                            !prettyprint && (!sub_map || sub_map->empty()) &&
+                            write_seenby(stream, cache, alias_id, e))
+                        return;
+                }
                 as_vector = static_cast<tracker_element_map *>(e.get())->as_vector();
                 as_key_vector = static_cast<tracker_element_map *>(e.get())->as_key_vector();
 
@@ -245,9 +261,9 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     prepend_comma = true;
 
                     if (!as_vector)
-                        write_key(stream, keys, i.first, i.second, sub_map, name_permuter, prettyprint, indent);
+                        write_key(stream, cache, i.first, i.second, sub_map, name_permuter, prettyprint, indent);
 
-                    pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                    pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
 
                 }
 
@@ -284,7 +300,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     }
 
                     if (!as_key_vector) {
-                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -321,7 +337,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     }
 
                     if (!as_key_vector) {
-                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -358,7 +374,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     }
 
                     if (!as_key_vector) {
-                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -394,7 +410,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     }
 
                     if (!as_key_vector) {
-                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -438,7 +454,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     }
 
                     if (!as_key_vector) {
-                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -475,7 +491,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     }
 
                     if (!as_key_vector) {
-                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -561,7 +577,7 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
                     }
 
                     if (!as_key_vector) {
-                        pack_element(stream, keys, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
                     }
                 }
 
@@ -598,9 +614,9 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
 
                     prepend_comma = true;
 
-                    write_key(stream, keys, i->get_id(), i, name_map, name_permuter, prettyprint, indent);
+                    write_key(stream, cache, i->get_id(), i, name_map, name_permuter, prettyprint, indent);
 
-                    pack_element(stream, keys, i, name_map, prettyprint, depth + 1, name_permuter, true);
+                    pack_element(stream, cache, i, name_map, prettyprint, depth + 1, name_permuter, true);
                 }
 
                 stream << ppendl << indent << "}";
@@ -615,15 +631,14 @@ void pack_element(std::ostream &stream, key_cache& keys, shared_tracker_element 
 
 }
 
-// Each serialization owns its encoded keys. No values, locks or rename data
-// are shared between responses.
+// No cached data is shared between responses.
 template <typename Permuter = decltype(&detail::original_name)>
 void pack(std::ostream &stream, shared_tracker_element e,
         std::shared_ptr<tracker_element_serializer::rename_map> name_map = nullptr,
         bool prettyprint = false, unsigned int depth = 0, Permuter name_permuter = detail::original_name,
         bool summary_field = false) {
-    detail::key_cache keys;
-    detail::pack_element(stream, keys, e, name_map, prettyprint, depth, name_permuter, summary_field);
+    detail::serialization_cache cache;
+    detail::pack_element(stream, cache, e, name_map, prettyprint, depth, name_permuter, summary_field);
 }
 
 class serializer : public tracker_element_serializer {
@@ -673,17 +688,17 @@ public:
             std::shared_ptr<rename_map> name_map = nullptr) override {
         kis_lock_guard<kis_mutex> lk(mutex, "ek_json serialize");
 
-        json_adapter::detail::key_cache keys;
+        json_adapter::detail::serialization_cache cache;
         if (in_elem->get_type() == tracker_type::tracker_vector) {
             for (auto i : *(std::static_pointer_cast<tracker_element_vector>(in_elem))) {
                 if (i == nullptr)
                     continue;
 
-                json_adapter::detail::pack_element(stream, keys, i, name_map, false, 0, json_adapter::detail::translated_name);
+                json_adapter::detail::pack_element(stream, cache, i, name_map, false, 0, json_adapter::detail::translated_name);
                 stream << "\n";
             }
         } else {
-            json_adapter::detail::pack_element(stream, keys, in_elem, name_map, false, 0, json_adapter::detail::translated_name);
+            json_adapter::detail::pack_element(stream, cache, in_elem, name_map, false, 0, json_adapter::detail::translated_name);
             stream << "\n";
         }
 
@@ -706,14 +721,14 @@ public:
             std::shared_ptr<rename_map> name_map = nullptr) override {
         kis_lock_guard<kis_mutex> lk(mutex, "it_json serialize");
 
-        json_adapter::detail::key_cache keys;
+        json_adapter::detail::serialization_cache cache;
         if (in_elem->get_type() == tracker_type::tracker_vector) {
             for (auto i : *(std::static_pointer_cast<tracker_element_vector>(in_elem))) {
-                json_adapter::detail::pack_element(stream, keys, i, name_map, false, 0, json_adapter::detail::original_name);
+                json_adapter::detail::pack_element(stream, cache, i, name_map, false, 0, json_adapter::detail::original_name);
                 stream << "\n";
             }
         } else {
-            json_adapter::detail::pack_element(stream, keys, in_elem, name_map, false, 0, json_adapter::detail::original_name);
+            json_adapter::detail::pack_element(stream, cache, in_elem, name_map, false, 0, json_adapter::detail::original_name);
             stream << "\n";
         }
 

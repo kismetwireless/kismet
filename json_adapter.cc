@@ -27,6 +27,7 @@
 #include <string>
 #include <math.h>
 #include <cmath>
+#include <variant>
 
 #include "globalregistry.h"
 #include "trackedelement.h"
@@ -96,6 +97,167 @@ int json_adapter::serializer::serialize(shared_tracker_element in_elem, std::ost
     stream.width(out.width());
     buffer.drain();
     return 0;
+}
+
+namespace json_adapter::detail {
+
+// Device lists can contain thousands of aliases of the same few sources.
+// Keep the encoded runs of plain fields only. Never assume a pointer or
+// even a source lock guarantees unchanged data. Only the exact built-in
+// types below have no serialization hooks of their own.
+struct seenby_field {
+    uint16_t id;
+    std::variant<std::monostate, uint8_t, uint32_t, uint64_t, int64_t, double, std::string, std::vector<double>> value;
+    size_t begin = 0, end = 0;
+
+    template<typename T>
+    bool match(tracker_element& field, bool save) {
+        if (typeid(field) != typeid(T))
+            return false;
+        const auto& current = static_cast<T&>(field).get();
+        if (save) {
+            if constexpr (std::is_same_v<T, tracker_element_string>) {
+                if (current.size() > 512)
+                    return false;
+            } else if constexpr (std::is_same_v<T, tracker_element_vector_double>) {
+                if (current.size() > 60)
+                    return false;
+            }
+            value = current;
+            return true;
+        }
+        auto previous = std::get_if<std::remove_cvref_t<decltype(current)>>(&value);
+        return previous && *previous == current;
+    }
+
+    bool match(tracker_element& field, bool save) {
+        switch (field.get_type()) {
+            case tracker_type::tracker_string:
+                return match<tracker_element_string>(field, save);
+            case tracker_type::tracker_uint8:
+                return match<tracker_element_uint8>(field, save);
+            case tracker_type::tracker_uint32:
+                return match<tracker_element_uint32>(field, save);
+            case tracker_type::tracker_uint64:
+                return match<tracker_element_uint64>(field, save);
+            case tracker_type::tracker_int64:
+                return match<tracker_element_int64>(field, save);
+            case tracker_type::tracker_double:
+                return match<tracker_element_double>(field, save);
+            case tracker_type::tracker_vector_double:
+                return match<tracker_element_vector_double>(field, save);
+            default:
+                return false;
+        }
+    }
+};
+
+struct seenby_record {
+    std::vector<seenby_field> fields;
+    std::string json;
+
+    void remember(serialization_cache& cache, uint16_t id, const shared_tracker_element& field) {
+        constexpr size_t max_bytes = 16384;
+        auto& slot = fields.emplace_back();
+        slot.id = id;
+        auto key = cache.keys.find(id);
+        if (key == cache.keys.end() || json.size() + key->second.size() >= max_bytes ||
+                !slot.match(*field, true))
+            return;
+
+        // The first walk already resolved the key. Use the standard packer
+        // for its value so number formatting and escaping stay identical.
+        std::ostringstream encoded;
+        encoded.exceptions(std::ios::badbit | std::ios::failbit);
+        pack_element(encoded, cache, field, nullptr, false, 0, original_name);
+        auto bytes = encoded.str();
+        if (json.size() + 1 + key->second.size() + bytes.size() > max_bytes)
+            return;
+        if (!json.empty())
+            json += ',';
+        slot.begin = json.size();
+        json += key->second;
+        json += bytes;
+        slot.end = json.size();
+    }
+};
+
+struct seenby_cache {
+    uint16_t alias_id = Globalreg::globalreg->entrytracker->get_field_id("kismet.common.seenby.source");
+    std::map<std::weak_ptr<tracker_element>, seenby_record, std::owner_less<>> records;
+};
+
+bool write_seenby(std::ostream& stream, serialization_cache& cache, uint16_t alias_id,
+        const shared_tracker_element& source) {
+    if (!cache.seenby)
+        cache.seenby = std::make_shared<seenby_cache>();
+    if (alias_id && alias_id != cache.seenby->alias_id)
+        return false;
+
+    auto& map = *static_cast<tracker_element_map *>(source.get());
+    if (map.as_vector() || map.as_key_vector() || map.size() > 128)
+        return false;
+
+    // Single-device requests seldom repeat a source. Defer encoding until
+    // the second occurrence, with bounded storage per response. Weak owners
+    // keep address reuse distinct without extending a source's lifetime.
+    auto& records = cache.seenby->records;
+    auto it = records.find(source);
+    if (it == records.end()) {
+        if (records.size() < 32)
+            records.try_emplace(source);
+        return false;
+    }
+    auto& record = it->second;
+    const bool save = record.fields.empty();
+    if (save)
+        record.fields.reserve(map.size());
+
+    // A changed field or layout takes the ordinary path. Consecutive hits
+    // share a single write, including the commas between them.
+    auto permute = original_name;
+    size_t first = 0, last = 0, pos = 0;
+    bool comma = false;
+    auto flush = [&]() {
+        if (first == last)
+            return;
+        if (comma)
+            stream << ',';
+        stream.write(record.json.data() + first, last - first);
+        first = last;
+        comma = true;
+    };
+
+    stream << '{';
+    for (const auto& [id, field] : map) {
+        if (!field)
+            continue;
+        if (save)
+            record.remember(cache, id, field);
+
+        const auto index = pos++;
+        if (index < record.fields.size()) {
+            auto& slot = record.fields[index];
+            if (slot.end && slot.id == id && (save || slot.match(*field, false))) {
+                if (first == last)
+                    first = slot.begin;
+                last = slot.end;
+                continue;
+            }
+        }
+
+        flush();
+        if (comma)
+            stream << ',';
+        write_key(stream, cache, id, field, nullptr, permute, false, {});
+        pack_element(stream, cache, field, nullptr, false, 0, permute, false, alias_id != 0);
+        comma = true;
+    }
+    flush();
+    stream << '}';
+    return true;
+}
+
 }
 
 // RRDs contain long runs of small integer samples. Format a bounded batch
