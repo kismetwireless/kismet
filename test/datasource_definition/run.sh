@@ -13,6 +13,9 @@
 #   secrets     secrets after strays and in strays, hostile strays: messages, the source list
 #               and the kismetdb datasources table, all parsed strictly
 #   realhelper  the real kismet_cap_pcapfile connecting as a remote
+#   metagps     remotes and metagps= (T-420): two remotes connecting at once with one new name
+#               share one meta GPS; a remote whose meta GPS can't be created (its UUID taken)
+#               is refused with the reason
 #
 # Usage: test/datasource_definition/run.sh [kismet build dir] [scenario...]
 # Needs python3, curl and ss; uses port $DEFLIST_TEST_PORT (2625 by default) and that port plus
@@ -42,7 +45,7 @@ done
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/deflist-test.XXXXXX") || exit 1
 if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT; fi
 
-ORDER="rest swallowed config remote_tcp remote_ws secrets realhelper"
+ORDER="rest swallowed config remote_tcp remote_ws secrets realhelper metagps"
 
 # An empty pcap (header only, DLT 105) per name
 mkpcap() {
@@ -202,7 +205,7 @@ run_scenario() {
           printf "logging.enabled=false\n"
       fi
       case "$sc" in
-          remote_tcp|remote_ws|realhelper) printf "kismet.remote_capture.enabled=true\n" ;;
+          remote_tcp|remote_ws|realhelper|metagps) printf "kismet.remote_capture.enabled=true\n" ;;
           *) printf "kismet.remote_capture.enabled=false\n" ;;
       esac
       if [ "$sc" = config ]; then
@@ -288,6 +291,72 @@ run_scenario() {
             sleep 3
             kill $hpid 2>/dev/null; wait $hpid 2>/dev/null
             checks=("in:sent source 'rh':1" "has:sent source 'rh': '3' and '19' after realtime= have no '='") ;;
+        metagps)
+            if [ -z "$FAKECAP" ]; then
+                stop_kismet; echo "ok   $sc: skipped, no FAKECAP"; return 0
+            fi
+            # Two remotes at once naming one new meta GPS
+            local pa pb
+            fakecap $sc --connect 127.0.0.1:$RPORT --source "rpa0:name=rpa,uuid=AAAAAAAA-0000-0000-0000-000000000421,metagps=mpair" \
+                --type pcapfile --set EXIT_AFTER=4 &
+            pa=$!
+            fakecap $sc --connect 127.0.0.1:$RPORT --source "rpb0:name=rpb,uuid=AAAAAAAA-0000-0000-0000-000000000422,metagps=mpair" \
+                --type pcapfile --set EXIT_AFTER=4 &
+            pb=$!
+            for i in $(seq 1 20); do
+                local opened
+                opened=$(grep -c ' opened rp' "$p/fakecap.log" 2>/dev/null)
+                [ "${opened:-0}" -ge 2 ] && break
+                sleep 0.2
+            done
+            sleep 1
+            curl -s -u $AUTH -o "$p/gps.json" "http://127.0.0.1:$PORT/gps/all_gps.json"
+            curl -s -u $AUTH -o "$p/sources-pair.json" "http://127.0.0.1:$PORT/datasource/all_sources.json"
+            wait $pa $pb
+
+            # The UUID a meta GPS named mdup gets, held by another GPS
+            curl -s -u $AUTH -H 'Content-Type: application/json' --data-binary '{"definition": "meta:name=mdup"}' \
+                -o /dev/null "http://127.0.0.1:$PORT/gps/add_gps.cmd"
+            local mu
+            mu=$(curl -s -u $AUTH "http://127.0.0.1:$PORT/gps/all_gps.json" | python3 -I -c 'import json, sys
+print("".join(g["kismet.gps.uuid"] for g in json.load(sys.stdin) if g["kismet.gps.name"] == "mdup"))')
+            curl -s -u $AUTH -o /dev/null "http://127.0.0.1:$PORT/gps/by-uuid/$mu/remove_gps.cmd"
+            curl -s -u $AUTH -H 'Content-Type: application/json' \
+                --data-binary "{\"definition\": \"meta:name=mdupholder,uuid=$mu\"}" \
+                -o /dev/null "http://127.0.0.1:$PORT/gps/add_gps.cmd"
+            fakecap $sc --connect 127.0.0.1:$RPORT --source "rdup0:name=rdup,uuid=AAAAAAAA-0000-0000-0000-000000000423,metagps=mdup" \
+                --type pcapfile --set EXIT_AFTER=2
+            curl -s -u $AUTH -o "$p/gps-dup.json" "http://127.0.0.1:$PORT/gps/all_gps.json"
+
+            [ -n "$mu" ] || why="no meta GPS mdup to take the UUID of"
+            local bad
+            bad=$(python3 -I - "$p" 2>&1 <<'EOF'
+import json, os, sys
+
+d = sys.argv[1]
+fail = []
+
+def load(name):
+    with open(os.path.join(d, name), "rb") as f:
+        return json.loads(f.read().decode("utf-8", "strict"))
+
+srcs = {s.get("kismet.datasource.name"): s for s in load("sources-pair.json")}
+pair = [g["kismet.gps.name"] for g in load("gps.json") if g["kismet.gps.name"].startswith("mpair")]
+dup = [g["kismet.gps.name"] for g in load("gps-dup.json")]
+
+for n in ("rpa", "rpb"):
+    s = srcs.get(n)
+    if s is None or not s.get("kismet.datasource.running") or s.get("kismet.datasource.error"):
+        fail.append("remote %s not running" % n)
+if pair != ["mpair"]:
+    fail.append("meta GPSes %s for the pair, want one mpair" % pair)
+if "mdup" in dup:
+    fail.append("a meta GPS mdup was created over a taken UUID")
+print("; ".join(fail))
+EOF
+) || bad="metagps checks failed: ${bad:-no output}"
+            [ -n "$bad" ] && why="${why:+$why; }$bad"
+            checks=("has:sent a source definition Kismet refuses: metagps= GPS 'mdup' could not be created") ;;
     esac
 
     fetch_json "$sc"

@@ -401,6 +401,18 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(const std::string& in_definitio
     return gps;
 }
 
+std::shared_ptr<kis_gps> gps_tracker::find_or_create_gps(const std::string& in_name, const std::string& in_definition,
+        std::string& out_error) {
+    kis_lock_guard<kis_mutex> lk(gpsmanager_mutex, "find_or_create_gps");
+
+    auto gps = find_gps_by_name(in_name);
+    if (gps != nullptr)
+        return gps;
+
+    auto result = create_result::ok;
+    return create_gps_locked(in_definition, result, out_error);
+}
+
 std::shared_ptr<kis_gps> gps_tracker::create_gps_locked(const std::string& in_definition, create_result& out_result,
         std::string& out_error) {
     kis_lock_guard<kis_mutex> lk(gpsmanager_mutex, "create_gps");

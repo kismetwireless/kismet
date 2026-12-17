@@ -94,6 +94,12 @@ public:
     std::shared_ptr<kis_gps> create_gps(std::string in_definition);
     std::shared_ptr<kis_gps> create_gps(const std::string& in_definition, create_result& out_result);
 
+    // The GPS named in_name, or a new one from in_definition, under one lock so callers naming
+    // the same new GPS at once get the same one.  A failed create returns nullptr with the reason
+    // in out_error, unlogged, for the caller to report once its own locks are released.
+    std::shared_ptr<kis_gps> find_or_create_gps(const std::string& in_name, const std::string& in_definition,
+            std::string& out_error);
+
     // Warn about a definition from the config or the API with strays or option names with
     // spaces around them (config_definition_stray_message), once per definition: the API can
     // be asked again.  Not for definitions Kismet builds (meta GPS from sources).
