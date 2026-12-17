@@ -450,11 +450,11 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
             return;
         }
 
-        pending_open = [this, in_definition, in_transaction, in_cb](bool run) {
-            if (run)
+        pending_open = [this, in_definition, in_transaction, in_cb](std::optional<std::string> in_fail) {
+            if (!in_fail.has_value())
                 open_interface(in_definition, in_transaction, in_cb);
             else if (in_cb != nullptr)
-                in_cb(in_transaction, false, "Kismet is shutting down");
+                in_cb(in_transaction, false, *in_fail);
         };
 
         return;
@@ -546,6 +546,10 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
     if (error_timer_id > 0)
         timetracker->cancel_timer(error_timer_id);
 
+    // The previous capture tool may still hold the device; launch once it is gone
+    if (park_open_for_helper_exit(in_definition, in_transaction, in_cb, lock))
+        return;
+
     if (!launch_ipc()) {
         lock.unlock();
 
@@ -590,6 +594,86 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
     }, "replaced by a newer open of the source");
 
     send_v2_probe_ping();
+}
+
+bool kis_datasource::park_open_for_helper_exit(const std::string& in_definition, unsigned int in_transaction,
+        const open_callback_t& in_cb, kis_unique_lock<kis_mutex>& lock) {
+    std::function<void (std::optional<std::string>)> replaced;
+
+    if (exit_wait_open != nullptr) {
+        replaced = std::move(exit_wait_open);
+        exit_wait_open = nullptr;
+    } else {
+        const auto prev = ipc.id();
+
+        if (prev.gen == 0 || prev.gen == exit_waited_gen)
+            return false;
+
+        const auto gen = exit_wait_gen + 1;
+        std::weak_ptr<kis_external_interface> weak = shared_from_this();
+
+        // Not live: reaped already, so nothing to wait for
+        if (!ipctracker->when_gone(prev, [weak, gen]() {
+                    if (auto self = std::static_pointer_cast<kis_datasource>(weak.lock()))
+                        self->run_exit_wait_open(gen);
+                }))
+            return false;
+
+        exit_wait_gen = gen;
+        exit_wait_child = prev;
+
+        // Closed now, as launch_ipc would; a close of it still queued then finds it gone and
+        // leaves this open alone
+        auto old_io = swap_io(nullptr);
+        if (old_io != nullptr) {
+            old_io->stop();
+            old_io->close();
+        }
+
+        _MSG_DEBUG("Data source '{}' opens once its previous capture tool (PID {}) has exited",
+                get_source_name(), prev.pid);
+    }
+
+    exit_wait_open = [this, in_definition, in_transaction, in_cb](std::optional<std::string> in_fail) {
+        if (!in_fail.has_value())
+            open_interface(in_definition, in_transaction, in_cb);
+        else if (in_cb != nullptr)
+            in_cb(in_transaction, false, *in_fail);
+    };
+
+    lock.unlock();
+
+    if (replaced != nullptr)
+        replaced("replaced by a newer open of the source");
+
+    return true;
+}
+
+std::function<void (std::optional<std::string>)> kis_datasource::take_exit_wait_open() {
+    kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource take_exit_wait_open");
+
+    exit_wait_gen++;
+    return std::exchange(exit_wait_open, nullptr);
+}
+
+void kis_datasource::run_exit_wait_open(uint64_t in_gen) {
+    std::function<void (std::optional<std::string>)> open;
+
+    {
+        kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource run_exit_wait_open");
+
+        if (in_gen != exit_wait_gen || exit_wait_open == nullptr)
+            return;
+
+        // Gone, or past its kill deadline: not waited for again
+        exit_waited_gen = exit_wait_child.gen;
+        open = take_exit_wait_open();
+    }
+
+    if (Globalreg::globalreg->spindown)
+        open("Kismet is shutting down");
+    else
+        open(std::nullopt);
 }
 
 void kis_datasource::arm_deferred_handshake(std::function<void ()> in_event,
@@ -1196,7 +1280,9 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
     // A remote capture reconnecting replaces whatever was closing
     graceful_close_pending = false;
     cancel_graceful_close_timer();
-    pending_open = nullptr;
+    // Opens waiting on a close or on the old capture tool are answered, once, as replaced
+    auto parked_reopen = std::exchange(pending_open, nullptr);
+    auto parked_open = take_exit_wait_open();
 
     // ... and a local open still waiting on its capture tool's handshake.  The
     // remote is past its handshake; its first PONG must not run that open.
@@ -1213,6 +1299,12 @@ void kis_datasource::connect_remote(std::string in_definition, kis_datasource* i
 
     // Unlock before attaching sockets
     lk.unlock();
+
+    if (parked_reopen != nullptr)
+        parked_reopen(open_replaced_reason);
+
+    if (parked_open != nullptr)
+        parked_open(open_replaced_reason);
 
     if (stray_repeat) {
         if (const auto suppressed = remote_source_definition_warning_log.due_after_held(*stray_repeat))
@@ -1590,6 +1682,9 @@ void kis_datasource::close_external_impl(const std::shared_ptr<kis_external_io> 
     auto reopen = std::move(pending_open);
     pending_open = nullptr;
 
+    // An open waiting for the previous capture tool to exit is closed with the source
+    auto parked = take_exit_wait_open();
+
     set_int_source_running(false);
 
     // A posted close keeps the lock until here, so a newer connection can't be installed
@@ -1610,17 +1705,23 @@ void kis_datasource::close_external_impl(const std::shared_ptr<kis_external_io> 
 
     kis_external_interface::close_external_io(only_io);
 
+    if (parked != nullptr)
+        parked(Globalreg::globalreg->spindown ? "Kismet is shutting down" : "source closed before it opened");
+
     // An open that waited on this close.  Posted rather than run here:
     // we may be inside the old connection's strand, and the open must start
     // from a clean stack.  Failed, not run, while Kismet is shutting down.
     if (reopen != nullptr) {
         if (Globalreg::globalreg->spindown) {
-            reopen(false);
+            reopen("Kismet is shutting down");
         } else {
             boost::asio::post(Globalreg::globalreg->io,
                     [weak = weak_from_this(), reopen = std::move(reopen)]() mutable {
                         auto self = weak.lock();
-                        reopen(self != nullptr);
+                        if (self != nullptr)
+                            reopen(std::nullopt);
+                        else
+                            reopen("Kismet is shutting down");
                     });
         }
     }
@@ -1883,7 +1984,7 @@ kis_datasource::definition_override_update kis_datasource::apply_source_definiti
     // sends the stored definition), so it can't start between this check and the changes
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource apply_source_definition_overrides");
 
-    if (get_source_running() || deferred_event != nullptr || pending_open != nullptr)
+    if (get_source_running() || deferred_event != nullptr || pending_open != nullptr || exit_wait_open != nullptr)
         return r;
 
     r.applied = true;

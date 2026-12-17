@@ -118,6 +118,9 @@ public:
     // The latest kill deadline of a terminating child not reaped yet
     std::optional<int64_t> last_kill_at() const;
 
+    // The kill deadline of id while it is live and terminating
+    std::optional<int64_t> kill_deadline(const kis_ipc_child_id& id) const;
+
     size_t terminating_count() const;
 
     // The handlers for id.  If it was reaped already its exit text is returned and the entry
@@ -174,6 +177,47 @@ private:
     int64_t last_now{0};
     // 64 bits never wrap at any launch rate
     uint64_t next_gen{1};
+};
+
+// Waits for closed helpers to be gone, so a source doesn't start a new helper while the old one
+// may still hold the device.  A waiter is due once its child is no longer live in the table, or
+// margin_ms past the child's kill deadline (a child stuck in the kernel, or one we may not
+// signal); while the child isn't terminating yet, fallback_ms after the wait began.  Due waiters
+// are handed back once and dropped.  Not thread safe; the IPC tracker holds its mutex around
+// every call.  Times are a steady clock in ms; one that goes backwards counts as no time passed.
+class kis_ipc_exit_waiters {
+public:
+    using handler_t = std::function<void ()>;
+
+    // Waits are short (a kill deadline away), so more than this many at once is a runaway caller
+    static constexpr size_t max_waiters = 1024;
+
+    // Wait for id: false (cb not kept) if it isn't live in table, so there is nothing to wait
+    // for, or too many waits are pending
+    bool add(const kis_ipc_child_table& table, const kis_ipc_child_id& id, handler_t cb,
+            int64_t margin_ms, int64_t fallback_ms, int64_t now_ms);
+
+    // The handlers due now, removed
+    std::vector<handler_t> due(const kis_ipc_child_table& table, int64_t now_ms);
+
+    // The earliest deadline of a pending wait
+    std::optional<int64_t> next_deadline(const kis_ipc_child_table& table) const;
+
+    size_t size() const { return waiters.size(); }
+
+private:
+    struct waiter {
+        kis_ipc_child_id id;
+        handler_t cb;
+        int64_t margin_ms{0};
+        int64_t fallback_at{0};
+    };
+
+    int64_t clock(int64_t now_ms);
+    static int64_t deadline(const kis_ipc_child_table& table, const waiter& w);
+
+    std::vector<waiter> waiters;
+    int64_t last_now{0};
 };
 
 // How one local helper's end is reported, on its connection's strand: its exit status when it

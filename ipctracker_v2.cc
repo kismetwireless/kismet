@@ -102,21 +102,47 @@ std::optional<std::string> ipc_tracker_v2::reap_now(const kis_ipc_child_id& id) 
     int pid_status;
     const auto r = waitpid(id.pid, &pid_status, WNOHANG);
 
+    std::optional<std::string> text;
+
     if (r == id.pid) {
         children.remove(id);
-        return kis_ipc_exit_text(pid_status);
+        text = kis_ipc_exit_text(pid_status);
+    } else if (r < 0 && errno == ECHILD) {
+        // Reaped without us; nothing left to signal or report
+        children.remove(id);
     }
 
-    // Reaped without us; nothing left to signal or report
-    if (r < 0 && errno == ECHILD)
-        children.remove(id);
+    if (!children.live(id)) {
+        post_gone_locked(now_ms());
+        arm_deadline_locked();
+    }
 
-    return std::nullopt;
+    return text;
 }
 
 void ipc_tracker_v2::detach(const kis_ipc_child_id& id) {
     kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 detach");
     children.detach(id);
+}
+
+bool ipc_tracker_v2::when_gone(const kis_ipc_child_id& id, std::function<void ()> cb) {
+    if (id.pid <= 0)
+        return false;
+
+    kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 when_gone");
+
+    if (!exit_waiters.add(children, id, std::move(cb), exit_wait_margin_ms,
+                static_cast<int64_t>(terminate_grace_ms) + exit_wait_margin_ms, now_ms()))
+        return false;
+
+    arm_deadline_locked();
+    return true;
+}
+
+// Posted, so a waiter never runs under this lock or a caller's
+void ipc_tracker_v2::post_gone_locked(int64_t now) {
+    for (auto& cb : exit_waiters.due(children, now))
+        boost::asio::post(Globalreg::globalreg->io, std::move(cb));
 }
 
 bool ipc_tracker_v2::signal_live(const kis_ipc_child_id& id, int sig) {
@@ -208,6 +234,7 @@ void ipc_tracker_v2::shutdown_all(int in_soft_delay, int in_max_delay) {
                     closed.push_back(std::move(*c));
             }
 
+            post_gone_locked(now_ms());
             live = children.live_count();
         }
 
@@ -267,8 +294,10 @@ void ipc_tracker_v2::service(std::optional<int64_t> fired) {
         if (fired.has_value() && deadline_armed == fired)
             deadline_armed.reset();
 
+        const auto now = now_ms();
         reap_locked(r);
-        signal_due_locked(r, now_ms());
+        signal_due_locked(r, now);
+        post_gone_locked(now);
         arm_deadline_locked();
     }
 
@@ -306,7 +335,10 @@ void ipc_tracker_v2::signal_due_locked(pass_result& r, int64_t now) {
 }
 
 void ipc_tracker_v2::arm_deadline_locked() {
-    const auto next = children.next_deadline();
+    auto next = children.next_deadline();
+
+    if (const auto w = exit_waiters.next_deadline(children); w.has_value() && (!next.has_value() || *w < *next))
+        next = w;
 
     if (next == deadline_armed)
         return;
@@ -357,6 +389,7 @@ void ipc_tracker_v2::terminate(const kis_ipc_child_id& id, unsigned int grace_ms
 
     kis_lock_guard<kis_mutex> lk(mutex, "ipc_tracker_v2 terminate");
 
+    // Its exit waiters' deadlines move to its kill deadline
     children.terminate(id, grace_ms, now_ms());
     arm_deadline_locked();
 }
@@ -381,6 +414,7 @@ void ipc_tracker_v2::finish_terminating(unsigned int margin_ms) {
             const auto now = now_ms();
             reap_locked(r);
             signal_due_locked(r, now);
+            post_gone_locked(now);
 
             const auto last = children.last_kill_at();
             done = !last.has_value() || now > *last + static_cast<int64_t>(margin_ms);

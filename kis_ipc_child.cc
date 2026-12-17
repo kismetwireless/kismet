@@ -274,6 +274,15 @@ std::optional<int64_t> kis_ipc_child_table::last_kill_at() const {
     return r;
 }
 
+std::optional<int64_t> kis_ipc_child_table::kill_deadline(const kis_ipc_child_id& id) const {
+    auto it = find(id);
+
+    if (it == children.end() || it->second.exit_text.has_value())
+        return std::nullopt;
+
+    return it->second.kill_at;
+}
+
 size_t kis_ipc_child_table::terminating_count() const {
     size_t n = 0;
 
@@ -392,6 +401,66 @@ size_t kis_ipc_child_table::live_count() const {
     }
 
     return n;
+}
+
+int64_t kis_ipc_exit_waiters::clock(int64_t now_ms) {
+    if (now_ms > last_now)
+        last_now = now_ms;
+    return last_now;
+}
+
+int64_t kis_ipc_exit_waiters::deadline(const kis_ipc_child_table& table, const waiter& w) {
+    if (const auto kill = table.kill_deadline(w.id))
+        return *kill + w.margin_ms;
+
+    return w.fallback_at;
+}
+
+bool kis_ipc_exit_waiters::add(const kis_ipc_child_table& table, const kis_ipc_child_id& id, handler_t cb,
+        int64_t margin_ms, int64_t fallback_ms, int64_t now_ms) {
+    const auto now = clock(now_ms);
+
+    if (cb == nullptr || !table.live(id) || waiters.size() >= max_waiters)
+        return false;
+
+    // Bounded as the table's graces are, so no deadline can overflow
+    waiter w;
+    w.id = id;
+    w.cb = std::move(cb);
+    w.margin_ms = std::clamp<int64_t>(margin_ms, 0, kis_ipc_child_table::max_grace_ms);
+    w.fallback_at = now + std::clamp<int64_t>(fallback_ms, 0, kis_ipc_child_table::max_grace_ms);
+    waiters.push_back(std::move(w));
+
+    return true;
+}
+
+std::vector<kis_ipc_exit_waiters::handler_t> kis_ipc_exit_waiters::due(const kis_ipc_child_table& table,
+        int64_t now_ms) {
+    const auto now = clock(now_ms);
+    std::vector<handler_t> r;
+
+    for (auto it = waiters.begin(); it != waiters.end(); ) {
+        if (!table.live(it->id) || now >= deadline(table, *it)) {
+            r.push_back(std::move(it->cb));
+            it = waiters.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    return r;
+}
+
+std::optional<int64_t> kis_ipc_exit_waiters::next_deadline(const kis_ipc_child_table& table) const {
+    std::optional<int64_t> r;
+
+    for (const auto& w : waiters) {
+        const auto d = deadline(table, w);
+        if (!r.has_value() || d < *r)
+            r = d;
+    }
+
+    return r;
 }
 
 int64_t kis_ipc_exit_state::clock(int64_t now_ms) {
