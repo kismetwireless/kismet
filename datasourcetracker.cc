@@ -81,9 +81,13 @@ void datasource_tracker_source_probe::cancel() {
     for (auto i : cancel_timer_vec)
         timetracker->cancel_timer(i);
 
+    // Cleared before it runs, as the list does: the tracker's callback holds this probe
     if (probe_cb) {
+        auto cb = std::exchange(probe_cb, nullptr);
+        auto builder = source_builder;
         lk.unlock();
-        probe_cb(probe_id, source_builder);
+        cb(probe_id, builder);
+        cb = nullptr;
         lk.lock();
     }
 
@@ -125,6 +129,9 @@ void datasource_tracker_source_probe::complete_probe(bool in_success, unsigned i
     if (cancelled)
         return;
 
+    // Released after probe_lock: the probe doesn't keep sources that have answered
+    shared_datasource answered;
+
     kis_unique_lock<kis_mutex> lk(probe_lock, "dstprobe complete_probe");
 
     auto v = ipc_probe_map.find(in_transaction);
@@ -147,10 +154,7 @@ void datasource_tracker_source_probe::complete_probe(bool in_success, unsigned i
             }
         }
 
-        // Move them to the completed vec
-        complete_vec.push_back(v->second);
-
-        // Remove them from the map
+        answered = std::move(v->second);
         ipc_probe_map.erase(v);
     } else {
         // fprintf(stderr, "debug - dstp - complete_probe - couldn't find transaction record for transaction %u\n", in_transaction);
@@ -313,11 +317,10 @@ void datasource_tracker_source_list::complete_list(std::shared_ptr<kis_datasourc
         listed_sources.push_back(i);
     }
 
+    // The caller holds the source, so it isn't released here under list_lock
     auto v = ipc_list_map.find(in_transaction);
-    if (v != ipc_list_map.end()) {
-        complete_vec.push_back(v->second);
+    if (v != ipc_list_map.end())
         ipc_list_map.erase(v);
-    }
 
     source->close_source_async([]() {});
 
@@ -351,7 +354,6 @@ void datasource_tracker_source_list::list_sources(std::shared_ptr<datasource_tra
         shared_datasource pds = b->build_datasource(b);
 
         ipc_list_map[transaction] = pds;
-        list_vec.push_back(pds);
 
         pds->list_interfaces(transaction,
             [self = shared_from_this()] (std::shared_ptr<kis_datasource> src, unsigned int transaction,

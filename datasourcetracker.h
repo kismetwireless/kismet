@@ -130,9 +130,6 @@ protected:
 
     std::shared_ptr<tracker_element_vector> proto_vec;
 
-    // Vector of sources which are complete and waiting for cleanup
-    std::vector<shared_datasource> complete_vec;
-
     // Vector of timer events to make sure are dead before we destruct
     std::vector<int> cancel_timer_vec;
 
@@ -192,12 +189,6 @@ protected:
     std::map<unsigned int, shared_datasource> ipc_list_map;
 
     std::shared_ptr<tracker_element_vector> proto_vec;
-
-    // Vector of sources we're still waiting to return from listing
-    std::vector<shared_datasource> list_vec;
-
-    // Vector of sources which are complete and waiting for cleanup
-    std::vector<shared_datasource> complete_vec;
 
     // Transaction ID
     unsigned int transaction_id;
