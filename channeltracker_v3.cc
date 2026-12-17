@@ -19,6 +19,7 @@
 #include "channeltracker_v3.h"
 
 #include <algorithm>
+#include <mutex>
 #include <utility>
 
 #include "alertracker.h"
@@ -26,10 +27,9 @@
 #include "configfile.h"
 #include "devicetracker.h"
 #include "devicetracker_component.h"
-#include "devicetracker_view_workers.h"
+#include "device_periodic.h"
 #include "trackedelement.h"
 #include "kis_net_beast_httpd.h"
-#include "devicetracker_component.h"
 #include "packetchain.h"
 #include "timetracker.h"
 
@@ -152,6 +152,11 @@ void channel_tracker_v3_channel::filtered_as_json(std::ostream& os, json_adapter
     opts->next_key_comma = sv_comma;
 }
 
+struct channel_tracker_v3::device_counts_state {
+    std::mutex gather_mutex;
+    device_periodic::channel_counts<device_key> counts;
+};
+
 channel_tracker_v3::channel_tracker_v3() :
     lifetime_global() {
 
@@ -160,6 +165,7 @@ channel_tracker_v3::channel_tracker_v3() :
     // Number of seconds we consider a device to be active on a frequency
     // after the last time we see it
     device_decay = 30;
+    device_counts = std::make_unique<device_counts_state>();
 
     auto conf = Globalreg::globalreg->kismet_config;
 
@@ -231,54 +237,30 @@ void channel_tracker_v3::trigger_deferred_startup() {
     gather_devices_event(0);
 }
 
-class channeltracker_v3_device_worker : public device_tracker_view_worker {
-public:
-    channeltracker_v3_device_worker(channel_tracker_v3 *channelv3) {
-        this->channelv3 = channelv3;
-        stime = time(0);
-    }
-
-    virtual ~channeltracker_v3_device_worker() { }
-
-    // Count all the devices.  We use a filter worker but 'match' on all
-    // and count them into our local map
-    virtual bool match_device(std::shared_ptr<kis_tracked_device_base> device) override {
-        auto freq = device->get_frequency();
-        if (!freq_bounds::khz_valid(freq))
-            return false;
-
-        auto i = device_count.find(freq);
-
-        if (i != device_count.end()) {
-            if (device->get_last_time() > (stime - channelv3->device_decay))
-                i->second++;
-        } else {
-            if (device->get_last_time() > (stime - channelv3->device_decay))
-                device_count[freq] = 1;
-            else
-                device_count[freq] = 0;
-        }
-
-        return false;
-    }
-
-    // Send it back to our channel tracker
-    virtual void finalize() override {
-        channelv3->update_device_counts(device_count, stime);
-    }
-
-protected:
-    channel_tracker_v3 *channelv3;
-
-    std::unordered_map<double, unsigned int> device_count;
-
-    time_t stime;
-};
-
-
 int channel_tracker_v3::gather_devices_event(int event_id __attribute__((unused))) {
-    channeltracker_v3_device_worker worker(this);
-    devicetracker->do_readonly_device_work(worker);
+    // Serialize the startup and timer passes without holding the channel
+    // lock across a view snapshot or a device lock.
+    std::lock_guard<std::mutex> lk(device_counts->gather_mutex);
+    const time_t now = time(nullptr);
+    const time_t cutoff = now - device_decay;
+    auto& counts = device_counts->counts;
+    auto changes = devicetracker->take_periodic_changes(device_tracker::periodic_reader::channels,
+            counts.needs_rebuild(cutoff));
+    counts.begin(cutoff, changes.full);
+    for (const auto& key : changes.removed)
+        counts.remove(key);
+    // The logger takes exclusive device locks in view order. When both
+    // timers fire together, avoid waiting behind it on every device.
+    for (auto it = changes.devices.rbegin(); it != changes.devices.rend(); ++it) {
+        const auto& device = *it;
+        kis_device_lock dlk(device, true);
+        const auto freq = device->get_frequency();
+        if (freq_bounds::khz_valid(freq))
+            counts.update(device->get_key(), freq, device->get_last_time());
+        else
+            counts.remove(device->get_key());
+    }
+    update_device_counts(counts.finish(), now);
 
     if (noise_enabled)
         evaluate_noise(Globalreg::globalreg->last_tv_sec);

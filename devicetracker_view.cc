@@ -453,6 +453,9 @@ void device_tracker_view::set_present(const std::shared_ptr<kis_tracked_device_b
     if (tracks_membership_on_device())
         device->set_in_view(view_index, present);
 
+    if (track_periodic_changes)
+        devicetracker->record_view_change(*device);
+
     list_sz->set(device_list->size() - list_holes);
 }
 

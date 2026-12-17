@@ -363,6 +363,8 @@ TEST_DEVICE_SEARCH = test/device_search/search_fields_test
 TEST_DEVICE_SEARCH_O = \
 	test/device_search/search_fields_test.cc.o devicetracker_view_search.cc.o
 
+TEST_DEVICE_PERIODIC = test/device_periodic/periodic_test
+
 # The http client abort and large list limit tests; built on request
 TEST_HTTPD_ABORT = test/httpd_abort/abort_test
 TEST_HTTPD_ABORT_O = \
@@ -1042,6 +1044,9 @@ $(TEST_UTIL_SV_TOKENIZE_FUZZ):	$(TEST_UTIL_SV_TOKENIZE_FUZZ_O)
 
 $(TEST_DEVICE_SEARCH):	$(TEST_DEVICE_SEARCH_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_SEARCH) $(TEST_DEVICE_SEARCH_O) $(CXXLIBS)
+
+$(TEST_DEVICE_PERIODIC):	test/device_periodic/periodic_test.cc.o
+	$(LD) $(LDFLAGS) -o $@ $^ $(CXXLIBS)
 
 $(TEST_HTTPD_ABORT):	$(TEST_HTTPD_ABORT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ABORT) $(TEST_HTTPD_ABORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -1976,6 +1981,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_mtwifi/*.o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_ASSOCIDS)
 	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
+	@-rm -f test/device_periodic/*.o $(TEST_DEVICE_PERIODIC)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
 	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
 	@-rm -f test/datasource_definition/*.o $(TEST_DATASOURCE_DEFINITION_READERS)

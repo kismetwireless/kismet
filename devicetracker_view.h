@@ -225,6 +225,7 @@ protected:
 
     // Only for views whose predicate depends on the device's phy or source list alone.
     bool fixed_membership = false;
+    bool track_periodic_changes = false;
 
     void device_endpoint_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
     // Devices seen (last_time) or, with modified, changed (mod_time) since a timestamp

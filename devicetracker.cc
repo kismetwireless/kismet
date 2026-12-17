@@ -47,6 +47,7 @@
 #include "globalregistry.h"
 #include "gpstracker.h"
 #include "json_adapter.h"
+#include "device_periodic.h"
 #include "kis_datasource.h"
 #include "kis_databaselogfile.h"
 #include "manuf.h"
@@ -70,10 +71,27 @@ namespace {
     // Keys of modified devices; a leaf lock, taken with a device locked
     std::mutex mod_queue_mutex;
     std::vector<device_key> mod_queue;
+    constexpr uint8_t rules_bit = 1;
+    constexpr auto channel_bit = static_cast<uint8_t>(device_tracker::periodic_reader::channels);
+    constexpr auto log_bit = static_cast<uint8_t>(device_tracker::periodic_reader::database);
+    device_periodic::pending<device_key> channel_queue, log_queue;
+
+    // Caller holds mod_queue_mutex. A device may be modified before joining
+    // the view, so membership changes must enqueue even an already marked key.
+    void queue_periodic(kis_tracked_device_base& dev, uint8_t bits) {
+        if (bits & channel_bit)
+            channel_queue.push(dev.get_key());
+        if (bits & log_bit)
+            log_queue.push(dev.get_key());
+    }
 
     void queue_modified(kis_tracked_device_base *dev) {
         std::lock_guard<std::mutex> lk(mod_queue_mutex);
-        mod_queue.push_back(dev->get_key());
+        const auto mask = kis_device_mod_mask.load(std::memory_order_relaxed);
+        const auto missing = mask & ~dev->mod_queued.fetch_or(mask, std::memory_order_relaxed);
+        if (missing & rules_bit)
+            mod_queue.push_back(dev->get_key());
+        queue_periodic(*dev, missing);
     }
 }
 
@@ -87,6 +105,7 @@ device_tracker::device_tracker() :
     phy_mutex.set_name("device_tracker::phy_mutex");
     devicelist_mutex.set_name("devicetracker::devicelist");
     kis_devicelist_mutex = &devicelist_mutex;
+    kis_device_mod_hook.store(&queue_modified, std::memory_order_release);
     baseline_mac_mutex.set_name("device_tracker::baseline_macs");
 
     next_phy_id = 0;
@@ -1025,12 +1044,20 @@ void device_tracker::trigger_deferred_startup() {
                     return true;
                 });
     all_view->fixed_membership = true;
+    all_view->track_periodic_changes = true;
     add_view(all_view);
 
 }
 
 device_tracker::~device_tracker() {
     enable_modified_queue(false);
+    {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        kis_device_mod_mask.store(0, std::memory_order_release);
+        kis_device_mod_hook.store(nullptr, std::memory_order_release);
+        channel_queue.invalidate();
+        log_queue.invalidate();
+    }
     kis_devicelist_mutex = nullptr;
 
     // The kis_database destructor closes the handle after this runs
@@ -2065,7 +2092,7 @@ void device_tracker::add_device(std::shared_ptr<kis_tracked_device_base> device)
     tracked_mac_multimap.emplace(mac_index_key(device->get_macaddr()), device);
 
     // Modified before it was listed, so its queued key couldn't be found
-    if (device->mod_queued.load(std::memory_order_acquire)) {
+    if (device->mod_queued.load(std::memory_order_acquire) & rules_bit) {
         std::lock_guard<std::mutex> qlk(mod_queue_mutex);
         mod_queue.push_back(device->get_key());
     }
@@ -2182,6 +2209,61 @@ size_t device_tracker::count_phy_devices(int in_phyid) {
     return 0;
 }
 
+void device_tracker::record_view_change(kis_tracked_device_base& device) {
+    std::lock_guard<std::mutex> lk(mod_queue_mutex);
+    auto mask = kis_device_mod_mask.load(std::memory_order_relaxed) & (channel_bit | log_bit);
+    device.mod_queued.fetch_or(mask, std::memory_order_relaxed);
+    queue_periodic(device, mask);
+}
+
+device_tracker::periodic_snapshot device_tracker::take_periodic_changes(periodic_reader reader, bool force_full) {
+    KIS_CHECK_NO_DEVICE_LOCKS("device_tracker take_periodic_changes");
+    periodic_snapshot result;
+    std::vector<device_key> keys;
+    const auto bit = static_cast<uint8_t>(reader);
+
+    // Same order as set_present. Pin view slots only while copying pointers,
+    // and never take a device lock here. A writer racing the bit clear is
+    // either visible under the later device lock or queued for the next pass.
+    kis_view_lock vlk(all_view->view_mutex, true);
+    {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        kis_device_mod_mask.fetch_or(bit, std::memory_order_release);
+        auto& queue = reader == periodic_reader::channels ? channel_queue : log_queue;
+        result.full = queue.take(keys) || force_full;
+    }
+
+    auto append = [&](const shared_tracker_element& element) {
+        auto dev = std::static_pointer_cast<kis_tracked_device_base>(element);
+        dev->mod_queued.fetch_and(~bit, std::memory_order_relaxed);
+        result.devices.push_back(std::move(dev));
+    };
+
+    if (result.full) {
+        result.devices.reserve(all_view->device_presence_map.size());
+        for (const auto& element : *all_view->device_list)
+            if (element != nullptr)
+                append(element);
+    } else {
+        // Keep view order and collapse repeated departures and joins.
+        std::vector<uint32_t> slots;
+        slots.reserve(keys.size());
+        for (const auto& key : keys) {
+            auto it = all_view->device_presence_map.find(key);
+            if (it != all_view->device_presence_map.end())
+                slots.push_back(it->second.slot);
+            else if (reader == periodic_reader::channels)
+                result.removed.push_back(key);
+        }
+        std::sort(slots.begin(), slots.end());
+        auto end = std::unique(slots.begin(), slots.end());
+        result.devices.reserve(end - slots.begin());
+        for (auto it = slots.begin(); it != end; ++it)
+            append((*all_view->device_list)[*it]);
+    }
+    return result;
+}
+
 void device_tracker::databaselog_write_devices() {
     auto dbf = Globalreg::fetch_global_as<kis_database_logfile>();
 
@@ -2195,31 +2277,34 @@ void device_tracker::databaselog_write_devices() {
 
     const time_t since = last_database_logged;
 
-    device_tracker_view_function_worker worker([since, dbf](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
-            if (dev->get_mod_time() >= since) {
-                dbf->log_device(dev);
-            }
-
-            return false;
-        });
-
-    // Remember the time BEFORE we spend time looking at all the devices
-    uint64_t log_time = Globalreg::globalreg->last_tv_sec;
-
-    // _MSG_DEBUG("starting database log at {}", log_time);
-
+    const time_t log_time = Globalreg::globalreg->last_tv_sec;
     databaselog_logging = true;
+    try {
+        auto changes = take_periodic_changes(periodic_reader::database);
+        for (const auto& dev : changes.devices) {
+            kis_device_lock dlk(dev, false);
+            if (dev->get_mod_time() >= since)
+                dbf->log_device(dev);
 
-    // _MSG_DEBUG("got devicelist lock at {}", (uint64_t) Globalreg::globalreg->last_tv_sec);
-
-    do_device_work(worker);
-
-    // _MSG_DEBUG("finished database log at {}", (uint64_t) Globalreg::globalreg->last_tv_sec);
-
+            // The next pass includes the second this pass started in.
+            if (dev->get_mod_time() >= log_time) {
+                std::lock_guard<std::mutex> lk(mod_queue_mutex);
+                if (!(dev->mod_queued.fetch_or(log_bit, std::memory_order_relaxed) & log_bit))
+                    log_queue.push(dev->get_key());
+            }
+        }
+        if (log_time < since) {
+            // Previously skipped records may now qualify on the next pass.
+            std::lock_guard<std::mutex> lk(mod_queue_mutex);
+            log_queue.invalidate();
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        log_queue.invalidate();
+        databaselog_logging = false;
+        throw;
+    }
     databaselog_logging = false;
-
-    // Then update the log; we might catch a few high-change devices twice, but this is
-    // safer by far
     last_database_logged = log_time;
 }
 
@@ -2590,10 +2675,11 @@ void device_tracker::apply_tag_ops(const std::vector<tag_op>& ops, std::vector<u
 }
 
 void device_tracker::enable_modified_queue(bool enable) {
-    kis_device_mod_hook.store(enable ? &queue_modified : nullptr, std::memory_order_release);
-
-    if (!enable) {
-        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+    std::lock_guard<std::mutex> lk(mod_queue_mutex);
+    if (enable) {
+        kis_device_mod_mask.fetch_or(rules_bit, std::memory_order_release);
+    } else {
+        kis_device_mod_mask.fetch_and(~rules_bit, std::memory_order_release);
         mod_queue.clear();
         mod_queue.shrink_to_fit();
     }
@@ -2619,7 +2705,7 @@ void device_tracker::take_modified(std::vector<std::shared_ptr<kis_tracked_devic
     // that device is still marked
     for (const auto& k : keys) {
         auto d = fetch_device_nr(k);
-        if (d != nullptr && d->mod_queued.exchange(false, std::memory_order_acq_rel))
+        if (d != nullptr && (d->mod_queued.fetch_and(~rules_bit, std::memory_order_acq_rel) & rules_bit))
             out.push_back(d);
     }
 }
