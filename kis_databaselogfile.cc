@@ -352,6 +352,13 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     log_ephemeral =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.ephemeral_dangerous", false);
 
+    // Read the retention setting before creating the first file, as it also
+    // determines whether to index data records by default.
+    packet_timeout =
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.packet_timeout", 0);
+    data_time_index =
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.data_time_index", packet_timeout != 0);
+
     kismetdb_journal::mode_result first_journal;
     std::string journal_err, open_err, second_err;
     kismetdb_journal::connection_ptr second;
@@ -445,9 +452,6 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     if (log_ephemeral)
         _MSG_INFO("KISMETDB LOG IS IN EPHEMERAL MODE.  LOG WILL *** NOT *** BE PRESERVED WHEN "
                 "KISMET EXITS.");
-
-    packet_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.packet_timeout", 0);
 
     if (packet_timeout != 0) {
         packet_timeout_timer =
@@ -1076,6 +1080,11 @@ bool kis_database_logfile::open_new_file(const std::string& path,
         if (packet_source_index && sqlite3_exec(db, kismetdb_packet_query::packets_source_index_sql,
                     nullptr, nullptr, nullptr) != SQLITE_OK)
             return abandon(fmt::format("couldn't create the packet source index ({})", sqlite3_errmsg(db)));
+
+        // Expiry uses the seconds prefix. Replay reads both columns in order.
+        if (data_time_index && sqlite3_exec(db, "CREATE INDEX data_ts ON data (ts_sec, ts_usec)",
+                    nullptr, nullptr, nullptr) != SQLITE_OK)
+            return abandon(fmt::format("couldn't create the data time index ({})", sqlite3_errmsg(db)));
     }
 
     if (kismetdb_journal::made_file_state(path, made_id) != kismetdb_journal::made_file::written)

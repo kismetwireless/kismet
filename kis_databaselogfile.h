@@ -510,9 +510,10 @@ protected:
     kismetdb_journal::wal_watch wal_growth;
     std::string wal_growth_path;
 
-    // Packet time limit
+    // The packet timeout also expires records from the data table.
     unsigned int packet_timeout;
     int packet_timeout_timer;
+    bool data_time_index = false;
 
     // Device time limit
     unsigned int device_timeout;
