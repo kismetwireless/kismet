@@ -510,9 +510,10 @@ protected:
     kismetdb_journal::wal_watch wal_growth;
     std::string wal_growth_path;
 
-    // Packet time limit
+    // The packet timeout also expires records from the data table.
     unsigned int packet_timeout;
     int packet_timeout_timer;
+    bool data_time_index = false;
 
     // Device time limit
     unsigned int device_timeout;
@@ -618,8 +619,9 @@ protected:
     static alert_pcap_config read_alert_pcap_config();
     const alert_pcap_config alert_pcap_cfg;
     concurrency_limit alert_pcap_streams;
-    // logging.kismetdb.packet_time_index: every file this run creates has the packets_ts index, or none does
+    // The same packet indexes are created on every log, including after rotation.
     const bool packet_time_index;
+    const bool packet_source_index;
 
     // The packet times the current file holds: when it was opened (wall clock), whether a
     // rotation started it, and the last cutoff that deleted older packets

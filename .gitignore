@@ -194,6 +194,7 @@ test/rtl433_vendor/output_fuzz
 test/rtl433_vendor/output_test
 test/kismetdb_helper/gps_test
 test/kismetdb_journal/journal_test
+test/kismetdb_packet/source_test
 test/alert_pcap/alert_pcap_test
 test/alert_pcap/alert_param_fuzz
 callgrind*

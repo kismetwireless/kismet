@@ -651,6 +651,11 @@ TEST_KISMETDB_JOURNAL = test/kismetdb_journal/journal_test
 TEST_KISMETDB_JOURNAL_O = \
 	test/kismetdb_journal/journal_test.cc.o kis_database_journal.cc.o
 
+# Packet downloads filtered by source address, built on request
+TEST_PACKET_SOURCE = test/kismetdb_packet/source_test
+TEST_PACKET_SOURCE_O = \
+	test/kismetdb_packet/source_test.cc.o kismetdb_packet_query.cc.o sqlite3_cpp11.cc.o macaddr.cc.o
+
 # Alert pcap downloads: request parsing, the window, address matching and the scan over the
 # packets table and its time index; built on request
 TEST_ALERT_PCAP = test/alert_pcap/alert_pcap_test
@@ -1272,6 +1277,9 @@ $(TEST_RTL433_JSON):	$(TEST_RTL433_JSON_O)
 
 $(TEST_KISMETDB_JOURNAL):	$(TEST_KISMETDB_JOURNAL_O)
 	$(LD) $(LDFLAGS) -o $(TEST_KISMETDB_JOURNAL) $(TEST_KISMETDB_JOURNAL_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_PACKET_SOURCE):	$(TEST_PACKET_SOURCE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_PACKET_SOURCE) $(TEST_PACKET_SOURCE_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_ALERT_PCAP):	$(TEST_ALERT_PCAP_O)
 	$(LD) $(LDFLAGS) -o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_O) $(LIBS) $(CXXLIBS)
@@ -2038,6 +2046,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/gpsd_tpv/*.o $(TEST_GPSD_TPV)
 	@-rm -f test/rtl433_json/*.o $(TEST_RTL433_JSON)
 	@-rm -f test/kismetdb_journal/*.o $(TEST_KISMETDB_JOURNAL)
+	@-rm -f test/kismetdb_packet/*.o $(TEST_PACKET_SOURCE)
 	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
 	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
 	@-rm -f test/external_error/*.o $(TEST_EXTERNAL_ERROR_TEXT) $(TEST_EXTERNAL_ERROR_SLOT) $(TEST_EXTERNAL_ERROR_TEXT_FUZZ)
