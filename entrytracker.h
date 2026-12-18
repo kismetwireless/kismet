@@ -89,6 +89,7 @@ public:
     }
 
     uint16_t get_field_id(const std::string& in_name);
+    static constexpr const char *unknown_field_name = "field.unknown.not.registered";
     std::string get_field_name(uint16_t in_id);
     std::string get_field_description(uint16_t in_id);
 

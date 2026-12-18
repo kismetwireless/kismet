@@ -1133,6 +1133,136 @@ static bool has_flow(const std::vector<wired_flow_tracker::flow>& v, const wired
     return std::any_of(v.begin(), v.end(), [&](const auto& x) { return x.k == f.k; });
 }
 
+// Filter the unpaged, sorted listing independently. A serial uniquely
+// identifies a live flow, including after eviction and reuse of its key.
+static void check_filter(const wired_flow_tracker& t, const std::vector<wired_flow_tracker::flow>& all,
+        const wired_flow_tracker::filter& f, size_t start = 0, size_t length = 0) {
+    std::vector<uint64_t> expected;
+    for (const auto& row : all) {
+        if (f.mac && f.mac != row.mac_a && f.mac != row.mac_b)
+            continue;
+        if (f.ip.set() && f.ip != ip_addr{row.k.family, row.k.addr_a} && f.ip != ip_addr{row.k.family, row.k.addr_b})
+            continue;
+        if (f.vlan >= 0) {
+            auto vlan = static_cast<uint64_t>(f.vlan);
+            auto tags = row.k.vlan >> 32;
+            if (!(tags && ((row.k.vlan >> 12) & 4095) == vlan) && !(tags >= 2 && (row.k.vlan & 4095) == vlan))
+                continue;
+        }
+        expected.push_back(row.serial);
+    }
+
+    size_t total = 0;
+    std::vector<wired_flow_tracker::flow> out;
+    t.snapshot(f, start, length, out, total);
+    CHECK(total == expected.size());
+    const size_t remaining = expected.size() - std::min(start, expected.size());
+    CHECK(out.size() == (length ? std::min(remaining, length) : remaining));
+    for (size_t i = 0; i < std::min(remaining, out.size()); i++)
+        CHECK(out[i].serial == expected[start + i]);
+}
+
+static void test_flow_filters() {
+    using table = wired_flow_tracker;
+    table::params p;
+    p.max_flows = 1024;
+    p.admit_pct = 100;
+    p.evict_idle = 1;
+    p.udp_idle = 10;
+    table t(p, test_seed);
+    std::vector<table::observation> packets;
+
+    for (unsigned i = 0; i < p.max_flows; i++) {
+        auto o = obs(i % 47, 1, i + 1, 53, 100 + i % 3);
+        if (i % 3 == 0)
+            o.src.family = o.dst.family = 6;
+        if (i % 5 == 0) {
+            o.dst_mac = o.src_mac;
+            o.dst = o.src;
+        }
+        if (i % 7 == 0)
+            o.vlan = table::vlan_key(2, 17, 0);
+        if (i % 11 == 0)
+            o.src_mac = 0;
+        packets.push_back(o);
+        CHECK(t.add(o) == table::result::created);
+        if (i == 511)
+            check_filter(t, all_flows(t), {o.src_mac, {}, -1});
+    }
+
+    auto compare = [&]() {
+        auto all = all_flows(t);
+        for (unsigned i = 0; i < 55; i++) {
+            auto o = obs(i, 1, 0, 0, 0);
+            check_filter(t, all, {o.src_mac, {}, -1});
+            check_filter(t, all, {0, o.src, -1});
+            check_filter(t, all, {o.dst_mac, o.src, -1}, i % 9, 4);
+            check_filter(t, all, {o.src_mac, o.dst, 17});
+            o.src.family = 6;
+            check_filter(t, all, {0, o.src, 0});
+            check_filter(t, all, {0, o.src, -1}, 2, 3);
+        }
+        check_filter(t, all, {packets[0].dst_mac, {}, -1}, 15, 30);
+        check_filter(t, all, {0, packets[1].dst, -1}, SIZE_MAX, 1);
+    };
+    compare();
+
+    // Replies can change either MAC. An absent observation preserves it.
+    for (size_t i = 0; i < packets.size(); i += 4) {
+        auto o = packets[i];
+        std::swap(o.src, o.dst);
+        std::swap(o.sport, o.dport);
+        o.src_mac = i % 8 ? 0 : packets[1].src_mac;
+        o.dst_mac = packets[2].src_mac;
+        o.seen = 110;
+        CHECK(t.add(o) == table::result::updated);
+    }
+    compare();
+    for (unsigned i = 0; i < 200; i++)
+        add2(t, obs(3, 4, 2000 + i, 53, 120));
+    CHECK(t.get_stats().evicted > 0);
+    compare();
+    CHECK(t.expire(121) > 0);
+    compare();
+    const auto left = t.get_stats().flows;
+    CHECK(left > 0 && t.expire(200) == left);
+    CHECK(t.get_stats().flows == 0);
+    compare();
+}
+
+// Expiry can fill an indexed slot with a flow appended after both indexes
+// were built. Only the first flow goes idle, the last one takes its slot.
+static void test_flow_index_move() {
+    wired_flow_tracker::params p;
+    p.max_flows = 128;
+    flow_peek t(p, test_seed);
+    uint16_t port = 1;
+    for (int i = 0; i < 32; i++)
+        t.add(in_shard(t, 0, 1, port, i == 0 ? 10 : 100));
+    auto tail = in_shard(t, 0, 2, port, 100);
+    check_filter(t, all_flows(t), {tail.dst_mac, {}, -1});
+    check_filter(t, all_flows(t), {0, tail.dst, -1});
+    t.add(tail);
+    CHECK(t.expire(101) == 1);
+    check_filter(t, all_flows(t), {tail.dst_mac, {}, -1});
+    check_filter(t, all_flows(t), {0, tail.dst, -1});
+
+    // Empty and refill to the same size before either index is read again.
+    CHECK(t.expire(200) == 32);
+    for (int i = 0; i < 32; i++) {
+        auto o = in_shard(t, 0, i % 3 + 3, port, 201);
+        t.add(o);
+        o.src_mac = tail.dst_mac;
+        t.add(o);
+        o.src_mac = i == 7 ? tail.dst_mac : tail.src_mac;
+        t.add(o);
+    }
+    auto all = all_flows(t);
+    check_filter(t, all, {tail.dst_mac, {}, -1});
+    check_filter(t, all, {0, tail.dst, -1});
+    check_filter(t, all, {0, v4(198, 51, 100, 4), -1});
+}
+
 static void test_flow_evict() {
     using r = wired_flow_tracker::result;
     wired_flow_tracker::params p;
@@ -1324,6 +1454,8 @@ static void test_flow_threads() {
         while (!done.load()) {
             t.expire(clock.load());
             t.snapshot({}, 0, 50, out, total);
+            t.snapshot({0x02000000000aULL, {}, -1}, 0, 50, out, total);
+            t.snapshot({0, v4(192, 0, 2, 11), -1}, 0, 50, out, total);
             if (t.get_stats().flows > p.max_flows)
                 failures++;
         }
@@ -1395,6 +1527,8 @@ int main() {
     test_flow_hash_seed();
     test_ip_hash_seed();
     test_flow_times();
+    test_flow_filters();
+    test_flow_index_move();
     test_flow_evict();
     test_flow_evict_closed();
     test_flow_full_drop();

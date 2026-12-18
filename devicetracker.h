@@ -314,6 +314,17 @@ public:
     // device list lock, so no device may be locked.
     void take_modified(std::vector<std::shared_ptr<kis_tracked_device_base>>& out);
 
+    // Independent snapshots of the all-device view. A full snapshot replaces
+    // the consumer's previous state. Never take one holding a device lock.
+    enum class periodic_reader : uint8_t { channels = 2, database = 4 };
+    struct periodic_snapshot {
+        bool full;
+        std::vector<std::shared_ptr<kis_tracked_device_base>> devices;
+        std::vector<device_key> removed;
+    };
+    periodic_snapshot take_periodic_changes(periodic_reader reader, bool force_full = false);
+    void record_view_change(kis_tracked_device_base& device);
+
     // Check the device rules against a device the user just named or tagged
     void recheck_rules(std::shared_ptr<kis_tracked_device_base> in_dev);
 

@@ -164,7 +164,6 @@ public:
 
     virtual void trigger_deferred_startup() override;
 
-    // Update device counts - kept public so that the worker can access it
     int device_decay;
     void update_device_counts(std::unordered_map<double, unsigned int> in_counts, time_t in_ts);
 
@@ -204,6 +203,9 @@ protected:
     int alert_noise_ref;
 
     void evaluate_noise(time_t now);
+
+    struct device_counts_state;
+    std::unique_ptr<device_counts_state> device_counts;
 };
 
 template<> struct json_adapter_v2::json_encode<channel_tracker_v3> {

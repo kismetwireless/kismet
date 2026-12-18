@@ -63,6 +63,8 @@ public:
                 {"dot11.client.dhcp_host", ftype::string},
                 {"dot11.client.ipdata", ftype::map},
                 {"kismet.device.base.name", ftype::string},
+                {"kismet.device.base.macaddr", ftype::mac},
+                {"test.other_mac", ftype::mac},
                 {"kismet.device.base.packets.total", ftype::uinteger},
             };
             for (int i = 0; i < 64; i++)
@@ -450,7 +452,32 @@ static void test_rules_unchanged() {
                 {true, false, false, false, false}));
 }
 
+static void test_filter_mac() {
+    auto check = [](const std::string& text, std::optional<uint64_t> expected) {
+        ruleset rs;
+        const auto err = build(rs, text, {});
+        if (!err.empty() || rs.filter_mac() != expected) {
+            fprintf(stderr, "unexpected MAC lookup for '%s' (%s)\n", text.c_str(), err.c_str());
+            ++failures;
+        }
+    };
+    constexpr uint64_t mac = 0x0200000000010000ULL;
+    check("mac == 02:00:00:00:00:01", mac);
+    check("02:00:00:00:00:01 == kismet.device.base.macaddr", mac);
+    check("mac == 00:00:00:00:00:00", 0);
+    check("mac == 02:00:00:00:00:01:02:03", 0x0200000000010203ULL);
+    check("packets > 2 and (mac == 02:00:00:00:00:01 and packets < 11)", mac);
+    check("(packets < 1 or packets > 2) and mac == 02:00:00:00:00:01", mac);
+    check("mac == 02:00:00:00:00:01 or packets > 2", std::nullopt);
+    check("not (mac == 02:00:00:00:00:01)", std::nullopt);
+    check("mac != 02:00:00:00:00:01", std::nullopt);
+    check("mac == 02:00:00", std::nullopt);
+    check("mac == 02:00:00:00:00:01/48", std::nullopt);
+    check("test.other_mac == 02:00:00:00:00:01", std::nullopt);
+}
+
 int main() {
+    test_filter_mac();
     test_ipv4_compare();
     test_text();
     test_text_cap();

@@ -445,14 +445,16 @@ protected:
             // True only when all entries have the head packet's source.
             bool one_source = true;
 
-            // From paired through tail both receivers have already reported each
-            // transmission. Repeated ACKs can otherwise match hundreds of originals.
-            uint16_t paired = no_slot;
-            const void *source_a = nullptr;
-            const void *source_b = nullptr;
+            // Each receiver has reported every original from its slot through tail.
+            // Bound the space per bucket. Other receivers use the full scan.
+            std::array<uint16_t, 4> paired{no_slot, no_slot, no_slot, no_slot};
+            std::array<const void *, 4> receivers{};
 
-            bool in_pair(const void *source) const {
-                return paired != no_slot && (source == source_a || source == source_b);
+            uint16_t paired_through(const void *source) const {
+                for (size_t i = 0; i < receivers.size(); ++i)
+                    if (receivers[i] == source)
+                        return paired[i];
+                return no_slot;
             }
         };
 

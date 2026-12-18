@@ -363,6 +363,8 @@ TEST_DEVICE_SEARCH = test/device_search/search_fields_test
 TEST_DEVICE_SEARCH_O = \
 	test/device_search/search_fields_test.cc.o devicetracker_view_search.cc.o
 
+TEST_DEVICE_PERIODIC = test/device_periodic/periodic_test
+
 # The http client abort and large list limit tests; built on request
 TEST_HTTPD_ABORT = test/httpd_abort/abort_test
 TEST_HTTPD_ABORT_O = \
@@ -755,7 +757,11 @@ TEST_ENVIRONMENT_O = \
 # same objects
 TEST_FLOW_RRD = test/ethernet/flow_rrd_test
 TEST_FLOW_RRD_O = \
-	test/ethernet/flow_rrd_test.cc.o wired_flow_rrd.cc.o wired_flow_history.cc.o wired_flow_tracker.cc.o \
+	test/ethernet/flow_rrd_test.cc.o wired_flow_rrd.cc.o wired_flow_history.cc.o wired_flow_tracker.cc.o kis_l3_parse.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+TEST_JSON_ADAPTER = test/json_adapter/serialize_test
+TEST_JSON_ADAPTER_O = test/json_adapter/serialize_test.cc.o \
 	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
 
 TEST_RRD_ROLLUP = test/rrd/rollup_test
@@ -1048,6 +1054,9 @@ $(TEST_UTIL_SV_TOKENIZE_FUZZ):	$(TEST_UTIL_SV_TOKENIZE_FUZZ_O)
 $(TEST_DEVICE_SEARCH):	$(TEST_DEVICE_SEARCH_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_SEARCH) $(TEST_DEVICE_SEARCH_O) $(CXXLIBS)
 
+$(TEST_DEVICE_PERIODIC):	test/device_periodic/periodic_test.cc.o
+	$(LD) $(LDFLAGS) -o $@ $^ $(CXXLIBS)
+
 $(TEST_HTTPD_ABORT):	$(TEST_HTTPD_ABORT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ABORT) $(TEST_HTTPD_ABORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
@@ -1302,6 +1311,9 @@ $(TEST_ENVIRONMENT):	$(TEST_ENVIRONMENT_O) $(DATASOURCE_COMMON_A)
 
 $(TEST_FLOW_RRD):	$(TEST_FLOW_RRD_O)
 	$(LD) $(LDFLAGS) -o $(TEST_FLOW_RRD) $(TEST_FLOW_RRD_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_JSON_ADAPTER):	$(TEST_JSON_ADAPTER_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_JSON_ADAPTER_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 $(TEST_RRD_ROLLUP):	$(TEST_RRD_ROLLUP_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_ROLLUP_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -1984,6 +1996,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_mtwifi/*.o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_ASSOCIDS)
 	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
+	@-rm -f test/device_periodic/*.o $(TEST_DEVICE_PERIODIC)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
 	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
 	@-rm -f test/datasource_definition/*.o $(TEST_DATASOURCE_DEFINITION_READERS)
@@ -2010,6 +2023,7 @@ clean: all-plugins-clean depclean
 		$(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_FUZZ) \
 		$(TEST_ALERT_CONFIG_API)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
+	@-rm -f test/json_adapter/*.o $(TEST_JSON_ADAPTER)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2) $(TEST_RRD_BENCH)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW) $(TEST_PAIRED_WINDOW) $(TEST_POOL_RETURN)
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)

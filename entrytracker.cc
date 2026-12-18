@@ -197,7 +197,7 @@ std::string entry_tracker::get_field_name(uint16_t in_id) {
 
     auto iter = field_id_map.find(in_id);
     if (iter == field_id_map.end()) 
-        return "field.unknown.not.registered";
+        return unknown_field_name;
 
     return iter->second->field_name;
 }

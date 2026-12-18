@@ -19,6 +19,7 @@
 #include "wired_flow_tracker.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -148,6 +149,9 @@ wired_flow_tracker::wired_flow_tracker(const params& in_p) :
 wired_flow_tracker::wired_flow_tracker(const params& in_p, uint64_t hash_seed) :
     p{in_p},
     hasher{hash_seed},
+    // Derive independent bucket seeds from the tracker's random seed.
+    mac_hash{avalanche(hash_seed + 1)},
+    ip_hash{avalanche(hash_seed + 2)},
     shards{std::make_unique<shard[]>(n_shards)} {
 
     for (size_t i = 0; i < n_shards; i++)
@@ -181,6 +185,104 @@ time_t wired_flow_tracker::idle_for(uint8_t proto, const flow_state& f) const {
     if (proto == 17)
         return p.udp_idle;
     return p.other_idle;
+}
+
+void wired_flow_tracker::endpoint_index::mark(size_t slot) {
+    if (slot < size()) {
+        changed[slot / 64] |= UINT64_C(1) << (slot % 64);
+        dirty = true;
+    }
+}
+
+// Snapshots repair changed slots under the shard lock, then index appended
+// flows. Growth past the bucket mask requires rehashing the whole shard.
+template<typename Update>
+void wired_flow_tracker::endpoint_index::refresh(size_t n, Update update) {
+    if (!dirty && n == size())
+        return;
+
+    if (n > buckets.size()) {
+        const auto capacity = std::bit_ceil(n);
+        changed.resize((capacity + 63) / 64);
+        buckets.assign(capacity, {});
+        links.clear();
+        std::fill(changed.begin(), changed.end(), 0);
+        dirty = false;
+    }
+    if (dirty) {
+        for (size_t i = 0; i < changed.size(); ++i) {
+            if (changed[i] == 0)
+                continue;
+            for (auto bits = changed[i]; bits; bits &= bits - 1) {
+                const size_t slot = i * 64 + std::countr_zero(bits);
+                if (slot < n) {
+                    update(slot);
+                } else {
+                    const auto id = static_cast<uint32_t>(2 * slot);
+                    unlink(id);
+                    unlink(id + 1);
+                }
+            }
+            changed[i] = 0;
+        }
+        dirty = false;
+    }
+    const size_t first = size();
+    links.resize(2 * n);
+    for (size_t slot = first; slot < n; ++slot)
+        update(slot);
+}
+
+void wired_flow_tracker::endpoint_index::unlink(uint32_t id) {
+    auto& l = links[id];
+    if (l.bucket_id == none)
+        return;
+    auto& b = buckets[l.bucket_id];
+    if (l.prev == none)
+        b.head = l.next;
+    else
+        links[l.prev].next = l.next;
+    if (l.next != none)
+        links[l.next].prev = l.prev;
+    --b.count;
+    l = {};
+}
+
+void wired_flow_tracker::endpoint_index::insert(uint32_t id, uint32_t bucket_id) {
+    auto& b = buckets[bucket_id];
+    links[id] = {bucket_id, none, b.head};
+    if (b.head != none)
+        links[b.head].prev = id;
+    b.head = id;
+    ++b.count;
+}
+
+void wired_flow_tracker::endpoint_index::set(size_t slot, uint64_t a, uint64_t b) {
+    const auto id = static_cast<uint32_t>(2 * slot);
+    const auto first = bucket_for(a);
+    const auto second = bucket_for(b);
+    if (links[id].bucket_id != first) {
+        unlink(id);
+        insert(id, first);
+    }
+    // Equal endpoints and hash collisions must both yield just one visit.
+    if (first == second)
+        unlink(id + 1);
+    else if (links[id + 1].bucket_id != second) {
+        unlink(id + 1);
+        insert(id + 1, second);
+    }
+}
+
+// unordered_dense fills the hole with the last flow. Both slots may be
+// reused before a snapshot, so refresh from their contents at query time.
+void wired_flow_tracker::erase_flow(shard& s, size_t slot) {
+    const size_t last = s.flows.size() - 1;
+    s.by_mac.mark(slot);
+    s.by_mac.mark(last);
+    s.by_ip.mark(slot);
+    s.by_ip.mark(last);
+    s.flows.erase(s.flows.begin() + static_cast<std::ptrdiff_t>(slot));
 }
 
 wired_flow_tracker::result wired_flow_tracker::add(const observation& o) {
@@ -269,18 +371,22 @@ wired_flow_tracker::result wired_flow_tracker::add(const observation& o) {
         f.bytes_ab += o.bytes;
         f.packets_ab++;
         f.flags_ab |= o.tcp_flags;
-        if (o.src_mac != 0)
-            f.mac_a = o.src_mac;
-        if (o.dst_mac != 0)
-            f.mac_b = o.dst_mac;
     } else {
         f.bytes_ba += o.bytes;
         f.packets_ba++;
         f.flags_ba |= o.tcp_flags;
-        if (o.src_mac != 0)
-            f.mac_b = o.src_mac;
-        if (o.dst_mac != 0)
-            f.mac_a = o.dst_mac;
+    }
+
+    // Most packets keep the same endpoints. Zero means no MAC was observed.
+    const auto a = src_is_a ? o.src_mac : o.dst_mac;
+    const auto b = src_is_a ? o.dst_mac : o.src_mac;
+    if ((a && a != f.mac_a) || (b && b != f.mac_b)) {
+        if (a)
+            f.mac_a = a;
+        if (b)
+            f.mac_b = b;
+        if (!created)
+            s.by_mac.mark(static_cast<size_t>(fi - s.flows.begin()));
     }
 
     if (k.proto == 6 && (o.tcp_flags & (tcp_fin | tcp_rst)))
@@ -365,7 +471,7 @@ bool wired_flow_tracker::evict_one(shard& s, time_t now) {
     if (best == n)
         return false;
 
-    s.flows.erase(s.flows.begin() + static_cast<std::ptrdiff_t>(best));
+    erase_flow(s, best);
     n_evicted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -378,12 +484,12 @@ size_t wired_flow_tracker::expire(time_t now) {
         auto& s = shards[i];
         std::lock_guard<std::mutex> lk(s.mutex);
 
-        for (auto fi = s.flows.begin(); fi != s.flows.end(); ) {
-            auto& f = fi->second;
+        for (size_t slot = 0; slot < s.flows.size(); ) {
+            auto& [k, f] = *(s.flows.begin() + static_cast<std::ptrdiff_t>(slot));
 
-            if (now - f.seen > idle_for(fi->first.proto, f)) {
+            if (now - f.seen > idle_for(k.proto, f)) {
                 // erase moves the last entry into this slot, so don't advance
-                fi = s.flows.erase(fi);
+                erase_flow(s, slot);
                 removed++;
                 continue;
             }
@@ -395,7 +501,7 @@ size_t wired_flow_tracker::expire(time_t now) {
                 released++;
             }
 
-            ++fi;
+            ++slot;
         }
     }
 
@@ -408,61 +514,107 @@ size_t wired_flow_tracker::expire(time_t now) {
 void wired_flow_tracker::snapshot(const filter& f, size_t start, size_t length,
         std::vector<flow>& out, size_t& total_matched) const {
     // Most recent packet first; ties broken by key so pages don't shift between calls
-    const auto newer = [](const flow& a, const flow& b) {
-        if (a.last_time != b.last_time)
-            return a.last_time > b.last_time;
-        return std::tie(a.k.family, a.k.addr_a, a.k.addr_b, a.k.port_a, a.k.port_b, a.k.proto, a.k.vlan) <
+    const auto precedes = [](time_t last, const key& k, const flow& b) {
+        if (last != b.last_time)
+            return last > b.last_time;
+        return std::tie(k.family, k.addr_a, k.addr_b, k.port_a, k.port_b, k.proto, k.vlan) <
             std::tie(b.k.family, b.k.addr_a, b.k.addr_b, b.k.port_a, b.k.port_b, b.k.proto, b.k.vlan);
+    };
+    const auto newer = [&](const flow& a, const flow& b) {
+        return precedes(a.last_time, a.k, b);
     };
 
     // Keep only the newest start + length matches, in a heap whose front is the oldest kept
-    const size_t keep = length == 0 ? SIZE_MAX : start + length;
+    const size_t keep = length == 0 || length > SIZE_MAX - start ? SIZE_MAX : start + length;
 
     out.clear();
     out.reserve(std::min({keep, n_flows.load(std::memory_order_relaxed), p.max_flows}));
     total_matched = 0;
 
+    const auto mac = f.mac ? mac_hash(f.mac) : 0;
+    const auto ip = f.ip.set() ? ip_hash(f.ip) : 0;
+
     for (size_t i = 0; i < n_shards; i++) {
         const auto& s = shards[i];
         std::lock_guard<std::mutex> lk(s.mutex);
 
-        for (const auto& [k, fl] : s.flows) {
+        // Buckets supply candidates only. Check both endpoints, the address
+        // family and both VLAN tags exactly as for an unindexed listing.
+        // Keep the contiguous scan free of a function call per flow.
+        auto consider = [&](const key& k, const flow_entry& fl) __attribute__((always_inline)) {
             if (f.mac != 0 && fl.mac_a != f.mac && fl.mac_b != f.mac)
-                continue;
+                return;
 
             if (f.ip.set() && (f.ip.family != k.family || (f.ip.a != k.addr_a && f.ip.a != k.addr_b)))
-                continue;
+                return;
 
             if (f.vlan >= 0) {
                 const auto tags = k.vlan >> 32;
                 const auto outer = static_cast<int>((k.vlan >> 12) & 0xfff);
                 const auto inner = static_cast<int>(k.vlan & 0xfff);
                 if (tags == 0 || (outer != f.vlan && (tags < 2 || inner != f.vlan)))
-                    continue;
+                    return;
             }
 
             total_matched++;
 
             if (out.size() == keep) {
-                // Older than everything kept: not on the page
-                if (fl.last_time < out.front().last_time)
-                    continue;
-
-                flow cand;
-                to_flow(k, fl, cand);
-
-                if (!newer(cand, out.front()))
-                    continue;
+                // Resolve ties before copying a row or reading its history.
+                if (!precedes(fl.last_time, k, out.front()))
+                    return;
 
                 std::pop_heap(out.begin(), out.end(), newer);
-                out.back() = cand;
+                to_flow(k, fl, out.back());
                 std::push_heap(out.begin(), out.end(), newer);
-                continue;
+                return;
             }
 
             out.emplace_back();
             to_flow(k, fl, out.back());
             std::push_heap(out.begin(), out.end(), newer);
+        };
+
+        const auto& entries = s.flows.values();
+        const size_t n = entries.size();
+        const endpoint_index* index = nullptr;
+        endpoint_index::bucket candidates;
+        // A short contiguous scan is cheaper on small shards. Two link IDs
+        // per flow must fit even for callers outside the server's flow cap.
+        constexpr size_t min_index_size = 16;
+        if (n >= min_index_size && n <= UINT32_MAX / 2) {
+            if (f.mac) {
+                auto& m = s.by_mac;
+                m.refresh(n, [&](size_t j) {
+                    const auto& fl = entries[j].second;
+                    m.set(j, mac_hash(fl.mac_a), mac_hash(fl.mac_b));
+                });
+                index = &m;
+                candidates = m.buckets[m.bucket_for(mac)];
+            }
+            if (f.ip.set() && (!index || candidates.count > 1)) {
+                auto& ips = s.by_ip;
+                ips.refresh(n, [&](size_t j) {
+                    const auto& k = entries[j].first;
+                    ips.set(j, ip_hash({k.family, k.addr_a}), ip_hash({k.family, k.addr_b}));
+                });
+                auto bucket = ips.buckets[ips.bucket_for(ip)];
+                if (!index || bucket.count < candidates.count) {
+                    index = &ips;
+                    candidates = bucket;
+                }
+            }
+        }
+
+        // A gateway can be on nearly every flow. Prefer a sequential walk
+        // over following a long chain in that case.
+        if (index && candidates.count <= n / 2) {
+            for (auto id = candidates.head; id != endpoint_index::none; id = index->links[id].next) {
+                const auto& [k, fl] = entries[id / 2];
+                consider(k, fl);
+            }
+        } else {
+            for (const auto& [k, fl] : entries)
+                consider(k, fl);
         }
     }
 

@@ -33,6 +33,7 @@ test/device_rules/baseline_test
 test/device_rules/text_test
 test/device_rules/sort_test
 test/device_search/search_fields_test
+test/device_periodic/periodic_test
 test/linuxwifi_channels/freq_to_chan_test
 test/linuxwifi_channels/chanlist_test
 test/linuxwifi_channels/freqlist_dump_test
@@ -116,6 +117,7 @@ test/ethernet/flow_rrd_test
 test/rrd/rollup_test
 test/rrd/rrd_v2_test
 test/rrd/rrd_bench
+test/json_adapter/serialize_test
 test/entity/graph_test
 test/entity/graph_fuzz
 test/entity/view_walk_test

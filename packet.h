@@ -32,6 +32,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <map>
 
@@ -470,7 +471,7 @@ public:
 
     // set just the streambuf, the data can be set as views of this later
     void set_streambuf(std::shared_ptr<boost::asio::streambuf> streambuf) {
-        raw_streambuf = streambuf;
+        raw_streambuf = std::move(streambuf);
         data = std::string_view{};
     }
     // take both a buffer and a subview of that buffer; packets are a sub-portion of the total

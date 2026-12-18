@@ -812,7 +812,7 @@ void packet_chain::dedupe_window::find_candidates(const kis_packet& packet,
     if (source != nullptr && hash_bucket.one_source && pkt[hash_bucket.head]->dedupe_source == source)
         return;
 
-    const auto stop = hash_bucket.in_pair(source) ? hash_bucket.paired : no_slot;
+    const auto stop = hash_bucket.paired_through(source);
     for (auto i = hash_bucket.head; i != stop; i = next[i]) {
         if (hash[i] != packet.hash || (source != nullptr && pkt[i]->dedupe_source == source))
             continue;
@@ -830,23 +830,28 @@ void packet_chain::dedupe_window::record_pair(const kis_packet& original, const 
     if (source == nullptr || first == nullptr)
         return;
 
-    // Only extend a contiguous run of confirmed matches, oldest first. A spill,
-    // hash collision or eviction can leave a gap, in which case keep scanning it.
-    // One gap (a third source, a collision, a missed ACK) stops the run growing
-    // until the slots before it expire; that costs scan time only, never a
-    // duplicate decision.
+    // Only advance past the next confirmed original for each receiver. A spill,
+    // collision or missed frame leaves that receiver scanning the gap. A match
+    // completed after eviction cannot advance a reused slot.
     auto& b = buckets[bucket_for(original.hash)];
-    const auto slot = b.paired == no_slot ? b.tail : prev[b.paired];
-    if (slot == no_slot || pkt[slot].get() != &original)
-        return;
+    for (auto receiver : {first, source}) {
+        size_t i = 0;
+        while (i < b.receivers.size() && b.receivers[i] != receiver)
+            ++i;
+        if (i == b.receivers.size()) {
+            i = 0;
+            while (i < b.receivers.size() && b.receivers[i] != nullptr)
+                ++i;
+            if (i == b.receivers.size())
+                continue;
+        }
 
-    if (b.paired == no_slot) {
-        b.source_a = first;
-        b.source_b = source;
-    } else if (!b.in_pair(first) || !b.in_pair(source)) {
-        return;
+        const auto slot = b.paired[i] == no_slot ? b.tail : prev[b.paired[i]];
+        if (slot != no_slot && pkt[slot].get() == &original) {
+            b.receivers[i] = receiver;
+            b.paired[i] = slot;
+        }
     }
-    b.paired = slot;
 }
 
 std::shared_ptr<kis_packet> packet_chain::dedupe_window::remove_slot(size_t slot) {
@@ -865,8 +870,13 @@ std::shared_ptr<kis_packet> packet_chain::dedupe_window::remove_slot(size_t slot
     else
         hash_bucket.tail = prev[slot];
 
-    if (hash_bucket.paired == slot)
-        hash_bucket.paired = next[slot];
+    for (size_t i = 0; i < hash_bucket.paired.size(); ++i) {
+        if (hash_bucket.paired[i] == slot) {
+            hash_bucket.paired[i] = next[slot];
+            if (next[slot] == no_slot)
+                hash_bucket.receivers[i] = nullptr;
+        }
+    }
 
     if (hash_bucket.head == no_slot || next[hash_bucket.head] == no_slot)
         hash_bucket.one_source = true;

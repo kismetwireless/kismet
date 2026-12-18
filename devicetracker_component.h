@@ -272,8 +272,9 @@ inline bool kis_devicelist_owned() {
 
 class kis_tracked_device_base;
 
-// Called once when a device is modified and isn't already queued, so the device rules
-// pass reads only devices that changed; set by the device tracker
+// Each consumer clears its own bit when it takes a snapshot. Repeated packets
+// for an already queued device don't need the queue lock.
+inline std::atomic<uint8_t> kis_device_mod_mask{0};
 inline std::atomic<void (*)(kis_tracked_device_base *)> kis_device_mod_hook{nullptr};
 
 inline void kis_lock_order_violation(const char *what, std::atomic<bool>& reported) {
@@ -654,10 +655,11 @@ public:
     void update_modtime() {
         set_mod_time(Globalreg::globalreg->last_tv_sec);
 
-        auto hook = kis_device_mod_hook.load(std::memory_order_acquire);
-        if (hook != nullptr && !mod_queued.load(std::memory_order_relaxed) &&
-                !mod_queued.exchange(true, std::memory_order_acq_rel))
-            hook(this);
+        const auto mask = kis_device_mod_mask.load(std::memory_order_acquire);
+        if ((mod_queued.load(std::memory_order_relaxed) & mask) != mask) {
+            if (auto hook = kis_device_mod_hook.load(std::memory_order_acquire))
+                hook(this);
+        }
     }
 
     __Proxy(packets, uint64_t, uint64_t, uint64_t, packets);
@@ -768,8 +770,7 @@ public:
 
     std::atomic<bool> removed{false};
 
-    // Set while the device is in the modified queue
-    std::atomic<bool> mod_queued{false};
+    std::atomic<uint8_t> mod_queued{0};
 
     // Recheck all, phy and source views on the first packet, when the phy or
     // sources change, and after a direct membership edit.
