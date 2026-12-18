@@ -35,9 +35,11 @@
 
 #include "macaddr.h"
 
-// The kismetdb packets table, its time index, and the alert pcap download built on them:
-// request parsing, the time window, address matching and the streaming scan.  No Globalreg or
-// trackers, so the unit tests link it with macaddr.cc and sqlite only.
+namespace kissqlite3 {
+    class query;
+}
+
+// The kismetdb packets table, its indexes and the packet and alert downloads.
 
 namespace kismetdb_packet_query {
     constexpr const char *packets_table_sql =
@@ -92,6 +94,12 @@ namespace kismetdb_packet_query {
     // Packet time ranges (alert downloads, timestamp filters, logging.kismetdb.packet_timeout deletes)
     // read the index instead of scanning the table
     constexpr const char *packets_ts_index_sql = "CREATE INDEX packets_ts ON packets (ts_sec)";
+
+    // Within one source, the index returns rows in insertion order (rowid).
+    constexpr const char *packets_source_index_sql =
+        "CREATE INDEX packets_source ON packets (sourcemac COLLATE NOCASE)";
+
+    void append_source_filter(kissqlite3::query& query, const std::string& source, bool use_source_index);
 
     // A window is read in batches from a (ts_sec, rowid) cursor, in index order (packets_ts
     // carries the rowid), so every step returns the next row of the window and every batch

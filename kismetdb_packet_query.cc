@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "kismetdb_packet_query.h"
+#include "sqlite3_cpp11.h"
 
 namespace kismetdb_packet_query {
 
@@ -211,6 +212,18 @@ namespace {
 
         return rc;
     }
+}
+
+void append_source_filter(kissqlite3::query& query, const std::string& source, bool use_source_index) {
+    using namespace kissqlite3;
+
+    // sqlite3_prepare can't plan a seek for a bound LIKE pattern. For literal
+    // addresses add an indexable comparison and keep LIKE as the final check.
+    if (use_source_index && source.size() <= mac_addr::str_max_len &&
+            source.find_first_not_of("0123456789abcdefABCDEF:") == std::string::npos)
+        query.append_where(AND, _WHERE("sourcemac COLLATE NOCASE", EQ, source));
+
+    query.append_where(AND, _WHERE("sourcemac", LIKE, source));
 }
 
 std::optional<uint64_t> parse_decimal(std::string_view in, size_t max_digits, uint64_t max) {

@@ -217,7 +217,8 @@ kis_database_logfile::kis_database_logfile():
     lifetime_global(),
     alert_pcap_cfg{read_alert_pcap_config()},
     alert_pcap_streams{alert_pcap_max_streams},
-    packet_time_index{Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.packet_time_index", true) != 0} {
+    packet_time_index{Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.packet_time_index", true) != 0},
+    packet_source_index{Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.packet_source_index", false) != 0} {
 
     eventbus = Globalreg::fetch_mandatory_global_as<event_bus>();
 
@@ -1065,15 +1066,17 @@ bool kis_database_logfile::open_new_file(const std::string& path,
     constexpr auto replaced_why = "the file Kismet made was moved or replaced as the new log was "
         "set up; something else is writing to the log directory";
 
-    bool made;
     {
         // Another program that opens the file as it's made only holds it for a moment
         kismetdb_journal::busy_wait w(busy_budget);
-        made = database_open(path, SQLITE_OPEN_FULLMUTEX) && database_upgrade_db() > 0;
-    }
+        if (!database_open(path, SQLITE_OPEN_FULLMUTEX) || database_upgrade_db() <= 0)
+            return abandon("couldn't make its tables");
 
-    if (!made)
-        return abandon("couldn't make its tables");
+        // Let the caller report failures after releasing the rotation locks.
+        if (packet_source_index && sqlite3_exec(db, kismetdb_packet_query::packets_source_index_sql,
+                    nullptr, nullptr, nullptr) != SQLITE_OK)
+            return abandon(fmt::format("couldn't create the packet source index ({})", sqlite3_errmsg(db)));
+    }
 
     if (kismetdb_journal::made_file_state(path, made_id) != kismetdb_journal::made_file::written)
         return abandon(replaced_why);
@@ -3367,8 +3370,13 @@ void kis_database_logfile::pcapng_endp_handler(std::shared_ptr<kis_net_beast_htt
 		query.append_where(AND, _WHERE("signal", LE, string_to_n<int>(signal_max_k->second)));
 
 	auto address_source_k = con->http_variables().find("address_source");
-	if (address_source_k != con->http_variables().end())
-		query.append_where(AND, _WHERE("sourcemac", LIKE, address_source_k->second));
+	if (address_source_k != con->http_variables().end()) {
+		// A time range on packets_ts returns timestamp order. Switching it to
+		// source order could change which packets make it through LIMIT.
+		const bool time_order = packet_time_index && (ts_start_k != con->http_variables().end() ||
+				ts_end_k != con->http_variables().end());
+		kismetdb_packet_query::append_source_filter(query, address_source_k->second, packet_source_index && !time_order);
+	}
 
 	auto address_dest_k = con->http_variables().find("address_dest");
 	if (address_dest_k != con->http_variables().end())
