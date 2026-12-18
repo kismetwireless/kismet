@@ -230,11 +230,45 @@ protected:
         uint64_t bytes = 0, packets = 0, created = 0, refused = 0;
     };
 
+    // Built on the first query for this kind of endpoint. The index covers
+    // a prefix of flows.values(). Appends need no work on the packet path.
+    // Each slot has two links, one per endpoint, in seeded hash buckets.
+    struct endpoint_index {
+        static constexpr uint32_t none = UINT32_MAX;
+        struct bucket {
+            uint32_t head = none;
+            uint32_t count = 0;
+        };
+        struct link {
+            uint32_t bucket_id = none;
+            uint32_t prev = none;
+            uint32_t next = none;
+        };
+        std::vector<bucket> buckets;
+        std::vector<link> links;
+        // A bit per slot changed since the last query. Repeated MAC changes
+        // don't allocate or require following bucket chains on packet threads.
+        std::vector<uint64_t> changed;
+        bool dirty = false;
+
+        size_t size() const { return links.size() / 2; }
+        uint32_t bucket_for(uint64_t hash) const { return hash & (buckets.size() - 1); }
+        void mark(size_t slot);
+        template<typename Update>
+        void refresh(size_t n, Update update);
+        void set(size_t slot, uint64_t a, uint64_t b);
+
+    private:
+        void unlink(uint32_t id);
+        void insert(uint32_t id, uint32_t bucket_id);
+    };
+
     struct shard {
         mutable std::mutex mutex;
         // Under mutex, which add() holds anyway, so counting costs no atomics
         shard_counts counts;
         ankerl::unordered_dense::map<key, flow_entry, key_hash> flows;
+        mutable endpoint_index by_mac, by_ip;
         // Hashes of flows waiting for a second packet, while the table is nearly full
         std::array<uint64_t, pending_slots> pending{};
         // Where the next eviction starts looking in flows.values()
@@ -245,6 +279,8 @@ protected:
     size_t admit_threshold;
     size_t release_threshold = 0;
     key_hash hasher;
+    kis_l3::seeded_u64_hash mac_hash;
+    kis_l3::ip_addr_hash ip_hash;
     // Histories hold a pointer to n_histories, so the destructor frees shards first
     std::unique_ptr<shard[]> shards;
 
@@ -257,6 +293,8 @@ protected:
 
     // Call with s.mutex held; removes one idle flow from s, false if none was found
     bool evict_one(shard& s, time_t now);
+
+    void erase_flow(shard& s, size_t slot);
 
     // Call with the flow's shard mutex held, on a packet of a flow without history
     void admit_history(flow_entry& f, time_t now);

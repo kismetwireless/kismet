@@ -748,7 +748,7 @@ TEST_ENVIRONMENT_O = \
 # same objects
 TEST_FLOW_RRD = test/ethernet/flow_rrd_test
 TEST_FLOW_RRD_O = \
-	test/ethernet/flow_rrd_test.cc.o wired_flow_rrd.cc.o wired_flow_history.cc.o wired_flow_tracker.cc.o \
+	test/ethernet/flow_rrd_test.cc.o wired_flow_rrd.cc.o wired_flow_history.cc.o wired_flow_tracker.cc.o kis_l3_parse.cc.o \
 	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
 
 TEST_JSON_ADAPTER = test/json_adapter/serialize_test

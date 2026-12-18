@@ -15,7 +15,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
 
     wired_flow_tracker::params p;
-    p.max_flows = 64;
+    // Keep the small eviction case and let longer inputs fill indexed shards.
+    p.max_flows = (data[0] & 0x80) ? 512 : 64;
     p.tcp_idle = 30;
     p.tcp_closed_idle = 2;
     p.udp_idle = 10;
@@ -53,6 +54,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 f.vlan = r[2] & 0x0f;
             if (r[1] & 2)
                 f.mac = 0x020000000000ULL | r[3];
+            if (r[1] & 4) {
+                f.ip.family = (r[0] & 0x10) ? 6 : 4;
+                f.ip.a[0] = r[6] & 0x07;
+            }
             size_t total = 0;
             t.snapshot(f, r[4], r[5], out, total);
             if (out.size() > total || out.size() > p.max_flows || (r[5] != 0 && out.size() > r[5]))
@@ -65,6 +70,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             wired_flow_tracker::flow fl;
             flow_history h(0);
             for (const auto& o : out) {
+                if (f.mac && o.mac_a != f.mac && o.mac_b != f.mac)
+                    abort();
+                if (f.ip.set() && (o.k.family != f.ip.family || (o.k.addr_a != f.ip.a && o.k.addr_b != f.ip.a)))
+                    abort();
                 if (o.serial == 0 || !t.lookup(o.k, o.serial, now, fl, &h) || fl.serial != o.serial)
                     abort();
                 if (t.lookup(o.k, o.serial + 1, now, fl, nullptr))
