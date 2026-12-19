@@ -203,6 +203,11 @@ kismet_packet_drain_ms single kismet.packets.drain_ms
 kismet_packet_threads single kismet.packets.threads
 load_alert multi alerts.startup
 log_config_present single logging.config_present
+log_disk_alert_interval single logging.disk_alert.interval
+log_disk_alert_min_free_mb single logging.disk_alert.min_free_mb
+log_disk_alert_min_free_percent single logging.disk_alert.min_free_percent
+log_disk_alert_rate_window single logging.disk_alert.rate_window
+log_disk_alert_repeat single logging.disk_alert.repeat
 log_prefix single logging.prefix
 log_template single logging.template
 log_title single logging.title

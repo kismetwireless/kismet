@@ -26,6 +26,7 @@
 
 #include "globalregistry.h"
 #include "kis_mutex.h"
+#include "log_disk_util.h"
 #include "trackedelement.h"
 #include "devicetracker_component.h"
 #include "streamtracker.h"
@@ -35,6 +36,8 @@ typedef std::shared_ptr<kis_logfile_builder> shared_log_builder;
 
 class kis_logfile;
 typedef std::shared_ptr<kis_logfile> shared_logfile;
+
+class log_disk_monitor;
 
 // Logfile builders are responsible for telling the logging tracker what sort of 
 // log we are, the type and default name, if we're a singleton log that can't have multiple
@@ -212,10 +215,18 @@ public:
 
     __ProxyPrivSplit(log_uuid, uuid, uuid, uuid, log_uuid);
     __ProxyTrackable(builder, kis_logfile_builder, builder);
-    __ProxyPrivSplit(log_path, std::string, std::string, std::string, log_path);
+    // The path and open state change on a log's own writer path (rotation) while the disk
+    // monitor reads them; path_mutex is a leaf, nothing else is taken under it
+    __ProxyPrivSplitM(log_path, std::string, std::string, std::string, log_path, path_mutex);
     __ProxyPrivSplit(log_template, std::string, std::string, std::string, log_template);
-    __ProxyPrivSplit(log_open, uint8_t, bool, bool, log_open);
+    __ProxyPrivSplitM(log_open, uint8_t, bool, bool, log_open, path_mutex);
     __ProxyPrivSplit(log_desc, std::string, std::string, std::string, log_description);
+
+    // The files this log writes and the directories whose free space it uses, for the disk
+    // space monitor; called with no lock held
+    virtual log_disk_footprint get_disk_footprint() {
+        return log_disk_default_footprint(get_log_path());
+    }
 
     virtual void pre_serialize() override {
         tracker_component::pre_serialize();
@@ -271,6 +282,7 @@ protected:
     shared_log_builder builder;
 
     kis_mutex log_mutex;
+    kis_mutex path_mutex{"kis_logfile path"};
 
     std::shared_ptr<tracker_element_uuid> log_uuid;
     std::shared_ptr<tracker_element_string> log_description;
@@ -332,7 +344,12 @@ protected:
     virtual void register_fields() override;
     virtual void reserve_fields(std::shared_ptr<tracker_element_map> e) override;
 
+    // Files and directories of the open logs, and the log prefix while logging is on
+    log_disk_footprint open_logs_footprint();
+
     kis_mutex tracker_mutex;
+
+    std::shared_ptr<log_disk_monitor> disk_monitor;
 
     std::shared_ptr<stream_tracker> streamtracker;
 
