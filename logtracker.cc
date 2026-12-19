@@ -21,6 +21,7 @@
 #include <getopt.h>
 
 #include "logtracker.h"
+#include "log_disk_monitor.h"
 #include "globalregistry.h"
 #include "messagebus.h"
 #include "configfile.h"
@@ -308,6 +309,11 @@ void log_tracker::trigger_deferred_startup() {
                     return logf;
                 }, tracker_mutex));
 
+    // Reports enabled=false unless logging is on and logging.disk_alert is set
+    disk_monitor = std::make_shared<log_disk_monitor>();
+    httpd->register_route("/logging/disk", {"GET"}, httpd->RO_ROLE, {},
+            std::make_shared<kis_net_web_tracked_endpoint>(disk_monitor, disk_monitor->get_mutex()));
+
     if (!get_logging_enabled()) {
         std::shared_ptr<alert_tracker> alertracker =
             Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
@@ -326,10 +332,49 @@ void log_tracker::trigger_deferred_startup() {
         open_log(logtype);
     }
 
+    std::weak_ptr<log_tracker> weak = shared_from_this();
+    disk_monitor->start([weak]() {
+            auto self = weak.lock();
+            if (self == nullptr)
+                return log_disk_footprint{};
+            return self->open_logs_footprint();
+        });
+
     return;
 }
 
+log_disk_footprint log_tracker::open_logs_footprint() {
+    std::vector<shared_logfile> logs;
+
+    {
+        kis_lock_guard<kis_mutex> lk(tracker_mutex, "log_tracker open_logs_footprint");
+
+        for (const auto& l : *logfile_vec)
+            logs.push_back(std::static_pointer_cast<kis_logfile>(l));
+    }
+
+    log_disk_footprint fp;
+
+    for (const auto& lf : logs) {
+        if (!lf->get_log_open())
+            continue;
+
+        auto lfp = lf->get_disk_footprint();
+        fp.growth_paths.insert(fp.growth_paths.end(), lfp.growth_paths.begin(), lfp.growth_paths.end());
+        fp.dirs.insert(fp.dirs.end(), lfp.dirs.begin(), lfp.dirs.end());
+    }
+
+    if (get_logging_enabled())
+        fp.dirs.push_back(get_log_prefix());
+
+    return fp;
+}
+
 void log_tracker::trigger_deferred_shutdown() {
+    // Stop checking free space before the logs close
+    if (disk_monitor != nullptr)
+        disk_monitor->stop();
+
     // The sources are closed by now (the datasource tracker's deferred shutdown
     // runs first and waits out graceful closes); with a graceful-close source,
     // finish what they delivered before the logs close

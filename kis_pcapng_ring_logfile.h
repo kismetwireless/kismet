@@ -58,6 +58,11 @@ public:
             const std::string& in_path) override;
     virtual void close_log() override;
 
+    // The ring is a fixed size on tmpfs; only snapshots in persist_dir use disk space
+    virtual log_disk_footprint get_disk_footprint() override {
+        return {{}, {persist_dir}};
+    }
+
     // Atomically copy the current ring contents to
     //   <persist_dir>/<label>/pre.pcapng
     // then continue capturing for post_seconds into

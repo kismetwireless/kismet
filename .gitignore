@@ -117,6 +117,7 @@ test/ethernet/flow_rrd_test
 test/rrd/rollup_test
 test/rrd/rrd_v2_test
 test/rrd/rrd_bench
+test/log_disk/log_disk_test
 test/json_adapter/serialize_test
 test/entity/graph_test
 test/entity/graph_fuzz

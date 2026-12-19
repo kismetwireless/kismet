@@ -781,6 +781,10 @@ TEST_RRD_BENCH = test/rrd/rrd_bench
 TEST_RRD_BENCH_O = test/rrd/rrd_bench.cc.o \
 	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
 
+# The log disk space alert's rates, hysteresis and text; built on request
+TEST_LOG_DISK = test/log_disk/log_disk_test
+TEST_LOG_DISK_O = test/log_disk/log_disk_test.cc.o log_disk_util.cc.o
+
 # Concurrent returns to the packet pools
 TEST_POOL_RETURN = test/packet_content/pool_return_test
 TEST_POOL_RETURN_O = test/packet_content/pool_return_test.cc.o
@@ -927,7 +931,8 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	entity_graph.cc.o entity_tracker.cc.o \
 	kis_dissector_ipdata.cc.o dhcp_name.cc.o \
 	manuf.cc.o bluetooth_ids.cc.o adsb_icao.cc.o \
-	logtracker.cc.o kis_ppilogfile.cc.o kis_databaselogfile.cc.o kismetdb_packet_query.cc.o \
+	logtracker.cc.o log_disk_monitor.cc.o log_disk_util.cc.o \
+	kis_ppilogfile.cc.o kis_databaselogfile.cc.o kismetdb_packet_query.cc.o \
 	kis_pcapnglogfile.cc.o kis_pcapng_ring_logfile.cc.o \
 	kis_wiglecsvlogfile.cc.o \
 	messagebus_restclient.cc.o \
@@ -1331,6 +1336,9 @@ $(TEST_RRD_V2):	$(TEST_RRD_V2_O)
 
 $(TEST_RRD_BENCH):	$(TEST_RRD_BENCH_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_BENCH_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_LOG_DISK):	$(TEST_LOG_DISK_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LOG_DISK_O) $(CXXLIBS)
 
 $(TEST_POOL_RETURN):	$(TEST_POOL_RETURN_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_POOL_RETURN_O) $(CXXLIBS) $(PTHREAD_LIBS)
@@ -2033,6 +2041,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
 	@-rm -f test/json_adapter/*.o $(TEST_JSON_ADAPTER)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2) $(TEST_RRD_BENCH)
+	@-rm -f test/log_disk/*.o $(TEST_LOG_DISK)
 	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW) $(TEST_PAIRED_WINDOW) $(TEST_POOL_RETURN)
 	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
 	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_CRC_REUSE)
