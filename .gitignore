@@ -117,6 +117,9 @@ test/ethernet/flow_rates_test
 test/ethernet/flow_rrd_test
 test/its/its_geonet_test
 test/its/its_geonet_fuzz
+test/its/its_uper_test
+test/its/its_uper_fuzz
+test/its/its_uper_bench
 test/rrd/rollup_test
 test/rrd/rrd_v2_test
 test/rrd/rrd_bench

@@ -1,7 +1,8 @@
-# Test pcaps for ITS-G5 stations (its_run.sh): GeoNetworking CAM and DENM packets in 802.11 OCB
-# frames, plain and in a signed 1609.2 envelope, over radiotap at 5900 MHz and as raw 802.11 with
-# an FCS (DLT 105); a station relaying another's packet; and OCB frames claiming an AP's and a
-# client's addresses, after them ("forged") or before them ("forgefirst").
+# Test pcaps for ITS-G5 stations (its_run.sh): GeoNetworking CAM and DENM packets (UPER bodies
+# from gen_uper.py) in 802.11 OCB frames, plain and in a signed 1609.2 envelope, over radiotap at
+# 5900 MHz and as raw 802.11 with an FCS (DLT 105); older and undecodable CAMs and DENMs; a
+# station relaying another's packet; and OCB frames claiming an AP's and a client's addresses,
+# after them ("forged") or before them ("forgefirst").
 # Usage: its_pcaps.py its|forged|forgefirst <outdir>
 # Writes <scenario>-0.pcap and <scenario>-fcs-0.pcap (read at full speed) and <scenario>-1.pcap
 # (read throttled, so it follows every frame of the first ones).
@@ -10,6 +11,7 @@ import os, struct, sys, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_its as g
+import gen_uper as u
 
 def mac(s): return bytes.fromhex(s.replace(":", ""))
 BC = g.BC
@@ -49,9 +51,35 @@ def hdr(fc0, fc1, a1, a2, a3, seq):
 def ocb(tx, llc, seq):
     return hdr(0x88, 0x00, BC, tx, BC, seq) + b"\x00\x00" + llc
 
-def gn(tx, origin=None, port=2001, sec=None, ht=5, hst=0, rhl=1, mhl=1, **kw):
-    so = g.pv(origin or tx, **dict(POS[origin or tx], **kw))
-    v = g.build("x", ht=ht, hst=hst, tx=tx, so=so, rhl=rhl, mhl=mhl, ports=(port, 0), sec=sec)
+# ITS station ids (ItsPduHeader) and CAM altitudes (cm; 800001 is unavailable)
+IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, O: 0xe0000005, AP: 0xf0000021,
+        CL: 0xf0000022}
+ALT = {A: 12345, B: 800001, C: 0, R: 50000, O: 0, AP: 0, CL: 0}
+
+# DENM event position (degrees): not where any station is
+EVENT = (-32.5, -142.5)
+DETECTION = 0x0123456789
+
+def cam_body(tx, station=None, **kw):
+    p = POS[tx]
+    pos = u.pos(lat=kw.pop("lat", p["lat"]), lon=p["lon"], altitude=ALT[tx])
+    v = u.cam("x", station=station or IDS[tx], st=kw.pop("station_type", p["station_type"]), p=pos,
+            heading=min(p["heading"], 3601), speed=abs(p["speed"]), **kw)
+    return bytes.fromhex(v["pdu"])
+
+def denm_body(tx, seq=0, cause=2, subcause=3):
+    pos = u.pos(lat=deg(EVENT[0]), lon=deg(EVENT[1]), altitude=0)
+    v = u.denm("x", station=IDS[tx], action_station=IDS[tx], seq=seq, detection=DETECTION + seq,
+            reference=DETECTION + seq + 1, p=pos, st=POS[tx]["station_type"], cause=cause,
+            subcause=subcause, situation=True)
+    return bytes.fromhex(v["pdu"])
+
+def gn(tx, origin=None, port=2001, sec=None, ht=5, hst=0, rhl=1, mhl=1, body=None, **kw):
+    src = origin or tx
+    if body is None:
+        body = cam_body(src) if port == 2001 else denm_body(src)
+    so = g.pv(src, **dict(POS[src], **kw))
+    v = g.build("x", ht=ht, hst=hst, tx=tx, so=so, rhl=rhl, mhl=mhl, ports=(port, 0), sec=sec, body=body)
     return bytes.fromhex(v["llc"])
 
 WSMP = b"\xaa\xaa\x03\x00\x00\x00\x88\xdc" + b"\x03\x00\x80\x20" + bytes(16)
@@ -79,7 +107,7 @@ def build(name):
         # C: raw 802.11 with an FCS; DENMs from a roadside unit, heading north
         fcs = []
         for i in range(5):
-            fr = ocb(C, gn(C, port=2002), i)
+            fr = ocb(C, gn(C, port=2002, body=denm_body(C, seq=i)), i)
             fcs.append((1_000_000 + i * 100_000, 0, 0, fr + struct.pack("<I", zlib.crc32(fr) & 0xffffffff)))
         # Later: A sends WSMP and an encrypted packet, then a CAM stamped before all the others
         # with another station type; R sends a CAM with an out-of-range position
@@ -89,8 +117,16 @@ def build(name):
         enc = bytearray(gn(A, sec="signed"))
         enc[8 + 5] = 0x82
         later.append((2_500_000, OCB_MHZ, -55, ocb(A, bytes(enc), 60)))
-        later.append((0, OCB_MHZ, -55, ocb(A, gn(A, station_type=8, lat=deg(-20.0)), 61)))
+        later.append((0, OCB_MHZ, -55, ocb(A, gn(A, station_type=8, lat=deg(-20.0),
+                body=cam_body(A, station=0xa0000099, station_type=8, lat=deg(-20.0))), 61)))
         later.append((2_600_000, OCB_MHZ, -65, ocb(R, gn(R, lat=900000001), 62)))
+        # Older than A's last CAM, so they only count: a DENM header on the CAM port, and a CAM
+        # cut inside its reference position
+        later.append((500_000, OCB_MHZ, -55, ocb(A, gn(A, body=cam_body(A, msg=1)), 64)))
+        later.append((600_000, OCB_MHZ, -55, ocb(A, gn(A, body=cam_body(A, cut_bits=100)), 65)))
+        # An older DENM from C, with another cause: counted, not shown
+        later.append((0, OCB_MHZ, -65, ocb(C, gn(C, port=2002, body=denm_body(C, seq=99, cause=9,
+                subcause=9)), 66)))
         return {"0": (127, f), "fcs-0": (105, fcs), "1": (127, later)}
     if name == "forged":
         # The AP and its client; then CAMs claiming their addresses (A2 and MID), louder, and a
@@ -107,14 +143,16 @@ def build(name):
             forged.append((t + 20_000, OCB_MHZ, -55, ocb(A, gn(A), i)))
         return {"0": (127, infra), "1": (127, forged)}
     if name == "forgefirst":
-        # The same CAMs before the AP and its client are seen: the AP's beacons and the
-        # client's to-DS data come after them
+        # The same CAMs before the AP and its client are seen, and a DENM from the AP and from
+        # A: the AP's beacons and the client's to-DS data come after them
         forged = []
         for i in range(5):
             t = i * 100_000
             forged.append((t, OCB_MHZ, -30, ocb(AP, gn(AP), 300 + i)))
             forged.append((t + 10_000, OCB_MHZ, -30, ocb(CL, gn(CL), 400 + i)))
             forged.append((t + 20_000, OCB_MHZ, -55, ocb(A, gn(A), i)))
+        forged.append((600_000, OCB_MHZ, -30, ocb(AP, gn(AP, port=2002), 310)))
+        forged.append((610_000, OCB_MHZ, -55, ocb(A, gn(A, port=2002), 10)))
         infra = []
         for i in range(20):
             infra.append((1_000_000 + i * 102_400, AP_MHZ, -60, beacon(AP, i)))

@@ -1315,6 +1315,11 @@ protected:
             const std::shared_ptr<dot11_tracked_device>& dot11,
             const std::shared_ptr<kis_packet>& in_pack);
 
+    // A DENM of the station's own into its.device.last_denm, when it's at least as new as the
+    // one there; under the caller's device lock
+    void update_its_denm(const std::shared_ptr<dot11_its_station>& station,
+            const dot11_its::pdu_summary& d, uint64_t pkt_usec, time_t pkt_sec);
+
     // An OCB frame the guard refused: counted, and the spoof alert queued when the address
     // belongs to an AP, client, WDS peer or bridged device; under the caller's device lock
     void refuse_ocb_source(const std::shared_ptr<kis_tracked_device_base>& dev,
