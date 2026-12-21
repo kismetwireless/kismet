@@ -25,6 +25,7 @@
 #include <time.h>
 #include <list>
 #include <map>
+#include <optional>
 #include <vector>
 #include <algorithm>
 #include <string>
@@ -147,6 +148,17 @@ public:
     __ProxyFullyDynamic(speed, float, float, float, tracker_element_float, spd_id);
     __ProxyFullyDynamic(heading, float, float, float, tracker_element_float, heading_id);
     __ProxyFullyDynamic(magheading, float, float, float, tracker_element_float, magheading_id);
+    // 1 when the heading is known; left out when it isn't, and the heading then means nothing
+    __ProxyFullyDynamic(heading_valid, uint8_t, uint8_t, uint8_t, tracker_element_uint8, heading_valid_id);
+
+    // The heading, 0 when it's unknown, and whether it's known
+    void set_heading_known(const std::optional<double>& in_heading) {
+        set_heading(in_heading.value_or(0));
+        if (in_heading.has_value())
+            set_heading_valid(1);
+        else
+            clear_heading_valid();
+    }
 
     virtual void set(kis_gps_packinfo *in_packinfo) override;
 
@@ -157,6 +169,7 @@ public:
         clear_speed();
         clear_heading();
         clear_magheading();
+        clear_heading_valid();
     }
 
 protected:
@@ -166,6 +179,7 @@ protected:
     uint16_t spd_id;
     uint16_t heading_id;
     uint16_t magheading_id;
+    uint16_t heading_valid_id;
 };
 
 class kis_tracked_location;
@@ -184,12 +198,12 @@ public:
     }
 
     // tv is when the position was, for the last location; without it, the time of the
-    // last packet
+    // last packet.  No heading gives the last location a heading of 0, not marked valid.
     void add_loc(double in_lat, double in_lon, double in_alt, unsigned int fix,
-            double in_speed, double in_heading, const struct timeval *tv = nullptr);
+            double in_speed, std::optional<double> in_heading, const struct timeval *tv = nullptr);
 
     void add_loc_with_avg(double in_lat, double in_lon, double in_alt, unsigned int fix,
-            double in_speed, double in_heading, const struct timeval *tv = nullptr);
+            double in_speed, std::optional<double> in_heading, const struct timeval *tv = nullptr);
 
     __Proxy(fix, uint8_t, unsigned int, unsigned int, loc_fix);
 

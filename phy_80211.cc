@@ -1230,6 +1230,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
         devicetracker->add_view(karma_view);
     }
 
+    register_its();
+
     // One radio beaconing as many BSSIDs, found by their shared sequence counter; about 225 KB
     // when on
     if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.karma.seq_detect", true)) {
@@ -1476,6 +1478,8 @@ kis_80211_phy::~kis_80211_phy() {
     packetchain->remove_handler(&phydot11_packethook_assign, CHAINPOS_POSTCAP);
     packetchain->remove_handler(&packet_dot11_common_classifier, CHAINPOS_CLASSIFIER);
     packetchain->remove_handler(&packet_dot11_content_filter, CHAINPOS_LOGGING);
+    if (pack_comp_its >= 0)
+        packetchain->remove_handler(&packet_dot11_its_dissector, CHAINPOS_DATADISSECT);
 
     timetracker->remove_timer(device_idle_timer);
     timetracker->remove_timer(rate_history_timer);
@@ -1897,6 +1901,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             d11phy->devicetracker->update_packet_views(dot11info->bssid_dev);
         }
 
+        d11phy->revoke_its_station(dot11info->bssid_dev, dot11info->bssid_dot11, dot11info.get());
         dev_held.unlock();
 
         if (directed_beacon)
@@ -1987,6 +1992,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             d11phy->devicetracker->update_packet_views(dot11info->source_dev);
         }
 
+        d11phy->revoke_its_station(dot11info->source_dev, dot11info->source_dot11, dot11info.get());
         dev_held.unlock();
 
         if (dot11info->dest_mac != dot11info->source_mac &&
@@ -2028,7 +2034,13 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             d11phy->devicetracker->update_packet_views(dot11info->dest_dev);
         }
 
+        d11phy->revoke_its_station(dot11info->dest_dev, dot11info->dest_dot11, dot11info.get());
         dev_held.unlock();
+
+        // The OCB spoof alerts for a Timing Advertisement, and for a revoked ITS station when
+        // there's no BSSID device to raise them below
+        if (!dot11info->pending_alerts.empty())
+            d11phy->raise_pending_alerts(in_pack, dot11info.get());
 
         // process_client reads the client capabilities from the IE tags of (re)association
         // requests; dissect them now, with no device locked, and handle_probed_ssid reuses this
@@ -2348,6 +2360,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 unprot_data_bss = dot11_ids::unprot_data_bss(dot11info->bssid_dot11->bss_sec);
         }
 
+        d11phy->revoke_its_station(dot11info->bssid_dev, dot11info->bssid_dot11, dot11info.get());
         dev_held.unlock();
 
         if (dot11info->source_mac != dot11info->bssid_mac &&
@@ -2454,6 +2467,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                     dot11info->source_dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_BEACON_AP) != 0;
         }
 
+        d11phy->revoke_its_station(dot11info->source_dev, dot11info->source_dot11, dot11info.get());
         dev_held.unlock();
 
         if (dot11info->dest_mac != dot11info->source_mac &&
@@ -2522,6 +2536,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
         }
 
+        d11phy->revoke_its_station(dot11info->dest_dev, dot11info->dest_dot11, dot11info.get());
         dev_held.unlock();
 
         d11phy->handle_wsc_fragments(in_pack.get(), dot11info.get());
@@ -2587,6 +2602,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
         }
 
+        d11phy->revoke_its_station(dot11info->transmit_dev, dot11info->transmit_dot11, dot11info.get());
         dev_held.unlock();
 
         if (dot11info->receive_mac != dot11info->source_mac &&
@@ -2635,7 +2651,13 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
         }
 
+        d11phy->revoke_its_station(dot11info->receive_dev, dot11info->receive_dot11, dot11info.get());
         dev_held.unlock();
+
+        // The OCB spoof alerts, decided under the device locks: an OCB frame refused, or an ITS
+        // station revoked by this frame; nothing else is queued yet on this path
+        if (!dot11info->pending_alerts.empty())
+            d11phy->raise_pending_alerts(in_pack, dot11info.get());
 
         if (eapol_sta_frame && eapol_bssid_beacons && !eapol_source_beacons &&
                 dot11info->source_dev != nullptr)
@@ -2730,6 +2752,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             dot11info->bssid_dot11->set_last_beacon_timestamp(in_pack->ts.tv_sec);
             dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_BEACON_AP);
             dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
+            d11phy->revoke_its_station(dot11info->bssid_dev, dot11info->bssid_dot11, nullptr);
         }
 
     }
@@ -3248,6 +3271,8 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
             ssid->set_channel(in_pack->common_info.channel);
         }
 
+        // A scan report has no 802.11 frame to carry the spoof alert
+        d11phy->revoke_its_station(bssid_dev, bssid_dot11, nullptr);
         d11phy->devicetracker->update_packet_views(bssid_dev);
 
     } catch (const std::exception& e) {
@@ -3596,6 +3621,7 @@ void kis_80211_phy::handle_mbssid(const std::shared_ptr<kis_packet>& in_pack,
                 dot11->update_randomized_mac(*dev);
             }
 
+            revoke_its_station(dev, dot11, dot11info.get());
             devicetracker->update_packet_views(dev);
         }
 
@@ -4343,11 +4369,11 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
             loc->set_last_location_time(Globalreg::globalreg->last_tv_sec);
             loc->add_loc_with_avg(in_pack->gps_info.lat, in_pack->gps_info.lon,
                     in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                    in_pack->gps_info.heading);
+                    in_pack->gps_info.heading_if_valid());
         } else {
             loc->add_loc(in_pack->gps_info.lat, in_pack->gps_info.lon,
                     in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                    in_pack->gps_info.heading);
+                    in_pack->gps_info.heading_if_valid());
         }
 
     }
@@ -5428,11 +5454,11 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
             loc->set_last_location_time(Globalreg::globalreg->last_tv_sec);
             loc->add_loc_with_avg(in_pack->gps_info.lat, in_pack->gps_info.lon,
                     in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                    in_pack->gps_info.heading);
+                    in_pack->gps_info.heading_if_valid());
         } else {
             loc->add_loc(in_pack->gps_info.lat, in_pack->gps_info.lon,
                     in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                    in_pack->gps_info.heading);
+                    in_pack->gps_info.heading_if_valid());
         }
 
     }
@@ -6163,11 +6189,11 @@ void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_
                     loc->set_last_location_time(Globalreg::globalreg->last_tv_sec);
                     loc->add_loc_with_avg(in_pack->gps_info.lat, in_pack->gps_info.lon,
                             in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                            in_pack->gps_info.heading);
+                            in_pack->gps_info.heading_if_valid());
                 } else {
                     loc->add_loc(in_pack->gps_info.lat, in_pack->gps_info.lon,
                             in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                            in_pack->gps_info.heading);
+                            in_pack->gps_info.heading_if_valid());
                 }
             }
 
@@ -6413,10 +6439,12 @@ void kis_80211_phy::handle_duplicate_data(const std::shared_ptr<kis_packet>& in_
 
 void kis_80211_phy::handle_ocb_source(const std::shared_ptr<kis_tracked_device_base>& dev,
         const std::shared_ptr<dot11_tracked_device>& dot11,
-        const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+        const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo *dot11info,
         unsigned int view_flags) {
-    if (!dot11_its::ocb_allowed(dot11->get_type_set(), dev->get_basic_type_set()))
+    if (!dot11_its::ocb_allowed(dot11->get_type_set(), dev->get_basic_type_set())) {
+        refuse_ocb_source(dev, dot11, dot11info);
         return;
+    }
 
     // The station sends directly, like a client to its AP
     devicetracker->update_device_radio(dev, in_pack, UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
@@ -6432,11 +6460,16 @@ void kis_80211_phy::handle_ocb_source(const std::shared_ptr<kis_tracked_device_b
     }
 
     dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
-    dev->set_display_type_ifonly(devtype_ocb, KIS_DEVICE_BASICTYPE_PEER);
+    // "ITS Station" stays once the station's own GeoNetworking packet decoded
+    if (!dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ITS))
+        dev->set_display_type_ifonly(devtype_ocb, KIS_DEVICE_BASICTYPE_PEER);
     dot11->bitset_type_set(DOT11_DEVICE_TYPE_OCB);
 
     // ITS pseudonym addresses are locally administered by design, and marked as randomized
     dot11->update_randomized_mac(*dev);
+
+    if (pack_comp_its >= 0)
+        handle_its_source(dev, dot11, in_pack);
 
     // Last, so a view update sees the type
     devicetracker->update_device_seenby(dev, in_pack, UCD_UPDATE_SEENBY | view_flags);
@@ -6470,7 +6503,8 @@ void kis_80211_phy::handle_ocb_dest(const std::shared_ptr<kis_tracked_device_bas
         return;
 
     dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
-    dev->set_display_type_ifonly(devtype_ocb, KIS_DEVICE_BASICTYPE_PEER);
+    if (!dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ITS))
+        dev->set_display_type_ifonly(devtype_ocb, KIS_DEVICE_BASICTYPE_PEER);
     dot11->bitset_type_set(DOT11_DEVICE_TYPE_OCB);
 }
 
@@ -6995,11 +7029,11 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
                 loc->set_last_location_time(Globalreg::globalreg->last_tv_sec);
                 loc->add_loc_with_avg(in_pack->gps_info.lat, in_pack->gps_info.lon,
                         in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                        in_pack->gps_info.heading);
+                        in_pack->gps_info.heading_if_valid());
             } else {
                 loc->add_loc(in_pack->gps_info.lat, in_pack->gps_info.lon,
                         in_pack->gps_info.alt, in_pack->gps_info.fix, in_pack->gps_info.speed,
-                        in_pack->gps_info.heading);
+                        in_pack->gps_info.heading_if_valid());
             }
         }
 
@@ -7240,6 +7274,10 @@ void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_p
 
             case dot11_pending_alert::kind::sae_assoc_nomfp:
                 raise_sae_assoc_nomfp(in_pack, dot11info, a);
+                break;
+
+            case dot11_pending_alert::kind::ocb_spoof:
+                raise_ocb_spoof(in_pack, dot11info, a);
                 break;
         }
     }
@@ -8501,6 +8539,18 @@ void kis_80211_phy::load_phy_storage(shared_tracker_element in_storage, shared_t
             std::make_shared<dot11_tracked_device>(dot11_builder.get());
 
         in_map->insert(d11dev);
+    }
+
+    // The ITS station record, as stored
+    auto itsi = in_map->find(its_device_entry_id);
+
+    if (itsi != in_map->end() && itsi->second->get_type() == tracker_type::tracker_map &&
+            in_device->get_type() == tracker_type::tracker_map) {
+        auto station =
+            std::make_shared<dot11_its_station>(its_device_entry_id,
+                    std::static_pointer_cast<tracker_element_map>(itsi->second));
+
+        static_cast<tracker_element_map *>(in_device.get())->insert(station);
     }
 }
 

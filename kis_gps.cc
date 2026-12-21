@@ -226,12 +226,14 @@ void kis_gps::calc_heading_from(const std::shared_ptr<kis_gps_packinfo>& loc,
         return;
 
     loc->heading = prev->heading;
+    loc->heading_valid = prev->heading_valid;
 
     if (loc->tv.tv_sec - last_calc <= 5 || (loc->lat == prev->lat && loc->lon == prev->lon))
         return;
 
     // Heading from the previous position to the new one
     loc->heading = gps_calc_heading(prev->lat, prev->lon, loc->lat, loc->lon);
+    loc->heading_valid = true;
     last_calc = loc->tv.tv_sec;
 }
 
@@ -319,6 +321,7 @@ void kis_gps::apply_fix(const gps_fix_update& update) {
 
     if (update.has_heading) {
         loc->heading = update.heading;
+        loc->heading_valid = true;
         fix_heading_time = now.tv_sec;
     }
 
@@ -342,6 +345,7 @@ void kis_gps::apply_fix(const gps_fix_update& update) {
     if (update.has_position && !update.has_heading && prev->fix >= 2 &&
             now.tv_sec - fix_heading_time > 5 && (loc->lat != prev->lat || loc->lon != prev->lon)) {
         loc->heading = gps_calc_heading(prev->lat, prev->lon, loc->lat, loc->lon);
+        loc->heading_valid = true;
         fix_heading_time = now.tv_sec;
     }
 
@@ -604,7 +608,7 @@ void kis_gps::update_locations() {
     tracked_last_location->set_location(gps_last_location->lat, gps_last_location->lon);
     tracked_last_location->set_alt(gps_last_location->alt);
     tracked_last_location->set_speed(gps_last_location->speed);
-    tracked_last_location->set_heading(gps_last_location->heading);
+    tracked_last_location->set_heading_known(gps_last_location->heading_if_valid());
     tracked_last_location->set_fix(gps_last_location->fix);
     tracked_last_location->set_time_sec(gps_last_location->tv.tv_sec);
     tracked_last_location->set_time_usec(gps_last_location->tv.tv_usec);
@@ -612,7 +616,7 @@ void kis_gps::update_locations() {
     tracked_location->set_location(gps_location->lat, gps_location->lon);
     tracked_location->set_alt(gps_location->alt);
     tracked_location->set_speed(gps_location->speed);
-    tracked_location->set_heading(gps_location->heading);
+    tracked_location->set_heading_known(gps_location->heading_if_valid());
     tracked_location->set_fix(gps_location->fix);
     tracked_location->set_time_sec(gps_location->tv.tv_sec);
     tracked_location->set_time_usec(gps_location->tv.tv_usec);

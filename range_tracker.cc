@@ -61,6 +61,8 @@ namespace {
         {"UAV", 25000, 150},
         {"Meshtastic", 400000, 1500},
         {"MeshCore", 400000, 1500},
+        // ITS-G5 stations (802.11p) at 5.9 GHz: a few km at most, road speeds
+        {"ITS", 5000, 70},
     };
 
     double distance_m(double lat1, double lon1, double lat2, double lon2) {

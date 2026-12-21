@@ -77,6 +77,8 @@ dot11_global_device_lock single dot11.global_device_lock
 dot11_infer_clients single dot11.infer_clients.enabled
 dot11_infer_min_frames single dot11.infer_clients.min_frames
 dot11_infer_min_seconds single dot11.infer_clients.min_seconds
+dot11_its_decode single dot11.its.decode
+dot11_its_reported_location single dot11.its.reported_location
 dot11_karma_detect single dot11.karma.detect
 dot11_karma_ignore_bssids multi dot11.karma.ignore_bssids
 dot11_karma_max_ssids single dot11.karma.max_ssids
@@ -100,6 +102,7 @@ dot11_rate_history_max_clients single dot11.rate_history.max_clients
 dot11_related_bss_window single dot11.link.bssts_window
 dot11_track_control single dot11.track_control
 dot11_view_accesspoints single dot11.views.accesspoints
+dot11_view_its single dot11.views.its
 dot11_view_karma single dot11.views.karma
 dot11_view_ssids single dot11.views.ssids
 enable_logging single logging.enabled

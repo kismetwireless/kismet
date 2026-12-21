@@ -148,7 +148,7 @@ void gps_tracker::trigger_deferred_startup() {
                         loctrip->set_location(pi->lat, pi->lon);
                         loctrip->set_alt(pi->alt);
                         loctrip->set_speed(pi->speed);
-                        loctrip->set_heading(pi->heading);
+                        loctrip->set_heading_known(pi->heading_if_valid());
                         loctrip->set_fix(pi->fix);
                         loctrip->set_time_sec(pi->tv.tv_sec);
                         loctrip->set_time_usec(pi->tv.tv_usec);
@@ -179,7 +179,7 @@ void gps_tracker::trigger_deferred_startup() {
                         loctrip->set_location(pi->lat, pi->lon);
                         loctrip->set_alt(pi->alt);
                         loctrip->set_speed(pi->speed);
-                        loctrip->set_heading(pi->heading);
+                        loctrip->set_heading_known(pi->heading_if_valid());
                         loctrip->set_fix(pi->fix);
                         loctrip->set_time_sec(pi->tv.tv_sec);
                         loctrip->set_time_usec(pi->tv.tv_usec);
@@ -205,7 +205,7 @@ void gps_tracker::trigger_deferred_startup() {
                             loctrip->set_location(pi->lat, pi->lon);
                             loctrip->set_alt(pi->alt);
                             loctrip->set_speed(pi->speed);
-                            loctrip->set_heading(pi->heading);
+                            loctrip->set_heading_known(pi->heading_if_valid());
                             loctrip->set_fix(pi->fix);
                             loctrip->set_time_sec(pi->tv.tv_sec);
                             loctrip->set_time_usec(pi->tv.tv_usec);
@@ -280,7 +280,7 @@ void gps_tracker::trigger_deferred_startup() {
                         loctrip->set_location(pi->lat, pi->lon);
                         loctrip->set_alt(pi->alt);
                         loctrip->set_speed(pi->speed);
-                        loctrip->set_heading(pi->heading);
+                        loctrip->set_heading_known(pi->heading_if_valid());
                         loctrip->set_fix(pi->fix);
                         loctrip->set_time_sec(pi->tv.tv_sec);
                         loctrip->set_time_usec(pi->tv.tv_usec);

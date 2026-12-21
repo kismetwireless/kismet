@@ -36,6 +36,9 @@ enum class kind : uint8_t {
     wps_assoc_bypass,
     client_removal,
     sae_assoc_nomfp,
+    // An OCB frame from the address of an AP, client, WDS peer or bridged device; flags hold
+    // the roles it has (dot11_its::claim_*)
+    ocb_spoof,
 };
 
 struct entry {

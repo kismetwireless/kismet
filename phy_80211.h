@@ -67,6 +67,7 @@
 #include "phy_80211_directed_beacon.h"
 #include "phy_80211_associds.h"
 #include "phy_80211_pending_alert.h"
+#include "phy_80211_its_tracked.h"
 #include "randomized_alias.h"
 #include "phy_80211_ssidtracker.h"
 #include "phy_80211_seqstream.h"
@@ -675,6 +676,9 @@ public:
     // Per-device content filter, run before the loggers and streams
     static int packet_dot11_content_filter(CHAINCALL_PARMS);
 
+    // GeoNetworking in OCB data frames (dot11.its.decode), into the ITS packet component
+    static int packet_dot11_its_dissector(CHAINCALL_PARMS);
+
     static std::string crypt_to_string(uint64_t cryptset);
     static std::string crypt_to_simple_string(uint64_t cryptset);
     static uint64_t crypt_to_legacy_bitset(uint64_t cryptset);
@@ -896,11 +900,12 @@ protected:
             const dot11_packinfo *dot11info);
 
     // The transmitter of an OCB frame, locked by the caller: an OCB station with the frame's
-    // signal, frequency, location and seen-by, unless dot11_its::ocb_allowed refuses it (then
-    // nothing changes); view_flags is UCD_UPDATE_DEFER_VIEWS when the caller updates the views
+    // signal, frequency, location and seen-by, and its GeoNetworking decode, unless
+    // dot11_its::ocb_allowed refuses it (then the device is unchanged and the OCB spoof alert
+    // is queued); view_flags is UCD_UPDATE_DEFER_VIEWS when the caller updates the views
     void handle_ocb_source(const std::shared_ptr<kis_tracked_device_base>& dev,
             const std::shared_ptr<dot11_tracked_device>& dot11,
-            const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo *dot11info,
             unsigned int view_flags);
 
     // A duplicate OCB data frame or Timing Advertisement: the same guard decides whether its
@@ -959,6 +964,8 @@ protected:
     void raise_client_removal(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
     void raise_sae_assoc_nomfp(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
+    void raise_ocb_spoof(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
 
     // SAEnguine single-frame checks (phy_80211_associds.h).  The dissector runs them with no
@@ -1278,6 +1285,50 @@ protected:
     std::shared_ptr<tracker_element_map> rate_history_direction(int id, const dot11_rate_history& h);
     std::shared_ptr<tracker_element> rate_history_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);
     std::shared_ptr<tracker_element> rate_history_status();
+
+    // ITS-G5 stations (phy_80211_its.cc)
+    int pack_comp_its = -1;
+    int its_device_entry_id = -1;
+    std::shared_ptr<dot11_its_station> its_builder;
+    device_display_type devtype_its;
+    bool its_decode = false;
+    bool its_reported_location = false;
+    std::shared_ptr<device_tracker_view> its_view;
+    int alert_ocb_spoof_ref = -1;
+
+    // OCB frames whose transmitter the OCB guard refused; packet threads count, the status
+    // endpoint reads
+    std::atomic<uint64_t> its_ignored_infra{0};
+    // ITS stations dropped when their address later showed AP, client, WDS, ad-hoc or bridged
+    // evidence
+    std::atomic<uint64_t> its_revoked{0};
+
+    struct its_status_ids {
+        int status, decode, ignored_infra, revoked;
+    } its_status_fields{};
+
+    void register_its();
+
+    // The GeoNetworking packet of an OCB frame from a transmitter the OCB guard allowed: its
+    // its.device, ITS type and reported location; under the caller's device lock
+    void handle_its_source(const std::shared_ptr<kis_tracked_device_base>& dev,
+            const std::shared_ptr<dot11_tracked_device>& dot11,
+            const std::shared_ptr<kis_packet>& in_pack);
+
+    // An OCB frame the guard refused: counted, and the spoof alert queued when the address
+    // belongs to an AP, client, WDS peer or bridged device; under the caller's device lock
+    void refuse_ocb_source(const std::shared_ptr<kis_tracked_device_base>& dev,
+            const std::shared_ptr<dot11_tracked_device>& dot11, dot11_packinfo *dot11info);
+
+    // An ITS station whose address has since shown a role the OCB guard refuses (its frames
+    // came first, so they may have been spoofed): its ITS type, its.device and reported
+    // location are dropped, its views updated and the spoof alert queued (when there's a
+    // dot11info to queue it on).  Run on every device a frame touched, after its roles are
+    // set, under the caller's device lock.
+    void revoke_its_station(const std::shared_ptr<kis_tracked_device_base>& dev,
+            const std::shared_ptr<dot11_tracked_device>& dot11, dot11_packinfo *dot11info);
+
+    std::shared_ptr<tracker_element> its_status();
 };
 
 struct pcapng_phy80211_accept_ftor {

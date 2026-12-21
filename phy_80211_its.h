@@ -23,7 +23,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <optional>
 #include <span>
+#include <string_view>
 
 // 802.11 stations outside the context of a BSS (OCB, 802.11p / ITS-G5 vehicle and roadside
 // stations).  The transmitter address of an OCB frame is chosen by the sender, so it can name an
@@ -126,6 +129,7 @@ constexpr uint64_t dot11_type_adhoc = 1ULL << 1;
 constexpr uint64_t dot11_type_probe_ap = 1ULL << 8;
 constexpr uint64_t dot11_type_mbssid = 1ULL << 9;
 constexpr uint64_t dot11_type_ocb = 1ULL << 10;
+constexpr uint64_t dot11_type_its = 1ULL << 11;
 
 constexpr uint64_t basic_type_ap = 1;
 constexpr uint64_t basic_type_client = 2;
@@ -154,6 +158,143 @@ constexpr bool ocb_allowed(uint64_t dot11_type_set, uint64_t basic_type_set) {
         return false;
 
     return true;
+}
+
+// The roles an address an OCB frame claims already has, for the OCB spoof alert
+constexpr uint8_t claim_ap = 0x01;
+constexpr uint8_t claim_client = 0x02;
+constexpr uint8_t claim_peer = 0x04;
+constexpr uint8_t claim_bridged = 0x08;
+// Alert flag, not a role: the ITS frames came first and the role later
+constexpr uint8_t claim_revoked = 0x80;
+
+// The roles that made ocb_allowed refuse a device: AP (beaconed, answered probes, advertised by
+// another AP, or sent as a BSSID), client, WDS or ad-hoc peer, bridged.  Never 0 when
+// ocb_allowed is false.
+constexpr uint8_t ocb_claimed_roles(uint64_t dot11_type_set, uint64_t basic_type_set) {
+    constexpr uint64_t bss_dot11_types = dot11_type_beacon_ap | dot11_type_probe_ap | dot11_type_mbssid;
+
+    uint8_t roles = 0;
+
+    if ((dot11_type_set & bss_dot11_types) != 0 || (basic_type_set & basic_type_ap) != 0)
+        roles |= claim_ap;
+    if ((basic_type_set & basic_type_client) != 0)
+        roles |= claim_client;
+    if ((basic_type_set & basic_type_wired) != 0)
+        roles |= claim_bridged;
+    if ((dot11_type_set & dot11_type_adhoc) != 0 ||
+            ((basic_type_set & basic_type_peer) != 0 && (dot11_type_set & dot11_type_ocb) == 0))
+        roles |= claim_peer;
+
+    return roles;
+}
+
+// ITS messages counted per station, by BTP destination port (ETSI TS 103 248)
+enum class its_message : uint8_t {
+    cam,
+    denm,
+    mapem,
+    spatem,
+    ivim,
+    cpm,
+    vam,
+    other,
+};
+
+constexpr its_message message_from_port(uint16_t btp_dst_port) {
+    switch (btp_dst_port) {
+        case 2001:
+            return its_message::cam;
+        case 2002:
+            return its_message::denm;
+        case 2003:
+            return its_message::mapem;
+        case 2004:
+            return its_message::spatem;
+        case 2006:
+            return its_message::ivim;
+        case 2009:
+            return its_message::cpm;
+        case 2018:
+            return its_message::vam;
+        default:
+            return its_message::other;
+    }
+}
+
+// ITS-S station type (ETSI TS 102 894-2 StationType; the GN_ADDR ST field uses the same values)
+constexpr std::string_view station_type_name(uint8_t st) {
+    constexpr std::string_view names[] = {
+        "unknown", "pedestrian", "cyclist", "moped", "motorcycle", "passenger car", "bus",
+        "light truck", "heavy truck", "trailer", "special vehicle", "tram",
+        "light VRU vehicle", "animal", "agricultural", "roadside unit",
+    };
+
+    if (st < std::size(names))
+        return names[st];
+
+    return "reserved";
+}
+
+// A long position vector's position, speed and heading in the units of a gps record: degrees,
+// km/h (the speed's magnitude; a negative speed is reversing) and degrees from north, or no
+// heading when the station sent one out of range
+struct reported_position {
+    double lat = 0;
+    double lon = 0;
+    double speed_kmh = 0;
+    std::optional<double> heading;
+};
+
+// Wire units: 1/10 micro degree, 0.01 m/s, 0.1 degree (EN 302 636-4-1 9.5.2)
+constexpr double pv_degree_scale = 1e-7;
+constexpr double pv_speed_kmh_scale = 0.01 * 3.6;
+constexpr double pv_heading_scale = 0.1;
+constexpr uint16_t pv_heading_max = 3600;
+constexpr int32_t pv_lat_max = 900000000;
+constexpr int32_t pv_lon_max = 1800000000;
+
+// None for a position out of range (which takes in the "unavailable" values) or exactly 0/0
+constexpr std::optional<reported_position> position_from_pv(int32_t lat, int32_t lon, int16_t speed,
+        uint16_t heading) {
+    if (lat < -pv_lat_max || lat > pv_lat_max || lon < -pv_lon_max || lon > pv_lon_max)
+        return std::nullopt;
+
+    if (lat == 0 && lon == 0)
+        return std::nullopt;
+
+    reported_position p;
+    p.lat = lat * pv_degree_scale;
+    p.lon = lon * pv_degree_scale;
+    p.speed_kmh = (speed < 0 ? -static_cast<int>(speed) : speed) * pv_speed_kmh_scale;
+
+    // 3600 is north again
+    if (heading < pv_heading_max)
+        p.heading = heading * pv_heading_scale;
+    else if (heading == pv_heading_max)
+        p.heading = 0.0;
+
+    return p;
+}
+
+// Capture times more than this past the server's clock don't take part in the newest-wins merge
+constexpr int64_t max_future_s = 300;
+
+// A capture time in microseconds for the newest-wins merge, or 0 for one that can't take part:
+// before the epoch (pcap seconds from 2^31 on read as 1960), a bad microsecond count, or too far
+// in the future, so one bad timestamp can't hold a station's values forever
+constexpr uint64_t merge_usec(int64_t sec, int64_t usec, int64_t now_sec) {
+    if (sec < 0 || usec < 0 || usec >= 1'000'000 || sec > now_sec + max_future_s)
+        return 0;
+
+    return static_cast<uint64_t>(sec) * 1'000'000 + static_cast<uint64_t>(usec);
+}
+
+// Whether a packet's per-station "last" values and position replace the stored ones: packets
+// reorder across sources and packet threads, so only one at least as new as the newest applied
+// so far does
+constexpr bool newer_or_same(uint64_t packet_usec, uint64_t last_usec) {
+    return packet_usec != 0 && packet_usec >= last_usec;
 }
 
 }

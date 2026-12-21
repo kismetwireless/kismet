@@ -715,7 +715,7 @@ bool kis_ais_phy::process_ais_json(nlohmann::json& json, const std::shared_ptr<k
 
     // AIS stations report their own position; it's their reported location
     if (d.lat.has_value() && d.lon.has_value()) {
-        double heading = 0;
+        std::optional<double> heading;
         if (d.heading.has_value())
             heading = *d.heading;
         else if (d.cog.has_value())

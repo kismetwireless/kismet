@@ -30,8 +30,10 @@
 
 #include <algorithm>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <map>
@@ -175,6 +177,7 @@ public:
         alt = src->alt;
         speed = src->speed;
         heading = src->heading;
+        heading_valid = src->heading_valid;
         magheading = src->magheading;
         precision = src->precision;
         fix = src->fix;
@@ -195,6 +198,7 @@ public:
         alt = src.alt;
         speed = src.speed;
         heading = src.heading;
+        heading_valid = src.heading_valid;
         magheading = src.magheading;
         precision = src.precision;
         fix = src.fix;
@@ -210,6 +214,7 @@ public:
         merge_flags = 0;
 
         lat = lon = alt = speed = heading = magheading = 0;
+        heading_valid = false;
         precision = 0;
         fix = 0;
         tv.tv_sec = 0;
@@ -230,21 +235,27 @@ public:
 
     // A position reported by the device itself (ADS-B, AIS, Remote ID...),
     // starting clean so nothing from an earlier fix is left over.  A fix of
-    // 0 means 3d if there's an altitude, else 2d.
+    // 0 means 3d if there's an altitude, else 2d.  No heading leaves it unknown.
     void set_reported(double in_lat, double in_lon, double in_alt, double in_speed,
-            double in_heading, int in_fix, const struct timeval& in_tv) {
+            std::optional<double> in_heading, int in_fix, const struct timeval& in_tv) {
         reset();
         lat = in_lat;
         lon = in_lon;
         alt = in_alt;
         speed = in_speed;
-        heading = in_heading;
+        heading = in_heading.value_or(0);
+        heading_valid = in_heading.has_value();
         fix = in_fix != 0 ? in_fix : (in_alt != 0 ? 3 : 2);
         tv = in_tv;
         // Altitude or speed with no position yet (adsb sends them separately)
         // isn't a location
         gps_info_ok = in_lat != 0 || in_lon != 0;
     }
+
+    // A bare heading would always count as known: pass std::nullopt when it isn't
+    template <typename H>
+        requires std::is_arithmetic_v<H>
+    void set_reported(double, double, double, double, H, int, const struct timeval&) = delete;
 
     bool gps_info_ok;
 
@@ -254,6 +265,16 @@ public:
     double speed;
     double heading;
     double magheading;
+
+    // Set only by sources that know the heading; when false, heading is 0 and means unknown,
+    // not north
+    bool heading_valid;
+
+    std::optional<double> heading_if_valid() const {
+        if (heading_valid)
+            return heading;
+        return std::nullopt;
+    }
 
     // If we know it, how accurate our location is, in meters
     double precision;

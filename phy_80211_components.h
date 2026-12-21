@@ -1519,6 +1519,8 @@ protected:
 #define DOT11_DEVICE_TYPE_MBSSID            (1 << 9)
 // Sent 802.11 frames outside the context of a BSS (OCB, 802.11p / ITS-G5)
 #define DOT11_DEVICE_TYPE_OCB               (1 << 10)
+// Sent its own GeoNetworking packets over OCB (an ITS-G5 station; its.device)
+#define DOT11_DEVICE_TYPE_ITS               (1 << 11)
 
 // A BSS advertised in a transmitting AP's multiple BSSID element, with the checksum of
 // the IE tags it ends up with
