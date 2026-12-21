@@ -1517,6 +1517,8 @@ protected:
 #define DOT11_DEVICE_TYPE_PROBE_AP          (1 << 8)
 // Advertised in the multiple BSSID element of another AP's beacons or probe responses
 #define DOT11_DEVICE_TYPE_MBSSID            (1 << 9)
+// Sent 802.11 frames outside the context of a BSS (OCB, 802.11p / ITS-G5)
+#define DOT11_DEVICE_TYPE_OCB               (1 << 10)
 
 // A BSS advertised in a transmitting AP's multiple BSSID element, with the checksum of
 // the IE tags it ends up with

@@ -1597,10 +1597,86 @@ std::shared_ptr<kis_tracked_device_base>
     return device;
 }
 
+void device_tracker::update_device_radio(const std::shared_ptr<kis_tracked_device_base>& device,
+        const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags) {
+	if ((in_flags & UCD_UPDATE_FREQUENCIES)) {
+        bool set_channel = false;
+        bool set_freq = false;
+
+        if (in_pack->common_info.common_info_ok) {
+            if (!in_pack->common_info.channel.empty() && in_pack->common_info.channel != "0") {
+                set_channel = true;
+                device->set_channel(in_pack->common_info.channel);
+            }
+
+            // Any phy or source may hand over any value; the int cast needs it in range
+            if (freq_bounds::khz_valid(in_pack->common_info.freq_khz)) {
+                set_freq = true;
+                device->set_frequency(in_pack->common_info.freq_khz);
+                device->inc_frequency_count((int) in_pack->common_info.freq_khz);
+            }
+        }
+
+        if (in_pack->signal_info.data_ok) {
+            if (set_channel == false && !in_pack->signal_info.channel.empty() && in_pack->signal_info.channel != "0") {
+                device->set_channel(in_pack->signal_info.channel);
+            }
+
+            if (set_freq == false && freq_bounds::khz_valid(in_pack->signal_info.freq_khz)) {
+                device->set_frequency(in_pack->signal_info.freq_khz);
+                device->inc_frequency_count((int) in_pack->signal_info.freq_khz);
+            }
+
+            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
+            // device->get_signal_data()->append_signal(*sc, !ram_no_rrd, in_pack->ts.tv_sec);
+            device->get_signal_data()->append_signal(&in_pack->signal_info, &in_pack->gps_info,
+                    !ram_no_rrd, in_pack->ts.tv_sec, true);
+        }
+	}
+
+    if (((in_flags & UCD_UPDATE_LOCATION) ||
+         ((in_flags & UCD_UPDATE_EMPTY_LOCATION) && !device->has_location())) &&
+            in_pack->gps_info.gps_info_ok && (device_location_signal_threshold == 0 ||
+                !in_pack->signal_info.data_ok ||
+                in_pack->signal_info.signal_dbm >= device_location_signal_threshold)) {
+        update_location_set(device->get_location(), in_pack->gps_info, in_pack,
+                [&device]() { return device->get_location_cloud(); });
+    }
+}
+
+void device_tracker::update_device_seenby(const std::shared_ptr<kis_tracked_device_base>& device,
+        const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags) {
+    auto pack_datasrc = in_pack->fetch<packetchain_comp_datasource>(pack_comp_datasrc);
+
+	// Update seenby records for time, frequency, packets
+	if ((in_flags & UCD_UPDATE_SEENBY) && pack_datasrc != nullptr) {
+        double f = -1;
+
+        packinfo_sig_combo *sc = nullptr;
+
+        if (in_pack->signal_info.data_ok && freq_bounds::khz_valid(in_pack->signal_info.freq_khz))
+            f = in_pack->signal_info.freq_khz;
+
+        if (track_persource_history) {
+            // Only populate signal, frequency map, etc per-source if we're tracking that
+            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
+            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, f,
+                    &in_pack->signal_info, &in_pack->gps_info, !ram_no_rrd);
+        } else {
+            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, 0, nullptr, false);
+        }
+
+        if (map_seenby_views && !(in_flags & UCD_UPDATE_DEFER_VIEWS))
+            update_packet_views(device);
+
+        if (sc != nullptr)
+            delete(sc);
+	}
+}
+
 void device_tracker::update_common_device_locked(const std::shared_ptr<kis_tracked_device_base>& device,
         const mac_addr& in_mac, const std::shared_ptr<kis_packet>& in_pack,
         unsigned int in_flags, bool new_device) {
-    auto pack_datasrc = in_pack->fetch<packetchain_comp_datasource>(pack_comp_datasrc);
     auto pack_tags = in_pack->fetch<kis_devicetag_packetinfo>(pack_comp_devicetag);
 
     // Tag the packet with the base device
@@ -1701,49 +1777,7 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
         }
     }
 
-	if ((in_flags & UCD_UPDATE_FREQUENCIES)) {
-        bool set_channel = false;
-        bool set_freq = false;
-
-        if (in_pack->common_info.common_info_ok) {
-            if (!in_pack->common_info.channel.empty() && in_pack->common_info.channel != "0") {
-                set_channel = true;
-                device->set_channel(in_pack->common_info.channel);
-            }
-
-            // Any phy or source may hand over any value; the int cast needs it in range
-            if (freq_bounds::khz_valid(in_pack->common_info.freq_khz)) {
-                set_freq = true;
-                device->set_frequency(in_pack->common_info.freq_khz);
-                device->inc_frequency_count((int) in_pack->common_info.freq_khz);
-            }
-        }
-
-        if (in_pack->signal_info.data_ok) {
-            if (set_channel == false && !in_pack->signal_info.channel.empty() && in_pack->signal_info.channel != "0") {
-                device->set_channel(in_pack->signal_info.channel);
-            }
-
-            if (set_freq == false && freq_bounds::khz_valid(in_pack->signal_info.freq_khz)) {
-                device->set_frequency(in_pack->signal_info.freq_khz);
-                device->inc_frequency_count((int) in_pack->signal_info.freq_khz);
-            }
-
-            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
-            // device->get_signal_data()->append_signal(*sc, !ram_no_rrd, in_pack->ts.tv_sec);
-            device->get_signal_data()->append_signal(&in_pack->signal_info, &in_pack->gps_info,
-                    !ram_no_rrd, in_pack->ts.tv_sec, true);
-        }
-	}
-
-    if (((in_flags & UCD_UPDATE_LOCATION) ||
-         ((in_flags & UCD_UPDATE_EMPTY_LOCATION) && !device->has_location())) &&
-            in_pack->gps_info.gps_info_ok && (device_location_signal_threshold == 0 ||
-                !in_pack->signal_info.data_ok ||
-                in_pack->signal_info.signal_dbm >= device_location_signal_threshold)) {
-        update_location_set(device->get_location(), in_pack->gps_info, in_pack,
-                [&device]() { return device->get_location_cloud(); });
-    }
+    update_device_radio(device, in_pack, in_flags);
 
     // The device's own position is good however weakly it was heard, so the
     // signal threshold doesn't apply
@@ -1751,30 +1785,7 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
         update_reported_location(device, device->get_phyname(), in_pack);
     }
 
-	// Update seenby records for time, frequency, packets
-	if ((in_flags & UCD_UPDATE_SEENBY) && pack_datasrc != nullptr) {
-        double f = -1;
-
-        packinfo_sig_combo *sc = nullptr;
-
-        if (in_pack->signal_info.data_ok && freq_bounds::khz_valid(in_pack->signal_info.freq_khz))
-            f = in_pack->signal_info.freq_khz;
-
-        if (track_persource_history) {
-            // Only populate signal, frequency map, etc per-source if we're tracking that
-            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
-            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, f,
-                    &in_pack->signal_info, &in_pack->gps_info, !ram_no_rrd);
-        } else {
-            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, 0, nullptr, false);
-        }
-
-        if (map_seenby_views && !(in_flags & UCD_UPDATE_DEFER_VIEWS))
-            update_packet_views(device);
-
-        if (sc != nullptr)
-            delete(sc);
-	}
+    update_device_seenby(device, in_pack, in_flags);
 
     if (in_pack->common_info.common_info_ok)
         device->add_basic_crypt(in_pack->common_info.basic_crypt_set);

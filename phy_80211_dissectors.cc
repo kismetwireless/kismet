@@ -39,6 +39,7 @@
 #include "endian_magic.h"
 #include "phy_80211.h"
 #include "phy_80211_cut_frame.h"
+#include "phy_80211_its.h"
 #include "phy_80211_packetsignatures.h"
 #include "packetchain.h"
 #include "alertracker.h"
@@ -1454,6 +1455,32 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
                 break;
 
+            case dot11_its::mgmt_subtype_timing_advertisement:
+                // Only OCB Timing Advertisements are classified; any other subtype 6 frame is
+                // left unknown with no addresses, as before
+                if (!dot11_its::is_ocb(fc.type(), fc.subtype(), fc.to_ds(), fc.from_ds(),
+                            std::span<const uint8_t>(addr2, PHY80211_MAC_LEN))) {
+                    packinfo->subtype = packet_sub_unknown;
+                    break;
+                }
+
+                if (chunk->length() < mgmt_hdr + dot11_its::timing_advertisement_fixed_len) {
+                    packinfo->corrupt = 1;
+                    in_pack->insert(pack_comp_80211, packinfo);
+                    return 0;
+                }
+
+                // The capability field isn't read: the IBSS bit would make an OCB station ad-hoc
+                packinfo->header_offset = mgmt_hdr + dot11_its::timing_advertisement_fixed_len;
+
+                packinfo->subtype = packet_sub_timing_advertisement;
+                packinfo->ocb = true;
+
+                packinfo->dest_mac = mac_addr(addr0, PHY80211_MAC_LEN);
+                packinfo->source_mac = mac_addr(addr1, PHY80211_MAC_LEN);
+                packinfo->bssid_mac = mac_addr(addr2, PHY80211_MAC_LEN);
+                break;
+
             case 8:
                 if (chunk->length() < mgmt_hdr + dot11_fixed_parameters::wire_len) {
                     packinfo->corrupt = 1;
@@ -1869,6 +1896,9 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
 
             if (packinfo->bssid_mac.longmac == 0)
                 packinfo->bssid_mac = packinfo->source_mac;
+
+            packinfo->ocb = dot11_its::is_ocb(fc.type(), fc.subtype(), fc.to_ds(), fc.from_ds(),
+                    std::span<const uint8_t>(addr2, PHY80211_MAC_LEN));
 
             break;
         case distrib_from:

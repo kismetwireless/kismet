@@ -61,6 +61,7 @@ kis_wiglecsv_logfile::kis_wiglecsv_logfile(shared_log_builder in_builder) :
     auto packetchain = Globalreg::fetch_mandatory_global_as<packet_chain>();
 
 	pack_comp_device = packetchain->register_packet_component("DEVICE");
+    pack_comp_80211 = packetchain->register_packet_component("PHY80211");
 
     throttle_seconds =
         Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.wiglecsv.throttle", 1);
@@ -273,6 +274,14 @@ int kis_wiglecsv_logfile::packet_handler(CHAINCALL_PARMS) {
     // Ignore all but management packets; we don't wigle-log data frames
     if (in_pack->common_info.type != packet_basic_mgmt)
         return 1;
+
+    // OCB stations (802.11p Timing Advertisements) aren't networks WiGLE takes, and the sender's
+    // address may be any device's
+    if (in_pack->common_info.phyid == wigle->dot11_phy->fetch_phy_id()) {
+        const auto dot11info = in_pack->fetch<dot11_packinfo>(wigle->pack_comp_80211);
+        if (dot11info != nullptr && dot11info->ocb)
+            return 1;
+    }
 
     // Find the record for the origin device; the cell phy files its cell under dest
     auto d_k = devs->devrefs.find(in_pack->common_info.source);

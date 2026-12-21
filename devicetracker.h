@@ -223,6 +223,17 @@ public:
     void update_reported_location(const std::shared_ptr<kis_tracked_device_base>& device,
             const std::string& kind, const std::shared_ptr<kis_packet>& in_pack);
 
+    // The UCD_UPDATE_FREQUENCIES (signal, frequency, channel) and UCD_UPDATE_LOCATION /
+    // _EMPTY_LOCATION parts of update_common_device, for a phy that decides them only once it
+    // holds the device; the caller holds the device lock
+    void update_device_radio(const std::shared_ptr<kis_tracked_device_base>& device,
+            const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags);
+
+    // The UCD_UPDATE_SEENBY part (per-source counts, and with per-source stats the signal,
+    // frequency and position), likewise; UCD_UPDATE_DEFER_VIEWS skips the view update
+    void update_device_seenby(const std::shared_ptr<kis_tracked_device_base>& device,
+            const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags);
+
     void set_range_tracker(range_tracker *rt) {
         range.store(rt, std::memory_order_release);
     }

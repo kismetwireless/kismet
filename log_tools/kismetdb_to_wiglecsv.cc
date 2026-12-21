@@ -47,6 +47,7 @@
 #include "fmt.h"
 #include "freq_bounds.h"
 #include "packet_ieee80211.h"
+#include "phy_80211_its.h"
 #include "phy_cell_decisions.h"
 #include "version.h"
 #include "wiglecsv_crypt.h"
@@ -117,6 +118,22 @@ std::string device_string(const nlohmann::json& dev, const char *field) {
         return t->get<std::string>();
 
     return "";
+}
+
+// The dlt and packet columns of a packets row hold an OCB (802.11p) frame; a row with its
+// packet stripped or of another link type counts as not OCB
+static bool stored_frame_is_ocb(const std::shared_ptr<sqlite3_stmt>& row, unsigned int dlt_column) {
+    const auto dlt = kissqlite3::sqlite3_column_as<unsigned int>(row, dlt_column);
+    const auto blob = static_cast<const uint8_t *>(sqlite3_column_blob(row.get(), dlt_column + 1));
+    const int len = sqlite3_column_bytes(row.get(), dlt_column + 1);
+
+    if (blob == nullptr || len <= 0)
+        return false;
+
+    const auto frame = dot11_its::dot11_in_link(dlt,
+            std::span<const uint8_t>(blob, static_cast<size_t>(len)));
+
+    return dot11_its::frame_is_ocb(frame);
 }
 
 // A Bluetooth phy device record which holds an LE location tracker or Apple Continuity
@@ -610,11 +627,13 @@ int main(int argc, char *argv[]) {
 
     if (db_version < 5) {
         packet_fields = std::list<std::string>{"ts_sec", "sourcemac", "phyname", "lat", "lon",
-            "signal", "frequency"};
+            "signal", "frequency", "dlt", "packet"};
     } else {
         packet_fields = std::list<std::string>{"ts_sec", "sourcemac", "phyname", "lat", "lon",
-            "signal", "frequency", "alt", "speed"};
+            "signal", "frequency", "alt", "speed", "dlt", "packet"};
     }
+
+    const unsigned int dlt_column = db_version < 5 ? 7 : 9;
 
     std::list<std::string> bt_fields;
     switch (db_version) {
@@ -750,6 +769,11 @@ int main(int argc, char *argv[]) {
         auto phy = sqlite3_column_as<std::string>(p, 2);
 
         if (!wiglecsv_valid_mac(sourcemac))
+            continue;
+
+        // OCB frames (802.11p) are skipped, as by the live log: they aren't networks, and the
+        // sender's address may be any AP's
+        if (stored_frame_is_ocb(p, dlt_column))
             continue;
 
         double lat = 0, lon = 0, alt = 0;

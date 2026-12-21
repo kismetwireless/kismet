@@ -290,6 +290,7 @@ class dot11_packinfo : public packet_component {
             owe_assoc_reported = false;
             ids_unprot_ethertype.reset();
             ids_four_addr_eapol = false;
+            ocb = false;
         }
 
         // Corrupt 802.11 frame
@@ -476,6 +477,8 @@ class dot11_packinfo : public packet_component {
         std::optional<uint16_t> ids_unprot_ethertype;
         // The frame alone qualifies for FOURADDREAPOL; the classifier picks its severity
         bool ids_four_addr_eapol = false;
+        // Sent outside the context of a BSS (OCB, 802.11p): see dot11_its::is_ocb
+        bool ocb = false;
 };
 
 class packet_filter_mac_addr;
@@ -892,6 +895,24 @@ protected:
     void handle_duplicate_data(const std::shared_ptr<kis_packet>& in_pack,
             const dot11_packinfo *dot11info);
 
+    // The transmitter of an OCB frame, locked by the caller: an OCB station with the frame's
+    // signal, frequency, location and seen-by, unless dot11_its::ocb_allowed refuses it (then
+    // nothing changes); view_flags is UCD_UPDATE_DEFER_VIEWS when the caller updates the views
+    void handle_ocb_source(const std::shared_ptr<kis_tracked_device_base>& dev,
+            const std::shared_ptr<dot11_tracked_device>& dot11,
+            const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            unsigned int view_flags);
+
+    // A duplicate OCB data frame or Timing Advertisement: the same guard decides whether its
+    // signal and seen-by go to the existing source device; called with no device locks held
+    void handle_ocb_duplicate(const std::shared_ptr<kis_packet>& in_pack,
+            const dot11_packinfo *dot11info);
+
+    // The receiver of a unicast OCB frame, locked by the caller: an OCB station too, under the
+    // same guard, without the frame's signal
+    void handle_ocb_dest(const std::shared_ptr<kis_tracked_device_base>& dev,
+            const std::shared_ptr<dot11_tracked_device>& dot11);
+
     // Count control frames on the known devices they name, and the stations an AP is
     // seen with only in control frames; a duplicate only refreshes inferred clients.
     // Called with no device locks held
@@ -1195,6 +1216,7 @@ protected:
     device_display_type devtype_wds_ap;
     device_display_type devtype_bridged;
     device_display_type devtype_device;
+    device_display_type devtype_ocb;
 
     std::shared_ptr<dot11_tracked_device> dot11_builder;
 
