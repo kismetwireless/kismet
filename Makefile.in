@@ -578,6 +578,12 @@ TEST_FLOW_RATES_O = \
 	test/ethernet/flow_rates_test.cc.o \
 	kis_l3_parse.cc.o wired_flow_tracker.cc.o wired_flow_history.cc.o
 
+# ITS-G5 GeoNetworking parser tests and the seeded run of its fuzz harness; built on request
+TEST_ITS_GEONET = test/its/its_geonet_test
+TEST_ITS_GEONET_O = test/its/its_geonet_test.cc.o its_geonet.cc.o
+TEST_ITS_GEONET_FUZZ = test/its/its_geonet_fuzz
+TEST_ITS_GEONET_FUZZ_O = test/its/its_geonet_fuzz.cc.o its_geonet.cc.o
+
 # The wired/Wi-Fi record linking graph tests; built on request
 TEST_ENTITY = test/entity/graph_test
 TEST_ENTITY_O = \
@@ -1213,6 +1219,12 @@ $(TEST_FLOW_HISTORY):	$(TEST_FLOW_HISTORY_O)
 
 $(TEST_FLOW_RATES):	$(TEST_FLOW_RATES_O)
 	$(LD) $(LDFLAGS) -o $(TEST_FLOW_RATES) $(TEST_FLOW_RATES_O) $(CXXLIBS)
+
+$(TEST_ITS_GEONET):	$(TEST_ITS_GEONET_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_GEONET_O) $(CXXLIBS)
+
+$(TEST_ITS_GEONET_FUZZ):	$(TEST_ITS_GEONET_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_GEONET_FUZZ_O) $(CXXLIBS)
 
 $(TEST_ENTITY):	$(TEST_ENTITY_O)
 	$(LD) $(LDFLAGS) -o $(TEST_ENTITY) $(TEST_ENTITY_O) $(CXXLIBS)
@@ -2039,6 +2051,7 @@ clean: all-plugins-clean depclean
 		$(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_FUZZ) \
 		$(TEST_ALERT_CONFIG_API)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
+	@-rm -f test/its/*.o $(TEST_ITS_GEONET) $(TEST_ITS_GEONET_FUZZ)
 	@-rm -f test/json_adapter/*.o $(TEST_JSON_ADAPTER)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2) $(TEST_RRD_BENCH)
 	@-rm -f test/log_disk/*.o $(TEST_LOG_DISK)
