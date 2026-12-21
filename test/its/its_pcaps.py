@@ -1,8 +1,8 @@
 # Test pcaps for ITS-G5 stations (its_run.sh): GeoNetworking CAM and DENM packets (UPER bodies
 # from gen_uper.py) in 802.11 OCB frames, plain and in a signed 1609.2 envelope, over radiotap at
 # 5900 MHz and as raw 802.11 with an FCS (DLT 105); older and undecodable CAMs and DENMs; a
-# station relaying another's packet; and OCB frames claiming an AP's and a client's addresses,
-# after them ("forged") or before them ("forgefirst").
+# station relaying another's packet; a station typed only by its own DENMs; and OCB frames
+# claiming an AP's and a client's addresses, after them ("forged") or before them ("forgefirst").
 # Usage: its_pcaps.py its|forged|forgefirst <outdir>
 # Writes <scenario>-0.pcap and <scenario>-fcs-0.pcap (read at full speed) and <scenario>-1.pcap
 # (read throttled, so it follows every frame of the first ones).
@@ -21,6 +21,7 @@ C = mac("02:00:00:00:4b:03")     # roadside unit, DENMs, raw 802.11 with FCS
 R = mac("02:00:00:00:4b:04")     # its own CAMs, then relays O's packets
 O = mac("02:00:00:00:4b:05")     # originator of relayed packets; never transmits
 R2 = mac("02:00:00:00:4b:06")    # relays only
+D = mac("02:00:00:00:4b:07")     # unknown GN type, DENMs of its own, then one it repeats for O
 AP = mac("02:00:00:00:4b:21")
 CL = mac("06:00:00:00:4b:22")
 T0 = 1_790_000_000
@@ -37,6 +38,7 @@ POS = {
     C: dict(lat=deg(-32.0), lon=deg(-142.0), speed=0, heading=0, station_type=15),
     R: dict(lat=deg(-33.0), lon=deg(-143.0), speed=2000, heading=1800, station_type=6),
     O: dict(lat=deg(-35.0), lon=deg(-150.0), speed=100, heading=100, station_type=5),
+    D: dict(lat=deg(-34.0), lon=deg(-144.0), speed=0, heading=0, station_type=0),
     AP: dict(lat=deg(-40.0), lon=deg(-160.0), speed=0, heading=0, station_type=15),
     CL: dict(lat=deg(-41.0), lon=deg(-161.0), speed=0, heading=0, station_type=5),
 }
@@ -53,8 +55,10 @@ def ocb(tx, llc, seq):
 
 # ITS station ids (ItsPduHeader) and CAM altitudes (cm; 800001 is unavailable)
 IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, O: 0xe0000005, AP: 0xf0000021,
-        CL: 0xf0000022}
-ALT = {A: 12345, B: 800001, C: 0, R: 50000, O: 0, AP: 0, CL: 0}
+        CL: 0xf0000022, D: 0x90000007}
+ALT = {A: 12345, B: 800001, C: 0, R: 50000, O: 0, AP: 0, CL: 0, D: 0}
+# DENM management stationType where it isn't the SO PV's
+DENM_ST = {D: 10}
 
 # DENM event position (degrees): not where any station is
 EVENT = (-32.5, -142.5)
@@ -67,11 +71,12 @@ def cam_body(tx, station=None, **kw):
             heading=min(p["heading"], 3601), speed=abs(p["speed"]), **kw)
     return bytes.fromhex(v["pdu"])
 
-def denm_body(tx, seq=0, cause=2, subcause=3):
+def denm_body(tx, seq=0, cause=2, subcause=3, originator=None):
     pos = u.pos(lat=deg(EVENT[0]), lon=deg(EVENT[1]), altitude=0)
-    v = u.denm("x", station=IDS[tx], action_station=IDS[tx], seq=seq, detection=DETECTION + seq,
-            reference=DETECTION + seq + 1, p=pos, st=POS[tx]["station_type"], cause=cause,
-            subcause=subcause, situation=True)
+    orig = originator or tx
+    v = u.denm("x", station=IDS[tx], action_station=IDS[orig], seq=seq, detection=DETECTION + seq,
+            reference=DETECTION + seq + 1, p=pos, st=DENM_ST.get(orig, POS[orig]["station_type"]),
+            cause=cause, subcause=subcause, situation=True)
     return bytes.fromhex(v["pdu"])
 
 def gn(tx, origin=None, port=2001, sec=None, ht=5, hst=0, rhl=1, mhl=1, body=None, **kw):
@@ -104,6 +109,12 @@ def build(name):
             # R and R2 relay O's GeoBroadcast (two hops left of three)
             f.append((t + 30_000, OCB_MHZ, -65, ocb(R, gn(R, origin=O, port=2002, ht=4, mhl=3), 100 + i)))
             f.append((t + 40_000, OCB_MHZ, -70, ocb(R2, gn(R2, origin=O, port=2002, ht=4, mhl=3), i)))
+        # D: an unknown GN type; its own DENMs name its type, then a newer one it repeats for O
+        # (O's actionId and type) changes nothing
+        for i in range(3):
+            f.append((1_050_000 + i * 100_000, OCB_MHZ, -60, ocb(D, gn(D, port=2002,
+                    body=denm_body(D, seq=i)), i)))
+        f.append((1_950_000, OCB_MHZ, -60, ocb(D, gn(D, port=2002, body=denm_body(D, seq=3, originator=O)), 3)))
         # C: raw 802.11 with an FCS; DENMs from a roadside unit, heading north
         fcs = []
         for i in range(5):

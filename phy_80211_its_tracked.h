@@ -162,6 +162,7 @@ public:
         tracker_component(in_id) {
         register_fields();
         reserve_fields(e);
+        type_source = dot11_its::station_type_source_from_name(get_station_type_source());
     }
 
     dot11_its_station(const dot11_its_station *p) :
@@ -169,6 +170,7 @@ public:
         __ImportField(last_time, p);
         __ImportField(station_type, p);
         __ImportField(station_type_name, p);
+        __ImportField(station_type_source, p);
         __ImportField(gn_mid, p);
         __ImportField(gn_manual, p);
         __ImportField(gn_packets, p);
@@ -204,6 +206,7 @@ public:
     __Proxy(last_time, uint64_t, uint64_t, uint64_t, last_time);
     __Proxy(station_type, uint8_t, uint8_t, uint8_t, station_type);
     __Proxy(station_type_name, std::string, std::string, std::string, station_type_name);
+    __Proxy(station_type_source, std::string, std::string, std::string, station_type_source);
     __Proxy(gn_mid, mac_addr, mac_addr, mac_addr, gn_mid);
     __Proxy(gn_manual, uint8_t, uint8_t, uint8_t, gn_manual);
 
@@ -253,6 +256,9 @@ public:
     // packet sets them
     uint64_t last_usec = 0;
 
+    // station_type_source as stored, for the precedence check without a string compare
+    dot11_its::station_type_source type_source = dot11_its::station_type_source::none;
+
 protected:
     virtual void register_fields() override {
         tracker_component::register_fields();
@@ -261,9 +267,12 @@ protected:
                 &last_time);
         station_id_id = register_dynamic_field("its.device.station_id",
                 "ITS-S station id (ItsPduHeader of the station's CAMs)", &station_id);
-        register_field("its.device.station_type", "ITS-S station type (CAM basic container, else GN address)",
-                &station_type);
+        register_field("its.device.station_type",
+                "ITS-S station type (CAM basic container, else a DENM the station originated, else GN address; "
+                "an unknown type never replaces a known one)", &station_type);
         register_field("its.device.station_type_name", "ITS-S station type name", &station_type_name);
+        register_field("its.device.station_type_source", "where the station type came from (cam, denm, gn)",
+                &station_type_source);
         register_field("its.device.gn_mid", "GN address MID", &gn_mid);
         register_field("its.device.gn_manual", "GN address manually configured", &gn_manual);
         register_field("its.device.gn_packets", "GeoNetworking packets sent", &gn_packets);
@@ -290,6 +299,7 @@ protected:
     std::shared_ptr<tracker_element_uint64> last_time;
     std::shared_ptr<tracker_element_uint8> station_type;
     std::shared_ptr<tracker_element_string> station_type_name;
+    std::shared_ptr<tracker_element_string> station_type_source;
     std::shared_ptr<tracker_element_mac_addr> gn_mid;
     std::shared_ptr<tracker_element_uint8> gn_manual;
     std::shared_ptr<tracker_element_uint64> gn_packets;

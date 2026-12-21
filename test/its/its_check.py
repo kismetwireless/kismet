@@ -12,13 +12,15 @@ BASIC_AP, BASIC_CLIENT, BASIC_PEER = 1, 2, 8
 
 A, B, C = "02:00:00:00:4B:01", "02:00:00:00:4B:02", "02:00:00:00:4B:03"
 R, O, R2 = "02:00:00:00:4B:04", "02:00:00:00:4B:05", "02:00:00:00:4B:06"
+D = "02:00:00:00:4B:07"
 AP, CL = "02:00:00:00:4B:21", "06:00:00:00:4B:22"
 
 SERVER_ALERTS = {"GLOBALHTTPDUSER", "LOGDISABLED"}
 # kismet.gps in its_run.sh's logged scenarios
 CAPTURE_POS = (-29.0, -139.0)
 
-ITS_FIELDS = ["last_time", "station_id", "station_type", "station_type_name", "gn_mid", "gn_manual",
+ITS_FIELDS = ["last_time", "station_id", "station_type", "station_type_name", "station_type_source", "gn_mid",
+    "gn_manual",
     "gn_packets", "secured_packets", "undecoded_secured", "forwarded_packets", "parse_errors", "cam_packets",
     "denm_packets", "mapem_packets", "spatem_packets", "ivim_packets", "cpm_packets", "vam_packets",
     "other_packets"]
@@ -187,20 +189,24 @@ def check(scenario, d, logs):
         # CAM port, a CAM cut short); the older ones count but don't move or retype it
         its_station(A, 13, 5, -30.0, -140.0, 50.004, 90.0, alt=123.45, station_id=IDS[A], cam_packets=13,
                 undecoded_secured=1, secured_packets=0, forwarded_packets=0, parse_errors=2,
-                station_type_name="passenger car")
+                station_type_name="passenger car", station_type_source="cam")
         # B: signed CAMs, heading out of range (unknown), reversing, altitude unavailable
         its_station(B, 10, 5, -31.0, -141.0, 18.0, None, station_id=IDS[B], cam_packets=10,
-                secured_packets=10, parse_errors=0)
+                secured_packets=10, parse_errors=0, station_type_source="cam")
         # C: DENMs from a roadside unit, raw 802.11 with an FCS, heading north; no CAM, so no
-        # station id; the newest DENM shown, the older one with another cause only counted, and
-        # its event position isn't C's
+        # station id and its type from its DENMs; the newest DENM shown, the older one with
+        # another cause only counted, and its event position isn't C's
         its_station(C, 6, 15, -32.0, -142.0, 0.0, 0.0, denm=True, denm_packets=6, cam_packets=0,
-                parse_errors=0, station_type_name="roadside unit")
+                parse_errors=0, station_type_name="roadside unit", station_type_source="denm")
         last_denm(C, 4, 2, 3)
         # R: its own CAMs at its own position (the last one out of range moves nothing); O's
         # packets, DENMs, only counted
         its_station(R, 21, 6, -33.0, -143.0, 72.0, 180.0, alt=500.0, station_id=IDS[R], cam_packets=11,
-                denm_packets=0, forwarded_packets=10, parse_errors=0)
+                denm_packets=0, forwarded_packets=10, parse_errors=0, station_type_source="cam")
+        # D: GN type unknown; typed by its own DENMs, and neither its unknown GN type nor the
+        # newer DENM it repeats for O changes that
+        its_station(D, 4, 10, -34.0, -144.0, 0.0, 0.0, denm=True, denm_packets=4, cam_packets=0,
+                parse_errors=0, station_type_name="special vehicle", station_type_source="denm")
         ocb_only(R2)
         expect(O, "devices", len(bymac.get(O, [])), 0)
         expect("alerts", "OCB spoof", len(spoof), 0)
@@ -210,7 +216,7 @@ def check(scenario, d, logs):
             expect("view", "code", view["code"], 404)
         else:
             vm = sorted(x["kismet.device.base.macaddr"].upper() for x in view["body"] or [])
-            expect("view", "members", vm, sorted([A, B, C, R]))
+            expect("view", "members", vm, sorted([A, B, C, R, D]))
 
         # Field paths through its.device and device rules over each field
         fa = [x for x in p["fields"]["body"] or [] if x.get("kismet.device.base.macaddr", "").upper() == A]
@@ -239,7 +245,7 @@ def check(scenario, d, logs):
             expect("denm rules", f, rules.get("matches", {}).get("d_" + f), True)
 
     elif scenario in ("hidedata", "nodecode"):
-        for m in (A, B, C, R, R2):
+        for m in (A, B, C, R, R2, D):
             ocb_only(m)
         expect(O, "devices", len(bymac.get(O, [])), 0)
         expect("view", "code", view["code"], 404)
@@ -297,8 +303,10 @@ def check(scenario, d, logs):
                 A: {(-30.0, -140.0, 90.0)},
                 B: {(-31.0, -141.0, 0.0)},
                 C: {(-32.0, -142.0, 0.0)},
-                R: {(-33.0, -143.0, 180.0)}},
-            {A: (-30.0, -140.0), B: (-31.0, -141.0), C: (-32.0, -142.0), R: (-33.0, -143.0)})
+                R: {(-33.0, -143.0, 180.0)},
+                D: {(-34.0, -144.0, 0.0)}},
+            {A: (-30.0, -140.0), B: (-31.0, -141.0), C: (-32.0, -142.0), R: (-33.0, -143.0),
+                D: (-34.0, -144.0)})
     elif scenario == "forged":
         # The forged positions reach no row or export: the AP and client stay where the
         # capture GPS saw them (the exports name an AP by its SSID)
@@ -351,7 +359,7 @@ def check_logs(logs, errors, expect_rows, want):
             errors.append("%s CSV: no WiGLE header" % name)
             continue
         for row in csv.reader(io.StringIO("\n".join(lines[2:]))):
-            if row and row[0].upper() in (A, B, C, R, R2):
+            if row and row[0].upper() in (A, B, C, R, R2, D):
                 errors.append("%s CSV: row for %s" % (name, row[0]))
 
     # KML and GPX place each ITS station at the position it reported, others where they were seen
