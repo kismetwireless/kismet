@@ -35,6 +35,16 @@ IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, AP: 0xf000002
 DETECTION = 0x0123456789
 EVENT = (-32.5, -142.5)
 
+# The device type an ITS station shows for its station type (phy_80211_its.h device_kind_of)
+def its_type(st):
+    if st in (1, 2, 12, 13):
+        return "ITS VRU"
+    if 3 <= st <= 11 or st == 14:
+        return "ITS Vehicle"
+    if st == 15:
+        return "ITS Roadside Unit"
+    return "ITS Station"
+
 def strict_json(raw):
     def bad_const(c): raise ValueError("non-JSON constant " + c)
     return json.loads(raw.decode("utf-8", "strict"), parse_constant=bad_const)
@@ -116,7 +126,7 @@ def check(scenario, d, logs):
         dv = dev(m)
         if dv is None:
             return None
-        expect(m, "type", dv["kismet.device.base.type"], "ITS Station")
+        expect(m, "type", dv["kismet.device.base.type"], its_type(st))
         expect(m, "basic", dv["kismet.device.base.basic_type_set"], BASIC_PEER)
         expect(m, "its bit", bool(typeset(dv) & ITS_BIT), True)
         expect(m, "ocb bit", bool(typeset(dv) & OCB_BIT), True)
@@ -203,9 +213,9 @@ def check(scenario, d, logs):
         # packets, DENMs, only counted
         its_station(R, 21, 6, -33.0, -143.0, 72.0, 180.0, alt=500.0, station_id=IDS[R], cam_packets=11,
                 denm_packets=0, forwarded_packets=10, parse_errors=0, station_type_source="cam")
-        # D: GN type unknown; typed by its own DENMs, and neither its unknown GN type nor the
-        # newer DENM it repeats for O changes that
-        its_station(D, 4, 10, -34.0, -144.0, 0.0, 0.0, denm=True, denm_packets=4, cam_packets=0,
+        # D: a roadside unit by its first packet's GN address; retyped (an ITS Vehicle) by its
+        # own DENMs, and neither its unknown GN type nor the newer DENM it repeats for O changes that
+        its_station(D, 5, 10, -34.0, -144.0, 0.0, 0.0, denm=True, denm_packets=4, other_packets=1, cam_packets=0,
                 parse_errors=0, station_type_name="special vehicle", station_type_source="denm")
         ocb_only(R2)
         expect(O, "devices", len(bymac.get(O, [])), 0)

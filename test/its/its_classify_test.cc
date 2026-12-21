@@ -1,7 +1,7 @@
 /* Tests for the OCB (802.11p) frame and device decisions (phy_80211_its.h): which frames are
  * sent outside a BSS, which devices an OCB frame may show as an OCB station and which roles the
- * spoof alert names, and the ITS station values (message kinds, station type names and which
- * source sets the type, reported position units).  The replays are ocb_run.sh and its_run.sh.
+ * spoof alert names, and the ITS station values (message kinds, station type names, the device
+ * type each station type shows and which source sets the type, reported position units).  The replays are ocb_run.sh and its_run.sh.
  *
  *   make test/its/its_classify_test && test/its/its_classify_test
  */
@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 #include "phy_80211_its.h"
@@ -285,6 +286,41 @@ static void test_messages() {
     for (unsigned int st = 0; st < 16; st++)
         CHECK(!station_type_name(static_cast<uint8_t>(st)).empty() &&
                 station_type_name(static_cast<uint8_t>(st)) != "reserved");
+}
+
+static_assert(device_kind_of(15) == device_kind::roadside);
+static_assert(device_kind_name(device_kind::station) == "ITS Station");
+
+static void test_device_kinds() {
+    const std::pair<uint8_t, device_kind> want[] = {
+        {0, device_kind::station}, {1, device_kind::vru}, {2, device_kind::vru},
+        {3, device_kind::vehicle}, {4, device_kind::vehicle}, {5, device_kind::vehicle},
+        {6, device_kind::vehicle}, {7, device_kind::vehicle}, {8, device_kind::vehicle},
+        {9, device_kind::vehicle}, {10, device_kind::vehicle}, {11, device_kind::vehicle},
+        {12, device_kind::vru}, {13, device_kind::vru}, {14, device_kind::vehicle},
+        {15, device_kind::roadside},
+    };
+    static_assert(std::size(want) == 16);
+
+    for (const auto& [st, k] : want)
+        CHECK(device_kind_of(st) == k);
+
+    // Reserved types show as a plain ITS station
+    for (unsigned int st = 16; st < 256; st++)
+        CHECK(device_kind_of(static_cast<uint8_t>(st)) == device_kind::station);
+
+    CHECK(device_kind_name(device_kind::station) == "ITS Station");
+    CHECK(device_kind_name(device_kind::vehicle) == "ITS Vehicle");
+    CHECK(device_kind_name(device_kind::vru) == "ITS VRU");
+    CHECK(device_kind_name(device_kind::roadside) == "ITS Roadside Unit");
+
+    // Every kind indexes the phy's type table and has its own name
+    constexpr uint8_t sample[device_kind_count] = {0, 5, 1, 15};
+    for (size_t a = 0; a < device_kind_count; a++) {
+        CHECK(static_cast<size_t>(device_kind_of(sample[a])) == a);
+        for (size_t b = a + 1; b < device_kind_count; b++)
+            CHECK(device_kind_name(static_cast<device_kind>(a)) != device_kind_name(static_cast<device_kind>(b)));
+    }
 }
 
 static bool near(double a, double b) {
@@ -616,6 +652,7 @@ int main() {
     test_stored_frames();
     test_claimed_roles();
     test_messages();
+    test_device_kinds();
     test_position();
     test_pdu_values();
     test_summarize();

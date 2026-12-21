@@ -6460,7 +6460,7 @@ void kis_80211_phy::handle_ocb_source(const std::shared_ptr<kis_tracked_device_b
     }
 
     dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
-    // "ITS Station" stays once the station's own GeoNetworking packet decoded
+    // An ITS type stays once the station's own GeoNetworking packet decoded
     if (!dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ITS))
         dev->set_display_type_ifonly(devtype_ocb, KIS_DEVICE_BASICTYPE_PEER);
     dot11->bitset_type_set(DOT11_DEVICE_TYPE_OCB);

@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <string>
 #include <string_view>
@@ -1290,7 +1291,8 @@ protected:
     int pack_comp_its = -1;
     int its_device_entry_id = -1;
     std::shared_ptr<dot11_its_station> its_builder;
-    device_display_type devtype_its;
+    // Indexed by dot11_its::device_kind
+    std::array<device_display_type, dot11_its::device_kind_count> devtype_its;
     bool its_decode = false;
     bool its_reported_location = false;
     std::shared_ptr<device_tracker_view> its_view;

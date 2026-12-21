@@ -109,8 +109,10 @@ def build(name):
             # R and R2 relay O's GeoBroadcast (two hops left of three)
             f.append((t + 30_000, OCB_MHZ, -65, ocb(R, gn(R, origin=O, port=2002, ht=4, mhl=3), 100 + i)))
             f.append((t + 40_000, OCB_MHZ, -70, ocb(R2, gn(R2, origin=O, port=2002, ht=4, mhl=3), i)))
-        # D: an unknown GN type; its own DENMs name its type, then a newer one it repeats for O
-        # (O's actionId and type) changes nothing
+        # D: first a packet on another port whose GN address says roadside unit; then an unknown
+        # GN type, and its own DENMs name its type (a vehicle), which a newer one it repeats for O
+        # (O's actionId and type) doesn't change
+        f.append((1_040_000, OCB_MHZ, -60, ocb(D, gn(D, port=2010, station_type=15, body=bytes(8)), 8)))
         for i in range(3):
             f.append((1_050_000 + i * 100_000, OCB_MHZ, -60, ocb(D, gn(D, port=2002,
                     body=denm_body(D, seq=i)), i)))
@@ -128,8 +130,8 @@ def build(name):
         enc = bytearray(gn(A, sec="signed"))
         enc[8 + 5] = 0x82
         later.append((2_500_000, OCB_MHZ, -55, ocb(A, bytes(enc), 60)))
-        later.append((0, OCB_MHZ, -55, ocb(A, gn(A, station_type=8, lat=deg(-20.0),
-                body=cam_body(A, station=0xa0000099, station_type=8, lat=deg(-20.0))), 61)))
+        later.append((0, OCB_MHZ, -55, ocb(A, gn(A, station_type=15, lat=deg(-20.0),
+                body=cam_body(A, station=0xa0000099, station_type=15, lat=deg(-20.0))), 61)))
         later.append((2_600_000, OCB_MHZ, -65, ocb(R, gn(R, lat=900000001), 62)))
         # Older than A's last CAM, so they only count: a DENM header on the CAM port, and a CAM
         # cut inside its reference position
