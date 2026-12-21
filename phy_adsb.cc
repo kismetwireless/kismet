@@ -740,6 +740,7 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
 
     if (use_heading) {
         adsbdev->heading = heading;
+        adsbdev->heading_valid = true;
         adsbdev->update_location = true;
     }
 
@@ -815,7 +816,8 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
         // The position is as of its last decode; altitude and velocity messages in between
         // don't make it any newer
         packet->reported_gps.set_reported(adsbdev->lat, adsbdev->lon, adsbdev->alt,
-                adsbdev->speed, adsbdev->heading, 0, adsbdev->pos_tv);
+                adsbdev->speed, adsbdev->heading_valid ? std::optional<double>(adsbdev->heading) : std::nullopt,
+                0, adsbdev->pos_tv);
 
         devicetracker->update_common_device(mac, this, packet, (UCD_UPDATE_REPORTED_LOCATION), "ADSB Transmitter");
     }
@@ -941,7 +943,8 @@ bool kis_adsb_phy::json_to_rtl(nlohmann::json& json, const std::shared_ptr<kis_p
         adsbdev->update_location = false;
 
         packet->reported_gps.set_reported(adsbdev->lat, adsbdev->lon, adsbdev->alt,
-                adsbdev->speed, adsbdev->heading, 0, adsbdev->pos_tv);
+                adsbdev->speed, adsbdev->heading_valid ? std::optional<double>(adsbdev->heading) : std::nullopt,
+                0, adsbdev->pos_tv);
 
         devicetracker->update_common_device(rtlmac, this, packet,
                 (UCD_UPDATE_REPORTED_LOCATION), "ADSB Transmitter");
@@ -1022,8 +1025,9 @@ std::shared_ptr<adsb_tracked_adsb> kis_adsb_phy::add_adsb(const std::shared_ptr<
         }
 
         auto heading_j = json["heading"];
-        if (heading_j.is_number()) {
+        if (heading_j.is_number() && heading_j.get<double>() >= 0 && heading_j.get<double>() <= 360) {
             adsbdev->heading = heading_j.get<double>();
+            adsbdev->heading_valid = true;
             adsbdev->update_location = true;
         }
 

@@ -379,12 +379,13 @@ void kis_gps_gpsd_v3::handle_read(const boost::system::error_code& error, std::s
 
                 // A missing or invalid field is 0, as gpsd's clients read it
                 if (set_fix && new_location->fix >= 2) {
+                    // A reported 0 is north, not missing
                     new_location->heading = tpv.has_heading ? tpv.heading : 0;
-                    if (new_location->heading != 0)
+                    if (tpv.has_heading)
                         set_heading = true;
 
                     new_location->magheading = tpv.has_magheading ? tpv.magheading : 0;
-                    if (new_location->magheading != 0)
+                    if (tpv.has_magheading)
                         set_magheading = true;
 
                     new_location->speed = tpv.has_speed ? tpv.speed_kph : 0;
@@ -576,7 +577,9 @@ void kis_gps_gpsd_v3::handle_read(const boost::system::error_code& error, std::s
         set_lat_lon = true;
 
     } else if (poll_mode < 10 && line.substr(0, 7) == "GPSD,O=") {
-        // Look for O= watch lines
+        // Look for O= watch lines: tag time ept lat lon alt eph epv track speed climb epd eps
+        // epc mode, "?" for a field gpsd doesn't know.  Not NMEA GGA, despite the name; [8] is
+        // the track (course over ground).
         std::vector<std::string> ggavec = str_tokenize(line, " ");
 
         if (ggavec.size() < 15) {
@@ -724,13 +727,17 @@ void kis_gps_gpsd_v3::handle_read(const boost::system::error_code& error, std::s
 
         new_location->gps_id = gps_id;
 
-        if (!set_heading) {
+        if (set_heading) {
+            new_location->heading_valid = true;
+        } else {
             if (now_t - last_att_heading_time < 2 && new_location != nullptr) {
                 // Favor att block heading
                 new_location->heading = last_att_heading;
+                new_location->heading_valid = true;
             } else if (set_magheading && new_location != nullptr) {
                 // Use mag heading if present and no other location
                 new_location->heading = new_location->magheading;
+                new_location->heading_valid = true;
             } else {
                 // Calculate from earlier location
                 calc_heading_from(new_location, gps_location, last_heading_time);

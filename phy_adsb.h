@@ -115,6 +115,8 @@ protected:
 
     // Aggregated location turned into a packet location later
     double lat, lon, alt, heading, speed;
+    // Set once a heading has decoded; until then heading is 0 and means unknown
+    bool heading_valid = false;
     bool update_location;
     // When lat and lon were last decoded
     struct timeval pos_tv{};

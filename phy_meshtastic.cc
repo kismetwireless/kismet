@@ -589,7 +589,7 @@ void kis_meshtastic_phy::handle_position_pb(const std::string_view& pbuf,
     // every gps record).  Packets can be relayed over several hops, so the
     // node gets no location from where kismet heard it.
     if (lat != 0 && lon != 0) {
-        packet->reported_gps.set_reported(lat, lon, alt, speed * 3.6, 0, 0, packet->ts);
+        packet->reported_gps.set_reported(lat, lon, alt, speed * 3.6, std::nullopt, 0, packet->ts);
         devicetracker->update_common_device(base->get_macaddr(), this, packet,
                 UCD_UPDATE_REPORTED_LOCATION, "Meshtastic");
     }

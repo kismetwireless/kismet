@@ -331,9 +331,10 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
                 // vector for 2d speed over ground here
                 double speed = std::sqrt((speed_e * speed_e) + (speed_n * speed_n));
 
-                // Absolute altitude of drone, not height from takeoff
+                // Absolute altitude of drone, not height from takeoff; a drone that isn't
+                // moving has no course
                 in_pack->reported_gps.set_reported(drone_lat, drone_lon, drone_alt,
-                        speed, heading, 0, in_pack->ts);
+                        speed, speed > 0 ? std::optional<double>(heading) : std::nullopt, 0, in_pack->ts);
 
                 flags |= UCD_UPDATE_REPORTED_LOCATION;
             }
@@ -731,7 +732,8 @@ void kis_uav_phy::handle_remoteid(const std::shared_ptr<kis_tracked_device_base>
                 // The drone's position is also its reported location (speed
                 // in km/h, like every gps record); the caller holds the device lock
                 in_pack->reported_gps.set_reported(l.lat, l.lon, l.alt_geo_valid ? l.alt_geo : 0,
-                        l.speed_valid ? l.speed_h * 3.6 : 0, l.direction_valid ? l.direction : 0,
+                        l.speed_valid ? l.speed_h * 3.6 : 0,
+                        l.direction_valid ? std::optional<double>(l.direction) : std::nullopt,
                         l.alt_geo_valid ? 3 : 2, in_pack->ts);
                 devicetracker->update_reported_location(basedev, "UAV", in_pack);
 

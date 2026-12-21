@@ -1,6 +1,7 @@
 /* Tests for the OCB (802.11p) frame and device decisions (phy_80211_its.h): which frames are
- * sent outside a BSS, and which devices an OCB frame may show as an OCB station.  The replay of
- * OCB stations next to APs and clients is ocb_run.sh.
+ * sent outside a BSS, which devices an OCB frame may show as an OCB station and which roles the
+ * spoof alert names, and the ITS station values (message kinds, station type names, reported
+ * position units).  The replays are ocb_run.sh and its_run.sh.
  *
  *   make test/its/its_classify_test && test/its/its_classify_test
  */
@@ -8,7 +9,9 @@
 #include "config.h"
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <vector>
 
 #include "phy_80211_its.h"
@@ -221,11 +224,156 @@ static void test_stored_frames() {
     CHECK(!frame_is_ocb(dot11_in_link(dlt_radiotap, exact)));
 }
 
+static void test_claimed_roles() {
+    // Every combination of the bits the guard and the roles read: a refused device always
+    // names at least one role, and an allowed one never does
+    const uint64_t dot11_bits[] = {dot11_type_beacon_ap, dot11_type_adhoc, dot11_type_probe_ap,
+        dot11_type_mbssid, dot11_type_ocb, dot11_type_its};
+    const uint64_t basic_bits[] = {basic_type_ap, basic_type_client, basic_type_wired, basic_type_peer};
+
+    for (unsigned int dm = 0; dm < (1u << std::size(dot11_bits)); dm++) {
+        uint64_t d = 0;
+        for (size_t i = 0; i < std::size(dot11_bits); i++)
+            if (dm & (1u << i))
+                d |= dot11_bits[i];
+
+        for (unsigned int bm = 0; bm < (1u << std::size(basic_bits)); bm++) {
+            uint64_t b = 0;
+            for (size_t i = 0; i < std::size(basic_bits); i++)
+                if (bm & (1u << i))
+                    b |= basic_bits[i];
+
+            CHECK(ocb_allowed(d, b) == (ocb_claimed_roles(d, b) == 0));
+        }
+    }
+
+    CHECK(ocb_claimed_roles(dot11_type_beacon_ap, 0) == claim_ap);
+    CHECK(ocb_claimed_roles(dot11_type_probe_ap, 0) == claim_ap);
+    CHECK(ocb_claimed_roles(dot11_type_mbssid, 0) == claim_ap);
+    CHECK(ocb_claimed_roles(0, basic_type_ap) == claim_ap);
+    CHECK(ocb_claimed_roles(0, basic_type_client) == claim_client);
+    CHECK(ocb_claimed_roles(0, basic_type_wired) == claim_bridged);
+    CHECK(ocb_claimed_roles(0, basic_type_peer) == claim_peer);
+    CHECK(ocb_claimed_roles(dot11_type_adhoc, basic_type_peer) == claim_peer);
+    CHECK(ocb_claimed_roles(dot11_type_beacon_ap, basic_type_client | basic_type_wired) ==
+            (claim_ap | claim_client | claim_bridged));
+
+    // An OCB or ITS station alone claims nothing
+    CHECK(ocb_claimed_roles(dot11_type_ocb, basic_type_peer) == 0);
+    CHECK(ocb_claimed_roles(dot11_type_ocb | dot11_type_its, basic_type_peer) == 0);
+    CHECK(ocb_claimed_roles(0, 0) == 0);
+}
+
+static void test_messages() {
+    CHECK(message_from_port(2001) == its_message::cam);
+    CHECK(message_from_port(2002) == its_message::denm);
+    CHECK(message_from_port(2003) == its_message::mapem);
+    CHECK(message_from_port(2004) == its_message::spatem);
+    CHECK(message_from_port(2006) == its_message::ivim);
+    CHECK(message_from_port(2009) == its_message::cpm);
+    CHECK(message_from_port(2018) == its_message::vam);
+
+    // Ports next to them, other assigned ports and no BTP header (0) are "other"
+    for (uint16_t p : {0, 2000, 2005, 2007, 2008, 2010, 2017, 2019, 0xffff})
+        CHECK(message_from_port(p) == its_message::other);
+
+    CHECK(station_type_name(0) == "unknown");
+    CHECK(station_type_name(5) == "passenger car");
+    CHECK(station_type_name(15) == "roadside unit");
+    for (unsigned int st = 16; st < 256; st++)
+        CHECK(station_type_name(static_cast<uint8_t>(st)) == "reserved");
+    for (unsigned int st = 0; st < 16; st++)
+        CHECK(!station_type_name(static_cast<uint8_t>(st)).empty() &&
+                station_type_name(static_cast<uint8_t>(st)) != "reserved");
+}
+
+static bool near(double a, double b) {
+    return a - b < 1e-9 && b - a < 1e-9;
+}
+
+static void test_position() {
+    // 30 S 140 W, 13.89 m/s (50.004 km/h), heading 90.0
+    auto p = position_from_pv(-300000000, -1400000000, 1389, 900);
+    CHECK(p.has_value());
+    if (p) {
+        CHECK(near(p->lat, -30.0));
+        CHECK(near(p->lon, -140.0));
+        CHECK(near(p->speed_kmh, 50.004));
+        CHECK(p->heading.has_value() && near(*p->heading, 90.0));
+    }
+
+    // Reversing: the speed's magnitude
+    p = position_from_pv(-300000000, -1400000000, -1389, 900);
+    CHECK(p && near(p->speed_kmh, 50.004));
+    p = position_from_pv(1, 1, -16384, 0);
+    CHECK(p && near(p->speed_kmh, 16384 * 0.036));
+    p = position_from_pv(1, 1, 16383, 0);
+    CHECK(p && near(p->speed_kmh, 16383 * 0.036));
+
+    // Heading: 0 is north and known, 3600 is north again, above it unknown (not north)
+    p = position_from_pv(1, 1, 0, 0);
+    CHECK(p && p->heading.has_value() && near(*p->heading, 0));
+    p = position_from_pv(1, 1, 0, 3599);
+    CHECK(p && p->heading.has_value() && near(*p->heading, 359.9));
+    p = position_from_pv(1, 1, 0, 3600);
+    CHECK(p && p->heading.has_value() && near(*p->heading, 0));
+    for (uint16_t h : {3601, 4000, 0x7fff, 0xffff}) {
+        p = position_from_pv(1, 1, 0, h);
+        CHECK(p && !p->heading.has_value());
+    }
+
+    // Range edges; the CDD "unavailable" values (900000001, 1800000001) are just past them
+    CHECK(position_from_pv(900000000, 1800000000, 0, 0).has_value());
+    CHECK(position_from_pv(-900000000, -1800000000, 0, 0).has_value());
+    CHECK(!position_from_pv(900000001, 0, 0, 0).has_value());
+    CHECK(!position_from_pv(-900000001, 1, 0, 0).has_value());
+    CHECK(!position_from_pv(1, 1800000001, 0, 0).has_value());
+    CHECK(!position_from_pv(1, -1800000001, 0, 0).has_value());
+    CHECK(!position_from_pv(INT32_MIN, INT32_MIN, 0, 0).has_value());
+    CHECK(!position_from_pv(INT32_MAX, INT32_MAX, 0, 0).has_value());
+
+    // 0/0 is no position; one axis at 0 is
+    CHECK(!position_from_pv(0, 0, 100, 100).has_value());
+    CHECK(position_from_pv(0, 1, 0, 0).has_value());
+    CHECK(position_from_pv(1, 0, 0, 0).has_value());
+}
+
+static void test_newer() {
+    CHECK(newer_or_same(10, 0));
+    CHECK(newer_or_same(10, 10));
+    CHECK(!newer_or_same(9, 10));
+    CHECK(newer_or_same(UINT64_MAX, UINT64_MAX - 1));
+    // A time that can't take part never wins, not even the first time
+    CHECK(!newer_or_same(0, 0));
+
+    constexpr int64_t now = 1'790'000'000;
+    CHECK(merge_usec(now, 5, now) == 1'790'000'000'000'005ULL);
+    CHECK(merge_usec(now + max_future_s, 0, now) == static_cast<uint64_t>(now + max_future_s) * 1'000'000);
+    CHECK(merge_usec(now + max_future_s + 1, 0, now) == 0);
+    // libpcap's 1960 for seconds from 2^31 on, and bad microsecond counts
+    CHECK(merge_usec(-1, 0, now) == 0);
+    CHECK(merge_usec(INT32_MIN, 0, now) == 0);
+    CHECK(merge_usec(now, -1, now) == 0);
+    CHECK(merge_usec(now, 1'000'000, now) == 0);
+    CHECK(merge_usec(now, 999'999, now) == 1'790'000'000'999'999ULL);
+    CHECK(merge_usec(0, 1, now) == 1);
+
+    // One far-future frame doesn't hold the station: it never applies, so the next real one does
+    uint64_t last = merge_usec(now - 10, 0, now);
+    const uint64_t future = merge_usec(now + 86400 * 365, 0, now);
+    CHECK(!newer_or_same(future, last));
+    CHECK(newer_or_same(merge_usec(now - 5, 0, now), last));
+}
+
 int main() {
     test_wildcard();
     test_is_ocb();
     test_ocb_allowed();
     test_stored_frames();
+    test_claimed_roles();
+    test_messages();
+    test_position();
+    test_newer();
 
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

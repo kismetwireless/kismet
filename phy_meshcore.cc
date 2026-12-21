@@ -763,7 +763,7 @@ int kis_meshcore_phy::packet_handler(CHAINCALL_PARMS) {
         node->set_lon(advert->lon);
 
         // The node's advertised position is its reported location
-        in_pack->reported_gps.set_reported(advert->lat, advert->lon, 0, 0, 0, 2, in_pack->ts);
+        in_pack->reported_gps.set_reported(advert->lat, advert->lon, 0, 0, std::nullopt, 2, in_pack->ts);
 
         mphy->devicetracker->update_common_device(source_dev->get_macaddr(), mphy, in_pack,
                 UCD_UPDATE_REPORTED_LOCATION, "MeshCore");

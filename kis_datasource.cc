@@ -3924,7 +3924,9 @@ bool kis_datasource::handle_sub_gps(mpack_node_t& root, mpack_tree_t *tree,
 
     n = mpack_node_map_uint_optional(gpsmap, KIS_EXTERNAL_V3_KDS_SUB_GPS_FIELD_HEADING);
     if (!mpack_node_is_missing(n)) {
-        gpsinfo.heading = mpack_node_float(n);
+        const double h = mpack_node_float(n);
+        gpsinfo.heading_valid = std::isfinite(h) && h >= 0 && h <= 360;
+        gpsinfo.heading = gpsinfo.heading_valid ? h : 0;
     }
 
     n = mpack_node_map_uint_optional(gpsmap, KIS_EXTERNAL_V3_KDS_SUB_GPS_FIELD_PRECISION);
@@ -5337,7 +5339,9 @@ bool kis_datasource::handle_sub_gps(KismetDatasource::SubGps in_gps, kis_gps_pac
     gpsinfo.lon = in_gps.lon();
     gpsinfo.alt = in_gps.alt();
     gpsinfo.speed = in_gps.speed();
-    gpsinfo.heading = in_gps.heading();
+    gpsinfo.heading_valid = std::isfinite(in_gps.heading()) && in_gps.heading() >= 0 &&
+        in_gps.heading() <= 360;
+    gpsinfo.heading = gpsinfo.heading_valid ? in_gps.heading() : 0;
     gpsinfo.precision = in_gps.precision();
     gpsinfo.fix = in_gps.fix();
     gpsinfo.tv.tv_sec = in_gps.time_sec();
