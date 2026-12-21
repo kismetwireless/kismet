@@ -21,6 +21,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <string>
@@ -45,7 +46,9 @@ void kis_80211_phy::register_its() {
                 "ITS-G5 station (802.11p GeoNetworking)");
     its_builder = std::make_shared<dot11_its_station>(its_device_entry_id);
 
-    devtype_its = devicetracker->get_cached_display_type("ITS Station", "Wi-Fi");
+    for (size_t k = 0; k < devtype_its.size(); k++)
+        devtype_its[k] = devicetracker->get_cached_display_type(
+                std::string(dot11_its::device_kind_name(static_cast<dot11_its::device_kind>(k))), "Wi-Fi");
 
     alert_ocb_spoof_ref =
         alertracker->activate_configured_alert("DOT11OCBSPOOF",
@@ -253,7 +256,11 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
         dev->view_membership_changed.store(true, std::memory_order_release);
     }
 
-    dev->set_display_type_ifonly(devtype_its, KIS_DEVICE_BASICTYPE_PEER);
+    // By the stored station type (a pointer compare; the string changes only with the type).  Only
+    // on a peer, so an AP, client or bridged type set by other frames stays.
+    dev->set_display_type_ifonly(
+            devtype_its[static_cast<size_t>(dot11_its::device_kind_of(station->get_station_type()))],
+            KIS_DEVICE_BASICTYPE_PEER);
 
     // A packet older than one already applied doesn't move the station back
     if (!its_reported_location || !newest)
@@ -337,7 +344,8 @@ void kis_80211_phy::revoke_its_station(const std::shared_ptr<kis_tracked_device_
 
     // The role code before this sets the role's display type on most paths, but not where it
     // only replaces a non-peer type (a hosted MBSSID BSS)
-    if (dev->get_display_type() == devtype_its) {
+    const auto shown = dev->get_display_type();
+    if (std::find(devtype_its.begin(), devtype_its.end(), shown) != devtype_its.end()) {
         if (roles & dot11_its::claim_ap)
             dev->set_display_type(devtype_ap);
         else if (roles & dot11_its::claim_client)

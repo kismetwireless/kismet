@@ -238,6 +238,59 @@ constexpr std::string_view station_type_name(uint8_t st) {
     return "reserved";
 }
 
+// The device type (kismet.device.base.type) an ITS station shows, by its station type
+enum class device_kind : uint8_t {
+    station = 0,
+    vehicle = 1,
+    vru = 2,
+    roadside = 3,
+};
+
+constexpr size_t device_kind_count = 4;
+static_assert(static_cast<size_t>(device_kind::roadside) + 1 == device_kind_count);
+
+constexpr device_kind device_kind_of(uint8_t st) {
+    switch (st) {
+        // pedestrian, cyclist, light VRU vehicle, animal (the VRU profiles of TS 103 300-2)
+        case 1:
+        case 2:
+        case 12:
+        case 13:
+            return device_kind::vru;
+        // moped through tram, and agricultural
+        case 3:
+        case 4:
+        case 5:
+        case 6:
+        case 7:
+        case 8:
+        case 9:
+        case 10:
+        case 11:
+        case 14:
+            return device_kind::vehicle;
+        case 15:
+            return device_kind::roadside;
+        default:
+            return device_kind::station;
+    }
+}
+
+constexpr std::string_view device_kind_name(device_kind k) {
+    switch (k) {
+        case device_kind::vehicle:
+            return "ITS Vehicle";
+        case device_kind::vru:
+            return "ITS VRU";
+        case device_kind::roadside:
+            return "ITS Roadside Unit";
+        case device_kind::station:
+            break;
+    }
+
+    return "ITS Station";
+}
+
 // A long position vector's position, speed and heading in the units of a gps record: degrees,
 // km/h (the speed's magnitude; a negative speed is reversing) and degrees from north, or no
 // heading when the station sent one out of range
