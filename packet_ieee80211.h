@@ -60,6 +60,7 @@ enum ieee_80211_subtype {
     packet_sub_reassociation_resp = 3,
     packet_sub_probe_req = 4,
     packet_sub_probe_resp = 5,
+    packet_sub_timing_advertisement = 6,
     packet_sub_beacon = 8,
     packet_sub_atim = 9,
     packet_sub_disassociation = 10,

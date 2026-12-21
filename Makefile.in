@@ -297,6 +297,11 @@ TEST_DOT11_DIRECTED_BEACON = test/dot11_directed_beacon/directed_beacon_test
 TEST_DOT11_DIRECTED_BEACON_O = \
 	test/dot11_directed_beacon/directed_beacon_test.cc.o util.cc.o
 
+# The 802.11 OCB (802.11p) frame and station decisions; built on request
+TEST_ITS_CLASSIFY = test/its/its_classify_test
+TEST_ITS_CLASSIFY_O = \
+	test/its/its_classify_test.cc.o
+
 # The decisions for beacons and probe responses captured short; built on request
 TEST_DOT11_CUT_FRAME = test/dot11_cut_frames/cut_frame_test
 TEST_DOT11_CUT_FRAME_O = \
@@ -1021,6 +1026,9 @@ $(TEST_DOT11_DATA_HTC_HEADER):	$(TEST_DOT11_DATA_HTC_HEADER_O)
 
 $(TEST_DOT11_DIRECTED_BEACON):	$(TEST_DOT11_DIRECTED_BEACON_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_DIRECTED_BEACON) $(TEST_DOT11_DIRECTED_BEACON_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ITS_CLASSIFY):	$(TEST_ITS_CLASSIFY_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ITS_CLASSIFY) $(TEST_ITS_CLASSIFY_O) $(CXXLIBS)
 
 $(TEST_DOT11_CUT_FRAME):	$(TEST_DOT11_CUT_FRAME_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_CUT_FRAME) $(TEST_DOT11_CUT_FRAME_O) $(CXXLIBS)
@@ -2007,6 +2015,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_eapol/*.o $(TEST_DOT11_EAPOL_HEADER)
 	@-rm -f test/dot11_data_htc/*.o $(TEST_DOT11_DATA_HTC_HEADER)
 	@-rm -f test/dot11_directed_beacon/*.o $(TEST_DOT11_DIRECTED_BEACON)
+	@-rm -f test/its/*.o $(TEST_ITS_CLASSIFY)
 	@-rm -f test/dot11_cut_frames/*.o $(TEST_DOT11_CUT_FRAME)
 	@-rm -f test/dot11_crypt_change/*.o $(TEST_DOT11_CRYPT_CHANGE)
 	@-rm -f test/dot11_mtwifi/*.o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_ASSOCIDS)
