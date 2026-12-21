@@ -294,6 +294,27 @@ export function register(kismet) {
     rateColumn('uplink', 'Uplink', 120, 'sent by the client');
     rateColumn('downlink', 'Downlink', 124, 'sent to the client');
 
+    // ITS-G5 (802.11p) stations: the type the station gave itself, and in the
+    // tooltip which of its messages said so
+    const itsSources = { cam: 'its CAMs', denm: 'a DENM it sent', gn: 'its GeoNetworking header' };
+    ui.deviceColumns.add({
+        id: 'its_station_type', title: 'ITS Type', priority: 140, group: 'ITS', width: '9em',
+        description: 'ITS-G5 station type (passenger car, roadside unit, ...) the station announced',
+        fields: [['its.device/its.device.station_type_name', 'its_type'],
+            ['its.device/its.device.station_type_source', 'its_type_source']],
+        sortField: 'its.device/its.device.station_type_name',
+        filterKind: 'text',
+        filterNames: ['itstype'],
+        filterEmpty: '',
+        render: (row) => (typeof row.its_type === 'string' ? row.its_type : ''),
+        tooltip: (row) => {
+            const src = row.its_type_source;
+            if (typeof row.its_type !== 'string' || typeof src !== 'string' || !src)
+                return null;
+            return `Station type from ${Object.hasOwn(itsSources, src) ? itsSources[src] : src}`;
+        },
+    });
+
     registerDetails(kismet);
 }
 
