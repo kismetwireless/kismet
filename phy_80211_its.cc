@@ -223,11 +223,16 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
         station->last_usec = pkt_usec;
         station->set_last_time(static_cast<uint64_t>(in_pack->ts.tv_sec));
 
-        // The CAM's own station type when it has one; the GN address carries the same in 5 bits
-        const uint8_t st = pdu.cam_basic ? pdu.cam_station_type : gn.so_pv.station_type;
-        if (station->get_station_type() != st || station->get_station_type_name().empty()) {
-            station->set_station_type(st);
-            station->set_station_type_name(std::string(dot11_its::station_type_name(st)));
+        const auto claim = dot11_its::station_type_of(pdu, gn.so_pv.station_type);
+        const dot11_its::station_type_claim stored{station->type_source, station->get_station_type()};
+
+        // A claim always has a source, so a new or restored station without one takes the first
+        if (dot11_its::station_type_replaces(claim, stored) &&
+                (claim.type != stored.type || claim.source != stored.source)) {
+            station->type_source = claim.source;
+            station->set_station_type(claim.type);
+            station->set_station_type_name(std::string(dot11_its::station_type_name(claim.type)));
+            station->set_station_type_source(std::string(dot11_its::station_type_source_name(claim.source)));
         }
 
         station->set_gn_mid(mac_addr(gn.so_pv.mid.data(), static_cast<unsigned int>(gn.so_pv.mid.size())));

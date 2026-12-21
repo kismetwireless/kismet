@@ -319,8 +319,9 @@ struct pdu_summary {
     int32_t cam_altitude = 0;
     uint32_t station_id = 0;
 
-    // A DENM whose management container decoded
+    // A DENM whose management container decoded, and its ItsPduHeader station id
     bool denm = false;
+    uint32_t denm_station_id = 0;
     uint8_t denm_termination = 0;
     uint8_t denm_station_type = 0;
     bool denm_cause_valid = false;
@@ -351,6 +352,7 @@ constexpr pdu_summary summarize(const its_uper::result& r) {
     const auto& d = r.denm;
     if (r.header_valid && r.kind == its_uper::message::denm && d.management_valid) {
         s.denm = true;
+        s.denm_station_id = r.hdr.station_id;
         s.action_station_id = d.action_station_id;
         s.action_sequence = d.action_sequence;
         s.detection_time = d.detection_time;
@@ -367,6 +369,83 @@ constexpr pdu_summary summarize(const its_uper::result& r) {
     }
 
     return s;
+}
+
+// Where a station's type came from, in rising precedence: its GN address, the management
+// container of a DENM it originated, its CAM's basic container
+enum class station_type_source : uint8_t {
+    none = 0,
+    gn = 1,
+    denm = 2,
+    cam = 3,
+};
+
+constexpr std::string_view station_type_source_name(station_type_source s) {
+    switch (s) {
+        case station_type_source::gn:
+            return "gn";
+        case station_type_source::denm:
+            return "denm";
+        case station_type_source::cam:
+            return "cam";
+        case station_type_source::none:
+            break;
+    }
+
+    return "";
+}
+
+constexpr station_type_source station_type_source_from_name(std::string_view n) {
+    constexpr station_type_source known[] = {
+        station_type_source::gn, station_type_source::denm, station_type_source::cam,
+    };
+
+    for (const auto s : known) {
+        if (n == station_type_source_name(s))
+            return s;
+    }
+
+    return station_type_source::none;
+}
+
+struct station_type_claim {
+    station_type_source source = station_type_source::none;
+    uint8_t type = 0;
+};
+
+// The type a station's own packet gives it: the highest-ranked source in the packet that names a
+// known type, else unknown from the highest-ranked source present.  A DENM counts only when the
+// station originated it (its header station id is the actionId's originator); one repeated for
+// another station carries that station's type.
+constexpr station_type_claim station_type_of(const pdu_summary& pdu, uint8_t gn_type) {
+    const bool own_denm = pdu.denm && pdu.denm_station_id == pdu.action_station_id;
+
+    if (pdu.cam_basic && pdu.cam_station_type != 0)
+        return {station_type_source::cam, pdu.cam_station_type};
+    if (own_denm && pdu.denm_station_type != 0)
+        return {station_type_source::denm, pdu.denm_station_type};
+    if (gn_type != 0)
+        return {station_type_source::gn, gn_type};
+
+    if (pdu.cam_basic)
+        return {station_type_source::cam, 0};
+    if (own_denm)
+        return {station_type_source::denm, 0};
+
+    return {station_type_source::gn, 0};
+}
+
+// An unknown type ranks below any known one, whatever its source
+constexpr uint8_t station_type_rank(station_type_claim c) {
+    return c.type == 0 ? 0 : static_cast<uint8_t>(c.source);
+}
+
+// Whether a newest packet's claim replaces the stored type: a lower-ranked source never does,
+// and between unknown types the higher source is kept so the label doesn't flip per packet
+constexpr bool station_type_replaces(station_type_claim packet, station_type_claim stored) {
+    const auto pr = station_type_rank(packet);
+    const auto sr = station_type_rank(stored);
+    return pr > sr || (pr == sr && (pr != 0 || packet.source >= stored.source));
 }
 
 // Capture times more than this past the server's clock don't take part in the newest-wins merge

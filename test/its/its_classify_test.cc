@@ -1,7 +1,7 @@
 /* Tests for the OCB (802.11p) frame and device decisions (phy_80211_its.h): which frames are
  * sent outside a BSS, which devices an OCB frame may show as an OCB station and which roles the
- * spoof alert names, and the ITS station values (message kinds, station type names, reported
- * position units).  The replays are ocb_run.sh and its_run.sh.
+ * spoof alert names, and the ITS station values (message kinds, station type names and which
+ * source sets the type, reported position units).  The replays are ocb_run.sh and its_run.sh.
  *
  *   make test/its/its_classify_test && test/its/its_classify_test
  */
@@ -433,6 +433,153 @@ static void test_summarize() {
 
     r.kind = its_uper::message::cam;
     CHECK(!summarize(r).denm);
+
+    // The DENM's own header station id, apart from the CAM-only station id
+    r.kind = its_uper::message::denm;
+    r.hdr.station_id = 0xd0000004;
+    s = summarize(r);
+    CHECK(s.denm && s.denm_station_id == 0xd0000004 && s.station_id == 0 && s.action_station_id == 0xc0000003);
+    r.kind = its_uper::message::cam;
+    CHECK(summarize(r).denm_station_id == 0);
+}
+
+static pdu_summary cam_pdu(uint8_t st) {
+    pdu_summary p;
+    p.cam = true;
+    p.cam_basic = true;
+    p.cam_station_type = st;
+    return p;
+}
+
+static pdu_summary denm_pdu(uint8_t st, uint32_t header_id, uint32_t action_id) {
+    pdu_summary p;
+    p.denm = true;
+    p.denm_station_type = st;
+    p.denm_station_id = header_id;
+    p.action_station_id = action_id;
+    return p;
+}
+
+// What handle_its_source keeps for a newest packet
+static station_type_claim apply_type(station_type_claim stored, const pdu_summary& pdu, uint8_t gn_type) {
+    const auto c = station_type_of(pdu, gn_type);
+    return station_type_replaces(c, stored) ? c : stored;
+}
+
+static bool is(station_type_claim c, station_type_source s, uint8_t t) {
+    return c.source == s && c.type == t;
+}
+
+static void test_station_type() {
+    using src = station_type_source;
+    constexpr uint32_t self = 0xc0000003;
+    constexpr uint32_t other = 0xe0000005;
+
+    CHECK(station_type_source_name(src::cam) == "cam");
+    CHECK(station_type_source_name(src::denm) == "denm");
+    CHECK(station_type_source_name(src::gn) == "gn");
+    CHECK(station_type_source_name(src::none).empty());
+    for (auto s : {src::none, src::gn, src::denm, src::cam})
+        CHECK(station_type_source_from_name(station_type_source_name(s)) == s);
+    CHECK(station_type_source_from_name("CAM") == src::none);
+    CHECK(station_type_source_from_name("cam ") == src::none);
+    CHECK(station_type_source_from_name("x") == src::none);
+
+    // One packet: CAM over DENM over GN, an unknown type from a higher source giving way
+    pdu_summary both = cam_pdu(5);
+    both.denm = true;
+    both.denm_station_type = 15;
+    both.denm_station_id = self;
+    both.action_station_id = self;
+    CHECK(is(station_type_of(both, 6), src::cam, 5));
+    both.cam_station_type = 0;
+    CHECK(is(station_type_of(both, 6), src::denm, 15));
+    CHECK(is(station_type_of(denm_pdu(15, self, self), 6), src::denm, 15));
+    CHECK(is(station_type_of(denm_pdu(0, self, self), 6), src::gn, 6));
+    CHECK(is(station_type_of(denm_pdu(0, self, self), 0), src::denm, 0));
+    CHECK(is(station_type_of(cam_pdu(0), 0), src::cam, 0));
+    CHECK(is(station_type_of(pdu_summary{}, 9), src::gn, 9));
+    CHECK(is(station_type_of(pdu_summary{}, 0), src::gn, 0));
+    // A CAM cut before its basic container gives no type
+    pdu_summary cut = cam_pdu(8);
+    cut.cam_basic = false;
+    CHECK(is(station_type_of(cut, 6), src::gn, 6));
+    // Another station's DENM repeated (keep-alive forwarding): its type isn't the sender's
+    CHECK(is(station_type_of(denm_pdu(9, self, other), 0), src::gn, 0));
+    CHECK(is(station_type_of(denm_pdu(9, other, self), 5), src::gn, 5));
+    // Only a management container that decoded counts
+    pdu_summary nomgmt = denm_pdu(9, self, self);
+    nomgmt.denm = false;
+    CHECK(is(station_type_of(nomgmt, 0), src::gn, 0));
+
+    // CAM then DENM: the DENM doesn't replace the CAM's type; another CAM does
+    station_type_claim st;
+    st = apply_type(st, cam_pdu(5), 0);
+    CHECK(is(st, src::cam, 5));
+    st = apply_type(st, denm_pdu(15, self, self), 0);
+    CHECK(is(st, src::cam, 5));
+    st = apply_type(st, pdu_summary{}, 6);
+    CHECK(is(st, src::cam, 5));
+    st = apply_type(st, cam_pdu(6), 0);
+    CHECK(is(st, src::cam, 6));
+
+    // DENM then CAM
+    st = {};
+    st = apply_type(st, pdu_summary{}, 0);
+    CHECK(is(st, src::gn, 0));
+    st = apply_type(st, denm_pdu(15, self, self), 0);
+    CHECK(is(st, src::denm, 15));
+    st = apply_type(st, denm_pdu(8, self, self), 0);
+    CHECK(is(st, src::denm, 8));
+    st = apply_type(st, cam_pdu(5), 0);
+    CHECK(is(st, src::cam, 5));
+    st = apply_type(st, denm_pdu(15, self, self), 0);
+    CHECK(is(st, src::cam, 5));
+
+    // A repeated DENM is ignored, before and after the station's own
+    st = {};
+    st = apply_type(st, denm_pdu(9, self, other), 0);
+    CHECK(is(st, src::gn, 0));
+    st = apply_type(st, denm_pdu(15, self, self), 0);
+    CHECK(is(st, src::denm, 15));
+    st = apply_type(st, denm_pdu(9, self, other), 3);
+    CHECK(is(st, src::denm, 15));
+
+    // GN: a known type replaces unknown and another GN type, and an unknown one clears nothing
+    st = {};
+    st = apply_type(st, pdu_summary{}, 5);
+    CHECK(is(st, src::gn, 5));
+    st = apply_type(st, pdu_summary{}, 0);
+    CHECK(is(st, src::gn, 5));
+    st = apply_type(st, pdu_summary{}, 7);
+    CHECK(is(st, src::gn, 7));
+    st = apply_type(st, denm_pdu(15, self, self), 0);
+    st = apply_type(st, pdu_summary{}, 0);
+    CHECK(is(st, src::denm, 15));
+
+    // An unknown type from any source never replaces a known one, and a known one from any
+    // source replaces unknown
+    st = apply_type({}, cam_pdu(5), 0);
+    st = apply_type(st, cam_pdu(0), 0);
+    CHECK(is(st, src::cam, 5));
+    st = apply_type({}, cam_pdu(0), 0);
+    CHECK(is(st, src::cam, 0));
+    st = apply_type(st, pdu_summary{}, 6);
+    CHECK(is(st, src::gn, 6));
+
+    // A stored record with no source (restored without one) takes any claim
+    CHECK(station_type_replaces({src::gn, 0}, {src::none, 15}));
+
+    // Unknown everywhere: the higher source's label stays
+    CHECK(!station_type_replaces({src::gn, 0}, {src::cam, 0}));
+    CHECK(station_type_replaces({src::cam, 0}, {src::gn, 0}));
+    st = apply_type({}, cam_pdu(0), 0);
+    st = apply_type(st, pdu_summary{}, 0);
+    CHECK(is(st, src::cam, 0));
+    CHECK(station_type_rank({src::none, 15}) == 0);
+    CHECK(station_type_rank({src::cam, 0}) == 0);
+    CHECK(station_type_rank({src::gn, 255}) == 1);
+    CHECK(station_type_rank({src::cam, 255}) == 3);
 }
 
 static void test_newer() {
@@ -472,6 +619,7 @@ int main() {
     test_position();
     test_pdu_values();
     test_summarize();
+    test_station_type();
     test_newer();
 
     if (failures) {
