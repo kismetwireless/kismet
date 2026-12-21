@@ -28,6 +28,8 @@
 #include <span>
 #include <string_view>
 
+#include "its_uper.h"
+
 // 802.11 stations outside the context of a BSS (OCB, 802.11p / ITS-G5 vehicle and roadside
 // stations).  The transmitter address of an OCB frame is chosen by the sender, so it can name an
 // AP or client already seen; OCB frames never change a device that has acted in a BSS or IBSS.
@@ -254,13 +256,18 @@ constexpr uint16_t pv_heading_max = 3600;
 constexpr int32_t pv_lat_max = 900000000;
 constexpr int32_t pv_lon_max = 1800000000;
 
-// None for a position out of range (which takes in the "unavailable" values) or exactly 0/0
+// A position in range (which leaves out the "unavailable" values) and not exactly 0/0; the same
+// units in a GN position vector and a CAM / DENM ReferencePosition
+constexpr bool position_ok(int32_t lat, int32_t lon) {
+    if (lat < -pv_lat_max || lat > pv_lat_max || lon < -pv_lon_max || lon > pv_lon_max)
+        return false;
+
+    return lat != 0 || lon != 0;
+}
+
 constexpr std::optional<reported_position> position_from_pv(int32_t lat, int32_t lon, int16_t speed,
         uint16_t heading) {
-    if (lat < -pv_lat_max || lat > pv_lat_max || lon < -pv_lon_max || lon > pv_lon_max)
-        return std::nullopt;
-
-    if (lat == 0 && lon == 0)
+    if (!position_ok(lat, lon))
         return std::nullopt;
 
     reported_position p;
@@ -275,6 +282,91 @@ constexpr std::optional<reported_position> position_from_pv(int32_t lat, int32_t
         p.heading = 0.0;
 
     return p;
+}
+
+// AltitudeValue in cm (TS 102 894-2): -100000 and 800000 mark out of range in v2, 800001 is
+// unavailable
+constexpr int32_t altitude_min_cm = -100000;
+constexpr int32_t altitude_max_cm = 800000;
+constexpr double altitude_m_scale = 0.01;
+
+// A CAM reference position's altitude in metres, or none for the out-of-range and unavailable
+// values
+constexpr std::optional<double> altitude_from_cam(int32_t cm) {
+    if (cm <= altitude_min_cm || cm >= altitude_max_cm)
+        return std::nullopt;
+
+    return cm * altitude_m_scale;
+}
+
+// its.denm.termination: 0 none (an event), 1 isCancellation, 2 isNegation
+constexpr uint8_t denm_termination(bool present, uint8_t termination) {
+    if (!present)
+        return 0;
+
+    return termination == 0 ? 1 : 2;
+}
+
+// What the server keeps of a decoded ITS PDU, carried on the packet in place of the whole
+// decode: a CAM's station id, station type and altitude, and a DENM's shown fields
+struct pdu_summary {
+    // Didn't decode, or its messageId isn't its port's: a parse error
+    bool error = false;
+
+    bool cam = false;
+    bool cam_basic = false;
+    uint8_t cam_station_type = 0;
+    int32_t cam_altitude = 0;
+    uint32_t station_id = 0;
+
+    // A DENM whose management container decoded
+    bool denm = false;
+    uint8_t denm_termination = 0;
+    uint8_t denm_station_type = 0;
+    bool denm_cause_valid = false;
+    uint8_t denm_cause = 0;
+    uint8_t denm_subcause = 0;
+    uint16_t action_sequence = 0;
+    uint32_t action_station_id = 0;
+    int32_t event_lat = 0;
+    int32_t event_lon = 0;
+    uint64_t detection_time = 0;
+    uint64_t reference_time = 0;
+};
+
+constexpr pdu_summary summarize(const its_uper::result& r) {
+    pdu_summary s;
+    s.error = its_uper::is_error(r.st);
+
+    if (r.header_valid && r.kind == its_uper::message::cam) {
+        s.cam = true;
+        s.station_id = r.hdr.station_id;
+        s.cam_basic = r.cam.basic_valid;
+        if (s.cam_basic) {
+            s.cam_station_type = r.cam.station_type;
+            s.cam_altitude = r.cam.position.altitude;
+        }
+    }
+
+    const auto& d = r.denm;
+    if (r.header_valid && r.kind == its_uper::message::denm && d.management_valid) {
+        s.denm = true;
+        s.action_station_id = d.action_station_id;
+        s.action_sequence = d.action_sequence;
+        s.detection_time = d.detection_time;
+        s.reference_time = d.reference_time;
+        s.denm_termination = denm_termination(d.termination_present, d.termination);
+        s.denm_station_type = d.station_type;
+        s.event_lat = d.event_position.lat;
+        s.event_lon = d.event_position.lon;
+        s.denm_cause_valid = d.situation_valid;
+        if (d.situation_valid) {
+            s.denm_cause = d.cause;
+            s.denm_subcause = d.subcause;
+        }
+    }
+
+    return s;
 }
 
 // Capture times more than this past the server's clock don't take part in the newest-wins merge

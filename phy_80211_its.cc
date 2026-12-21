@@ -155,6 +155,14 @@ int kis_80211_phy::packet_dot11_its_dissector(CHAINCALL_PARMS) {
     its->gn = r;
     its->origin = its_gn::attribute(r, transmitter);
 
+    // The ITS message is only ever applied to the station that sent it
+    if (its->origin == its_gn::origin::transmitter && r.btp_valid && r.pdu_offset <= payload->length() &&
+            r.pdu_len <= payload->length() - r.pdu_offset) {
+        const auto pdu = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t *>(payload->data()) + r.pdu_offset, r.pdu_len);
+        its->pdu = dot11_its::summarize(its_uper::decode(pdu, r.btp_dst_port));
+    }
+
     in_pack->insert(d11phy->pack_comp_its, its);
 
     return 1;
@@ -201,6 +209,11 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
         station->inc_secured_packets();
     station->inc_message(dot11_its::message_from_port(gn.btp_valid ? gn.btp_dst_port : 0));
 
+    // A CAM or DENM that didn't decode, or whose messageId isn't its port's
+    const auto& pdu = its->pdu;
+    if (pdu.error)
+        station->inc_parse_errors();
+
     const uint64_t pkt_usec = dot11_its::merge_usec(in_pack->ts.tv_sec, in_pack->ts.tv_usec,
             Globalreg::globalreg->last_tv_sec);
 
@@ -210,14 +223,24 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
         station->last_usec = pkt_usec;
         station->set_last_time(static_cast<uint64_t>(in_pack->ts.tv_sec));
 
-        if (station->get_station_type() != gn.so_pv.station_type || station->get_station_type_name().empty()) {
-            station->set_station_type(gn.so_pv.station_type);
-            station->set_station_type_name(std::string(dot11_its::station_type_name(gn.so_pv.station_type)));
+        // The CAM's own station type when it has one; the GN address carries the same in 5 bits
+        const uint8_t st = pdu.cam_basic ? pdu.cam_station_type : gn.so_pv.station_type;
+        if (station->get_station_type() != st || station->get_station_type_name().empty()) {
+            station->set_station_type(st);
+            station->set_station_type_name(std::string(dot11_its::station_type_name(st)));
         }
 
         station->set_gn_mid(mac_addr(gn.so_pv.mid.data(), static_cast<unsigned int>(gn.so_pv.mid.size())));
         station->set_gn_manual(gn.so_pv.manual);
+
+        // CAMs are single-hop and name their sender; a DENM's header can be the originator's
+        // when another station repeats it, so only CAMs set the station id
+        if (auto sid = pdu.cam ? station->get_station_id() : nullptr; sid != nullptr)
+            sid->set(pdu.station_id);
     }
+
+    if (pdu.denm)
+        update_its_denm(station, pdu, pkt_usec, in_pack->ts.tv_sec);
 
     if (!dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ITS)) {
         dot11->bitset_type_set(DOT11_DEVICE_TYPE_ITS);
@@ -238,9 +261,43 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
     if (!pos.has_value())
         return;
 
-    in_pack->reported_gps.set_reported(pos->lat, pos->lon, 0, pos->speed_kmh, pos->heading, 2,
-            in_pack->ts);
+    // The SO PV has no altitude; a CAM's basic container does
+    const auto alt = pdu.cam_basic ? dot11_its::altitude_from_cam(pdu.cam_altitude) : std::nullopt;
+
+    in_pack->reported_gps.set_reported(pos->lat, pos->lon, alt.value_or(0), pos->speed_kmh, pos->heading,
+            alt.has_value() ? 3 : 2, in_pack->ts);
     devicetracker->update_reported_location(dev, "ITS", in_pack);
+}
+
+void kis_80211_phy::update_its_denm(const std::shared_ptr<dot11_its_station>& station,
+        const dot11_its::pdu_summary& d, uint64_t pkt_usec, time_t pkt_sec) {
+    // Newest wins, as for the station's own values, but by the DENMs' own packet times
+    const auto prev = station->get_tracker_last_denm();
+    if (!dot11_its::newer_or_same(pkt_usec, prev != nullptr ? prev->last_usec : 0))
+        return;
+
+    auto denm = station->get_last_denm();
+    if (denm == nullptr)
+        return;
+
+    denm->last_usec = pkt_usec;
+    denm->set_last_time(static_cast<uint64_t>(pkt_sec));
+    denm->set_action_station_id(d.action_station_id);
+    denm->set_action_sequence(d.action_sequence);
+    denm->set_detection_time(d.detection_time);
+    denm->set_reference_time(d.reference_time);
+    denm->set_termination(d.denm_termination);
+    denm->set_station_type(d.denm_station_type);
+
+    const bool ep_ok = dot11_its::position_ok(d.event_lat, d.event_lon);
+    denm->set_event_position_valid(ep_ok);
+    denm->set_event_lat(ep_ok ? d.event_lat * dot11_its::pv_degree_scale : 0);
+    denm->set_event_lon(ep_ok ? d.event_lon * dot11_its::pv_degree_scale : 0);
+
+    // summarize() leaves cause and subcause 0 without a situation container
+    denm->set_cause_valid(d.denm_cause_valid);
+    denm->set_cause(d.denm_cause);
+    denm->set_subcause(d.denm_subcause);
 }
 
 void kis_80211_phy::refuse_ocb_source(const std::shared_ptr<kis_tracked_device_base>& dev,

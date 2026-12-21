@@ -1,7 +1,8 @@
 #!/bin/bash
 # Replay the ITS-G5 test pcaps (its_pcaps.py) through a Kismet build and check the result
-# (its_check.py): ITS stations with their its.device records, reported positions (an unknown
-# heading 0 and not marked valid), relayed packets only counted, the ITS view, device rules over its.device
+# (its_check.py): ITS stations with their its.device records (station id from their CAMs, the
+# newest DENM in last_denm), reported positions (an unknown heading 0 and not marked valid, a
+# CAM's altitude), relayed packets only counted, the ITS view, device rules over its.device
 # fields, and no alerts; "logs" also the kismetdb rows, KML and GPX exports and both WiGLE CSVs;
 # "hidedata" and "nodecode" that nothing is decoded; "noview" the view turned off; "forged" that
 # CAMs claiming an AP's and a client's addresses change neither, reach no log or export, and

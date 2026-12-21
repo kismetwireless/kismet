@@ -338,6 +338,103 @@ static void test_position() {
     CHECK(position_from_pv(1, 0, 0, 0).has_value());
 }
 
+// CAM / DENM values: position check, altitude and DENM termination
+static void test_pdu_values() {
+    CHECK(position_ok(-300000000, -1400000000));
+    CHECK(position_ok(900000000, 1800000000) && position_ok(-900000000, -1800000000));
+    CHECK(!position_ok(900000001, 1));
+    CHECK(!position_ok(1, 1800000001));
+    CHECK(!position_ok(0, 0));
+    CHECK(position_ok(0, 1));
+
+    // cm to m; the v2 out-of-range markers and unavailable (800001) are no altitude
+    auto a = altitude_from_cam(12345);
+    CHECK(a && near(*a, 123.45));
+    a = altitude_from_cam(0);
+    CHECK(a && near(*a, 0));
+    a = altitude_from_cam(-99999);
+    CHECK(a && near(*a, -999.99));
+    a = altitude_from_cam(799999);
+    CHECK(a && near(*a, 7999.99));
+    for (int32_t cm : {-100000, 800000, 800001, INT32_MIN, INT32_MAX})
+        CHECK(!altitude_from_cam(cm).has_value());
+
+    CHECK(denm_termination(false, 0) == 0);
+    CHECK(denm_termination(false, 1) == 0);
+    CHECK(denm_termination(true, 0) == 1);
+    CHECK(denm_termination(true, 1) == 2);
+    CHECK(denm_termination(true, 255) == 2);
+}
+
+// The packet carries only summarize()'s fields: each comes from a part that decoded whole
+static void test_summarize() {
+    its_uper::result r;
+    auto s = summarize(r);
+    CHECK(!s.error && !s.cam && !s.cam_basic && !s.denm && s.station_id == 0);
+
+    r.st = its_uper::status::truncated;
+    CHECK(summarize(r).error);
+    r.st = its_uper::status::wrong_message;
+    CHECK(summarize(r).error);
+    r.st = its_uper::status::unknown_version;
+    CHECK(!summarize(r).error);
+
+    // A CAM header, cut before its basic container
+    r = {};
+    r.st = its_uper::status::truncated;
+    r.kind = its_uper::message::cam;
+    r.header_valid = true;
+    r.hdr.station_id = 0xa0000001;
+    r.cam.station_type = 8;
+    r.cam.position.altitude = 12345;
+    s = summarize(r);
+    CHECK(s.error && s.cam && !s.cam_basic && s.station_id == 0xa0000001);
+    CHECK(s.cam_station_type == 0 && s.cam_altitude == 0 && !s.denm);
+
+    r.st = its_uper::status::ok;
+    r.cam.basic_valid = true;
+    s = summarize(r);
+    CHECK(!s.error && s.cam && s.cam_basic && s.cam_station_type == 8 && s.cam_altitude == 12345);
+
+    // Not a CAM without a valid header
+    r.header_valid = false;
+    CHECK(!summarize(r).cam && summarize(r).station_id == 0);
+
+    // A DENM: management, then the situation's cause
+    r = {};
+    r.kind = its_uper::message::denm;
+    r.header_valid = true;
+    r.hdr.station_id = 0xc0000003;
+    auto& d = r.denm;
+    d.action_station_id = 0xc0000003;
+    d.action_sequence = 4;
+    d.detection_time = (1ULL << 42) - 1;
+    d.reference_time = 1ULL << 32;
+    d.termination_present = true;
+    d.termination = 1;
+    d.station_type = 15;
+    d.event_position.lat = -325000000;
+    d.event_position.lon = -1425000000;
+    d.cause = 2;
+    d.subcause = 3;
+    CHECK(!summarize(r).denm);
+
+    d.management_valid = true;
+    s = summarize(r);
+    CHECK(s.denm && !s.cam && s.station_id == 0 && s.action_station_id == 0xc0000003 && s.action_sequence == 4);
+    CHECK(s.detection_time == (1ULL << 42) - 1 && s.reference_time == 1ULL << 32);
+    CHECK(s.denm_termination == 2 && s.denm_station_type == 15);
+    CHECK(s.event_lat == -325000000 && s.event_lon == -1425000000);
+    CHECK(!s.denm_cause_valid && s.denm_cause == 0 && s.denm_subcause == 0);
+
+    d.situation_valid = true;
+    s = summarize(r);
+    CHECK(s.denm_cause_valid && s.denm_cause == 2 && s.denm_subcause == 3);
+
+    r.kind = its_uper::message::cam;
+    CHECK(!summarize(r).denm);
+}
+
 static void test_newer() {
     CHECK(newer_or_same(10, 0));
     CHECK(newer_or_same(10, 10));
@@ -373,6 +470,8 @@ int main() {
     test_claimed_roles();
     test_messages();
     test_position();
+    test_pdu_values();
+    test_summarize();
     test_newer();
 
     if (failures) {

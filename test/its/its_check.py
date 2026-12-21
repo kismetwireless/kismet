@@ -18,10 +18,20 @@ SERVER_ALERTS = {"GLOBALHTTPDUSER", "LOGDISABLED"}
 # kismet.gps in its_run.sh's logged scenarios
 CAPTURE_POS = (-29.0, -139.0)
 
-ITS_FIELDS = ["last_time", "station_type", "station_type_name", "gn_mid", "gn_manual", "gn_packets",
-    "secured_packets", "undecoded_secured", "forwarded_packets", "parse_errors", "cam_packets",
+ITS_FIELDS = ["last_time", "station_id", "station_type", "station_type_name", "gn_mid", "gn_manual",
+    "gn_packets", "secured_packets", "undecoded_secured", "forwarded_packets", "parse_errors", "cam_packets",
     "denm_packets", "mapem_packets", "spatem_packets", "ivim_packets", "cpm_packets", "vam_packets",
     "other_packets"]
+
+# its.device.last_denm, on station C
+DENM_FIELDS = ["last_time", "action_station_id", "action_sequence", "detection_time", "reference_time",
+    "termination", "event_position_valid", "event_lat", "event_lon", "station_type", "cause_valid", "cause",
+    "subcause"]
+
+# its_pcaps.py: station ids, C's DENMs (the newest is sequence 4) and their event position
+IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, AP: 0xf0000021}
+DETECTION = 0x0123456789
+EVENT = (-32.5, -142.5)
 
 def strict_json(raw):
     def bad_const(c): raise ValueError("non-JSON constant " + c)
@@ -47,20 +57,28 @@ def probe(port, d):
             ("alerts", "/alerts/all_alerts.json", None),
             ("status", "/phy/phy80211/its/status.json", None),
             ("fields", "/devices/views/all/devices.json",
-                {"fields": ["kismet.device.base.macaddr"] + ["its.device/its.device." + f for f in ITS_FIELDS]})]:
+                {"fields": ["kismet.device.base.macaddr"] + ["its.device/its.device." + f for f in ITS_FIELDS] +
+                    ["its.device/its.device.last_denm/its.denm." + f for f in DENM_FIELDS]})]:
         code, raw = req(path, body)
         out[name] = {"code": code, "body": strict_json(raw) if code == 200 else None}
 
-    # Device rules over every its.device field, on station A when it's there
-    key = None
+    # Device rules over every its.device field on station A, and every last_denm field on C,
+    # when they're there
+    keys = {}
     for dv in out["devices"]["body"] or []:
-        if dv["kismet.device.base.macaddr"].upper() == A:
-            key = dv["kismet.device.base.key"]
-    if key is not None:
+        if dv["kismet.device.base.macaddr"].upper() in (A, C):
+            keys[dv["kismet.device.base.macaddr"].upper()] = dv["kismet.device.base.key"]
+    if A in keys:
         rules = "\n".join("rule f_%s { when exists(its.device/its.device.%s) }" % (f, f) for f in ITS_FIELDS)
         rules += "\nrule f_type { when its.device/its.device.station_type == 5 }"
-        code, raw = req("/devices/rules/test.cmd", {"rules": rules, "device": key})
+        code, raw = req("/devices/rules/test.cmd", {"rules": rules, "device": keys[A]})
         out["rules"] = {"code": code, "body": strict_json(raw) if code == 200 else None}
+    if C in keys:
+        rules = "\n".join("rule d_%s { when exists(its.device/its.device.last_denm/its.denm.%s) }" % (f, f)
+                for f in DENM_FIELDS)
+        rules += "\nrule d_cause_value { when its.device/its.device.last_denm/its.denm.cause == 2 }"
+        code, raw = req("/devices/rules/test.cmd", {"rules": rules, "device": keys[C]})
+        out["denm_rules"] = {"code": code, "body": strict_json(raw) if code == 200 else None}
 
     with open(d + "/probe.json", "w") as f:
         json.dump(out, f)
@@ -92,7 +110,7 @@ def check(scenario, d, logs):
     def typeset(dv): return dv.get("dot11.device", {}).get("dot11.device.typeset", 0)
     def last_rep(dv): return dv.get("kismet.device.base.reported_location", {}).get("kismet.common.location.last")
 
-    def its_station(m, packets, st, lat, lon, speed, heading, **counts):
+    def its_station(m, packets, st, lat, lon, speed, heading, alt=None, station_id=None, denm=False, **counts):
         dv = dev(m)
         if dv is None:
             return None
@@ -107,8 +125,12 @@ def check(scenario, d, logs):
         expect(m, "gn_packets", s["its.device.gn_packets"], packets)
         expect(m, "station_type", s["its.device.station_type"], st)
         expect(m, "gn_mid", s["its.device.gn_mid"].upper(), m)
+        # Only from the station's own CAMs; absent without one
+        expect(m, "station_id", s.get("its.device.station_id"), station_id)
+        if not denm:
+            expect(m, "last_denm", s.get("its.device.last_denm"), None)
         for k, v in counts.items():
-            expect(m, k, s["its.device." + k], v)
+            expect(m, k, s.get("its.device." + k), v)
         loc = last_rep(dv)
         if loc is None:
             errors.append("%s: no reported location" % m)
@@ -120,7 +142,26 @@ def check(scenario, d, logs):
         near(m, "heading", loc.get("kismet.common.location.heading"), heading or 0.0, 1e-3)
         expect(m, "heading_valid", loc.get("kismet.common.location.heading_valid"),
                 None if heading is None else 1)
+        # A CAM's altitude makes a 3D position; without one it stays 2D
+        expect(m, "fix", loc.get("kismet.common.location.fix"), 2 if alt is None else 3)
+        near(m, "alt", loc.get("kismet.common.location.alt", 0), alt or 0.0, 1e-3)
         return dv
+
+    def last_denm(m, seq, cause, subcause):
+        dv = dev(m)
+        d = (dv or {}).get("its.device", {}).get("its.device.last_denm")
+        if d is None:
+            errors.append("%s: no last_denm" % m)
+            return
+        want = {"action_station_id": IDS[m], "action_sequence": seq, "detection_time": DETECTION + seq,
+                "reference_time": DETECTION + seq + 1, "termination": 0, "event_position_valid": 1,
+                "station_type": 15 if m == C else 5, "cause_valid": 1, "cause": cause, "subcause": subcause}
+        for k, v in want.items():
+            expect(m, "denm " + k, d.get("its.denm." + k), v)
+        near(m, "denm event lat", d.get("its.denm.event_lat"), EVENT[0])
+        near(m, "denm event lon", d.get("its.denm.event_lon"), EVENT[1])
+        if not isinstance(d.get("its.denm.last_time"), int) or d["its.denm.last_time"] < 1_700_000_000:
+            errors.append("%s: denm last_time %r" % (m, d.get("its.denm.last_time")))
 
     def ocb_only(m):
         dv = dev(m)
@@ -141,19 +182,25 @@ def check(scenario, d, logs):
     expect("alerts", "others", other, [])
 
     if scenario in ("its", "logs", "noview"):
-        # A: 10 unsecured CAMs, then WSMP, an encrypted packet and an older CAM claiming another
-        # type and place; the older one counts but doesn't move or retype it
-        its_station(A, 11, 5, -30.0, -140.0, 50.004, 90.0, cam_packets=11, undecoded_secured=1,
-                secured_packets=0, forwarded_packets=0, station_type_name="passenger car")
-        # B: signed CAMs, heading out of range (unknown), reversing
-        its_station(B, 10, 5, -31.0, -141.0, 18.0, None, cam_packets=10, secured_packets=10)
-        # C: DENMs from a roadside unit, raw 802.11 with an FCS, heading north
-        its_station(C, 5, 15, -32.0, -142.0, 0.0, 0.0, denm_packets=5, cam_packets=0,
-                station_type_name="roadside unit")
+        # A: 10 unsecured CAMs, then WSMP, an encrypted packet, an older CAM claiming another
+        # type, place and station id, and two older ones that don't decode (a DENM header on the
+        # CAM port, a CAM cut short); the older ones count but don't move or retype it
+        its_station(A, 13, 5, -30.0, -140.0, 50.004, 90.0, alt=123.45, station_id=IDS[A], cam_packets=13,
+                undecoded_secured=1, secured_packets=0, forwarded_packets=0, parse_errors=2,
+                station_type_name="passenger car")
+        # B: signed CAMs, heading out of range (unknown), reversing, altitude unavailable
+        its_station(B, 10, 5, -31.0, -141.0, 18.0, None, station_id=IDS[B], cam_packets=10,
+                secured_packets=10, parse_errors=0)
+        # C: DENMs from a roadside unit, raw 802.11 with an FCS, heading north; no CAM, so no
+        # station id; the newest DENM shown, the older one with another cause only counted, and
+        # its event position isn't C's
+        its_station(C, 6, 15, -32.0, -142.0, 0.0, 0.0, denm=True, denm_packets=6, cam_packets=0,
+                parse_errors=0, station_type_name="roadside unit")
+        last_denm(C, 4, 2, 3)
         # R: its own CAMs at its own position (the last one out of range moves nothing); O's
-        # packets only counted
-        its_station(R, 21, 6, -33.0, -143.0, 72.0, 180.0, cam_packets=11, denm_packets=0,
-                forwarded_packets=10)
+        # packets, DENMs, only counted
+        its_station(R, 21, 6, -33.0, -143.0, 72.0, 180.0, alt=500.0, station_id=IDS[R], cam_packets=11,
+                denm_packets=0, forwarded_packets=10, parse_errors=0)
         ocb_only(R2)
         expect(O, "devices", len(bymac.get(O, [])), 0)
         expect("alerts", "OCB spoof", len(spoof), 0)
@@ -178,6 +225,19 @@ def check(scenario, d, logs):
         for f in ITS_FIELDS + ["type"]:
             expect("rules", f, rules.get("matches", {}).get("f_" + f), True)
 
+        # Field paths and rules through its.device.last_denm, on C
+        fc = [x for x in p["fields"]["body"] or [] if x.get("kismet.device.base.macaddr", "").upper() == C]
+        if len(fc) != 1:
+            errors.append("fields: %d rows for C" % len(fc))
+        else:
+            for f in DENM_FIELDS:
+                if "its.denm." + f not in fc[0]:
+                    errors.append("fields: no its.denm.%s" % f)
+        rules = p.get("denm_rules", {}).get("body") or {}
+        expect("denm rules", "ok", rules.get("ok"), True)
+        for f in DENM_FIELDS + ["cause_value"]:
+            expect("denm rules", f, rules.get("matches", {}).get("d_" + f), True)
+
     elif scenario in ("hidedata", "nodecode"):
         for m in (A, B, C, R, R2):
             ocb_only(m)
@@ -195,7 +255,7 @@ def check(scenario, d, logs):
             expect(m, "its bit", bool(typeset(dv) & (ITS_BIT | OCB_BIT)), False)
             expect(m, "its.device", "its.device" in dv, False)
             expect(m, "reported location", last_rep(dv), None)
-        its_station(A, 5, 5, -30.0, -140.0, 50.004, 90.0, cam_packets=5)
+        its_station(A, 5, 5, -30.0, -140.0, 50.004, 90.0, alt=123.45, station_id=IDS[A], cam_packets=5)
         expect("status", "ignored_infra", (status["body"] or {}).get("dot11.its.ignored_infra"), 10)
         claimed = sorted({a["kismet.alert.source_mac"].upper() for a in spoof})
         if not spoof or any(m not in (AP, CL) for m in claimed):
@@ -221,7 +281,12 @@ def check(scenario, d, logs):
             texts = [a["kismet.alert.text"] for a in spoof if a["kismet.alert.source_mac"].upper() == m]
             if len(texts) != 1 or "now seen as " + role not in texts[0]:
                 errors.append("%s: spoof alerts %r" % (m, texts))
-        its_station(A, 5, 5, -30.0, -140.0, 50.004, 90.0, cam_packets=5)
+        # The AP's station id and DENM went with its its.device; A keeps its own.  A's DENM came
+        # after its CAMs, so its last position has no altitude.
+        its_station(A, 6, 5, -30.0, -140.0, 50.004, 90.0, station_id=IDS[A], denm=True, cam_packets=5,
+                denm_packets=1)
+        last_denm_a = (dev(A) or {}).get("its.device", {}).get("its.device.last_denm") or {}
+        expect(A, "denm station", last_denm_a.get("its.denm.action_station_id"), IDS[A])
         expect("status", "ignored_infra", (status["body"] or {}).get("dot11.its.ignored_infra"), 0)
         expect("status", "revoked", (status["body"] or {}).get("dot11.its.revoked"), 2)
         vm = sorted(x["kismet.device.base.macaddr"].upper() for x in view["body"] or [])
