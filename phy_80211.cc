@@ -1497,12 +1497,32 @@ static bool freq_sets_channel(double in_khz, const std::shared_ptr<kis_tracked_d
 
 // A BSS role (AP or client) overrides the peer role OCB frames gave this address before; the
 // device keeps DOT11_DEVICE_TYPE_OCB as a record that it sent them.  An IBSS peer role is
-// kept.  Caller holds the device.
+// kept.  When the common update gave the device this frame's frequency (freq_applied), this
+// frame's channel also replaces the OCB one: a channel from the frequency is otherwise only set
+// on a device without one, since that update has already moved the device frequency.  A frame
+// with no channel leaves it as it was.  Caller holds the device.
 static void clear_ocb_peer(const std::shared_ptr<kis_tracked_device_base>& dev,
-        const std::shared_ptr<dot11_tracked_device>& dot11) {
-    if (dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_OCB) &&
-            !dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ADHOC))
-        dev->bitclear_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+        const std::shared_ptr<dot11_tracked_device>& dot11,
+        const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+        bool freq_applied) {
+    if (!dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_OCB) ||
+            dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ADHOC) ||
+            !(dev->get_basic_type_set() & KIS_DEVICE_BASICTYPE_PEER))
+        return;
+
+    dev->bitclear_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+
+    if (!freq_applied)
+        return;
+
+    const auto& sig = in_pack->signal_info;
+
+    if (!dot11info->channel.empty() && dot11info->channel != "0")
+        dev->set_channel(dot11info->channel);
+    else if (sig.data_ok && !sig.channel.empty() && sig.channel != "0")
+        dev->set_channel(sig.channel);
+    else if (sig.data_ok && freq_bounds::khz_valid(sig.freq_khz))
+        dev->set_channel(kis_80211_phy::khz_to_channel(sig.freq_khz));
 }
 
 std::string kis_80211_phy::khz_to_channel(const double in_khz) {
@@ -1865,7 +1885,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
                 dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
             } else {
-                clear_ocb_peer(dot11info->bssid_dev, dot11info->bssid_dot11);
+                clear_ocb_peer(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
+                        dot11info->source_mac == dot11info->bssid_mac);
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
 
                 // Don't override WDS AP flags
@@ -1977,7 +1998,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             } else {
                 // If it's the source of a mgmt packet, it's got to be a wifi device of
                 // some sort and not just bridged
-                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11);
+                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(), true);
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
                 dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
@@ -2026,7 +2047,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 d11phy->handle_ocb_dest(dot11info->dest_dev, dot11info->dest_dot11);
             } else {
                 // If it's receiving a management packet, it must be a wifi device
-                clear_ocb_peer(dot11info->dest_dev, dot11info->dest_dot11);
+                clear_ocb_peer(dot11info->dest_dev, dot11info->dest_dot11, in_pack, dot11info.get(), false);
                 dot11info->dest_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->dest_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
                 dot11info->dest_dot11->update_randomized_mac(*dot11info->dest_dev);
@@ -2318,7 +2339,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 // We don't change the type of the presumed bssid device here because it's not an AP;
                 // not entirely sure how to record this relationship currently
             } else if (dot11info->distrib == distrib_from) {
-                clear_ocb_peer(dot11info->bssid_dev, dot11info->bssid_dot11);
+                clear_ocb_peer(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
+                        dot11info->source_mac == dot11info->bssid_mac);
 
                 // If we're the bssid, sending an ess data frame, we must be an access point
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
@@ -2425,7 +2447,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             } else if (dot11info->subtype == packet_sub_data_null ||
                     dot11info->subtype == packet_sub_data_qos_null) {
                 // Only wireless devices can send null function data
-                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11);
+                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+                        dot11info->distrib == distrib_to);
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
                 dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
@@ -2443,7 +2466,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_bridged, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_wired();
             } else {
-                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11);
+                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+                        dot11info->distrib == distrib_to);
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
                 dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
