@@ -59,7 +59,17 @@ export const panes = createRegistry('panes', {
 //   layerIcon: icon for the checkbox when icon is a function,
 //   label(dev), detail(dev) -> short text, color(dev) -> CSS color,
 //   heading(dev) -> degrees to point the icon, or null,
-//   legend() -> optional node shown on the map while the kind is visible
+//   legend: optional legend shown on the map while the kind is drawn: an
+//     object, or a function returning one (called on each redraw, so its
+//     labels can follow the units settings):
+//       title: defaults to the kind's title, note: hover text,
+//       bar: { colors: [CSS color, ...] low to high, as a gradient,
+//              labels: [text, ...] spread evenly under it },
+//       items: [{ title, color, icon }, ...], a swatch each: a marker with
+//         the icon in that color, or a dot of the color without an icon
+//     The function may also return a DOM node of its own, shown as it is.
+//     The map draws the description the same way for every kind, and the
+//     user can hide all legends with the button under the zoom buttons.
 // dev has key, name, phy, type, last_time, rep, heard and avg ([lon, lat] or
 // null), rep_alt, rep_speed, rep_heading, plus the kind's own fields.
 export const mapSources = createRegistry('mapSources', {
@@ -74,7 +84,8 @@ export const mapSources = createRegistry('mapSources', {
 //   shapes() -> [shape, ...], called whenever the overlay is drawn,
 //   watch(redraw) -> optional cleanup function; call redraw() when the shapes
 //     change,
-//   legend() -> optional node shown on the map while the overlay is visible
+//   legend: optional legend shown on the map while the overlay is drawn,
+//     as for mapSources above
 // A shape is one of
 //   { type: 'polygon', points: [[lon, lat], ...] }
 //   { type: 'line', points: [[lon, lat], ...] }

@@ -29,17 +29,6 @@ export function itsTypeText(name) {
     return t === 'unknown' || t === 'reserved' ? '' : t.slice(0, 40);
 }
 
-// A map legend: a heading and one marker-style swatch per item ({ title, icon, color })
-export function iconLegend(kismet, title, items) {
-    const { el } = kismet.dom;
-    return el('div', { class: 'map-legend map-legend-icons' }, el('span', { class: 'map-legend-title' }, title),
-        ...items.map((it) => {
-            const swatch = el('span', { class: 'map-legend-swatch' }, kismet.icons.icon(it.icon));
-            swatch.style.setProperty('--marker-color', it.color);
-            return el('span', { class: 'map-legend-item' }, swatch, it.title);
-        }));
-}
-
 export function registerIts(kismet) {
     const { ui, icons, format } = kismet;
 
@@ -59,6 +48,6 @@ export function registerIts(kismet) {
             moving(d) ? format.speed(d.rep_speed, 0) : null].filter(Boolean).join(', '),
         color: (d) => itsKind(d.type).color,
         heading: (d) => (moving(d) ? d.rep_heading : null),
-        legend: () => iconLegend(kismet, 'ITS stations', stationKinds),
+        legend: { title: 'ITS stations', items: stationKinds },
     });
 }

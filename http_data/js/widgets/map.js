@@ -12,6 +12,8 @@
 //
 // Plugins can draw their own shapes over the map, such as a survey area, from
 // kismet.ui.mapOverlays; each overlay has a checkbox under the kinds of device.
+// Kinds and overlays can describe a legend (maplegend.js), shown at the lower
+// left while they're drawn; a button under the zoom buttons hides them.
 //
 // The map background comes from a tile server, so nothing is loaded from it
 // until the user agrees to that server (see askTiles); agreeing covers that
@@ -29,6 +31,7 @@ import * as format from '../core/format.js';
 import * as clock from '../core/clock.js';
 import * as tracks from './tracks.js';
 import { createRangeStore, destination, outlineOf, ringStep } from './maprange.js';
+import { legendSpec, legendKey, renderLegend } from './maplegend.js';
 import { icon } from '../core/icons.js';
 import { mapSources, mapOverlays } from '../registry/ui.js';
 import { openDevice } from './detailpanel.js';
@@ -272,7 +275,8 @@ function loadLeaflet() {
 //   paths: 'all' | 'selected' | 'off', range: 'off' | 'auto' | a kind's id,
 //   maxAge: seconds (0 for each kind's own), collect: false to keep no paths
 //   while hidden, follow: keep Kismet's location in view, viewKey: the
-//   setting the view is kept in (null for none)
+//   setting the view is kept in (null for none), legendKey: the setting
+//   whether the legend is shown is kept in (null for none)
 export function createMap(container, area = null, { sidebar = true, prefs = {} } = {}) {
     const mapEl = el('div', { class: 'map-canvas' });
     const overlay = el('div', { class: 'map-overlay', hidden: true });
@@ -284,6 +288,22 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
     const fitButton = el('button', { class: 'map-tool icon-only', title: 'Show all devices', onclick: () => fitAll() },
         icon('target'));
     const tools = el('div', { class: 'map-tools' }, tilesButton, fitButton);
+
+    // Shows and hides the legends, under the zoom buttons; only there while
+    // a kind or overlay on the map has a legend
+    const legendSetting = prefs.legendKey === undefined ? 'map.legend' : prefs.legendKey;
+    let legendLocal = true;
+    const legendShown = () => (legendSetting ? settings.get(legendSetting, true) !== false : legendLocal);
+    const legendToggle = el('a', { href: '#', role: 'button', class: 'map-legend-toggle',
+        onclick: (e) => {
+            e.preventDefault();
+            if (legendSetting)
+                settings.set(legendSetting, !legendShown());
+            else
+                legendLocal = !legendLocal;
+            showLegends();
+        } }, icon('list'));
+    const legendControl = el('div', { class: 'leaflet-bar leaflet-control map-legend-control', hidden: true }, legendToggle);
 
     const search = el('input', { type: 'search', class: 'map-search', placeholder: 'Search the map',
         'aria-label': 'Search the map devices', oninput: () => render() });
@@ -527,6 +547,14 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         map = L.map(mapEl, { worldCopyJump: true, zoomSnap: 0.5 });
         map.attributionControl.setPrefix('<a href="https://leafletjs.com" target="_blank" rel="noopener">Leaflet</a>');
         L.control.scale({ position: 'bottomleft' }).addTo(map);
+        // Added after the zoom buttons, so it sits under them
+        const LegendControl = L.Control.extend({
+            onAdd: () => {
+                L.DomEvent.disableClickPropagation(legendControl);
+                return legendControl;
+            },
+        });
+        new LegendControl({ position: 'topleft' }).addTo(map);
         rangeLayer = L.layerGroup().addTo(map);
         overlayLayer = L.layerGroup().addTo(map);
         linkLayer = L.layerGroup().addTo(map);
@@ -1195,23 +1223,47 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         }
 
         sourceLegends = sources.filter((s) => enabled(s) && s.legend && !layerRows.get(s.id).row.hidden)
-            .map((s) => legendOf(s)).filter(Boolean);
+            .map((s) => legendOf(s, 'source')).filter(Boolean);
         showLegends();
     }
 
     let sourceLegends = [];
     let overlayLegends = [];
+    // 'source:id' or 'overlay:id' -> { key, node }, redrawn only when it changes
+    const legendNodes = new Map();
 
-    function legendOf(s) {
+    // A legend description (see maplegend.js), or a node a plugin built
+    function legendOf(s, kind) {
+        let desc, spec;
         try {
-            return s.legend();
+            desc = typeof s.legend === 'function' ? s.legend() : s.legend;
+            if (desc instanceof Node)
+                return desc;
+            spec = legendSpec(desc, s.title);
         } catch {
             return null;
         }
+        const key = legendKey(spec);
+        const id = `${kind}:${s.id}`;
+        const kept = legendNodes.get(id);
+        if (kept?.key === key)
+            return kept.node;
+        const node = spec ? renderLegend(spec) : null;
+        legendNodes.set(id, { key, node });
+        return node;
     }
 
     function showLegends() {
-        legends.replaceChildren(...sourceLegends, ...overlayLegends);
+        const all = [...sourceLegends, ...overlayLegends];
+        const shown = legends.children;
+        if (all.length !== shown.length || all.some((n, i) => shown[i] !== n))
+            legends.replaceChildren(...all);
+        const on = legendShown();
+        legendControl.hidden = !all.length;
+        legends.hidden = !all.length || !on;
+        legendToggle.title = on ? 'Hide the legend' : 'Show the legend';
+        legendToggle.setAttribute('aria-label', legendToggle.title);
+        legendToggle.setAttribute('aria-pressed', String(on));
     }
 
     // Plugin overlays: id -> { ov, group, stop, queued }
@@ -1248,6 +1300,7 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
             drawOverlay(st);
         }
         overlayRows(list);
+        showOverlayLegends();
     }
 
     function dropOverlay(id, st) {
@@ -1258,6 +1311,7 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         }
         st.group.remove();
         overlays.delete(id);
+        legendNodes.delete(`overlay:${id}`);
     }
 
     // Several changes at once draw once
@@ -1288,8 +1342,12 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
                     paintShape(layer.addTo(st.group), sh);
             }
         }
+        showOverlayLegends();
+    }
+
+    function showOverlayLegends() {
         overlayLegends = [...overlays.values()].filter((o) => o.ov.legend && overlayOn(o.ov))
-            .map((o) => legendOf(o.ov)).filter(Boolean);
+            .map((o) => legendOf(o.ov, 'overlay')).filter(Boolean);
         showLegends();
     }
 
@@ -1593,7 +1651,8 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         settings.watch('map.tileUrl', () => { sessionChoice = null; applyTiles(); askTiles(); }),
         settings.watch('map.tileAttribution', () => { tileLayer?.remove(); tileLayer = null; applyTiles(); }),
         settings.watch('map.darkTiles', applyTheme),
-        settings.watch('units.length', () => drawRange()),
+        // Legends can show lengths too
+        settings.watch('units.length', () => { drawRange(); layers(mapSources.list()); showOverlayLegends(); }),
         theme.onChange(applyTheme),
         settings.watch('map.paths', () => {
             pathSelect.value = pathScope();
@@ -1625,6 +1684,7 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         () => { window.removeEventListener('pagehide', flushRange); range.flush(); },
         () => expand.destroy(),
         () => sizer.disconnect(),
+        legendSetting ? settings.watch(legendSetting, showLegends) : () => {},
     ];
 
     return {

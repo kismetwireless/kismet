@@ -73,10 +73,9 @@ export function register(kismet) {
             d.rep_speed ? format.speed(d.rep_speed, 0) : null].filter(Boolean).join(', '),
         color: (d) => altColor(d.rep_alt),
         heading: (d) => d.rep_heading || 0,
-        legend: () => el('div', { class: 'map-legend' }, el('span', {}, 'Altitude'),
-            el('span', { class: 'map-legend-bar', style: { background:
-                `linear-gradient(to right, ${[0, 3000, 6000, 9000, 12000].map(altColor).join(', ')})` } }),
-            el('span', { class: 'map-legend-scale' }, el('span', {}, format.height(0)), el('span', {}, format.height(12000)))),
+        // A function, so the labels follow the units setting
+        legend: () => ({ title: 'Altitude', bar: { colors: [0, 3000, 6000, 9000, 12000].map(altColor),
+            labels: [format.height(0), format.height(12000)] } }),
     });
 
     ui.rowHighlights.add({

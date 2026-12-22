@@ -49,10 +49,14 @@ export function register(kismet) {
                 collect: false,
                 // Each dashboard's map keeps its own view
                 viewKey: `overview.map.view.${dashboard}`,
+                legendKey: `overview.map.legend.${dashboard}`,
             } });
             return { show: () => m.show(), hide: () => m.hide(), destroy: () => m.destroy() };
         },
-        forget: (dashboard) => settings.remove(`overview.map.view.${dashboard}`),
+        forget: (dashboard) => {
+            settings.remove(`overview.map.view.${dashboard}`);
+            settings.remove(`overview.map.legend.${dashboard}`);
+        },
     });
     // The one view every map card shared before each dashboard kept its own
     settings.remove('overview.map.view');
