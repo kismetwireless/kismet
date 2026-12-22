@@ -148,6 +148,8 @@ public:
     const test_device *d = nullptr;
     std::deque<std::array<char, 16>> bufs;
     size_t used = 0;
+    std::deque<int_text_buf> int_bufs;
+    size_t int_used = 0;
 
     bool load(const field_slot& f, value& out) override {
         out = value{};
@@ -166,6 +168,15 @@ public:
                 if (used == bufs.size())
                     bufs.emplace_back();
                 return v4_text(i->second, bufs[used++], out);
+            }
+            if (f.how == derive::int_text) {
+                if (int_used == int_bufs.size())
+                    int_bufs.emplace_back();
+                const auto t = int_text(i->second, int_bufs[int_used++]);
+                out.s = t.data();
+                out.len = static_cast<uint32_t>(t.size());
+                out.valid = 1;
+                return true;
             }
             out.i = i->second;
             out.valid = 1;
@@ -219,6 +230,7 @@ public:
 
     void reset() override {
         used = 0;
+        int_used = 0;
     }
 };
 
@@ -358,6 +370,8 @@ static std::vector<sort_case> sort_corpus() {
         {"sort by_ip_text { by " + ip + " == \"192.0.2.10\", " + ip + " contains \"0.2\" desc }", {}},
         {"sort by_set { by packets in [1, 5, 2.5], type in [\"ap\", \"client\"] desc, mac in [02:00:00:00:00:10] }", {}},
         {"sort by_strings { by name startswith \"dev\", name endswith \"top\", type == \"client\" }", {}},
+        {"sort by_int_text { by packets contains \"5\" desc, signal startswith \"-4\", test.int endswith \"5\" desc }",
+            {}},
         {"sort by_logic { by packets > 1 and signal < 0, packets > 100 or has_tag(\"watch\") }", {}},
 
         /* Locations, counts over a multi path, tags */

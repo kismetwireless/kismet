@@ -705,6 +705,12 @@ TEST_DEVICE_RULES_SORT_O = \
 	test/device_rules/sort_test.cc.o \
 	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
 
+# Device rules integer fields as decimal text in contains and friends; built on request
+TEST_DEVICE_RULES_NUMBER_TEXT = test/device_rules/number_text_test
+TEST_DEVICE_RULES_NUMBER_TEXT_O = \
+	test/device_rules/number_text_test.cc.o \
+	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
+
 # The probed-interface (list_interfaces) tests; built on request. The
 # objects are what a tracked component needs: the entry tracker and its deps
 TEST_DATASOURCE_PROBED = test/datasource_probed/probed_test
@@ -1339,6 +1345,9 @@ $(TEST_DEVICE_RULES_TEXT):	$(TEST_DEVICE_RULES_TEXT_O)
 
 $(TEST_DEVICE_RULES_SORT):	$(TEST_DEVICE_RULES_SORT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_SORT) $(TEST_DEVICE_RULES_SORT_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES_NUMBER_TEXT):	$(TEST_DEVICE_RULES_NUMBER_TEXT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_NUMBER_TEXT) $(TEST_DEVICE_RULES_NUMBER_TEXT_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_DATASOURCE_PROBED):	$(TEST_DATASOURCE_PROBED_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_PROBED) $(TEST_DATASOURCE_PROBED_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -2050,7 +2059,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_cut_frames/*.o $(TEST_DOT11_CUT_FRAME)
 	@-rm -f test/dot11_crypt_change/*.o $(TEST_DOT11_CRYPT_CHANGE)
 	@-rm -f test/dot11_mtwifi/*.o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_ASSOCIDS)
-	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT)
+	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT) $(TEST_DEVICE_RULES_NUMBER_TEXT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
 	@-rm -f test/device_periodic/*.o $(TEST_DEVICE_PERIODIC)
 	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)

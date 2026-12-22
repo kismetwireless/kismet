@@ -266,13 +266,40 @@ public:
     virtual void reset() override {
         holds.clear();
         ipv4_used = 0;
+        int_used = 0;
     }
 
 private:
-    // Text of IPv4 fields loaded for this device; a deque keeps the buffers in place, so
-    // loaded strings stay valid until reset()
+    // Text of IPv4 and integer fields loaded for this device; a deque keeps the buffers
+    // in place, so loaded strings stay valid until reset()
     std::deque<std::array<char, 16>> ipv4_bufs;
     size_t ipv4_used = 0;
+    std::deque<int_text_buf> int_bufs;
+    size_t int_used = 0;
+
+    // Decimal text of an integer element of any width
+    static std::string_view int_value_text(tracker_element *e, int_text_buf& buf) {
+        switch (e->get_type()) {
+            case tracker_type::tracker_int8:
+                return int_text(static_cast<tracker_element_int8 *>(e)->get(), buf);
+            case tracker_type::tracker_uint8:
+                return uint_text(static_cast<tracker_element_uint8 *>(e)->get(), buf);
+            case tracker_type::tracker_int16:
+                return int_text(static_cast<tracker_element_int16 *>(e)->get(), buf);
+            case tracker_type::tracker_uint16:
+                return uint_text(static_cast<tracker_element_uint16 *>(e)->get(), buf);
+            case tracker_type::tracker_int32:
+                return int_text(static_cast<tracker_element_int32 *>(e)->get(), buf);
+            case tracker_type::tracker_uint32:
+                return uint_text(static_cast<tracker_element_uint32 *>(e)->get(), buf);
+            case tracker_type::tracker_int64:
+                return int_text(static_cast<tracker_element_int64 *>(e)->get(), buf);
+            case tracker_type::tracker_uint64:
+                return uint_text(static_cast<tracker_element_uint64 *>(e)->get(), buf);
+            default:
+                return {};
+        }
+    }
 
     // An IPv4 field's value; 0 and anything wider than 32 bits are no address
     static bool ipv4_value(tracker_element *e, uint32_t& out) {
@@ -324,6 +351,17 @@ private:
                 if (ipv4_used == ipv4_bufs.size())
                     ipv4_bufs.emplace_back();
                 const auto t = ipv4_text(a, ipv4_bufs[ipv4_used++]);
+                out.s = t.data();
+                out.len = static_cast<uint32_t>(t.size());
+                break;
+            }
+            case derive::int_text: {
+                if (int_used == int_bufs.size())
+                    int_bufs.emplace_back();
+                const auto t = int_value_text(e, int_bufs[int_used]);
+                if (t.empty())
+                    return false;
+                int_used++;
                 out.s = t.data();
                 out.len = static_cast<uint32_t>(t.size());
                 break;
@@ -629,6 +667,18 @@ private:
                 return false;
             std::array<char, 16> buf;
             const auto t = ipv4_text(a, buf);
+            value v{};
+            v.s = t.data();
+            v.len = static_cast<uint32_t>(t.size());
+            v.valid = 1;
+            return fn(v, arg);
+        }
+
+        if (f.how == derive::int_text) {
+            int_text_buf buf;
+            const auto t = int_value_text(e, buf);
+            if (t.empty())
+                return false;
             value v{};
             v.s = t.data();
             v.len = static_cast<uint32_t>(t.size());
