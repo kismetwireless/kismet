@@ -12,6 +12,24 @@ const base = 'kismet.device.base';
 const beacon = 'dot11.device/dot11.device.last_beaconed_ssid_record';
 const rateSummary = 'dot11.device/dot11.device.rate_summary';
 
+// Short names for ITS station types in filters (itstype == truck), each the
+// type names the server gives (phy_80211_its.h)
+export const itsTypeWords = {
+    car: ['passenger car'],
+    truck: ['light truck', 'heavy truck'],
+    bus: ['bus'],
+    tram: ['tram'],
+    moped: ['moped'],
+    motorcycle: ['motorcycle'],
+    bike: ['cyclist'],
+    pedestrian: ['pedestrian'],
+    vru: ['pedestrian', 'cyclist', 'light VRU vehicle'],
+    rsu: ['roadside unit'],
+    special: ['special vehicle'],
+    trailer: ['trailer'],
+    agri: ['agricultural'],
+};
+
 // The Wi-Fi channel number at a frequency in kHz, or null if it isn't the
 // centre of a Wi-Fi channel
 export function channelName(khz) {
@@ -183,7 +201,7 @@ export function register(kismet) {
         description: 'Wi-Fi clients seen talking to this access point',
         fields: ['dot11.device/dot11.device.num_associated_clients'],
         sortField: 'dot11.device/dot11.device.num_associated_clients',
-        filterKind: 'number',
+        filterKind: 'integer',
         render: (row) => row['dot11.device.num_associated_clients'] || '',
     });
 
@@ -192,7 +210,7 @@ export function register(kismet) {
         description: 'Stations an access point exchanged control frames with that aren\'t known devices, within 5 minutes of the newest one',
         fields: ['dot11.device/dot11.device.ctrl_only_stations'],
         sortField: 'dot11.device/dot11.device.ctrl_only_stations',
-        filterKind: 'number',
+        filterKind: 'integer',
         filterNames: ['hidden'],
         render: (row) => row['dot11.device.ctrl_only_stations'] || '',
     });
@@ -243,7 +261,7 @@ export function register(kismet) {
         fields: [[`${beacon}/dot11.advertisedssid.dot11e_qbss`, 'qbss'],
             [`${beacon}/dot11.advertisedssid.dot11e_qbss_stations`, 'qbss_stations']],
         sortField: `${beacon}/dot11.advertisedssid.dot11e_qbss_stations`,
-        filterKind: 'number',
+        filterKind: 'integer',
         filterNames: ['stations'],
         filterPresent: `${beacon}/dot11.advertisedssid.dot11e_qbss`,
         render: (row) => (row.qbss ? row.qbss_stations : ''),
@@ -285,7 +303,7 @@ export function register(kismet) {
             align: c.id === 'mcs' ? 'left' : 'right', description: c.description,
             fields: ['kbps', 'mode', 'mcs', 'nss', 'bw_mhz'].map((k) => f(k)),
             sortField: f(c.key),
-            filterKind: 'number',
+            filterKind: 'integer',
             filterPresent: f('kbps'),
             render: (row) => (rated(row) ? c.render(row) : ''),
             tooltip: c.tooltip ? (row) => (rated(row) ? c.tooltip(row) : '') : undefined,
@@ -306,6 +324,7 @@ export function register(kismet) {
         filterKind: 'text',
         filterNames: ['itstype'],
         filterEmpty: '',
+        filterValues: itsTypeWords,
         render: (row) => (typeof row.its_type === 'string' ? row.its_type : ''),
         tooltip: (row) => {
             const src = row.its_type_source;
@@ -313,6 +332,18 @@ export function register(kismet) {
                 return null;
             return `Station type from ${Object.hasOwn(itsSources, src) ? itsSources[src] : src}`;
         },
+    });
+    // The station id from its CAMs; a dynamic field, 0 when the station sent none
+    ui.deviceColumns.add({
+        id: 'its_station_id', title: 'ITS Station ID', priority: 141, group: 'ITS', width: '8em', align: 'right',
+        description: 'ITS-G5 station id from the station\'s CAMs',
+        help: 'ITS-G5 station id from the station\'s CAMs; ~ matches digits anywhere in the id',
+        fields: [['its.device/its.device.station_id', 'its_station_id']],
+        sortField: 'its.device/its.device.station_id',
+        filterKind: 'integer',
+        filterNames: ['stationid'],
+        filterEmpty: 0,
+        render: (row) => (Number.isSafeInteger(row.its_station_id) && row.its_station_id > 0 ? String(row.its_station_id) : ''),
     });
 
     registerDetails(kismet);

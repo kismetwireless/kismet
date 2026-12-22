@@ -993,6 +993,8 @@ tr.highlighted .bar-graph { fill: currentColor; }
 .sh-syntax td:first-child { width: 1%; }
 .sh-also, .sh-path { font-size: 0.85em; }
 .sh-path { overflow-wrap: anywhere; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.sh-table tr.sh-has-values td { border-bottom: none; }
+.sh-table tr.sh-values-row td { padding-top: 0; white-space: normal; }
 .coverage-panel .dialog-body > .coverage { flex: 1; min-height: 0; }
 .coverage-bar { display: flex; align-items: center; gap: 1rem; border-bottom: 1px solid var(--border); }
 .coverage-tabs { display: flex; gap: 0.2rem; }

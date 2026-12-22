@@ -84,7 +84,7 @@ export function register(kismet) {
         help: 'Temperature, in Celsius' });
     filterHint('sensor_tire_temperature', ['tire_temperature'], [`${s}/${s}.tpms/${s}.tpms.temperature`],
         { filterKind: 'number', filterEmpty: 0, help: 'Tire temperature, in Celsius' });
-    filterHint('sensor_moisture', ['moisture'], [`${s}/${s}.moisturesensor/${s}.moisture`], { filterKind: 'number', help: 'Soil moisture' });
+    filterHint('sensor_moisture', ['moisture'], [`${s}/${s}.moisturesensor/${s}.moisture`], { filterKind: 'integer', help: 'Soil moisture' });
     filterHint('sensor_wind_speed', ['wind_speed', 'wind'], [`${s}/${s}.weatherstation/${s}.wind_speed`], { filterKind: 'number',
         help: 'Wind speed' });
 

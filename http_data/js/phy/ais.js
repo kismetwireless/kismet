@@ -8,8 +8,8 @@ export function register(kismet) {
     const { ui, icons, dom, api, format } = kismet;
     // Search box names for the vessel details
     const filterHint = (id, names, fields, more = {}) => ui.filterHints.add({ id, phy: 'AIS', names, fields, ...more });
-    filterHint('ais_mmsi', ['mmsi'], [`${ais}/${ais}.mmsi`], { filterKind: 'number', filterEmpty: 0, help: 'Maritime Mobile Service Identity' });
-    filterHint('ais_imo', ['imo'], [`${ais}/${ais}.imo`], { filterKind: 'number', filterEmpty: 0, help: 'IMO ship number' });
+    filterHint('ais_mmsi', ['mmsi'], [`${ais}/${ais}.mmsi`], { filterKind: 'integer', filterEmpty: 0, help: 'Maritime Mobile Service Identity' });
+    filterHint('ais_imo', ['imo'], [`${ais}/${ais}.imo`], { filterKind: 'integer', filterEmpty: 0, help: 'IMO ship number' });
     filterHint('ais_ship_name', ['ship_name', 'vessel'], [`${ais}/${ais}.name`], { filterEmpty: '', help: 'Vessel name' });
     filterHint('ais_callsign', ['callsign'], [`${ais}/${ais}.callsign`], { filterEmpty: '', help: 'Radio callsign' });
     filterHint('ais_ship_type', ['ship_type'], [`${ais}/${ais}.ship_type_str`], { filterEmpty: '', help: 'Ship type' });
@@ -37,7 +37,7 @@ export function register(kismet) {
     ui.searchFields.add({
         id: 'ais', phy: 'AIS', description: 'AIS MMSI, name, and callsign',
         fields: [`${ais}/${ais}.mmsi`, `${ais}/${ais}.name`, `${ais}/${ais}.callsign`],
-        filterKind: { [`${ais}/${ais}.mmsi`]: 'number' },
+        filterKind: { [`${ais}/${ais}.mmsi`]: 'integer' },
         help: 'MMSI, vessel name, and callsign',
     });
 

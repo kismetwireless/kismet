@@ -19,13 +19,19 @@
 // group prefix like wifi_) and titles, or search field ids, which match if any
 // of their fields do.  A column filters on its sortField, its filterField, or
 // its only field.  Columns and search fields may say what they hold with
-// filterKind ('text', 'number', 'time', 'mac', 'duration') and their wider set
+// filterKind ('text', 'number', 'integer', 'time', 'mac', 'duration') and their wider set
 // with filterWide (paths).  A duration field takes 30s, 5m, 2h, 1d and turns
 // them into its own units with filterConvert(seconds), such as durationIn.us;
 // a plain number is used as it is.  filterEmpty is the value (or list of
 // values) a field holds when it has no data, such as 0 for an uptime nobody
 // reported, and filterPresent a field that is 0 or missing when it has none;
 // a comparison on the field never matches those devices, negated or not.
+// filterValues are short names for a text field's values, as
+// { word: [values] }, such as { truck: ['light truck', 'heavy truck'] }: an
+// unquoted word compared with == or != stands for its values, and with ~ also
+// matches them.  An integer field is a number whose ~ matches its decimal
+// digits, as the server reads whole numbers as text (stationid ~ 23 finds
+// 1234); a plain number field may be a decimal, which the server refuses.
 // filterNames are
 // more names for a column or search field.  A name given by several of them
 // matches any of their fields; the server's short names stay as they are.
@@ -54,12 +60,12 @@ const aliases = {
     crypt: ['kismet.device.base.crypt', 'text'],
     channel: ['kismet.device.base.channel', 'text'],
     frequency: ['kismet.device.base.frequency', 'number'],
-    packets: ['kismet.device.base.packets.total', 'number'],
-    datasize: ['kismet.device.base.datasize', 'number'],
+    packets: ['kismet.device.base.packets.total', 'integer'],
+    datasize: ['kismet.device.base.datasize', 'integer'],
     first_time: ['kismet.device.base.first_time', 'time'],
     last_time: ['kismet.device.base.last_time', 'time'],
     mod_time: ['kismet.device.base.mod_time', 'time'],
-    num_alerts: ['kismet.device.base.num_alerts', 'number'],
+    num_alerts: ['kismet.device.base.num_alerts', 'integer'],
     signal: ['kismet.device.base.signal/kismet.common.signal.last_signal', 'number'],
     min_signal: ['kismet.device.base.signal/kismet.common.signal.min_signal', 'number'],
     max_signal: ['kismet.device.base.signal/kismet.common.signal.max_signal', 'number'],
@@ -111,19 +117,39 @@ const out = (path) => aliasByPath.get(path) ?? path;
 
 const aliasKind = (path) => aliases[aliasByPath.get(path)]?.[1] ?? null;
 
+// filterValues as a Map of lower case word to its values, or null
+function valueWords(fv) {
+    if (fv === null || typeof fv !== 'object' || Array.isArray(fv))
+        return null;
+    const words = new Map();
+    for (const [w, list] of Object.entries(fv)) {
+        const word = w.trim().toLowerCase();
+        const vals = (Array.isArray(list) ? list : [list]).filter((s) => typeof s === 'string' && s);
+        if (/^[a-z0-9_]+$/.test(word) && vals.length)
+            words.set(word, vals);
+    }
+    return words.size ? words : null;
+}
+
+// A field's filterValues, as { words }, or null
+function matchOpts(s) {
+    const words = valueWords(s.filterValues);
+    return words ? { words } : null;
+}
+
 // Names the box knows, from the columns, search fields and filter hints
 // (registry lists), and the set of phy names the server has, if known.
 // Each name has its paths and the kind of each; a search field's filterKind
 // may be one kind or { path: kind }, and is text when not given.  Its
 // filterConvert, filterEmpty and filterPresent may likewise be one for all or
-// { path: ... }.
+// { path: ... }; its filterValues are one for all.
 export function fieldContext(columns = [], searchFields = [], hints = [], phys = null) {
     const names = new Map();
     const macFields = [];
     const addMac = (p) => macFields.includes(p) || macFields.push(p);
 
     for (const [n, [path, kind]] of Object.entries(aliases)) {
-        names.set(n, { paths: [path], kinds: [kind], convs: [null], guards: [null] });
+        names.set(n, { paths: [path], kinds: [kind], convs: [null], guards: [null], opts: [null] });
         if (kind === 'mac')
             addMac(path);
     }
@@ -134,6 +160,7 @@ export function fieldContext(columns = [], searchFields = [], hints = [], phys =
     t.kinds.push('text');
     t.convs.push(null);
     t.guards.push(null);
+    t.opts.push(null);
     t.sortPath = aliases.type[0];
 
     const fixed = new Set(names.keys());
@@ -146,7 +173,7 @@ export function fieldContext(columns = [], searchFields = [], hints = [], phys =
         const e = names.get(n);
         if (!e) {
             names.set(n, { paths: [...entry.paths], kinds: [...entry.kinds], convs: [...entry.convs],
-                guards: [...entry.guards], wide: entry.wide?.length ? [...entry.wide] : undefined });
+                guards: [...entry.guards], opts: [...entry.opts], wide: entry.wide?.length ? [...entry.wide] : undefined });
             return;
         }
         entry.paths.forEach((p, i) => {
@@ -156,6 +183,7 @@ export function fieldContext(columns = [], searchFields = [], hints = [], phys =
             e.kinds.push(entry.kinds[i]);
             e.convs.push(entry.convs[i]);
             e.guards.push(entry.guards[i]);
+            e.opts.push(entry.opts[i]);
         });
         for (const p of entry.wide ?? [])
             if (!(e.wide ??= []).includes(p))
@@ -171,7 +199,7 @@ export function fieldContext(columns = [], searchFields = [], hints = [], phys =
             continue;
         const kind = c.filterKind ?? aliasKind(path) ?? (/_time$/.test(path) ? 'time' : null);
         const entry = { paths: [path], kinds: [kind], convs: [c.filterConvert ?? null],
-            guards: [guard(c.filterEmpty, c.filterPresent)], wide: c.filterWide };
+            guards: [guard(c.filterEmpty, c.filterPresent)], opts: [matchOpts(c)], wide: c.filterWide };
         if (kind === 'mac')
             addMac(path);
         // wifi_ssid in the Wi-Fi group is ssid
@@ -195,9 +223,11 @@ export function fieldContext(columns = [], searchFields = [], hints = [], phys =
         const empty = (p) => (fe !== null && typeof fe === 'object' && !Array.isArray(fe) ? fe[p] : fe);
         const present = (p) => (fp !== null && typeof fp === 'object' ? fp[p] : fp);
         const guards = paths.map((p) => guard(empty(p), present(p)));
+        const mo = matchOpts(s);
+        const opts = paths.map(() => mo);
         if (paths.length)
             for (const n of names)
-                add(n, { paths, kinds, convs, guards });
+                add(n, { paths, kinds, convs, guards, opts });
     };
 
     for (const s of searchFields)
@@ -211,9 +241,10 @@ export function fieldContext(columns = [], searchFields = [], hints = [], phys =
 }
 
 // The names the search box knows, for the search help, named the way
-// fieldContext names them: [{ category, names, kind, paths, help }], the
-// first name the one to use.  help is the definition's own help: a hint's or
-// search field's help, or a column's description or title.  Categories are a
+// fieldContext names them: [{ category, names, kind, paths, help, values }],
+// the first name the one to use.  help is the definition's own help: a hint's
+// or search field's help, or a column's description or title.  values are its
+// filterValues as [[word, [values]]], or null.  Categories are a
 // column's group, a hint's or search field's phy, or '' for the common
 // fields; title(category) may rename them.
 export function fieldGuide(columns = [], searchFields = [], hints = [], phys = null, title = (c) => c) {
@@ -221,14 +252,16 @@ export function fieldGuide(columns = [], searchFields = [], hints = [], phys = n
     const norm = (n) => String(n ?? '').trim().toLowerCase().replace(/\s+/g, '_');
     const usable = (n) => n && /^[a-z0-9_]+$/.test(n) && !fixed.has(n);
     const guide = [];
-    const push = (category, names, kind, paths, help) => {
+    const push = (category, names, kind, paths, help, fv) => {
         const list = [...new Set(names.map(norm))].filter(usable);
+        const words = valueWords(fv);
         if (list.length)
-            guide.push({ category: category ? title(category) : '', names: list, kind: kind ?? 'text', paths, help: help ?? '' });
+            guide.push({ category: category ? title(category) : '', names: list, kind: kind ?? 'text', paths, help: help ?? '',
+                values: words ? [...words] : null });
     };
 
     for (const [n, [path, kind]] of Object.entries(aliases))
-        guide.push({ category: '', names: [n], kind, paths: [path], help: aliasHelp[n] ?? '' });
+        guide.push({ category: '', names: [n], kind, paths: [path], help: aliasHelp[n] ?? '', values: null });
 
     for (const c of columns) {
         const path = columnPath(c);
@@ -238,7 +271,7 @@ export function fieldGuide(columns = [], searchFields = [], hints = [], phys = n
         const prefix = (c.group ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
         const short = prefix && c.id.startsWith(`${prefix}_`) ? [c.id.slice(prefix.length + 1)] : [];
         push(c.group ?? '', [...short, c.id, c.title, ...(c.filterNames ?? [])], kind, [path],
-            c.help ?? (c.description || (typeof c.title === 'string' ? c.title : '')));
+            c.help ?? (c.description || (typeof c.title === 'string' ? c.title : '')), c.filterValues);
     }
 
     const kindOf = (s, p) => {
@@ -248,7 +281,8 @@ export function fieldGuide(columns = [], searchFields = [], hints = [], phys = n
     for (const s of searchFields) {
         const paths = [...new Set(pathsOf(s))];
         if (paths.length)
-            push(s.phy ?? '', [s.id, ...(s.filterNames ?? [])], kindOf(s, paths[0]), paths, s.help ?? s.description);
+            push(s.phy ?? '', [s.id, ...(s.filterNames ?? [])], kindOf(s, paths[0]), paths, s.help ?? s.description,
+                s.filterValues);
     }
 
     for (const h of hints) {
@@ -256,7 +290,7 @@ export function fieldGuide(columns = [], searchFields = [], hints = [], phys = n
             continue;
         const paths = (h.fields ?? []).map(pathOf).filter((p) => !p.startsWith('#'));
         if (paths.length)
-            push(h.phy ?? '', h.names ?? [h.id], kindOf(h, paths[0]), paths, h.help);
+            push(h.phy ?? '', h.names ?? [h.id], kindOf(h, paths[0]), paths, h.help, h.filterValues);
     }
 
     return guide;
@@ -477,7 +511,7 @@ function resolve(ctx, tok) {
     const name = tok.v;
     if (name.includes('.') || name.includes('/')) {
         const path = name.replace(/\*$/, '');
-        return { name, paths: [path], kinds: [aliasKind(path)], convs: [null], guards: [null] };
+        return { name, paths: [path], kinds: [aliasKind(path)], convs: [null], guards: [null], opts: [null] };
     }
 
     const low = name.toLowerCase();
@@ -486,7 +520,8 @@ function resolve(ctx, tok) {
 
     if (wide && base === 'mac')
         return { name, paths: ctx.macFields, kinds: ctx.macFields.map(() => 'mac'),
-            convs: ctx.macFields.map(() => null), guards: ctx.macFields.map(() => null) };
+            convs: ctx.macFields.map(() => null), guards: ctx.macFields.map(() => null),
+            opts: ctx.macFields.map(() => null) };
 
     const e = ctx.names.get(base);
     if (!e)
@@ -494,8 +529,10 @@ function resolve(ctx, tok) {
 
     if (wide && e.wide?.length)
         return { name: `${base}*`, paths: e.wide, kinds: e.wide.map(() => e.kinds[0]),
-            convs: e.wide.map(() => e.convs[0]), guards: e.wide.map(() => e.guards[0]) };
-    return { name: base, paths: e.paths, kinds: e.kinds, convs: e.convs, guards: e.guards, sortPath: e.sortPath };
+            convs: e.wide.map(() => e.convs[0]), guards: e.wide.map(() => e.guards[0]),
+            opts: e.wide.map(() => e.opts[0]) };
+    return { name: base, paths: e.paths, kinds: e.kinds, convs: e.convs, guards: e.guards, opts: e.opts,
+        sortPath: e.sortPath };
 }
 
 function macParts(text) {
@@ -558,7 +595,7 @@ function literal(name, k, op, v, conv) {
         return v.v;
     }
 
-    if (k === 'number' || (k === 'time' && v.t !== 'duration')) {
+    if (k === 'number' || k === 'integer' || (k === 'time' && v.t !== 'duration')) {
         if (v.t !== 'number')
             throw new QueryError(`${name} is a number`, v.pos);
         return v.v;
@@ -600,11 +637,21 @@ function guarded(p, k, g, expr) {
     return h ? `(${h} and ${expr})` : expr;
 }
 
+// The values an unquoted word stands for in a text field with filterValues
+const shortValues = (opts, k, v) =>
+    (opts?.words && (k === 'text' || k === null) && v.t === 'word' ? opts.words.get(v.v.toLowerCase()) ?? null : null);
+
 // One comparison on one path of kind k
-function term(name, p, k, conv, g, op, v, pos) {
+function term(name, p, k, conv, g, op, v, pos, opts = null) {
     if (['<', '<=', '>', '>='].includes(op) && (k === 'text' || k === 'mac'))
         throw new QueryError(`${name} is ${k === 'mac' ? 'a MAC address' : 'text'}; use ~ or ==`, pos);
-    if ((op === '~' || op === '=~') && (k === 'number' || k === 'time' || k === 'duration'))
+    // Digits anywhere in a whole number, which the server reads as text
+    if (op === '~' && k === 'integer') {
+        if ((v.t !== 'number' && v.t !== 'string') || !/^-?\d+$/.test(v.v))
+            throw new QueryError(`${name} ~ takes digits, such as ${name} ~ 123`, v.pos);
+        return guarded(p, k, g, `${out(p)} icontains ${quote(v.v)}`);
+    }
+    if ((op === '~' || op === '=~') && (k === 'number' || k === 'integer' || k === 'time' || k === 'duration'))
         throw new QueryError(`${name} is a number; use == != < <= > >=`, pos);
     if (op === '=~' && k === 'mac')
         throw new QueryError(`${name} is a MAC address; use == or ~`, pos);
@@ -614,6 +661,15 @@ function term(name, p, k, conv, g, op, v, pos) {
         if (v.t !== 'mac')
             throw new QueryError(`${name} is a MAC address`, v.pos);
         return guarded(p, k, g, `${out(p)} in [${macEntries(v.v).join(', ')}]`);
+    }
+
+    // A short name: == and != take its values, and ~ matches them as well
+    const vals = shortValues(opts, k, v);
+    if (vals && (op === '==' || op === '!=' || op === '~')) {
+        const list = `[${vals.map(quote).join(', ')}]`;
+        if (op === '~')
+            return guarded(p, k, g, `(${out(p)} icontains ${quote(v.v)} or ${out(p)} in ${list})`);
+        return guarded(p, k, g, `${out(p)} ${op === '==' ? 'in' : 'not in'} ${list}`);
     }
 
     const lit = literal(name, k, op, v, conv);
@@ -628,7 +684,7 @@ function terms(f, fn) {
     let err = null;
     f.paths.forEach((p, i) => {
         try {
-            list.push(fn(p, f.kinds[i], f.convs?.[i], f.guards?.[i]));
+            list.push(fn(p, f.kinds[i], f.convs?.[i], f.guards?.[i], f.opts?.[i] ?? null));
         } catch (e) {
             if (!(e instanceof QueryError))
                 throw e;
@@ -649,11 +705,11 @@ function cmp(ctx, n, f = resolve(ctx, n.field)) {
     // Not equal to any of them, and, when every field says what no data is, one
     // of them has data
     if (op === '!=' && f.paths.length > 1) {
-        const none = `not ${any(terms(f, (p, k, conv) => term(f.name, p, k, conv, null, '==', v, pos)))}`;
+        const none = `not ${any(terms(f, (p, k, conv, g, w) => term(f.name, p, k, conv, null, '==', v, pos, w)))}`;
         const has = f.paths.map((p, i) => hasData(p, f.kinds[i], f.guards?.[i]));
         return has.every(Boolean) ? `(${anyData(has)} and ${none})` : none;
     }
-    return any(terms(f, (p, k, conv, g) => term(f.name, p, k, conv, g, op, v, pos)));
+    return any(terms(f, (p, k, conv, g, w) => term(f.name, p, k, conv, g, op, v, pos, w)));
 }
 
 const any = (terms) => (terms.length === 1 ? terms[0] : `(${terms.join(' or ')})`);
@@ -749,10 +805,15 @@ function orTerms(ctx, list) {
         const { f, nodes } = groups.get(key);
         if (nodes.length === 1)
             return gen(ctx, nodes[0]);
-        return any(terms(f, (p, k, conv, g) => {
+        return any(terms(f, (p, k, conv, g, w) => {
             const vals = [];
             let err = null;
             for (const c of nodes) {
+                const short = shortValues(w, k, c.value);
+                if (short) {
+                    vals.push(...short.map(quote));
+                    continue;
+                }
                 try {
                     vals.push(literal(f.name, k, '==', c.value, conv));
                 } catch (e) {
