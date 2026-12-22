@@ -1372,13 +1372,15 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         const extra = typeof sh.className === 'string' ?
             sh.className.split(/\s+/).filter((c) => /^[A-Za-z0-9_-]{1,40}$/.test(c)).slice(0, 4) : [];
         const area = ['polygon', 'rect', 'circle'].includes(sh.type);
+        const label = shapeLabel(sh.label);
+        const onClick = typeof sh.onClick === 'function' ? sh.onClick : null;
         const opts = {
             className: ['map-overlay-shape', ...extra].join(' '),
             weight: shapeNumber(sh.weight, 0, 20, 2),
             dashArray: typeof sh.dash === 'string' && /^[0-9. ,]{1,40}$/.test(sh.dash) ? sh.dash : null,
             fill: area && sh.fill !== false,
             fillOpacity: shapeNumber(sh.fillOpacity, 0, 1, 0.12),
-            interactive: !!sh.label,
+            interactive: !!label || !!onClick,
         };
         let layer;
         switch (sh.type) {
@@ -1414,16 +1416,33 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
             const color = shapeColor(sh.color);
             if (color)
                 glyph.style.color = color;
-            layer = L.marker(c, { keyboard: false, interactive: !!sh.label,
+            layer = L.marker(c, { keyboard: false, interactive: opts.interactive,
                 icon: L.divIcon({ className: opts.className, html: glyph, iconSize: [24, 24], iconAnchor: [12, 12] }) });
             break;
         }
         default:
             return null;
         }
-        if (sh.label)
-            layer.bindTooltip(el('div', {}, String(sh.label)), { className: 'map-tip', direction: 'top', sticky: sh.type !== 'marker' });
+        if (label)
+            layer.bindTooltip(el('div', {}, ...label.map((l) => el('div', {}, l))),
+                { className: 'map-tip', direction: 'top', sticky: sh.type !== 'marker' });
+        if (onClick) {
+            layer.on('click', () => {
+                try {
+                    onClick();
+                } catch (err) {
+                    console.error('map overlay shape: onClick failed:', err);
+                }
+            });
+        }
         return layer;
+    }
+
+    // A shape's hover text as lines: one string, or a list of them
+    function shapeLabel(l) {
+        const lines = (Array.isArray(l) ? l.slice(0, 12) : [l])
+            .filter((s) => typeof s === 'string' || typeof s === 'number').map((s) => String(s).slice(0, 200)).filter(Boolean);
+        return lines.length ? lines : null;
     }
 
     // Colors go on as styles, so theme colors such as var(--ok) work
