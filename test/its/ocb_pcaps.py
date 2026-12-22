@@ -26,6 +26,10 @@ NOTA_SHORT = mac("02:00:00:00:45:54")
 TA_FULL = mac("02:00:00:00:45:55")
 TA_DUP = mac("02:00:00:00:45:61")
 FILLER = mac("02:00:00:00:45:62")
+OCB_AP = mac("02:00:00:00:45:33")   # OCB first, then beacons on another channel
+OCB_CL = mac("06:00:00:00:45:34")   # OCB first, then to-DS data to OCB_AP
+OCB_DST = mac("06:00:00:00:45:35")  # OCB first, then receives a probe response from OCB_AP
+OCB_NOFREQ = mac("02:00:00:00:45:36")  # OCB first, then beacons without a frequency
 T0 = 1_790_000_000
 
 OCB_MHZ = 5900      # ITS-G5 control channel, 10 MHz
@@ -33,6 +37,9 @@ AP_MHZ = 5180
 
 # Radiotap: channel (5 GHz OFDM, half rate for 10 MHz) and dBm antenna signal
 def radiotap(mhz, dbm):
+    if mhz is None:
+        # Signal only, no channel field: a frame without a frequency
+        return struct.pack("<BBHIb", 0, 0, 9, 1 << 5, dbm)
     flags = 0x0140 | (0x4000 if mhz >= 5850 else 0)
     return struct.pack("<BBHI", 0, 0, 13, (1 << 3) | (1 << 5)) + struct.pack("<HHb", mhz, flags, dbm)
 
@@ -59,9 +66,11 @@ def timing_adv(src, seq):
     return hdr(0x60, 0x00, BC, src, BC, seq) + struct.pack("<QH", 1000 + seq, 0) + b"\x45\x01\x00"
 
 SSID = b"its-test-ap"
-def beacon(src, seq):
-    return (hdr(0x80, 0x00, BC, src, src, seq) + struct.pack("<QHH", 50_000 + seq * 102_400, 100, 0x0001) +
+def beacon(src, seq, dst=BC, fc0=0x80):
+    return (hdr(fc0, 0x00, dst, src, src, seq) + struct.pack("<QHH", 50_000 + seq * 102_400, 100, 0x0001) +
             b"\x00" + bytes([len(SSID)]) + SSID + b"\x01\x08\x8c\x12\x98\x24\xb0\x48\x60\x6c")
+
+def probe_resp(src, dst, seq): return beacon(src, seq, dst, 0x50)
 
 def to_ds(src, bssid, seq):
     return hdr(0x08, 0x01, bssid, src, bssid, seq) + snap(0x0800, bytes(28))
@@ -124,6 +133,24 @@ def build(name):
             later.append((i * 102_400 + 10_000, AP_MHZ, -50, to_ds(Y, AP, 300 + i)))
         later += ocb_frames(X, -30, 2_000_000) + ocb_frames(Y, -30, 2_025_000)
         return [ocb_frames(X, -40, 0) + ocb_frames(Y, -40, 25_000), later]
+    if name == "ocb_ap":
+        # OCB stations on 5900 MHz, then one beacons on 5180 MHz (no DS Parameter Set), one sends
+        # it to-DS data and one receives its probe response; one beacons with no frequency in
+        # its radiotap header; then OCB frames from all of them again.  STA1 stays an OCB
+        # station throughout.
+        later = []
+        for i in range(10):
+            later.append((i * 102_400, AP_MHZ, -60, beacon(OCB_AP, i)))
+            later.append((i * 102_400 + 10_000, AP_MHZ, -50, to_ds(OCB_CL, OCB_AP, 300 + i)))
+            later.append((i * 102_400 + 30_000, None, -60, beacon(OCB_NOFREQ, i)))
+        later.append((20_000, AP_MHZ, -60, probe_resp(OCB_AP, OCB_DST, 400)))
+        later += ocb_frames(OCB_AP, -30, 2_000_000) + ocb_frames(OCB_CL, -30, 2_025_000)
+        later += ocb_frames(OCB_DST, -30, 2_050_000) + ocb_frames(STA1, -55, 2_075_000)
+        later += ocb_frames(OCB_NOFREQ, -30, 2_060_000)
+        first = ocb_frames(OCB_AP, -40, 0) + ocb_frames(OCB_CL, -40, 25_000)
+        first += ocb_frames(OCB_DST, -40, 50_000) + ocb_frames(STA1, -55, 75_000)
+        first += ocb_frames(OCB_NOFREQ, -40, 60_000)
+        return [first, later]
     if name == "wds":
         return [[(i * 100_000, AP_MHZ, -60, wds(i)) for i in range(10)], ocb_frames(W, -30, 0)]
     if name == "logs":

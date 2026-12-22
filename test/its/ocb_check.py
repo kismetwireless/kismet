@@ -67,6 +67,22 @@ def kept(m, type_, basic_want, sig):
     expect(m, "ocb bit", bool(typeset(d) & OCB_BIT), False)
     expect(m, "max signal", max_signal(d), sig)
     expect(m, "5900 MHz seen", "5900000" in freqs(d.get("kismet.device.base.freq_khz_map", {})), False)
+    expect(m, "channel", d["kismet.device.base.channel"], "36")
+    expect(m, "frequency", d["kismet.device.base.frequency"], 5180000)
+    return d
+
+# An OCB station that took a BSS role: the role decides the type, and the channel and
+# frequency agree
+def became(m, type_, basic_want, sig, chan, khz):
+    d = dev(m)
+    if d is None:
+        return None
+    expect(m, "type", d["kismet.device.base.type"], type_)
+    expect(m, "basic", basic(d), basic_want)
+    expect(m, "ocb bit", bool(typeset(d) & OCB_BIT), True)
+    expect(m, "max signal", max_signal(d), sig)
+    expect(m, "channel", d["kismet.device.base.channel"], chan)
+    expect(m, "frequency", d["kismet.device.base.frequency"], khz)
     return d
 
 # Per-source records (tracker.devices.per_source_stats=true): the forged frames came from their
@@ -148,9 +164,20 @@ elif scenario == "order":
         expect(m, "basic", basic(d), b)
         # The OCB frames after the BSS role add no signal (-30); those before it did (-40)
         expect(m, "max signal", max_signal(d), -40)
+        expect(m, "channel", d["kismet.device.base.channel"], "36")
     d = dev("02:00:00:00:45:31")
     if d is not None:
         expect("02:00:00:00:45:31", "beacon bit", bool(typeset(d) & BEACON_AP_BIT), True)
+elif scenario == "ocb_ap":
+    # The senders of beacons and data take 5180 MHz; the receiver of the probe response sent
+    # nothing since, and the beacons without a frequency gave none, so those two keep the OCB
+    # channel and frequency
+    became("02:00:00:00:45:33", "Wi-Fi AP", BASIC_AP, -40, "36", 5180000)
+    became("06:00:00:00:45:34", "Wi-Fi Client", BASIC_CLIENT, -40, "36", 5180000)
+    became("06:00:00:00:45:35", "Wi-Fi Client", BASIC_CLIENT, -40, "180", 5900000)
+    became("02:00:00:00:45:36", "Wi-Fi AP", BASIC_AP, -40, "180", 5900000)
+    ocb_station("02:00:00:00:45:11", -55)
+    expect("all", "device count", len(devs), 5)
 elif scenario == "wds":
     d = dev("02:00:00:00:45:41")
     if d is not None:
