@@ -1307,6 +1307,8 @@ protected:
 
     struct its_status_ids {
         int status, decode, ignored_infra, revoked;
+        int hazards_max, hazards_active, hazards_refused, hazards_evicted, hazards_stale, hazards_future,
+            hazards_older, hazards_unmatched, hazard_events_dropped;
     } its_status_fields{};
 
     void register_its();
@@ -1336,6 +1338,40 @@ protected:
             const std::shared_ptr<dot11_tracked_device>& dot11, dot11_packinfo *dot11info);
 
     std::shared_ptr<tracker_element> its_status();
+
+    // DENM hazard warnings by actionId (dot11.its.hazards_max; none when 0).  its_hazard_mutex is
+    // a leaf: the packet path takes it under a device lock, the timer, endpoint and status alone;
+    // nothing else is locked, allocated as tracked elements or published while it's held.
+    kis_mutex its_hazard_mutex;
+    std::unique_ptr<its_hazard::table<device_key>> its_hazards;
+    int its_hazard_timer = -1;
+    int its_hazard_entry_id = -1;
+    std::shared_ptr<dot11_its_hazard> its_hazard_builder;
+    // Newest packet time the table's clock was moved to (written under its_hazard_mutex): lets
+    // the packets that would barely move it skip the lock
+    std::atomic<uint64_t> its_clock_seen{0};
+    // The timer's drain buffer, kept so draining doesn't allocate
+    std::vector<its_hazard::event<device_key>> its_hazard_events;
+
+    static constexpr const char *its_hazard_event = "DOT11_ITS_HAZARD";
+    static constexpr uint64_t its_clock_step_usec = 10 * its_hazard::usec_per_ms;
+
+    void register_its_hazards();
+
+    // A station's own DENM into the warning table; under the caller's device lock
+    void apply_its_hazard(const std::shared_ptr<kis_tracked_device_base>& dev,
+            const its_gn::result& gn, const dot11_its::pdu_summary& pdu, uint64_t pkt_usec,
+            uint8_t station_type);
+
+    // Any accepted ITS packet moves the ITS clock
+    void advance_its_clock(uint64_t pkt_usec);
+    void note_its_clock(uint64_t pkt_usec);
+
+    // The timer: expiry on the ITS clock, then the queued events published with no lock held
+    void its_hazard_tick();
+
+    std::shared_ptr<dot11_its_hazard> make_its_hazard(const its_hazard::hazard<device_key>& h);
+    std::shared_ptr<tracker_element> its_hazards_endpoint();
 };
 
 struct pcapng_phy80211_accept_ftor {

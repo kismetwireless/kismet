@@ -28,7 +28,7 @@ ITS_FIELDS = ["last_time", "station_id", "station_type", "station_type_name", "s
 # its.device.last_denm, on station C
 DENM_FIELDS = ["last_time", "action_station_id", "action_sequence", "detection_time", "reference_time",
     "termination", "event_position_valid", "event_lat", "event_lon", "station_type", "cause_valid", "cause",
-    "subcause"]
+    "subcause", "validity_duration"]
 
 # its_pcaps.py: station ids, C's DENMs (the newest is sequence 4) and their event position
 IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, AP: 0xf0000021}

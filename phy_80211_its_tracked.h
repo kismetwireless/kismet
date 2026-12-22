@@ -94,6 +94,7 @@ public:
     __Proxy(cause_valid, uint8_t, uint8_t, uint8_t, cause_valid);
     __Proxy(cause, uint8_t, uint8_t, uint8_t, cause);
     __Proxy(subcause, uint8_t, uint8_t, uint8_t, subcause);
+    __Proxy(validity_duration, uint32_t, uint32_t, uint32_t, validity_duration);
 
     // Packet time of the DENM shown; not exported
     uint64_t last_usec = 0;
@@ -124,6 +125,9 @@ protected:
                 &cause_valid);
         register_field("its.denm.cause", "event cause code (v2: CauseCodeChoice alternative)", &cause);
         register_field("its.denm.subcause", "event sub cause code", &subcause);
+        register_field("its.denm.validity_duration",
+                "seconds the event is valid from its detection time (600 when the DENM leaves it out)",
+                &validity_duration);
     }
 
     std::shared_ptr<tracker_element_uint64> last_time;
@@ -139,6 +143,162 @@ protected:
     std::shared_ptr<tracker_element_uint8> cause_valid;
     std::shared_ptr<tracker_element_uint8> cause;
     std::shared_ptr<tracker_element_uint8> subcause;
+    std::shared_ptr<tracker_element_uint32> validity_duration;
+};
+
+// A DENM hazard warning by actionId (its.hazard), as /phy/phy80211/its/hazards and the
+// DOT11_ITS_HAZARD event serve it: a copy of the warning table's entry, never a live record.
+// Times from TimestampIts are ms since 2004 as sent; the others are packet times.
+class dot11_its_hazard : public tracker_component {
+public:
+    dot11_its_hazard() :
+        tracker_component() {
+        register_fields();
+        reserve_fields(nullptr);
+    }
+
+    dot11_its_hazard(int in_id) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(nullptr);
+    }
+
+    dot11_its_hazard(int in_id, std::shared_ptr<tracker_element_map> e) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(e);
+    }
+
+    dot11_its_hazard(const dot11_its_hazard *p) :
+        tracker_component{p} {
+        __ImportField(action_station_id, p);
+        __ImportField(action_sequence, p);
+        __ImportField(state, p);
+        __ImportField(cause_valid, p);
+        __ImportField(cause, p);
+        __ImportField(subcause, p);
+        __ImportField(event_position_valid, p);
+        __ImportField(event_lat, p);
+        __ImportField(event_lon, p);
+        __ImportField(detection_time, p);
+        __ImportField(reference_time, p);
+        __ImportField(validity_duration, p);
+        __ImportField(first_time, p);
+        __ImportField(last_time, p);
+        __ImportField(end_time, p);
+        __ImportField(station_key, p);
+        __ImportField(station_mac, p);
+        __ImportField(station_type, p);
+        __ImportField(station_position_valid, p);
+        __ImportField(station_lat, p);
+        __ImportField(station_lon, p);
+        __ImportField(terminated_by, p);
+        __ImportField(revision, p);
+
+        reserve_fields(nullptr);
+    }
+
+    virtual uint32_t get_signature() const override {
+        return adler32_checksum("dot11_its_hazard");
+    }
+
+    virtual std::shared_ptr<tracker_element> clone_type() noexcept override {
+        using this_t = typename std::remove_pointer<decltype(this)>::type;
+        auto r = std::make_shared<this_t>();
+        r->set_id(this->get_id());
+        return r;
+    }
+
+    __Proxy(action_station_id, uint32_t, uint32_t, uint32_t, action_station_id);
+    __Proxy(action_sequence, uint16_t, uint16_t, uint16_t, action_sequence);
+    __Proxy(state, std::string, std::string, std::string, state);
+    __Proxy(cause_valid, uint8_t, uint8_t, uint8_t, cause_valid);
+    __Proxy(cause, uint8_t, uint8_t, uint8_t, cause);
+    __Proxy(subcause, uint8_t, uint8_t, uint8_t, subcause);
+    __Proxy(event_position_valid, uint8_t, uint8_t, uint8_t, event_position_valid);
+    __Proxy(event_lat, double, double, double, event_lat);
+    __Proxy(event_lon, double, double, double, event_lon);
+    __Proxy(detection_time, uint64_t, uint64_t, uint64_t, detection_time);
+    __Proxy(reference_time, uint64_t, uint64_t, uint64_t, reference_time);
+    __Proxy(validity_duration, uint32_t, uint32_t, uint32_t, validity_duration);
+    __Proxy(first_time, uint64_t, uint64_t, uint64_t, first_time);
+    __Proxy(last_time, uint64_t, uint64_t, uint64_t, last_time);
+    __Proxy(end_time, uint64_t, uint64_t, uint64_t, end_time);
+    __Proxy(station_key, device_key, device_key, device_key, station_key);
+    __Proxy(station_mac, mac_addr, mac_addr, mac_addr, station_mac);
+    __Proxy(station_type, uint8_t, uint8_t, uint8_t, station_type);
+    __Proxy(station_position_valid, uint8_t, uint8_t, uint8_t, station_position_valid);
+    __Proxy(station_lat, double, double, double, station_lat);
+    __Proxy(station_lon, double, double, double, station_lon);
+    __Proxy(terminated_by, mac_addr, mac_addr, mac_addr, terminated_by);
+    __Proxy(revision, uint32_t, uint32_t, uint32_t, revision);
+
+protected:
+    virtual void register_fields() override {
+        tracker_component::register_fields();
+
+        register_field("its.hazard.action_station_id", "station that detected the event (actionId)",
+                &action_station_id);
+        register_field("its.hazard.action_sequence", "sequence number of the event (actionId)", &action_sequence);
+        register_field("its.hazard.state", "active, cancelled, negated, expired, revoked (its station was "
+                "dropped as spoofed) or evicted (the warning table was full)", &state);
+        register_field("its.hazard.cause_valid", "situation container decoded (cause and sub cause)", &cause_valid);
+        register_field("its.hazard.cause", "event cause code (v2: CauseCodeChoice alternative)", &cause);
+        register_field("its.hazard.subcause", "event sub cause code", &subcause);
+        register_field("its.hazard.event_position_valid", "event position available", &event_position_valid);
+        register_field("its.hazard.event_lat", "event position latitude", &event_lat);
+        register_field("its.hazard.event_lon", "event position longitude", &event_lon);
+        register_field("its.hazard.detection_time",
+                "time the event was detected, ms since 2004-01-01 00:00:00 UTC (TimestampIts)", &detection_time);
+        register_field("its.hazard.reference_time",
+                "time the newest DENM applied was generated (the terminating one once ended), ms since "
+                "2004-01-01 00:00:00 UTC (TimestampIts)", &reference_time);
+        register_field("its.hazard.validity_duration", "seconds the event is valid from its detection time",
+                &validity_duration);
+        register_field("its.hazard.first_time", "time the warning was first heard (unix ts)", &first_time);
+        register_field("its.hazard.last_time", "time the warning was last heard (unix ts)", &last_time);
+        register_field("its.hazard.end_time", "time the warning ends, or ended (unix ts, capture clock)",
+                &end_time);
+        register_field("its.hazard.station_key", "device key of the station that sent the newest DENM",
+                &station_key);
+        register_field("its.hazard.station_mac", "address of the station that sent the newest DENM",
+                &station_mac);
+        register_field("its.hazard.station_type", "ITS-S station type of that station", &station_type);
+        register_field("its.hazard.station_position_valid", "that station's own position available",
+                &station_position_valid);
+        register_field("its.hazard.station_lat", "that station's own latitude when it sent the DENM",
+                &station_lat);
+        register_field("its.hazard.station_lon", "that station's own longitude when it sent the DENM",
+                &station_lon);
+        register_field("its.hazard.terminated_by",
+                "address of the station that cancelled or negated it (00:00:00:00:00:00 if not)", &terminated_by);
+        register_field("its.hazard.revision", "number of changes (cause, sub cause, validity, position) so far",
+                &revision);
+    }
+
+    std::shared_ptr<tracker_element_uint32> action_station_id;
+    std::shared_ptr<tracker_element_uint16> action_sequence;
+    std::shared_ptr<tracker_element_string> state;
+    std::shared_ptr<tracker_element_uint8> cause_valid;
+    std::shared_ptr<tracker_element_uint8> cause;
+    std::shared_ptr<tracker_element_uint8> subcause;
+    std::shared_ptr<tracker_element_uint8> event_position_valid;
+    std::shared_ptr<tracker_element_double> event_lat;
+    std::shared_ptr<tracker_element_double> event_lon;
+    std::shared_ptr<tracker_element_uint64> detection_time;
+    std::shared_ptr<tracker_element_uint64> reference_time;
+    std::shared_ptr<tracker_element_uint32> validity_duration;
+    std::shared_ptr<tracker_element_uint64> first_time;
+    std::shared_ptr<tracker_element_uint64> last_time;
+    std::shared_ptr<tracker_element_uint64> end_time;
+    std::shared_ptr<tracker_element_device_key> station_key;
+    std::shared_ptr<tracker_element_mac_addr> station_mac;
+    std::shared_ptr<tracker_element_uint8> station_type;
+    std::shared_ptr<tracker_element_uint8> station_position_valid;
+    std::shared_ptr<tracker_element_double> station_lat;
+    std::shared_ptr<tracker_element_double> station_lon;
+    std::shared_ptr<tracker_element_mac_addr> terminated_by;
+    std::shared_ptr<tracker_element_uint32> revision;
 };
 
 // An ITS-G5 station (its.device), attached to the dot11 device of an OCB transmitter whose own

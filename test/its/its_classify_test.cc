@@ -466,6 +466,23 @@ static void test_summarize() {
     d.situation_valid = true;
     s = summarize(r);
     CHECK(s.denm_cause_valid && s.denm_cause == 2 && s.denm_subcause == 3);
+    CHECK(s.denm_validity == 0 && s.denm_event_position);
+
+    // Validity as decoded, and the event position only when in range
+    d.validity_duration = its_uper::validity_duration_default;
+    CHECK(summarize(r).denm_validity == 600);
+    d.validity_duration = 86400;
+    d.event_position.lat = its_uper::latitude_max;
+    s = summarize(r);
+    CHECK(s.denm_validity == 86400 && !s.denm_event_position);
+
+    // What the hazard warning table gets
+    const auto h = hazard_denm(s);
+    CHECK(h.originator == 0xc0000003 && h.sequence == 4 && h.termination == its_hazard::termination_negate);
+    CHECK(h.detection_time == (1ULL << 42) - 1 && h.reference_time == 1ULL << 32 && h.validity_s == 86400);
+    CHECK(h.cause_valid && h.cause == 2 && h.subcause == 3 && !h.event_position_valid);
+    CHECK(h.event_lat == its_uper::latitude_max && h.event_lon == -1425000000);
+    d.event_position.lat = -325000000;
 
     r.kind = its_uper::message::cam;
     CHECK(!summarize(r).denm);

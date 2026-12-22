@@ -23,8 +23,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "alertracker.h"
 #include "censor.h"
@@ -74,6 +77,28 @@ void kis_80211_phy::register_its() {
             "ITS stations dropped because their address later showed up as an access point, client, "
             "WDS or ad-hoc peer, or bridged device, since the server started");
 
+    auto reg_count = [&reg](const std::string& name, const std::string& desc) {
+        return reg(name, tracker_element_factory<tracker_element_uint64>(), desc);
+    };
+
+    its_status_fields.hazards_max = reg_count("hazards_max",
+            "most hazard warnings tracked at once (dot11.its.hazards_max; 0 when not tracked)");
+    its_status_fields.hazards_active = reg_count("hazards_active", "hazard warnings active now");
+    its_status_fields.hazards_refused = reg_count("hazards_refused",
+            "new hazard warnings refused because their station already had the most allowed");
+    its_status_fields.hazards_evicted = reg_count("hazards_evicted",
+            "active hazard warnings dropped (least recently heard first) because the table was full");
+    its_status_fields.hazards_stale = reg_count("hazards_stale",
+            "DENMs not tracked because their validity had ended by their own packet time (replayed)");
+    its_status_fields.hazards_future = reg_count("hazards_future",
+            "DENMs not tracked because their detection or reference time was ahead of the packet time");
+    its_status_fields.hazards_older = reg_count("hazards_older",
+            "DENMs ignored because the warning already had a newer one");
+    its_status_fields.hazards_unmatched = reg_count("hazards_unmatched",
+            "cancellations and negations of warnings not active here");
+    its_status_fields.hazard_events_dropped = reg_count("hazard_events_dropped",
+            "DOT11_ITS_HAZARD events dropped because too many were waiting (1024 new or changed, 2048 in all)");
+
     its_decode = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.decode", true);
     its_reported_location =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.reported_location", true);
@@ -103,6 +128,15 @@ void kis_80211_phy::register_its() {
         devicetracker->add_view(its_view);
     }
 
+    its_hazard_entry_id =
+        Globalreg::globalreg->entrytracker->register_field("its.hazard",
+                tracker_element_factory<dot11_its_hazard>(),
+                "ITS DENM hazard warning");
+    its_hazard_builder = std::make_shared<dot11_its_hazard>(its_hazard_entry_id);
+
+    if (its_decode)
+        register_its_hazards();
+
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
 
     httpd->register_route("/phy/phy80211/its/status", {"GET", "POST"}, httpd->RO_ROLE, {},
@@ -110,6 +144,159 @@ void kis_80211_phy::register_its() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection>) {
                     return its_status();
                 }));
+
+    httpd->register_route("/phy/phy80211/its/hazards", {"GET", "POST"}, httpd->RO_ROLE, {},
+            std::make_shared<kis_net_web_tracked_endpoint>(
+                [this](std::shared_ptr<kis_net_beast_httpd_connection>) {
+                    return its_hazards_endpoint();
+                }));
+}
+
+namespace {
+
+uint64_t steady_usec() {
+    const auto d = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+}
+}
+
+void kis_80211_phy::register_its_hazards() {
+    size_t n = Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11.its.hazards_max",
+            its_hazard::default_max_entries);
+
+    if (n > its_hazard::limit_max_entries) {
+        _MSG_ERROR("dot11.its.hazards_max must be between 0 and {}; using {}",
+                its_hazard::limit_max_entries, its_hazard::default_max_entries);
+        n = its_hazard::default_max_entries;
+    }
+
+    if (n == 0) {
+        _MSG_INFO("ITS hazard warnings (DENMs) aren't tracked: dot11.its.hazards_max is 0");
+        return;
+    }
+
+    its_hazards = std::make_unique<its_hazard::table<device_key>>(n);
+    its_hazard_timer = timetracker->register_timer(SERVER_TIMESLICES_SEC, nullptr, 1, this);
+}
+
+void kis_80211_phy::advance_its_clock(uint64_t pkt_usec) {
+    if (its_hazards == nullptr || pkt_usec == 0)
+        return;
+
+    // Most ITS packets are CAMs, far more often than the clock needs; the steady clock covers the
+    // gap, so the clock is at most a step behind the newest packet
+    const auto seen = its_clock_seen.load(std::memory_order_relaxed);
+    if (pkt_usec <= seen || pkt_usec - seen < its_clock_step_usec)
+        return;
+
+    kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard advance");
+    its_hazards->advance(pkt_usec, steady_usec());
+    note_its_clock(pkt_usec);
+}
+
+void kis_80211_phy::note_its_clock(uint64_t pkt_usec) {
+    if (pkt_usec > its_clock_seen.load(std::memory_order_relaxed))
+        its_clock_seen.store(pkt_usec, std::memory_order_relaxed);
+}
+
+void kis_80211_phy::apply_its_hazard(const std::shared_ptr<kis_tracked_device_base>& dev,
+        const its_gn::result& gn, const dot11_its::pdu_summary& pdu, uint64_t pkt_usec, uint8_t station_type) {
+    if (its_hazards == nullptr)
+        return;
+
+    its_hazard::station<device_key> from;
+    from.key = dev->get_key();
+    const auto addr = dev->get_macaddr();
+    for (size_t i = 0; i < from.addr.size(); i++)
+        from.addr[i] = static_cast<uint8_t>(addr[static_cast<int>(i)]);
+    from.type = station_type;
+    from.position_valid = dot11_its::position_ok(gn.so_pv.lat, gn.so_pv.lon);
+    if (from.position_valid) {
+        from.lat = gn.so_pv.lat;
+        from.lon = gn.so_pv.lon;
+    }
+
+    const auto d = dot11_its::hazard_denm(pdu);
+
+    kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard apply");
+    its_hazards->apply(d, from, pkt_usec, steady_usec());
+    note_its_clock(pkt_usec);
+}
+
+void kis_80211_phy::its_hazard_tick() {
+    if (its_hazards == nullptr)
+        return;
+
+    // Only this timer uses its_hazard_events, and a timer never runs twice at once
+    {
+        kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard tick");
+        its_hazards->expire(its_hazards->clock_now(steady_usec()));
+        its_hazards->take_events(its_hazard_events);
+    }
+
+    // Events leave in the order the table decided them
+    for (const auto& e : its_hazard_events) {
+        auto evt = eventbus->get_eventbus_event(its_hazard_event);
+        evt->get_event_content()->insert(its_hazard_event, make_its_hazard(e.h));
+        evt->get_event_content()->insert("its.hazard.event",
+                std::make_shared<tracker_element_string>(std::string(its_hazard::change_name(e.what))));
+        eventbus->publish(evt);
+    }
+}
+
+std::shared_ptr<dot11_its_hazard> kis_80211_phy::make_its_hazard(const its_hazard::hazard<device_key>& h) {
+    constexpr auto deg = dot11_its::pv_degree_scale;
+    constexpr auto mac_len = static_cast<unsigned int>(dot11_its::mac_len);
+
+    auto r = std::make_shared<dot11_its_hazard>(its_hazard_builder.get());
+
+    r->set_action_station_id(h.originator);
+    r->set_action_sequence(h.sequence);
+    r->set_state(std::string(its_hazard::state_name(h.st)));
+    r->set_cause_valid(h.cause_valid);
+    r->set_cause(h.cause);
+    r->set_subcause(h.subcause);
+    r->set_event_position_valid(h.event_position_valid);
+    r->set_event_lat(h.event_position_valid ? h.event_lat * deg : 0);
+    r->set_event_lon(h.event_position_valid ? h.event_lon * deg : 0);
+    r->set_detection_time(h.detection_time);
+    r->set_reference_time(h.reference_time);
+    r->set_validity_duration(h.validity_s);
+    r->set_first_time(h.first_usec / its_hazard::usec_per_s);
+    r->set_last_time(h.last_usec / its_hazard::usec_per_s);
+    r->set_end_time(h.end_usec / its_hazard::usec_per_s);
+    r->set_station_key(h.link.key);
+    r->set_station_mac(mac_addr(h.link.addr.data(), mac_len));
+    r->set_station_type(h.link.type);
+    r->set_station_position_valid(h.link.position_valid);
+    r->set_station_lat(h.link.position_valid ? h.link.lat * deg : 0);
+    r->set_station_lon(h.link.position_valid ? h.link.lon * deg : 0);
+    r->set_terminated_by(mac_addr(h.terminated_by.data(), mac_len));
+    r->set_revision(h.revision);
+
+    return r;
+}
+
+std::shared_ptr<tracker_element> kis_80211_phy::its_hazards_endpoint() {
+    auto ret = std::make_shared<tracker_element_vector>();
+
+    if (its_hazards == nullptr)
+        return ret;
+
+    std::vector<its_hazard::hazard<device_key>> active;
+
+    {
+        // Expired since the last tick: never served; its event leaves with the next tick
+        kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard endpoint");
+        its_hazards->expire(its_hazards->clock_now(steady_usec()));
+        active = its_hazards->active();
+    }
+
+    ret->reserve(active.size());
+    for (const auto& h : active)
+        ret->push_back(make_its_hazard(h));
+
+    return ret;
 }
 
 std::shared_ptr<tracker_element> kis_80211_phy::its_status() {
@@ -122,6 +309,26 @@ std::shared_ptr<tracker_element> kis_80211_phy::its_status() {
                 its_ignored_infra.load(std::memory_order_relaxed)));
     ret->insert(std::make_shared<tracker_element_uint64>(ids.revoked,
                 its_revoked.load(std::memory_order_relaxed)));
+
+    its_hazard::counters c;
+    uint64_t max = 0, active = 0;
+
+    if (its_hazards != nullptr) {
+        kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard status");
+        c = its_hazards->stats();
+        max = its_hazards->max_entries();
+        active = its_hazards->active_count();
+    }
+
+    const std::pair<int, uint64_t> hz[] = {
+        {ids.hazards_max, max}, {ids.hazards_active, active}, {ids.hazards_refused, c.refused},
+        {ids.hazards_evicted, c.evicted}, {ids.hazards_stale, c.stale}, {ids.hazards_future, c.future},
+        {ids.hazards_older, c.older}, {ids.hazards_unmatched, c.unmatched},
+        {ids.hazard_events_dropped, c.events_dropped},
+    };
+
+    for (const auto& [id, v] : hz)
+        ret->insert(std::make_shared<tracker_element_uint64>(id, v));
 
     return ret;
 }
@@ -247,8 +454,16 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
             sid->set(pdu.station_id);
     }
 
-    if (pdu.denm)
+    if (pdu.denm) {
         update_its_denm(station, pdu, pkt_usec, in_pack->ts.tv_sec);
+        // A DENM cut short loses its situation container; don't let it change the warning
+        if (pdu.error)
+            advance_its_clock(pkt_usec);
+        else
+            apply_its_hazard(dev, gn, pdu, pkt_usec, station->get_station_type());
+    } else {
+        advance_its_clock(pkt_usec);
+    }
 
     if (!dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ITS)) {
         dot11->bitset_type_set(DOT11_DEVICE_TYPE_ITS);
@@ -300,6 +515,7 @@ void kis_80211_phy::update_its_denm(const std::shared_ptr<dot11_its_station>& st
     denm->set_reference_time(d.reference_time);
     denm->set_termination(d.denm_termination);
     denm->set_station_type(d.denm_station_type);
+    denm->set_validity_duration(d.denm_validity);
 
     const bool ep_ok = dot11_its::position_ok(d.event_lat, d.event_lon);
     denm->set_event_position_valid(ep_ok);
@@ -364,6 +580,12 @@ void kis_80211_phy::revoke_its_station(const std::shared_ptr<kis_tracked_device_
 
     dev->clear_reported_location();
     dev->clear_reported_location_cloud();
+
+    // Its warnings end too; the events leave with the next tick
+    if (its_hazards != nullptr) {
+        kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard revoke");
+        its_hazards->end_station(dev->get_key(), steady_usec());
+    }
 
     its_revoked.fetch_add(1, std::memory_order_relaxed);
 

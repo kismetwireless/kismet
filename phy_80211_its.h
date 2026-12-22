@@ -28,6 +28,7 @@
 #include <span>
 #include <string_view>
 
+#include "its_hazard.h"
 #include "its_uper.h"
 
 // 802.11 stations outside the context of a BSS (OCB, 802.11p / ITS-G5 vehicle and roadside
@@ -386,6 +387,9 @@ struct pdu_summary {
     int32_t event_lon = 0;
     uint64_t detection_time = 0;
     uint64_t reference_time = 0;
+    // Seconds from detection_time (its_uper::validity_duration_default when absent)
+    uint32_t denm_validity = 0;
+    bool denm_event_position = false;
 };
 
 constexpr pdu_summary summarize(const its_uper::result& r) {
@@ -412,8 +416,10 @@ constexpr pdu_summary summarize(const its_uper::result& r) {
         s.reference_time = d.reference_time;
         s.denm_termination = denm_termination(d.termination_present, d.termination);
         s.denm_station_type = d.station_type;
+        s.denm_validity = d.validity_duration;
         s.event_lat = d.event_position.lat;
         s.event_lon = d.event_position.lon;
+        s.denm_event_position = position_ok(d.event_position.lat, d.event_position.lon);
         s.denm_cause_valid = d.situation_valid;
         if (d.situation_valid) {
             s.denm_cause = d.cause;
@@ -422,6 +428,28 @@ constexpr pdu_summary summarize(const its_uper::result& r) {
     }
 
     return s;
+}
+
+static_assert(denm_termination(false, 0) == its_hazard::termination_none);
+static_assert(denm_termination(true, 0) == its_hazard::termination_cancel);
+static_assert(denm_termination(true, 1) == its_hazard::termination_negate);
+
+// A DENM's management and situation fields for the hazard warning table
+constexpr its_hazard::denm_in hazard_denm(const pdu_summary& s) {
+    its_hazard::denm_in d;
+    d.originator = s.action_station_id;
+    d.sequence = s.action_sequence;
+    d.termination = s.denm_termination;
+    d.detection_time = s.detection_time;
+    d.reference_time = s.reference_time;
+    d.validity_s = s.denm_validity;
+    d.cause_valid = s.denm_cause_valid;
+    d.cause = s.denm_cause;
+    d.subcause = s.denm_subcause;
+    d.event_position_valid = s.denm_event_position;
+    d.event_lat = s.event_lat;
+    d.event_lon = s.event_lon;
+    return d;
 }
 
 // Where a station's type came from, in rising precedence: its GN address, the management
