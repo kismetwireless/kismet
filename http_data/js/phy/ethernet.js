@@ -83,7 +83,7 @@ export function register(kismet) {
         id: 'eth_vlans', title: 'VLANs', priority: 130, group: 'Ethernet', width: '8em', shorten: true,
         description: 'VLANs an Ethernet device sent on',
         fields: [[`${e}/${e}.vlans`, 'eth_vlans']],
-        filterField: `${e}/${e}.vlans/${e}.vlan.vid`, filterKind: 'number',
+        filterField: `${e}/${e}.vlans/${e}.vlan.vid`, filterKind: 'integer',
         render: (row) => vlanList(row.eth_vlans).join(', '),
     });
     ui.deviceColumns.add({
@@ -110,7 +110,7 @@ export function register(kismet) {
     filterHint('eth_hostname', ['hostname'], [`${e}/${e}.names/${e}.name.name`],
         { help: 'Names Ethernet devices announced in DHCP or DHCPv6' });
     filterHint('eth_vlan', ['vlan'], [`${e}/${e}.vlans/${e}.vlan.vid`],
-        { filterKind: 'number', help: 'VLAN IDs Ethernet devices sent on (the outer tag)' });
+        { filterKind: 'integer', help: 'VLAN IDs Ethernet devices sent on (the outer tag)' });
     ui.searchFields.add({
         id: 'ethernet', phy, description: 'DHCP vendor class, IP addresses and hostnames',
         fields: [`${e}/${e}.dhcp_vendor`, `${e}/${e}.dhcpv6_vendor`],

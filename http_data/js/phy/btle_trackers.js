@@ -70,7 +70,7 @@ export function registerTrackers(kismet) {
         filterHint('tracker_network', ['tracker', 'tracker_network'], 'type', { filterEmpty: '',
             help: 'Tracker network, such as Find My, SmartTag, or Google' });
         filterHint('tracker_battery', ['battery'], 'battery', { filterEmpty: '', help: 'Tracker battery level' });
-        filterHint('tracker_separated', ['separated'], 'separated', { filterKind: 'number', help: 'Tracker separated from its owner: 1 when it is' });
+        filterHint('tracker_separated', ['separated'], 'separated', { filterKind: 'integer', help: 'Tracker separated from its owner: 1 when it is' });
     });
 
 

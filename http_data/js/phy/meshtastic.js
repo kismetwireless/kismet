@@ -30,7 +30,7 @@ export function register(kismet) {
     filterHint('meshtastic_node_id', ['node_id', 'nodeid'], 'nodeid', { filterEmpty: '', help: 'Node ID' });
     filterHint('meshtastic_long_name', ['node_name', 'long_name'], 'longname', { filterEmpty: '', help: 'Node long name' });
     filterHint('meshtastic_short_name', ['node_name', 'short_name'], 'shortname', { filterEmpty: '', help: 'Node short name' });
-    filterHint('meshtastic_battery', ['battery'], 'telem.battery', { filterKind: 'number', filterEmpty: 0, help: 'Battery level, in percent' });
+    filterHint('meshtastic_battery', ['battery'], 'telem.battery', { filterKind: 'integer', filterEmpty: 0, help: 'Battery level, in percent' });
     filterHint('meshtastic_voltage', ['voltage'], 'telem.voltage', { filterKind: 'number', filterEmpty: 0, help: 'Battery voltage' });
     filterHint('meshtastic_channel_use', ['channel_use'], 'telem.chan_util', { filterKind: 'number', filterEmpty: 0,
         help: 'Channel utilization, in percent' });

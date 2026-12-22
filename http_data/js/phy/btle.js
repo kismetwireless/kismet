@@ -35,9 +35,9 @@ export function register(kismet) {
     filterHint('btle_chip', ['chip', 'chip_maker'], 'chip_manufacturer', { help: 'Maker of the device\'s controller chip' });
     // Addresses in a device's related group, itself included: related > 1 lists the
     // devices with related devices
-    filterHint('btle_related', ['related', 'related_count'], 'related_count', { filterKind: 'number', filterEmpty: 0,
+    filterHint('btle_related', ['related', 'related_count'], 'related_count', { filterKind: 'integer', filterEmpty: 0,
         help: 'Addresses in the device\'s related group, itself included; related > 1 finds devices with related devices' });
-    filterHint('btle_similar', ['similar', 'similar_count'], 'similar_count', { filterKind: 'number', filterEmpty: 0,
+    filterHint('btle_similar', ['similar', 'similar_count'], 'similar_count', { filterKind: 'integer', filterEmpty: 0,
         help: 'Addresses whose advertisements have the same structure as the device\'s, itself included; similar > 1 finds devices with similar devices' });
 
     const isBtle = (row) => row[`${base}.phyname`] === 'BTLE';

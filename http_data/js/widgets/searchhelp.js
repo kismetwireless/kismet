@@ -19,6 +19,8 @@ const syntax = [
     ['ssid == guest', 'Equal; != is not equal'],
     ['packets >= 10', 'Numbers compare with < <= > >=, and can be hex: 0x1a2b'],
     ['manuf ~ apple', 'Contains, ignoring case'],
+    ['itstype == truck', 'Some fields take short names for their values, listed with the field below; quote a word to match it as it is'],
+    ['stationid ~ 123', 'Whole number fields: contain these digits'],
     ['name =~ /^corp-/', 'Matches a regular expression'],
     ['last_time < 5m', 'Time fields: seen within the last 5 minutes (s, m, h, d)'],
     ['uptime > 1d', 'Duration fields, in s, m, h or d'],
@@ -32,18 +34,35 @@ const syntax = [
 const kinds = {
     text: 'text',
     number: 'number',
+    integer: 'whole number',
     time: 'time',
     mac: 'MAC',
     duration: 'duration',
 };
 
+// A field's short names for values, on a row of their own under the field:
+// car (passenger car), truck (light truck, heavy truck), bus, ...
+function valueRow(e, find) {
+    if (!e.values?.length)
+        return null;
+    const items = e.values.map(([w, vals], i) => [i ? ', ' : '', el('code', {}, w),
+        vals.length === 1 && vals[0].toLowerCase() === w ? '' : ` (${vals.join(', ')})`]).flat();
+    return el('tr', { class: 'sh-values-row', 'data-find': find },
+        el('td', { colspan: 3 }, el('div', { class: 'sh-values' },
+            `Short names for ${e.names[0]} values: `, items)));
+}
+
 function categorySection(category, entries) {
-    const rows = entries.map((e) => el('tr', { 'data-find': [...e.names, e.help, ...e.paths].join(' ').toLowerCase() },
-        el('td', {}, el('code', {}, e.names[0]),
-            e.names.length > 1 ? el('div', { class: 'muted sh-also' }, `also ${e.names.slice(1).join(', ')}`) : null),
-        el('td', { class: 'muted' }, kinds[e.kind] ?? e.kind),
-        el('td', {}, e.help ? el('div', {}, e.help) : null,
-            el('div', { class: 'muted sh-path' }, e.paths.join(', ')))));
+    const rows = entries.map((e) => {
+        const find = [...e.names, e.help, ...e.paths, ...(e.values ?? []).flat(2)].join(' ').toLowerCase();
+        const values = valueRow(e, find);
+        return [el('tr', { 'data-find': find, class: values ? 'sh-has-values' : null },
+            el('td', {}, el('code', {}, e.names[0]),
+                e.names.length > 1 ? el('div', { class: 'muted sh-also' }, `also ${e.names.slice(1).join(', ')}`) : null),
+            el('td', { class: 'muted' }, kinds[e.kind] ?? e.kind),
+            el('td', {}, e.help ? el('div', {}, e.help) : null,
+                el('div', { class: 'muted sh-path' }, e.paths.join(', ')))), values];
+    }).flat().filter(Boolean);
     return el('section', { class: 'sh-category' },
         el('h3', {}, category || 'Common'),
         el('table', { class: 'sh-table' },

@@ -44,8 +44,9 @@ import { createRegistry } from './registry.js';
 //   align         'left' | 'right' | 'center' (optional)
 //   defaultVisible  shown until the user changes their columns
 //   filterKind    what sortField holds, for the search box's filters: 'text',
-//                 'number', 'time' (a timestamp), 'mac', or 'duration' (a length
-//                 of time) (optional; see js/core/filterquery.js)
+//                 'number', 'integer' (a whole number; ~ matches its digits),
+//                 'time' (a timestamp), 'mac', or 'duration' (a length of
+//                 time) (optional; see js/core/filterquery.js)
 //   filterField   the field path the search box's filters use for a column
 //                 without a sortField, such as a path through a list of
 //                 records to the value in each (optional; the column's only
@@ -59,6 +60,9 @@ import { createRegistry } from './registry.js';
 //                 (optional)
 //   filterNames   more names for the column in the search box; a name several
 //                 columns or search fields give matches any of their fields
+//   filterValues  short names for a text column's values, listed in the search
+//                 help: { word: [values] }, such as { truck: ['light truck',
+//                 'heavy truck'] }; itstype == truck matches either (optional)
 export function createColumnRegistry(name) {
     return createRegistry(name, {
         required: ['title', 'render'],
@@ -113,6 +117,7 @@ export const phyColors = createRegistry('phyColors', {
 //   filterKind: the kind of the fields that aren't text, as { path: kind }
 //   filterConvert: for duration fields, as { path: function } (see columns)
 //   filterEmpty, filterPresent: as for columns, one for all or { path: ... }
+//   filterValues: as for columns, one for all
 //   filterNames: more names for these fields in the search box
 //   help: what the fields are, for the search help (default: description)
 //   phy: the phy (as the server names it) these fields belong to, for the search help
@@ -126,7 +131,8 @@ export const searchFields = createRegistry('searchFields', {
 //   id, names: what the search box calls them (default [id]), fields,
 //   phy: the phy (as the server names it) whose fields these are, so a server
 //     without it doesn't get filters on fields it doesn't know,
-//   filterKind, filterConvert, filterEmpty, filterPresent: as for search fields
+//   filterKind, filterConvert, filterEmpty, filterPresent, filterValues: as for
+//     search fields
 //   help: what the fields are, for the search help
 // A name several hints, columns or search fields give matches any of their
 // fields, so phys can share names like callsign and battery.
