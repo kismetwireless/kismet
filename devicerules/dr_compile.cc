@@ -1404,8 +1404,10 @@ bool ruleset::load_cached(eval_ctx& ctx, uint32_t slot, value& out) const {
     if (c.gen != ctx.gen) {
         c.gen = ctx.gen;
         c.ok = ctx.e->load(fields[slot], c.v);
+        // A missing field is all zero, as in the tree: an env may leave the previous
+        // device's value behind, which a bare decimal filter would read as true
         if (!c.ok)
-            c.v.valid = 0;
+            c.v = value{};
         else
             c.v.valid = 1;
     }
