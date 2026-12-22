@@ -594,6 +594,11 @@ TEST_ITS_UPER = test/its/its_uper_test
 TEST_ITS_UPER_O = test/its/its_uper_test.cc.o its_uper.cc.o
 TEST_ITS_UPER_FUZZ = test/its/its_uper_fuzz
 TEST_ITS_UPER_FUZZ_O = test/its/its_uper_fuzz.cc.o its_uper.cc.o
+# ITS hazard warning table tests and the seeded run of its fuzz harness; built on request
+TEST_ITS_HAZARD = test/its/its_hazard_test
+TEST_ITS_HAZARD_O = test/its/its_hazard_test.cc.o its_hazard.cc.o
+TEST_ITS_HAZARD_FUZZ = test/its/its_hazard_fuzz
+TEST_ITS_HAZARD_FUZZ_O = test/its/its_hazard_fuzz.cc.o its_hazard.cc.o
 # Decode benchmark; built on request
 TEST_ITS_UPER_BENCH = test/its/its_uper_bench
 TEST_ITS_UPER_BENCH_O = test/its/its_uper_bench.cc.o its_uper.cc.o
@@ -948,7 +953,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	kaitaistream.cc.o \
 	$(PARSERS) \
 	phy_80211.cc.o phy_80211_components.cc.o phy_80211_components_v2.cc.o phy_80211_dissectors.cc.o \
-	phy_80211_its.cc.o its_geonet.cc.o its_uper.cc.o \
+	phy_80211_its.cc.o its_geonet.cc.o its_uper.cc.o its_hazard.cc.o \
 	randomized_alias.cc.o btle_related.cc.o btle_corotation.cc.o \
 	phy_sensor.cc.o phy_meter.cc.o phy_adsb.cc.o phy_ais.cc.o phy_zwave.cc.o \
 	phy_bluetooth.cc.o phy_uav_drone.cc.o phy_nrf_mousejack.cc.o phy_btle.cc.o phy_btle_adv.cc.o phy_802154.cc.o phy_ant.cc.o \
@@ -1255,6 +1260,12 @@ $(TEST_ITS_UPER):	$(TEST_ITS_UPER_O)
 
 $(TEST_ITS_UPER_FUZZ):	$(TEST_ITS_UPER_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_UPER_FUZZ_O) $(CXXLIBS)
+
+$(TEST_ITS_HAZARD):	$(TEST_ITS_HAZARD_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_HAZARD_O) $(CXXLIBS)
+
+$(TEST_ITS_HAZARD_FUZZ):	$(TEST_ITS_HAZARD_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_HAZARD_FUZZ_O) $(CXXLIBS)
 
 $(TEST_ITS_UPER_BENCH):	$(TEST_ITS_UPER_BENCH_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_UPER_BENCH_O) $(CXXLIBS)
@@ -2088,7 +2099,8 @@ clean: all-plugins-clean depclean
 		$(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_FUZZ) \
 		$(TEST_ALERT_CONFIG_API)
 	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
-	@-rm -f test/its/*.o $(TEST_ITS_GEONET) $(TEST_ITS_GEONET_FUZZ) $(TEST_ITS_UPER) $(TEST_ITS_UPER_FUZZ) $(TEST_ITS_UPER_BENCH)
+	@-rm -f test/its/*.o $(TEST_ITS_GEONET) $(TEST_ITS_GEONET_FUZZ) $(TEST_ITS_UPER) $(TEST_ITS_UPER_FUZZ) $(TEST_ITS_UPER_BENCH) \
+		$(TEST_ITS_HAZARD) $(TEST_ITS_HAZARD_FUZZ)
 	@-rm -f test/json_adapter/*.o $(TEST_JSON_ADAPTER)
 	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2) $(TEST_RRD_BENCH)
 	@-rm -f test/log_disk/*.o $(TEST_LOG_DISK)

@@ -173,13 +173,16 @@ def build(name):
         return {"0": (127, forged), "1": (127, infra)}
     raise SystemExit("unknown scenario " + name)
 
-name, outdir = sys.argv[1], sys.argv[2]
-for suffix, (dlt, frames) in build(name).items():
-    frames = sorted(frames, key=lambda x: x[0])
-    with open("%s/%s-%s.pcap" % (outdir, name, suffix), "wb") as f:
-        f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, dlt))
-        for t, mhz, dbm, p in frames:
-            if dlt == 127:
-                p = radiotap(mhz, dbm) + p
-            f.write(struct.pack("<IIII", T0 + t // 1_000_000, t % 1_000_000, len(p), len(p)) + p)
-    print("%s-%s: %d frames" % (name, suffix, len(frames)))
+def write(outdir, name, built):
+    for suffix, (dlt, frames) in built.items():
+        frames = sorted(frames, key=lambda x: x[0])
+        with open("%s/%s-%s.pcap" % (outdir, name, suffix), "wb") as f:
+            f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, dlt))
+            for t, mhz, dbm, p in frames:
+                if dlt == 127:
+                    p = radiotap(mhz, dbm) + p
+                f.write(struct.pack("<IIII", T0 + t // 1_000_000, t % 1_000_000, len(p), len(p)) + p)
+        print("%s-%s: %d frames" % (name, suffix, len(frames)))
+
+if __name__ == "__main__":
+    write(sys.argv[2], sys.argv[1], build(sys.argv[1]))

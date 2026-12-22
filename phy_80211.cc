@@ -1484,6 +1484,7 @@ kis_80211_phy::~kis_80211_phy() {
     timetracker->remove_timer(device_idle_timer);
     timetracker->remove_timer(rate_history_timer);
     timetracker->remove_timer(pending_alert_timer);
+    timetracker->remove_timer(its_hazard_timer);
 }
 
 // Whether the packet's frequency should set the device channel: a valid one that differs
@@ -8490,6 +8491,9 @@ int kis_80211_phy::timetracker_event(int eventid) {
 
     if (eventid == rate_history_timer)
         reclaim_rate_history();
+
+    if (eventid == its_hazard_timer)
+        its_hazard_tick();
 
     if (eventid == rate_history_timer && rate_history_refused_unlogged.load(std::memory_order_relaxed)) {
         const auto now = static_cast<time_t>(Globalreg::globalreg->last_tv_sec);
