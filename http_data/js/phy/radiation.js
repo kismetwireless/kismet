@@ -412,10 +412,8 @@ export function register(kismet) {
                 redraws.add(redraw);
                 return () => redraws.delete(redraw);
             },
-            legend: () => el('div', { class: 'map-legend', title: safetyNote }, el('span', {}, 'Dose rate'),
-                el('span', { class: 'map-legend-bar', style: { background:
-                    `linear-gradient(to right, ${[0.05, 0.1, 0.2, 0.5, 1].map(doseColor).join(', ')})` } }),
-                el('span', { class: 'map-legend-scale' }, el('span', {}, '0.05'), el('span', {}, '1+ µSv/h'))),
+            legend: { title: 'Dose rate', note: safetyNote,
+                bar: { colors: [0.05, 0.1, 0.2, 0.5, 1].map(doseColor), labels: ['0.05', '1+ µSv/h'] } },
         });
     }
 

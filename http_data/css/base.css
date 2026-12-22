@@ -1108,25 +1108,36 @@ tr.highlighted .bar-graph { fill: currentColor; }
 .map-tool:hover { background: var(--surface-2); }
 .map-tool[hidden] { display: none; }
 
-.map-legends { position: absolute; left: 0.6rem; bottom: 2.4rem; z-index: 1000; display: flex; flex-direction: column; gap: 0.35rem; }
+.map-legends { position: absolute; left: 0.6rem; bottom: 3rem; z-index: 1000; display: flex; flex-direction: column; gap: 0.35rem; }
 .map-legend {
     display: grid; grid-template-columns: auto 10rem; column-gap: 0.5rem; align-items: center;
     padding: 0.35em 0.55em; font-size: 0.8rem;
     background: color-mix(in srgb, var(--surface) 90%, transparent); color: var(--text);
     border: 1px solid var(--border); border-radius: 6px;
 }
+/* Kept below the zoom and legend buttons and above the scale; scrolls on a short map */
+.map-legends { max-height: max(4rem, calc(100% - 11rem)); max-width: min(28rem, calc(100% - 1.2rem)); overflow-y: auto; }
+.map-legends > * { flex: none; }
+.map-legends[hidden] { display: none; }
 .map-legend-bar { height: 0.55rem; border-radius: 3px; }
 .map-legend-scale { grid-column: 2; display: flex; justify-content: space-between; color: var(--muted); font-size: 0.75rem; }
-/* A legend of marker icons, two to a row */
+/* Swatches, two to a row, with the title (and any bar) across the top */
 .map-legend-icons { grid-template-columns: auto auto; row-gap: 0.25rem; column-gap: 0.75rem; }
-.map-legend-title { grid-column: 1 / -1; color: var(--muted); }
-.map-legend-item { display: flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
+.map-legend-title, .map-legend-icons .map-legend-bar, .map-legend-icons .map-legend-scale { grid-column: 1 / -1; }
+.map-legend-title { color: var(--muted); }
+.map-legend-item { display: flex; align-items: center; gap: 0.35rem; white-space: nowrap; min-width: 0; }
+.map-legend-label { overflow: hidden; text-overflow: ellipsis; }
 .map-legend-swatch {
+    --marker-color: var(--accent);
     width: 18px; height: 18px; box-sizing: border-box; flex: none;
     display: grid; place-items: center; font-size: 11px; border-radius: 50%;
     background: color-mix(in srgb, var(--marker-color) 30%, var(--surface));
     border: 2px solid var(--marker-color); color: var(--text);
 }
+.map-legend-swatch.dot { width: 12px; height: 12px; margin: 3px; border: none; background: var(--marker-color); }
+.map-legend-control[hidden] { display: none; }
+.map-pane .leaflet-bar a.map-legend-toggle { display: flex; align-items: center; justify-content: center; }
+.map-pane .leaflet-bar a.map-legend-toggle[aria-pressed="true"] { color: var(--accent); }
 
 .map-status, .map-overlay { position: absolute; z-index: 1001; }
 .map-status { top: 0.6rem; left: 50%; transform: translateX(-50%); padding: 0.4em 0.8em;
