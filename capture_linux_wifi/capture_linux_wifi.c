@@ -2784,6 +2784,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             }
         }
 
+        /* Passing any flags replaces the kernel default of control and otherbss
+         * for a monitor vif, so ask for those two as well */
+        if (fcs || plcp)
+            num_flags += 2;
+
         /* Allocate the flag list */
         flags = (unsigned int *) malloc(sizeof(unsigned int) * num_flags);
 
@@ -2794,6 +2799,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
         if (plcp)
             flags[fi++] = NL80211_MNTR_FLAG_PLCPFAIL;
+
+        if (fcs || plcp) {
+            flags[fi++] = NL80211_MNTR_FLAG_CONTROL;
+            flags[fi++] = NL80211_MNTR_FLAG_OTHER_BSS;
+        }
 
         /* Try to make the monitor vif */
         if (mac80211_create_monitor_vif(local_wifi->interface, local_wifi->cap_interface, flags,
@@ -3007,6 +3017,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 }
             }
 
+            /* Passing any flags replaces the kernel default of control and otherbss
+             * for a monitor vif, so ask for those two as well */
+            if (fcs || plcp)
+                num_flags += 2;
+
             /* Allocate the flag list */
             flags = (unsigned int *) malloc(sizeof(unsigned int) * num_flags);
 
@@ -3017,6 +3032,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
             if (plcp)
                 flags[fi++] = NL80211_MNTR_FLAG_PLCPFAIL;
+
+            if (fcs || plcp) {
+                flags[fi++] = NL80211_MNTR_FLAG_CONTROL;
+                flags[fi++] = NL80211_MNTR_FLAG_OTHER_BSS;
+            }
 
             if (mac80211_set_monitor_interface(local_wifi->interface, flags, num_flags, errstr) < 0) {
                 free(flags);
