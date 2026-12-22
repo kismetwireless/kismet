@@ -33,6 +33,7 @@ test/dot11_mtwifi/associds_test
 test/device_rules/baseline_test
 test/device_rules/text_test
 test/device_rules/sort_test
+test/device_rules/number_text_test
 test/device_search/search_fields_test
 test/device_periodic/periodic_test
 test/linuxwifi_channels/freq_to_chan_test

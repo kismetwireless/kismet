@@ -20,8 +20,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "dr_core.h"
 
@@ -398,6 +400,11 @@ private:
                     error(n, "'" + full + "' isn't an IPv4 address");
                 fs.type = vtype::string;
                 break;
+            case derive::int_text:
+                if ((fs.leaf != ftype::integer && fs.leaf != ftype::uinteger) || fs.index >= 0)
+                    error(n, "'" + full + "' isn't a whole number");
+                fs.type = vtype::string;
+                break;
         }
 
         if (rs.fields.size() >= 65535)
@@ -428,6 +435,19 @@ private:
             return;
         n->how = derive::ipv4_text;
         n->slot = resolve_field(n.get(), n->str, -1, std::string(), derive::ipv4_text);
+        n->type = vtype::string;
+    }
+
+    // An integer field under contains, icontains, startswith or endswith reads as its
+    // decimal text; == and the rest still compare it as a number
+    void int_as_text(std::unique_ptr<node>& n) {
+        if (n->kind != nkind::field || n->how != derive::none || rs.fields[n->slot].index >= 0)
+            return;
+        const auto leaf = rs.fields[n->slot].leaf;
+        if (leaf != ftype::integer && leaf != ftype::uinteger)
+            return;
+        n->how = derive::int_text;
+        n->slot = resolve_field(n.get(), n->str, -1, std::string(), derive::int_text);
         n->type = vtype::string;
     }
 
@@ -816,6 +836,10 @@ private:
                 o == op::startswith || o == op::endswith || o == op::matches)
             ipv4_as_text(n->a);
 
+        if (o == op::contains || o == op::icontains || o == op::startswith || o == op::endswith ||
+                o == op::matches)
+            int_as_text(n->a);
+
         auto at = n->a->type;
         auto bt = n->b->type;
 
@@ -829,6 +853,11 @@ private:
 
         if (o == op::contains || o == op::icontains || o == op::startswith ||
                 o == op::endswith || o == op::matches) {
+            // Decimal numbers have no one text form (1e3, 1000.0, rounding), so only whole
+            // numbers read as text
+            if (at == vtype::real)
+                error(n.get(), std::string("'") + op_name(o) + "' needs a string or a whole number on the left, "
+                        "not a decimal number");
             if (at != vtype::string)
                 error(n.get(), std::string("'") + op_name(o) + "' needs a string on the left");
             if (bt != vtype::string || !is_lit(n->b))
@@ -1350,6 +1379,23 @@ bool str_ieq(const char *a, size_t al, const char *b, size_t bl) {
             return false;
 
     return true;
+}
+
+template <typename T>
+static std::string_view to_text(T v, int_text_buf& buf) {
+    static_assert(std::numeric_limits<T>::digits10 + 3 <= std::tuple_size_v<int_text_buf>);
+    auto r = std::to_chars(buf.data(), buf.data() + buf.size(), v);
+    if (r.ec != std::errc())
+        return {};
+    return std::string_view(buf.data(), r.ptr - buf.data());
+}
+
+std::string_view int_text(int64_t v, int_text_buf& buf) {
+    return to_text(v, buf);
+}
+
+std::string_view uint_text(uint64_t v, int_text_buf& buf) {
+    return to_text(v, buf);
 }
 
 bool ruleset::load_cached(eval_ctx& ctx, uint32_t slot, value& out) const {

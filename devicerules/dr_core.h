@@ -27,6 +27,7 @@
 
 #include <stdint.h>
 
+#include <array>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -71,6 +72,8 @@ enum class derive : uint8_t {
     baseline_mac,
     // An ipv4 field used as a string: its dotted text
     ipv4_text,
+    // An integer field under contains, icontains, startswith or endswith: its decimal text
+    int_text,
 };
 
 // When Kismet started, for start_time and uptime; set once at startup
@@ -627,6 +630,12 @@ protected:
 // str_icontains must already be lower case
 bool str_icontains(const char *h, size_t hl, const char *n, size_t nl);
 bool str_ieq(const char *a, size_t al, const char *b, size_t bl);
+
+// Decimal text of an integer field for derive::int_text, in a buffer the caller keeps
+// as long as the text is used; holds any int64 or uint64
+using int_text_buf = std::array<char, 24>;
+std::string_view int_text(int64_t v, int_text_buf& buf);
+std::string_view uint_text(uint64_t v, int_text_buf& buf);
 
 // Sort keys of many devices, captured one device at a time, then ordered.  Missing
 // keys sort last in either direction; ties keep the order rows were added.
