@@ -83,7 +83,9 @@ export const mapSources = createRegistry('mapSources', {
 //   id, title, priority, defaultVisible, icon (for the checkbox),
 //   shapes() -> [shape, ...], called whenever the overlay is drawn,
 //   watch(redraw) -> optional cleanup function; call redraw() when the shapes
-//     change,
+//     change.  Each map calls it while the overlay is switched on and the
+//     cleanup when it is switched off or the map closes, so it may be called
+//     again later; return the cleanup so polling stops while it is off,
 //   legend: optional legend shown on the map while the overlay is drawn,
 //     as for mapSources above
 // A shape is one of
