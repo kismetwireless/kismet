@@ -116,8 +116,12 @@ public:
     const test_device *d = nullptr;
     std::deque<int_text_buf> bufs;
     size_t used = 0;
+    /* As kismet_env::load on a missing tracked field: out is left as it was */
+    bool keep_on_miss = false;
 
     bool load(const field_slot& f, value& out) override {
+        if (keep_on_miss && !exists(f))
+            return false;
         out = value{};
         if (auto i = d->ints.find(f.text); i != d->ints.end()) {
             if (f.how != derive::int_text)
@@ -214,7 +218,8 @@ static bool fails_with(const std::string& text, const std::string& want) {
 
 /* The filter against each device through every backend; the backends must agree, and
  * match want */
-static bool matches(const std::string& text, const std::vector<test_device>& devs, const std::vector<bool>& want) {
+static bool matches(const std::string& text, const std::vector<test_device>& devs, const std::vector<bool>& want,
+        bool keep_on_miss = false) {
     ruleset rs;
     auto err = build(rs, text);
     if (!err.empty()) {
@@ -223,6 +228,7 @@ static bool matches(const std::string& text, const std::vector<test_device>& dev
     }
 
     test_env e;
+    e.keep_on_miss = keep_on_miss;
     eval_ctx ctx;
     ctx.bind(&rs, &e);
 
@@ -466,6 +472,30 @@ static void test_sort_unchanged() {
     }
 }
 
+/* A bare decimal filter on a device without the field is false in every backend, also
+ * negated and after a device that had the field (T-480) */
+static void test_missing_real() {
+    std::vector<test_device> v(4);
+    v[0].reals[f_real] = 5.5;
+    v[0].ints[f_i32] = s(3);
+    v[2].reals[f_real] = -2.0;
+
+    const std::vector<bool> has_real = {true, false, true, false};
+    const std::vector<bool> none = {false, false, false, false};
+
+    for (bool keep : {false, true}) {
+        CHECK(matches(f_real, v, has_real, keep));
+        CHECK(matches(std::string("-") + f_real, v, has_real, keep));
+        CHECK(matches(std::string("--") + f_real, v, has_real, keep));
+        CHECK(matches(std::string("---") + f_real, v, has_real, keep));
+        CHECK(matches(std::string("-") + f_real + " == 0", v, none, keep));
+        CHECK(matches(std::string("-") + f_real + " < 0", v, {true, false, false, false}, keep));
+        CHECK(matches(std::string("-") + f_real + " > 0", v, {false, false, true, false}, keep));
+        CHECK(matches(f(f_i32, "+ 0.5"), v, {true, false, false, false}, keep));
+        CHECK(matches(std::string("-(") + f_i32 + " + 0.5)", v, {true, false, false, false}, keep));
+    }
+}
+
 static void test_rules() {
     /* Rule files take it too, not only device list filters */
     ruleset rs;
@@ -482,6 +512,7 @@ int main() {
     test_refused();
     test_text_unchanged();
     test_sort_unchanged();
+    test_missing_real();
     test_rules();
 
     if (failures != 0) {

@@ -151,8 +151,12 @@ static __attribute__((always_inline)) inline void exec_op(const ruleset& rs, eva
                     return true; });
             break;
         case bc::negf: {
-            value d = R[pc->b];
-            d.f = -d.f;
+            // A missing value stays all zero; -0.0 would read true as a bare filter
+            const value x = R[pc->b];
+            value d{};
+            d.valid = x.valid;
+            if (d.valid)
+                d.f = -x.f;
             R[pc->a] = d;
             break;
         }
