@@ -95,7 +95,11 @@ export const mapSources = createRegistry('mapSources', {
 // with any of color and fillColor (CSS colors, including var(--ok) and the
 // other theme colors), weight (line px), dash (as '4 4'), fill (polygons,
 // rects and circles are filled unless false), fillOpacity, label (text shown
-// on hover), and className (extra classes, letters, digits, - and _).
+// on hover: a string, or a list of up to 12 strings shown one per line, each
+// cut at 200 characters), onClick()
+// (called when the shape is clicked, e.g. to open a device with
+// kismet.ui.openDevice(key)), and className (extra classes, letters, digits,
+// - and _).
 export const mapOverlays = createRegistry('mapOverlays', {
     required: ['title', 'shapes'],
     defaults: { icon: 'target', defaultVisible: true },
