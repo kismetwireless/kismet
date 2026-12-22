@@ -1266,8 +1266,9 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         legendToggle.setAttribute('aria-pressed', String(on));
     }
 
-    // Plugin overlays: id -> { ov, group, stop, queued }
+    // Plugin overlays: id -> { ov, group, stop, watching, unsetting, queued }
     const overlays = new Map();
+    const overlayBoxes = new Map();
 
     function overlayOn(ov) {
         if (prefs.overlay)
@@ -1287,28 +1288,57 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         for (const ov of list) {
             if (overlays.has(ov.id))
                 continue;
-            const st = { ov, group: L.featureGroup().addTo(overlayLayer), stop: null, queued: false };
+            const st = { ov, group: L.featureGroup().addTo(overlayLayer), stop: null, watching: false, queued: false };
             overlays.set(ov.id, st);
-            if (typeof ov.watch === 'function') {
-                try {
-                    const stop = ov.watch(() => queueOverlay(ov.id));
-                    st.stop = typeof stop === 'function' ? stop : null;
-                } catch (err) {
-                    console.error(`map overlay ${ov.id}: watch failed:`, err);
-                }
-            }
-            drawOverlay(st);
+            st.unsetting = settings.watch(`map.overlays.${ov.id}`, () => applyOverlay(st));
+            applyOverlay(st);
         }
         overlayRows(list);
         showOverlayLegends();
     }
 
-    function dropOverlay(id, st) {
-        try {
-            st.stop?.();
-        } catch (err) {
-            console.error(`map overlay ${id}: cleanup failed:`, err);
+    // An overlay is watched only while it is switched on.  A watch that gave
+    // no stop function can't be stopped, so it is kept rather than started twice.
+    function applyOverlay(st) {
+        if (overlays.get(st.ov.id) !== st)
+            return;
+        const on = overlayOn(st.ov);
+        if (on && !st.watching && typeof st.ov.watch === 'function') {
+            st.watching = true;
+            try {
+                const stop = st.ov.watch(() => queueOverlay(st.ov.id));
+                st.stop = typeof stop === 'function' ? stop : null;
+            } catch (err) {
+                console.error(`map overlay ${st.ov.id}: watch failed:`, err);
+            }
+            // The watch dropped its own overlay
+            if (overlays.get(st.ov.id) !== st) {
+                stopOverlay(st);
+                return;
+            }
+        } else if (!on && st.stop) {
+            stopOverlay(st);
         }
+        const box = overlayBoxes.get(st.ov.id);
+        if (box)
+            box.checked = on;
+        drawOverlay(st);
+    }
+
+    function stopOverlay(st) {
+        const stop = st.stop;
+        st.stop = null;
+        st.watching = false;
+        try {
+            stop?.();
+        } catch (err) {
+            console.error(`map overlay ${st.ov.id}: cleanup failed:`, err);
+        }
+    }
+
+    function dropOverlay(id, st) {
+        st.unsetting();
+        stopOverlay(st);
         st.group.remove();
         overlays.delete(id);
         legendNodes.delete(`overlay:${id}`);
@@ -1483,14 +1513,12 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
             return;
         overlayIds = ids;
         overlayList.hidden = !list.length;
+        overlayBoxes.clear();
         overlayList.replaceChildren(...list.map((ov) => {
+            // The setting's watch in syncOverlays switches the overlay
             const box = el('input', { type: 'checkbox', checked: overlayOn(ov),
-                onchange: () => {
-                    settings.set(`map.overlays.${ov.id}`, box.checked);
-                    const st = overlays.get(ov.id);
-                    if (st)
-                        drawOverlay(st);
-                } });
+                onchange: () => settings.set(`map.overlays.${ov.id}`, box.checked) });
+            overlayBoxes.set(ov.id, box);
             const zoom = el('button', { type: 'button', class: 'icon-button', title: `Zoom to ${ov.title}`,
                 onclick: (ev) => {
                     ev.preventDefault();
