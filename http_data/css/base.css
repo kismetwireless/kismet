@@ -1115,6 +1115,16 @@ tr.highlighted .bar-graph { fill: currentColor; }
 }
 .map-legend-bar { height: 0.55rem; border-radius: 3px; }
 .map-legend-scale { grid-column: 2; display: flex; justify-content: space-between; color: var(--muted); font-size: 0.75rem; }
+/* A legend of marker icons, two to a row */
+.map-legend-icons { grid-template-columns: auto auto; row-gap: 0.25rem; column-gap: 0.75rem; }
+.map-legend-title { grid-column: 1 / -1; color: var(--muted); }
+.map-legend-item { display: flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
+.map-legend-swatch {
+    width: 18px; height: 18px; box-sizing: border-box; flex: none;
+    display: grid; place-items: center; font-size: 11px; border-radius: 50%;
+    background: color-mix(in srgb, var(--marker-color) 30%, var(--surface));
+    border: 2px solid var(--marker-color); color: var(--text);
+}
 
 .map-status, .map-overlay { position: absolute; z-index: 1001; }
 .map-status { top: 0.6rem; left: 50%; transform: translateX(-50%); padding: 0.4em 0.8em;

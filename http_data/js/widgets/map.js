@@ -625,6 +625,7 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
     // nothing has been seen on) can leave the list
     let viewSizes = null;
     let viewsAt = 0;
+    const missingViews = new Set();
 
     async function loadViews() {
         viewsAt = Date.now();
@@ -632,10 +633,19 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
             const views = await api.get('devices/views/all_views.json');
             viewSizes = new Map((Array.isArray(views) ? views : [])
                 .map((v) => [v['kismet.devices.view.id'], Number(v['kismet.devices.view.size']) || 0]));
+            for (const v of missingViews) {
+                if (viewSizes.has(v))
+                    missingViews.delete(v);
+            }
         } catch {
             viewSizes = null;
         }
         layers(mapSources.list());
+    }
+
+    // A view this server doesn't have (older, or turned off in its config)
+    function missing(src) {
+        return missingViews.has(src.view) || (!!viewSizes && viewSizes.size > 0 && !viewSizes.has(src.view));
     }
 
     async function fetchSource(src) {
@@ -663,7 +673,7 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         try {
             const sources = mapSources.list();
             // While hidden, only the kinds that leave paths are worth reading
-            const wanted = sources.filter((src) => enabled(src) && (visible ||
+            const wanted = sources.filter((src) => enabled(src) && !missing(src) && (visible ||
                 (src.paths !== false && !['heard', 'average'].includes(src.position))));
             const results = await Promise.all(wanted.map(async (src) => {
                 try {
@@ -672,6 +682,10 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
                     // Given up when the map or tab was hidden: keep the last list
                     if (err?.stopped)
                         return { src, list: fetched.get(src.id)?.list ?? [] };
+                    if (err instanceof api.ApiError && err.status === 404) {
+                        missingViews.add(src.view);
+                        return { src, list: [] };
+                    }
                     console.error(`map source ${src.id}:`, err);
                     return { src, list: [], error: err };
                 }
@@ -1176,7 +1190,8 @@ export function createMap(container, area = null, { sidebar = true, prefs = {} }
         for (const src of sources) {
             const { row: rowEl, count } = layerRows.get(src.id);
             count.textContent = enabled(src) ? String(counts.get(src.id) ?? 0) : '';
-            rowEl.hidden = !!viewSizes && src.view !== 'all' && !viewSizes.get(src.view) && !counts.get(src.id);
+            rowEl.hidden = missing(src) ||
+                (!!viewSizes && src.view !== 'all' && !viewSizes.get(src.view) && !counts.get(src.id));
         }
 
         sourceLegends = sources.filter((s) => enabled(s) && s.legend && !layerRows.get(s.id).row.hidden)

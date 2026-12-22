@@ -3,6 +3,7 @@
 import { registerChannelPicker, wifiChannel, wifiSpan } from './dot11_channels.js';
 import { registerInsights } from './dot11_insights.js';
 import { registerAirspace } from './dot11_airspace.js';
+import { registerIts } from './dot11_its.js';
 import { rateText, summaryText, linkParts } from './dot11_rates.js';
 import { rateHistoryView } from './dot11_ratehistory.js';
 import { elementName, subtagName, ouiText, sortedTags, hexBytes, hexdump } from './dot11_ietags.js';
@@ -101,6 +102,7 @@ export function register(kismet) {
     // Drivers that capture other radios, whose channels never look like Wi-Fi ones
     registerInsights(kismet);
     registerAirspace(kismet);
+    registerIts(kismet);
     registerChannelPicker(kismet, (s) => !/^(cell|rtl|bt|hci|ubertooth|nrf|ticc|nxp|zwave|meshtastic|adsb|ais)/.test(ui.driverOf(s)));
 
     ui.deviceIcons.add({
