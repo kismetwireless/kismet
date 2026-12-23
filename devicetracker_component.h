@@ -698,6 +698,7 @@ public:
     __ProxyFullyDynamicTrackable(data_rrd, rrdt, data_rrd_id);
 
     __Proxy(channel, std::string, std::string, std::string, channel);
+    bool has_channel() const { return !channel->get().empty(); }
     __Proxy(frequency, double, double, double, frequency);
 
     __ProxyTrackable(manuf, tracker_element_string, manuf);

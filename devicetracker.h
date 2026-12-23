@@ -225,8 +225,9 @@ public:
 
     // The UCD_UPDATE_FREQUENCIES (signal, frequency, channel) and UCD_UPDATE_LOCATION /
     // _EMPTY_LOCATION parts of update_common_device, for a phy that decides them only once it
-    // holds the device; the caller holds the device lock
-    void update_device_radio(const std::shared_ptr<kis_tracked_device_base>& device,
+    // holds the device; the caller holds the device lock.  Returns whether it moved the device
+    // frequency (a new device's first one included).
+    bool update_device_radio(const std::shared_ptr<kis_tracked_device_base>& device,
             const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags);
 
     // The UCD_UPDATE_SEENBY part (per-source counts, and with per-source stats the signal,
@@ -252,11 +253,13 @@ public:
 
     // As above, but the device is returned still locked exclusively by held_lock, so a phy
     // can finish its own update of the device without locking it a second time.  held_lock
-    // must be unbound, and is left unbound when no device is returned.
+    // must be unbound, and is left unbound when no device is returned.  freq_changed, when
+    // given, is set when UCD_UPDATE_FREQUENCIES moved the device frequency.
     std::shared_ptr<kis_tracked_device_base> update_common_device(
             const mac_addr& in_mac, kis_phy_handler *phy,
             const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags,
-            const std::string& in_basic_type, kis_device_lock& held_lock);
+            const std::string& in_basic_type, kis_device_lock& held_lock,
+            bool *freq_changed = nullptr);
 
     // Set the common name of a device (and log it in the database for future runs)
     void set_device_user_name(std::shared_ptr<kis_tracked_device_base> in_dev,
@@ -580,10 +583,11 @@ protected:
     std::shared_ptr<kis_tracked_device_base> update_common_device_impl(
             const mac_addr& in_mac, kis_phy_handler *phy,
             const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags,
-            const std::string& in_basic_type, bool& new_device, kis_device_lock& held_lock);
+            const std::string& in_basic_type, bool& new_device, kis_device_lock& held_lock,
+            bool *freq_changed);
 
-    // Common device update for a device the caller has locked
-    void update_common_device_locked(const std::shared_ptr<kis_tracked_device_base>& device,
+    // Common device update for a device the caller has locked; returns update_device_radio's
+    bool update_common_device_locked(const std::shared_ptr<kis_tracked_device_base>& device,
             const mac_addr& in_mac, const std::shared_ptr<kis_packet>& in_pack,
             unsigned int in_flags, bool new_device);
 

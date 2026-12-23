@@ -1487,12 +1487,47 @@ kis_80211_phy::~kis_80211_phy() {
     timetracker->remove_timer(its_hazard_timer);
 }
 
-// Whether the packet's frequency should set the device channel: a valid one that differs
-// from what the device has, or the device has no channel.  Checking validity here keeps
-// a missing or bad frequency (NaN never compares equal) from throwing on every packet.
-static bool freq_sets_channel(double in_khz, const std::shared_ptr<kis_tracked_device_base>& dev) {
-    return freq_bounds::khz_valid(in_khz) &&
-        (in_khz != dev->get_frequency() || dev->get_channel().empty());
+static bool channel_named(const std::string& c) {
+    return !c.empty() && c != "0";
+}
+
+// The element channel (DS Parameter Set, S1G operation) is only parsed with the other tags, in
+// handle_ssid / handle_ssid_s1g, which apply it later in the same packet; the device updates
+// before that have none
+static const std::string no_element_channel;
+
+// Set the device channel from this frame (dot11_channel::decide): the element channel, else the
+// source's channel string the common update set, else the channel of the frame frequency when the
+// device has none, or the update moved its frequency and no named channel in the band holds it.
+// radio: the common update applied UCD_UPDATE_FREQUENCIES to the device for this frame;
+// freq_changed: it moved the device frequency.  Caller holds the device.
+static void apply_dot11_channel(kis_tracked_device_base& dev, dot11_tracked_device& dot11,
+        const kis_packet& pack, const std::string& element_channel, bool radio, bool freq_changed) {
+    const auto& common = pack.common_info;
+    const auto& sig = pack.signal_info;
+
+    dot11_channel::frame f;
+    f.element = channel_named(element_channel);
+    f.capture = radio && ((common.common_info_ok && channel_named(common.channel)) ||
+            (sig.data_ok && channel_named(sig.channel)));
+    // The frequency update_device_radio takes
+    if (common.common_info_ok && freq_bounds::khz_valid(common.freq_khz))
+        f.khz = common.freq_khz;
+    else if (sig.data_ok)
+        f.khz = sig.freq_khz;
+    f.freq_changed = radio && freq_changed;
+    f.has_channel = dev.has_channel();
+
+    const auto d = dot11_channel::decide(dot11.get_channel_memo(), f);
+    dot11.set_channel_memo(d.next);
+
+    if (d.act == dot11_channel::action::element) {
+        dev.set_channel(element_channel);
+    } else if (d.act == dot11_channel::action::freq) {
+        try {
+            dev.set_channel(kis_80211_phy::khz_to_channel(f.khz));
+        } catch (...) { }
+    }
 }
 
 // Whether the caller gives the device the BSS role (AP or client) of this frame; false keeps an
@@ -1501,13 +1536,11 @@ static bool freq_sets_channel(double in_khz, const std::shared_ptr<kis_tracked_d
 // the peer role OCB frames gave it, unless it already has a BSS role (a WDS AP), and the device keeps
 // DOT11_DEVICE_TYPE_OCB as a record that it sent them.  An IBSS peer role is kept.  When the
 // common update gave the device this frame's frequency (freq_applied), this frame's channel also
-// replaces the OCB one: a channel from the frequency is otherwise only set on a device without
-// one, since that update has already moved the device frequency.  A frame with no channel leaves
-// it as it was.  Caller holds the device.
+// replaces the OCB one, as for a device whose frequency moved, even when the OCB station sent on
+// the same frequency.  A frame with no channel leaves it as it was.  Caller holds the device.
 [[nodiscard]] static bool take_bss_role(const std::shared_ptr<kis_tracked_device_base>& dev,
         const std::shared_ptr<dot11_tracked_device>& dot11,
-        const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
-        bool sent, bool freq_applied) {
+        const std::shared_ptr<kis_packet>& in_pack, bool sent, bool freq_applied) {
     const auto change = dot11_its::ocb_bss_role_change(dot11->get_type_set(), dev->get_basic_type_set(), sent);
 
     if (change == dot11_its::ocb_bss_role::ignore)
@@ -1520,14 +1553,14 @@ static bool freq_sets_channel(double in_khz, const std::shared_ptr<kis_tracked_d
     if (!freq_applied)
         return true;
 
-    const auto& sig = in_pack->signal_info;
+    // Decided as for a new device; a frame with no frequency or source channel keeps the old
+    // record along with the channel
+    const auto prev = dot11->get_channel_memo();
+    dot11->set_channel_memo({});
+    apply_dot11_channel(*dev, *dot11, *in_pack, no_element_channel, true, true);
 
-    if (!dot11info->channel.empty() && dot11info->channel != "0")
-        dev->set_channel(dot11info->channel);
-    else if (sig.data_ok && !sig.channel.empty() && sig.channel != "0")
-        dev->set_channel(sig.channel);
-    else if (sig.data_ok && freq_bounds::khz_valid(sig.freq_khz))
-        dev->set_channel(kis_80211_phy::khz_to_channel(sig.freq_khz));
+    if (dot11->get_channel_memo().src == dot11_channel::source::none)
+        dot11->set_channel_memo(prev);
 
     return true;
 }
@@ -1720,8 +1753,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                         bflags |= UCD_UPDATE_SIGNAL;
                 }
 
-                d11phy->devicetracker->update_common_device(dot11info->bssid_mac, d11phy,
-                            in_pack, bflags, "Wi-Fi Device");
+                d11phy->update_radio_device(dot11info->bssid_mac, in_pack, bflags, "Wi-Fi Device");
             }
 
             if (dot11info->ocb) {
@@ -1738,8 +1770,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 if (dot11info->distrib == distrib_to)
                     bflags |= (UCD_UPDATE_SIGNAL | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
 
-                d11phy->devicetracker->update_common_device(dot11info->source_mac, d11phy,
-                            in_pack, bflags, "Wi-Fi Device");
+                d11phy->update_radio_device(dot11info->source_mac, in_pack, bflags, "Wi-Fi Device");
             }
 
             if (dot11info->dest_mac != dot11info->source_mac &&
@@ -1792,6 +1823,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         // False when the BSSID is an OCB station the frame only names (not address 2): it takes
         // no AP, IBSS, beacon or probe response role, channel, BSS timestamp or clients from it
         bool bss_role = true;
+        bool bssid_freq_changed = false;
 
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
@@ -1809,7 +1841,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             dot11info->bssid_dev =
                 d11phy->devicetracker->update_common_device(dot11info->bssid_mac, d11phy,
-                        in_pack, bflags | UCD_UPDATE_DEFER_VIEWS, "Wi-Fi Device", dev_held);
+                        in_pack, bflags | UCD_UPDATE_DEFER_VIEWS, "Wi-Fi Device", dev_held,
+                        &bssid_freq_changed);
         }
 
         if (dot11info->bssid_dev != nullptr) {
@@ -1836,18 +1869,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11_its::ocb_bss_role_change(dot11info->bssid_dot11->get_type_set(),
                         dot11info->bssid_dev->get_basic_type_set(), bssid_sent) != dot11_its::ocb_bss_role::ignore;
 
-            if (!bss_role) {
-                // Keeps the OCB channel
-            } else if (!dot11info->channel.empty() && dot11info->channel != "0") {
-                dot11info->bssid_dev->set_channel(dot11info->channel);
-            } else if (in_pack->signal_info.data_ok &&
-                    freq_sets_channel(in_pack->signal_info.freq_khz, dot11info->bssid_dev)) {
-                try {
-                    dot11info->bssid_dev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-                } catch (const std::runtime_error& e) {
-                    ;
-                }
-            }
+            // An OCB station only named as the BSSID keeps its channel
+            if (bss_role)
+                apply_dot11_channel(*dot11info->bssid_dev, *dot11info->bssid_dot11, *in_pack,
+                        no_element_channel, bssid_sent, bssid_freq_changed);
 
             // Look at the BSS TS & other trends
             if (bss_role && dot11info->subtype == packet_sub_beacon && dot11info->distrib != distrib_adhoc) {
@@ -1904,7 +1929,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->bssid_dev->set_display_type(d11phy->devtype_adhoc);
                 dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
                 dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
-            } else if (take_bss_role(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
+            } else if (take_bss_role(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack,
                         bssid_sent, bssid_sent)) {
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
 
@@ -1959,6 +1984,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
         d11phy->handle_seq_stream(in_pack, dot11info);
 
+        bool source_freq_changed = false;
+
         if (dot11info->source_mac != dot11info->bssid_mac &&
                 dot11info->source_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->source_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
@@ -1972,7 +1999,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             dot11info->source_dev =
                 d11phy->devicetracker->update_common_device(dot11info->source_mac, d11phy,
-                        in_pack, bflags | UCD_UPDATE_DEFER_VIEWS, "Wi-Fi Device", dev_held);
+                        in_pack, bflags | UCD_UPDATE_DEFER_VIEWS, "Wi-Fi Device", dev_held,
+                        &source_freq_changed);
         }
 
         if (dot11info->source_dev != nullptr) {
@@ -1997,18 +2025,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             if (dot11info->bssid_dev != nullptr)
                 dot11info->source_dot11->set_last_bssid(dot11info->bssid_mac);
 
-            if (dot11info->ocb) {
-                // handle_ocb_source sets the channel once the guard passes
-            } else if (!dot11info->channel.empty() && dot11info->channel != "0") {
-                dot11info->source_dev->set_channel(dot11info->channel);
-            } else if (in_pack->signal_info.data_ok &&
-                    freq_sets_channel(in_pack->signal_info.freq_khz, dot11info->source_dev)) {
-                try {
-                    dot11info->source_dev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-                } catch (const std::runtime_error& e) {
-                    ;
-                }
-            }
+            // handle_ocb_source sets an OCB station's channel once the guard passes
+            if (!dot11info->ocb)
+                apply_dot11_channel(*dot11info->source_dev, *dot11info->source_dot11, *in_pack,
+                        no_element_channel, true, source_freq_changed);
 
             if (dot11info->ocb) {
                 d11phy->handle_ocb_source(dot11info->source_dev, dot11info->source_dot11, in_pack,
@@ -2019,7 +2039,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->source_dev->set_display_type(d11phy->devtype_adhoc);
                 dot11info->source_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
                 dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
-            } else if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+            } else if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack,
                         true, true)) {
                 // If it's the source of a mgmt packet, it's got to be a wifi device of
                 // some sort and not just bridged
@@ -2069,7 +2089,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             if (dot11info->ocb) {
                 d11phy->handle_ocb_dest(dot11info->dest_dev, dot11info->dest_dot11);
-            } else if (take_bss_role(dot11info->dest_dev, dot11info->dest_dot11, in_pack, dot11info.get(),
+            } else if (take_bss_role(dot11info->dest_dev, dot11info->dest_dot11, in_pack,
                         false, false)) {
                 // If it's receiving a management packet, it must be a wifi device
                 dot11info->dest_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
@@ -2310,6 +2330,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         // The BSSID is an OCB station the frame only names (not from-DS, nor an ad-hoc source
         // with no BSSID): it takes no channel, role or clients from the frame
         bool bssid_named_only = false;
+        bool bssid_freq_changed = false;
+        // The BSSID sent the frame (address 2) from-DS, or as an ad-hoc source with no BSSID
+        const bool bssid_sent = dot11info->distrib == distrib_from ||
+            dot11info->source_mac == dot11info->bssid_mac;
 
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
@@ -2322,11 +2346,18 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
                 if (!d11phy->signal_from_beacon)
                     bflags |= UCD_UPDATE_SIGNAL;
+            } else if (bssid_sent) {
+                // Bridged traffic the AP sends: its radio, not its packet counts
+                bflags |= (UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
+
+                if (!d11phy->signal_from_beacon)
+                    bflags |= UCD_UPDATE_SIGNAL;
             }
 
             dot11info->bssid_dev =
                 d11phy->devicetracker->update_common_device(dot11info->bssid_mac, d11phy,
-                        in_pack, (update_flags | bflags), "Wi-Fi Device", dev_held);
+                        in_pack, (update_flags | bflags), "Wi-Fi Device", dev_held,
+                        &bssid_freq_changed);
         }
 
         if (dot11info->bssid_dev != nullptr) {
@@ -2346,27 +2377,16 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             dot11info->bssid_dot11->set_last_bssid(dot11info->bssid_dev->get_macaddr());
 
-            // The BSSID sent the frame (address 2) from-DS, or as an ad-hoc source with no BSSID
             bssid_named_only =
                 dot11_its::ocb_bss_role_change(dot11info->bssid_dot11->get_type_set(),
-                        dot11info->bssid_dev->get_basic_type_set(),
-                        dot11info->distrib == distrib_from || dot11info->source_mac == dot11info->bssid_mac) ==
+                        dot11info->bssid_dev->get_basic_type_set(), bssid_sent) ==
                 dot11_its::ocb_bss_role::ignore;
 
-            // Only apply channel when we're to-ds
-
-            if (bssid_named_only) {
-                // Keeps the OCB channel
-            } else if (!dot11info->channel.empty() && dot11info->channel != "0") {
-                dot11info->bssid_dev->set_channel(dot11info->channel);
-            } else if (in_pack->signal_info.data_ok &&
-                    freq_sets_channel(in_pack->signal_info.freq_khz, dot11info->bssid_dev)) {
-                try {
-                    dot11info->bssid_dev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-                } catch (const std::runtime_error& e) {
-                    ;
-                }
-            }
+            // The channel moves only with the frequency, from frames the BSSID sent; others fill
+            // an empty one.  An OCB station only named keeps its channel.
+            if (!bssid_named_only)
+                apply_dot11_channel(*dot11info->bssid_dev, *dot11info->bssid_dot11, *in_pack,
+                        no_element_channel, bssid_sent, bssid_freq_changed);
 
             if (bssid_named_only) {
                 // Only named by the frame
@@ -2378,8 +2398,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 // We don't change the type of the presumed bssid device here because it's not an AP;
                 // not entirely sure how to record this relationship currently
             } else if (dot11info->distrib == distrib_from &&
-                    take_bss_role(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
-                        true, dot11info->source_mac == dot11info->bssid_mac)) {
+                    take_bss_role(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack,
+                        true, bssid_sent)) {
                 // If we're the bssid, sending (address 2) an ess data frame, we must be an access point
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
                 dot11info->bssid_dev->set_display_type(d11phy->devtype_ap);
@@ -2424,6 +2444,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         d11phy->revoke_its_station(dot11info->bssid_dev, dot11info->bssid_dot11, dot11info.get());
         dev_held.unlock();
 
+        bool source_freq_changed = false;
+
         if (dot11info->source_mac != dot11info->bssid_mac &&
                 dot11info->source_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->source_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
@@ -2442,7 +2464,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             dot11info->source_dev =
                 d11phy->devicetracker->update_common_device(dot11info->source_mac, d11phy,
-                        in_pack, (update_flags | bflags), "Wi-Fi Device", dev_held);
+                        in_pack, (update_flags | bflags), "Wi-Fi Device", dev_held,
+                        &source_freq_changed);
         }
 
         // If we have a source device, we know it's not originating from the same radio as the AP,
@@ -2466,18 +2489,9 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             if (dot11info->bssid_dev != nullptr)
                 dot11info->source_dot11->set_last_bssid(dot11info->bssid_mac);
 
-            if (dot11info->distrib == distrib_to) {
-                if (!dot11info->channel.empty() && dot11info->channel != "0") {
-                    dot11info->source_dev->set_channel(dot11info->channel);
-                } else if (in_pack->signal_info.data_ok &&
-                        freq_sets_channel(in_pack->signal_info.freq_khz, dot11info->source_dev)) {
-                    try {
-                        dot11info->source_dev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-                    } catch (const std::runtime_error& e) {
-                        ;
-                    }
-                }
-            }
+            if (dot11info->distrib == distrib_to)
+                apply_dot11_channel(*dot11info->source_dev, *dot11info->source_dot11, *in_pack,
+                        no_element_channel, true, source_freq_changed);
 
             // The source is address 2 only to-DS and outside a BSS; from-DS and WDS frames name
             // it in address 3 or 4
@@ -2489,7 +2503,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             } else if (dot11info->subtype == packet_sub_data_null ||
                     dot11info->subtype == packet_sub_data_qos_null) {
                 // Only wireless devices can send null function data
-                if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+                if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack,
                             source_sent, dot11info->distrib == distrib_to)) {
                     dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                     dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
@@ -2511,7 +2525,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             } else if (dot11info->distrib == distrib_from) {
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_bridged, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_wired();
-            } else if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+            } else if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack,
                         source_sent, dot11info->distrib == distrib_to)) {
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
@@ -2619,6 +2633,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         d11phy->handle_wsc_fragments(in_pack.get(), dot11info.get());
 
         // WDS transmitter acts like a BSSID, update its signal and location
+        bool transmit_freq_changed = false;
+
         if (dot11info->transmit_mac != dot11info->source_mac &&
                 dot11info->transmit_mac != dot11info->dest_mac &&
                 dot11info->transmit_mac != dot11info->bssid_mac &&
@@ -2630,7 +2646,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                         in_pack,
                         (update_flags | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION |
                          UCD_UPDATE_ENCRYPTION | UCD_UPDATE_SEENBY | UCD_UPDATE_PACKETS),
-                        "Wi-Fi Device", dev_held);
+                        "Wi-Fi Device", dev_held, &transmit_freq_changed);
         }
 
         // WDS transmitter must be a wifi device, and an AP peer
@@ -2651,19 +2667,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->new_device = true;
             }
 
-            if (!dot11info->channel.empty() && dot11info->channel != "0") {
-                dot11info->transmit_dev->set_channel(dot11info->channel);
-            } else if (in_pack->signal_info.data_ok &&
-                    freq_sets_channel(in_pack->signal_info.freq_khz, dot11info->transmit_dev)) {
+            apply_dot11_channel(*dot11info->transmit_dev, *dot11info->transmit_dot11, *in_pack,
+                    no_element_channel, true, transmit_freq_changed);
 
-                try {
-                    dot11info->transmit_dev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-                } catch (const std::runtime_error& e) {
-                    ;
-                }
-            }
-
-            if (take_bss_role(dot11info->transmit_dev, dot11info->transmit_dot11, in_pack, dot11info.get(),
+            if (take_bss_role(dot11info->transmit_dev, dot11info->transmit_dot11, in_pack,
                         true, true)) {
                 dot11info->transmit_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
                         KIS_DEVICE_BASICTYPE_PEER);
@@ -2716,7 +2723,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
 
             // Address 1 only: an OCB station a WDS frame is addressed to keeps its role
-            if (take_bss_role(dot11info->receive_dev, dot11info->receive_dot11, in_pack, dot11info.get(),
+            if (take_bss_role(dot11info->receive_dev, dot11info->receive_dot11, in_pack,
                         false, false)) {
                 dot11info->receive_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
                         KIS_DEVICE_BASICTYPE_PEER);
@@ -2807,10 +2814,11 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         }
 
         kis_device_lock bssid_lg;
+        bool bssid_freq_changed = false;
 
         dot11info->bssid_dev =
             d11phy->devicetracker->update_common_device(dot11info->bssid_mac, d11phy,
-                    in_pack, bflags, "Wi-Fi S1G AP", bssid_lg);
+                    in_pack, bflags, "Wi-Fi S1G AP", bssid_lg, &bssid_freq_changed);
 
         if (dot11info->bssid_dev != nullptr) {
             dot11info->bssid_dot11 =
@@ -2830,6 +2838,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
 
             dot11info->bssid_dot11->set_last_bssid(dot11info->bssid_dev->get_macaddr());
+
+            apply_dot11_channel(*dot11info->bssid_dev, *dot11info->bssid_dot11, *in_pack,
+                    no_element_channel, dot11info->source_mac == dot11info->bssid_mac,
+                    bssid_freq_changed);
 
             d11phy->handle_ssid_s1g(dot11info->bssid_dev, dot11info->bssid_dot11,
 					in_pack, dot11info);
@@ -3079,6 +3091,7 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
         in_pack->common_info.dest = Globalreg::globalreg->broadcast_mac;
 
         kis_device_lock bssid_lg;
+        bool bssid_freq_changed = false;
 
         auto bssid_dev =
             d11phy->devicetracker->update_common_device(bssid_mac, d11phy,
@@ -3086,7 +3099,7 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
                     (UCD_UPDATE_SIGNAL | UCD_UPDATE_FREQUENCIES |
                      UCD_UPDATE_PACKETS | UCD_UPDATE_LOCATION |
                      UCD_UPDATE_SEENBY | UCD_UPDATE_ENCRYPTION),
-                    "Wi-Fi AP", bssid_lg);
+                    "Wi-Fi AP", bssid_lg, &bssid_freq_changed);
 
         auto bssid_dot11 =
             bssid_dev->get_sub_as<dot11_tracked_device>(d11phy->dot11_device_entry_id);
@@ -3103,15 +3116,8 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
 
         bssid_dot11->set_last_bssid(bssid_dev->get_macaddr());
 
-        if (!in_pack->signal_info.channel.empty() && in_pack->signal_info.channel != "0") {
-            bssid_dev->set_channel(in_pack->signal_info.channel);
-        } else if (freq_sets_channel(in_pack->signal_info.freq_khz, bssid_dev)) {
-            try {
-                bssid_dev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-            } catch (const std::runtime_error& e) {
-                ;
-            }
-        }
+        // The report's channel is the source channel string the common update set
+        apply_dot11_channel(*bssid_dev, *bssid_dot11, *in_pack, no_element_channel, true, bssid_freq_changed);
 
         // TODO - handle raw IE kag data once we get some examples of that coming from
         // wpasupplicant scanning mode, ought to be able to reuse the beacon processing
@@ -4053,14 +4059,9 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
 
     }
 
-    if (dot11info->channel != "0" && dot11info->channel != "") {
-        basedev->set_channel(dot11info->channel);
-    } else if (in_pack->signal_info.data_ok &&
-            freq_sets_channel(in_pack->signal_info.freq_khz, basedev)) {
-        try {
-            basedev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-        } catch (...) { }
-    }
+    // The element channel; the frequency only fills an empty one here.  The classifier moves the
+    // channel with the frequency before this; an MBSSID hosted BSS follows its elements only.
+    apply_dot11_channel(*basedev, *dot11dev, *in_pack, dot11info->channel, false, false);
 
     // A frame cut before its SSID element doesn't say which SSID it's for
     if (!dot11_cut_frame::element_known(cut, dot11info->ie_tags.tags_map().count(0) != 0))
@@ -4949,14 +4950,9 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
 
     }
 
-    if (dot11info->channel != "0" && dot11info->channel != "") {
-        basedev->set_channel(dot11info->channel);
-    } else if (in_pack->signal_info.data_ok &&
-            freq_sets_channel(in_pack->signal_info.freq_khz, basedev)) {
-        try {
-            basedev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-        } catch (...) { }
-    }
+    // The element channel; the frequency only fills an empty one here.  The classifier moves the
+    // channel with the frequency before this; an MBSSID hosted BSS follows its elements only.
+    apply_dot11_channel(*basedev, *dot11dev, *in_pack, dot11info->channel, false, false);
 
     // A frame cut before its SSID element doesn't say which SSID it's for
     if (!dot11_cut_frame::element_known(cut, dot11info->ie_tags.tags_map().count(0) != 0))
@@ -6501,6 +6497,23 @@ void kis_80211_phy::handle_probed_ssid(const std::shared_ptr<kis_tracked_device_
 
 }
 
+void kis_80211_phy::update_radio_device(const mac_addr& mac, const std::shared_ptr<kis_packet>& in_pack,
+        unsigned int flags, const std::string& basic_type) {
+    kis_device_lock held;
+    bool freq_changed = false;
+
+    auto dev = devicetracker->update_common_device(mac, this, in_pack, flags, basic_type, held,
+            &freq_changed);
+
+    if (dev == nullptr || !(flags & UCD_UPDATE_FREQUENCIES))
+        return;
+
+    auto dot11 = dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id);
+
+    if (dot11 != nullptr)
+        apply_dot11_channel(*dev, *dot11, *in_pack, no_element_channel, true, freq_changed);
+}
+
 void kis_80211_phy::handle_duplicate_data(const std::shared_ptr<kis_packet>& in_pack,
         const dot11_packinfo *dot11info) {
     // The same devices the original data frame updates, without its counts; signal,
@@ -6515,15 +6528,15 @@ void kis_80211_phy::handle_duplicate_data(const std::shared_ptr<kis_packet>& in_
     if (usable(dot11info->bssid_mac)) {
         unsigned int bflags = dupe_flags;
 
-        if (dot11info->source_mac == dot11info->bssid_mac) {
+        // As the original: the BSSID sent it from-DS, or as the source
+        if (dot11info->distrib == distrib_from || dot11info->source_mac == dot11info->bssid_mac) {
             bflags |= (UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
 
             if (!signal_from_beacon)
                 bflags |= UCD_UPDATE_SIGNAL;
         }
 
-        devicetracker->update_common_device(dot11info->bssid_mac, this, in_pack, bflags,
-                "Wi-Fi Device");
+        update_radio_device(dot11info->bssid_mac, in_pack, bflags, "Wi-Fi Device");
     }
 
     if (dot11info->ocb) {
@@ -6534,8 +6547,7 @@ void kis_80211_phy::handle_duplicate_data(const std::shared_ptr<kis_packet>& in_
         if (dot11info->distrib == distrib_to)
             bflags |= (UCD_UPDATE_SIGNAL | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
 
-        devicetracker->update_common_device(dot11info->source_mac, this, in_pack, bflags,
-                "Wi-Fi Device");
+        update_radio_device(dot11info->source_mac, in_pack, bflags, "Wi-Fi Device");
     }
 
     if (dot11info->dest_mac != dot11info->source_mac &&
@@ -6546,7 +6558,7 @@ void kis_80211_phy::handle_duplicate_data(const std::shared_ptr<kis_packet>& in_
     if (dot11info->transmit_mac != dot11info->source_mac &&
             dot11info->transmit_mac != dot11info->dest_mac &&
             dot11info->transmit_mac != dot11info->bssid_mac && usable(dot11info->transmit_mac))
-        devicetracker->update_common_device(dot11info->transmit_mac, this, in_pack,
+        update_radio_device(dot11info->transmit_mac, in_pack,
                 dupe_flags | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION, "Wi-Fi Device");
 
     if (dot11info->receive_mac != dot11info->source_mac &&
@@ -6566,17 +6578,10 @@ void kis_80211_phy::handle_ocb_source(const std::shared_ptr<kis_tracked_device_b
     }
 
     // The station sends directly, like a client to its AP
-    devicetracker->update_device_radio(dev, in_pack, UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
+    const bool freq_changed =
+        devicetracker->update_device_radio(dev, in_pack, UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
 
-    if (!dot11info->channel.empty() && dot11info->channel != "0") {
-        dev->set_channel(dot11info->channel);
-    } else if (in_pack->signal_info.data_ok && freq_sets_channel(in_pack->signal_info.freq_khz, dev)) {
-        try {
-            dev->set_channel(khz_to_channel(in_pack->signal_info.freq_khz));
-        } catch (const std::runtime_error& e) {
-            ;
-        }
-    }
+    apply_dot11_channel(*dev, *dot11, *in_pack, no_element_channel, true, freq_changed);
 
     dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
     // An ITS type stays once the station's own GeoNetworking packet decoded
@@ -6612,7 +6617,9 @@ void kis_80211_phy::handle_ocb_duplicate(const std::shared_ptr<kis_packet>& in_p
     if (d11 == nullptr || !dot11_its::ocb_allowed(d11->get_type_set(), dev->get_basic_type_set()))
         return;
 
-    devicetracker->update_device_radio(dev, in_pack, UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
+    const bool freq_changed =
+        devicetracker->update_device_radio(dev, in_pack, UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION);
+    apply_dot11_channel(*dev, *d11, *in_pack, no_element_channel, true, freq_changed);
     devicetracker->update_device_seenby(dev, in_pack, UCD_UPDATE_SEENBY);
 }
 
@@ -6783,7 +6790,7 @@ void kis_80211_phy::refresh_inferred_client(const std::shared_ptr<kis_tracked_de
     if (sent)
         flags |= UCD_UPDATE_SIGNAL | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION;
 
-    devicetracker->update_common_device(mac, this, in_pack, flags, "Wi-Fi Client (Inferred)");
+    update_radio_device(mac, in_pack, flags, "Wi-Fi Client (Inferred)");
 }
 
 void kis_80211_phy::promote_inferred_client(const std::shared_ptr<kis_packet>& in_pack,
@@ -6794,8 +6801,9 @@ void kis_80211_phy::promote_inferred_client(const std::shared_ptr<kis_packet>& i
         flags |= UCD_UPDATE_SIGNAL | UCD_UPDATE_FREQUENCIES | UCD_UPDATE_LOCATION;
 
     kis_device_lock held;
+    bool freq_changed = false;
     auto dev = devicetracker->update_common_device(mac, this, in_pack, flags,
-            "Wi-Fi Client (Inferred)", held);
+            "Wi-Fi Client (Inferred)", held, &freq_changed);
 
     if (dev == nullptr)
         return;
@@ -6814,6 +6822,9 @@ void kis_80211_phy::promote_inferred_client(const std::shared_ptr<kis_packet>& i
     dot11_tracked_device::attach_base_parent(d11, dev);
     d11->bitset_type_set(DOT11_DEVICE_TYPE_INFERRED_WIRELESS);
     d11->set_last_bssid(ap_mac);
+
+    if (sent)
+        apply_dot11_channel(*dev, *d11, *in_pack, no_element_channel, true, freq_changed);
 
     auto key = dev->get_tracker_key();
     held.unlock();
