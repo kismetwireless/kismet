@@ -7,6 +7,8 @@
 
 #include <cstdio>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "phy_80211_associds.h"
 
@@ -471,6 +473,85 @@ static void test_owe_dh() {
     CHECK(check_owe_dh(owe(0x1234, 67)).fault == owe_dh_fault::unknown_group_long);
 }
 
+// Every whole OWE Diffie-Hellman element is counted and visited, not just the first
+static void test_owe_dh_all() {
+    const auto first = owe(19, 32);
+    const auto second = owe(19, 194);
+    const auto third = owe(21, 66);
+    const auto ies = ie(0, "test-net") + ie(255, first) + ie(221, bytes({0x00, 0x11, 0x22, 0x01})) + ie(255, second) +
+        ie(255, third);
+
+    auto w = walk_ies(ies);
+    CHECK(w.clean && w.owe_dh_count == 3 && w.walked == std::string_view(ies));
+    CHECK(w.owe_dh.has_value() && *w.owe_dh == first);
+
+    std::vector<std::string> seen;
+    for_each_owe_dh(w, [&](std::string_view b) { seen.emplace_back(b); });
+    CHECK(seen.size() == 3 && seen[0] == first && seen[1] == second && seen[2] == third);
+
+    // A cut last element: the whole ones before it are visited, the cut one isn't
+    const std::string_view cut_ies(ies.data(), ies.size() - 1);
+    w = walk_ies(cut_ies);
+    seen.clear();
+    for_each_owe_dh(w, [&](std::string_view b) { seen.emplace_back(b); });
+    CHECK(!w.clean && w.owe_dh_count == 2 && seen.size() == 2 && seen[1] == second);
+    CHECK(w.walked.size() == ies.size() - 2 - third.size());
+
+    // Another extension element isn't one
+    const auto other_ext = ie(0, "x") + ie(255, std::string("\x21\x13\x00", 3)) + ie(255, std::string(1, '\x20'));
+    w = walk_ies(other_ext);
+    seen.clear();
+    for_each_owe_dh(w, [&](std::string_view b) { seen.emplace_back(b); });
+    CHECK(w.owe_dh_count == 1 && seen.size() == 1 && seen[0] == std::string(1, '\x20'));
+
+    // Nothing walked, nothing visited; the count saturates
+    w = walk_ies(std::string_view());
+    CHECK(w.owe_dh_count == 0 && w.walked.empty());
+    std::string many;
+    for (int i = 0; i < 300; i++)
+        many += ie(255, std::string(1, '\x20'));
+    w = walk_ies(many);
+    size_t n = 0;
+    for_each_owe_dh(w, [&](std::string_view) { n++; });
+    CHECK(w.owe_dh_count == UINT8_MAX && n == 300);
+}
+
+// The curve check reads the first and the last key of a known group's size, whatever the count
+static void test_scan_owe_dh() {
+    const auto a = owe(19, 32);
+    const auto long_el = owe(19, 194);
+    const auto unknown = owe(0x1234, 32);
+    const auto b = owe(20, 48);
+    const auto c = owe(21, 66);
+
+    // The scan points into the walked elements, so they outlive it
+    const auto one = ie(255, a);
+    auto s = scan_owe_dh(walk_ies(one));
+    CHECK(s.key_count == 1 && s.keys[0].group == 19 && s.keys[0].key == std::string_view(a).substr(3));
+    CHECK(!s.len_fault.has_value());
+
+    const auto mixed = ie(255, long_el) + ie(255, unknown) + ie(255, a) + ie(255, b) + ie(255, c) +
+        ie(255, owe(19, 0));
+    s = scan_owe_dh(walk_ies(mixed));
+    CHECK(s.key_count == 2 && s.keys[0].group == 19 && s.keys[1].group == 21);
+    CHECK(s.keys[1].key == std::string_view(c).substr(3));
+    CHECK(s.len_fault.has_value() && s.len_fault->key_len == 194);
+
+    // 59 keys: still two
+    std::string many;
+    for (int i = 0; i < 59; i++)
+        many += ie(255, a);
+    s = scan_owe_dh(walk_ies(many));
+    CHECK(s.key_count == 2 && s.keys[0].key.data() != s.keys[1].key.data());
+
+    // Only faults and unknown groups: nothing to curve check
+    const auto faults = ie(255, long_el) + ie(255, unknown);
+    s = scan_owe_dh(walk_ies(faults));
+    CHECK(s.key_count == 0 && s.len_fault.has_value());
+    s = scan_owe_dh(walk_ies(std::string_view()));
+    CHECK(s.key_count == 0 && !s.len_fault.has_value());
+}
+
 static void test_walk_ies() {
     const auto rsn = rsn_body(1, 1, 1, 1, true);
     const auto owe_el = owe(19, 32);
@@ -522,6 +603,10 @@ static void test_walk_ies() {
     const auto fils = rsn_fils + session + ciphertext;
     w = walk_ies(fils, ie_walk_end::fils_session);
     CHECK(w.clean && w.rsn.has_value() && !w.owe_dh.has_value() && !w.bad_ht_op_len.has_value());
+    CHECK(w.owe_dh_count == 0 && w.walked.size() == rsn_fils.size() + session.size());
+    size_t fils_dh = 0;
+    for_each_owe_dh(w, [&](std::string_view) { fils_dh++; });
+    CHECK(fils_dh == 0);
     CHECK(walk_ies(fils + ie(48, rsn), ie_walk_end::fils_session).rsn_count == 1);
     CHECK(rsn_has_fils_akm(w.rsn.value_or("")));
 
@@ -2198,6 +2283,8 @@ int main() {
     test_unprot_robust_action();
     test_rsn_counts();
     test_owe_dh();
+    test_owe_dh_all();
+    test_scan_owe_dh();
     test_walk_ies();
     test_presence();
     test_wps_attrs();

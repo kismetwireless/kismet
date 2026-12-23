@@ -38,6 +38,7 @@
 #include <string_view>
 
 #include "endian_magic.h"
+#include "kis_datasource.h"
 #include "phy_80211.h"
 #include "phy_80211_cut_frame.h"
 #include "phy_80211_its.h"
@@ -3578,40 +3579,159 @@ void kis_80211_phy::check_ids_elements(kis_packet *in_pack, dot11_packinfo *pack
         raise_multi_akm(in_pack, packinfo, req.rsn, multi, frame_name, owe_dh, nullptr, 0);
     }
 
-    if (!walk.owe_dh.has_value())
+    if (walk.owe_dh_count == 0)
         return;
 
-    const auto o = dot11_ids::check_owe_dh(*walk.owe_dh);
+    // Every whole element, as an AP may use any of them: the first with a length fault raises
+    // MTWIFIIELEN.  A station sends one, so more than one raises it too, with no curve check
+    // spent; the curve check takes the first and the last key of a known group's size, for
+    // one unit of the source's budget a frame
+    const auto scan = dot11_ids::scan_owe_dh(walk);
+    const auto& len_fault = scan.len_fault;
 
-    if (o.fault == owe_dh_fault::none)
+    const auto several = [&]() {
+        if (walk.owe_dh_count < 2)
+            return censor::marked_string{};
+        return censor::format("  It carries {}{} OWE Diffie-Hellman parameter elements, where a station "
+                "sends one.", static_cast<unsigned int>(walk.owe_dh_count),
+                walk.owe_dh_count == UINT8_MAX ? " or more" : "");
+    };
+
+    const auto point = owe_dh_point_verdict(in_pack,
+            std::span<const dot11_ids::owe_dh_key>(scan.keys.data(), scan.key_count));
+
+    if (point.has_value())
+        raise_owe_dh_point(in_pack, packinfo, point->group, point->fault, frame_name, several());
+
+    if (!len_fault.has_value()) {
+        if (walk.owe_dh_count > 1)
+            raise_ielen(censor::format("{} from {} to {} (BSSID {}) carries {}{} OWE Diffie-Hellman "
+                        "parameter elements, where a station sends one.", frame_name,
+                        packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
+                        static_cast<unsigned int>(walk.owe_dh_count),
+                        walk.owe_dh_count == UINT8_MAX ? " or more" : ""));
         return;
+    }
 
+    const auto& o = *len_fault;
     const std::string_view overflow = dot11_ids::owe_dh_overflow_range(o.element_len) ?
         " Lengths of 132 bytes and more overflow mt_wifi's copy of the key." : "";
 
     switch (o.fault) {
         case owe_dh_fault::too_short:
             raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an OWE Diffie-Hellman "
-                        "parameter element of {} bytes, too short to name a group.", frame_name,
-                        packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, o.element_len));
+                        "parameter element of {} bytes, too short to name a group.{}", frame_name,
+                        packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, o.element_len,
+                        several()));
             break;
         case owe_dh_fault::key_len_mismatch:
             raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an OWE Diffie-Hellman "
                         "parameter element of {} bytes whose public key of {} bytes is the wrong size "
-                        "for group {}.{}", frame_name,
+                        "for group {}.{}{}", frame_name,
                         packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, o.element_len,
-                        o.key_len, o.group, overflow));
+                        o.key_len, o.group, overflow, several()));
             break;
         case owe_dh_fault::unknown_group_long:
             raise_ielen(censor::format("{} from {} to {} (BSSID {}) has an OWE Diffie-Hellman "
                         "parameter element of {} bytes for unknown group {} with a public key of {} "
-                        "bytes, longer than any group uses.{}", frame_name,
+                        "bytes, longer than any group uses.{}{}", frame_name,
                         packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, o.element_len,
-                        o.group, o.key_len, overflow));
+                        o.group, o.key_len, overflow, several()));
             break;
         case owe_dh_fault::none:
             break;
     }
+}
+
+std::optional<kis_80211_phy::owe_point_verdict> kis_80211_phy::owe_dh_point_verdict(const kis_packet *in_pack,
+        std::span<const dot11_ids::owe_dh_key> keys) {
+    using dot11_ids::owe_point_fault;
+    using dot11_ids::owe_dh_key;
+
+    // No OpenSSL work once the server is shutting down: before OpenSSL 1.1.1b its atexit
+    // cleanup can't be turned off and could free its state under a packet thread
+    if (owe_point_checks == 0 || !owe_point_alert_live ||
+            Globalreg::globalreg->spindown.load(std::memory_order_relaxed))
+        return std::nullopt;
+
+    const auto x_of = [](const owe_dh_key& k) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(k.key.data()), k.key.size());
+    };
+
+    bool any = false;
+
+    for (const auto& k : keys) {
+        const auto curve = dot11_ids::owe_curve_for(k.group);
+
+        if (!curve.has_value() || k.key.size() != curve->p.size())
+            return std::nullopt;
+
+        // Free to tell, so outside the budget
+        if (!dot11_ids::owe_x_is_field_element(x_of(k), curve->p))
+            return owe_point_verdict{k.group, owe_point_fault::x_not_field_element};
+
+        any = true;
+    }
+
+    if (!any)
+        return std::nullopt;
+
+    uint32_t source_key = 0;
+    const auto ds = in_pack->fetch<packetchain_comp_datasource>(pack_comp_datasrc);
+    if (ds != nullptr && ds->ref_source != nullptr)
+        source_key = ds->ref_source->get_source_key();
+
+    const auto now = static_cast<uint32_t>(Globalreg::globalreg->last_tv_sec.load(std::memory_order_relaxed));
+    const auto taken = owe_point_budgets.take(source_key, now, owe_point_checks);
+
+    if (taken.claimed && ds != nullptr && ds->ref_source != nullptr) {
+        // Once per slot, for the skip log
+        auto label = fmt::format("{} ({})", ds->ref_source->get_source_name(),
+                ds->ref_source->get_source_uuid().as_string());
+        kis_lock_guard<kis_mutex> lk(owe_point_labels_mutex, "kis_80211_phy owe_dh_point_verdict");
+        owe_point_labels[taken.slot] = std::move(label);
+    }
+
+    if (!taken.allowed)
+        return std::nullopt;
+
+    // One budget unit covers the frame; check_failed knows nothing about the key
+    for (const auto& k : keys)
+        if (dot11_ids::check_owe_point(k.group, x_of(k)) == owe_point_fault::not_on_curve)
+            return owe_point_verdict{k.group, owe_point_fault::not_on_curve};
+
+    return std::nullopt;
+}
+
+void kis_80211_phy::raise_owe_dh_point(kis_packet *in_pack, const dot11_packinfo *packinfo, uint16_t group,
+        dot11_ids::owe_point_fault fault, std::string_view frame_name, const censor::marked_string& several) {
+    if (!alertracker->potential_alert(alert_owedhbadpoint_ref))
+        return;
+
+    if (fault == dot11_ids::owe_point_fault::not_on_curve) {
+        alertracker->raise_alert(alert_owedhbadpoint_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                censor::format("{} from {} to {} (BSSID {}) carries an OWE Diffie-Hellman public key for "
+                    "group {} whose x coordinate has no point on the curve.  MediaTek's mt_wifi driver "
+                    "searches for the y coordinate in an endless loop: the access point stops answering "
+                    "but keeps beaconing, and needs a power cycle (PiSKuit, {}).{}  Likely an exploit "
+                    "attempt, not proven. {}",
+                    frame_name, packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
+                    static_cast<unsigned int>(group), dot11_ids::piskuit_url, several, ids_fcs_text(in_pack)));
+        return;
+    }
+
+    alertracker->raise_alert(alert_owedhbadpoint_ref, in_pack,
+            packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+            packinfo->channel,
+            censor::format("{} from {} to {} (BSSID {}) carries a malformed OWE Diffie-Hellman public key "
+                "for group {}: its x coordinate is not below the field prime, so it isn't a field "
+                "element or a valid public key (SEC1 2.3.4 requires x below p).  The PiSKuit research "
+                "({}) attacks MediaTek's mt_wifi driver with OWE public keys it can't use.{}  Likely an "
+                "exploit attempt, not proven. {}",
+                frame_name, packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac,
+                static_cast<unsigned int>(group), dot11_ids::piskuit_url, several, ids_fcs_text(in_pack)));
 }
 
 void kis_80211_phy::raise_bad_ht_op_len(kis_packet *in_pack, const dot11_packinfo *packinfo, uint8_t len) {

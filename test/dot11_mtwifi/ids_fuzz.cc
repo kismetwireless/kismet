@@ -4,10 +4,12 @@
  * decisions (SAEASSOCNOMFP, MULTIAKMASSOC and the AKM profile bits against a reference RSN
  * reader), message 2's key data against a reference reader,
  * CLIENTREMOVAL against a reference table, the EAPOL-Key reader, and RADARREPORT, FOURADDREAPOL
- * and UNPROTDATARSN against reference readers.  The first byte sets the frame flags, the rest is
- * the body, copied to a buffer of its exact size so any read past it is caught.
+ * and UNPROTDATARSN against reference readers, and the OWEDHBADPOINT curve check (dot11_owe_point.h)
+ * and its budget.  The first byte sets the frame flags, the rest is the body, copied to a buffer
+ * of its exact size so any read past it is caught.
  *
- *   unit.sh <tree> test/dot11_mtwifi/ids_fuzz.cc --flavor fuzz --time 60 -- -max_len=2048
+ *   unit.sh <tree> test/dot11_mtwifi/ids_fuzz.cc --src dot11_owe_point.cc --libs -lcrypto \
+ *       --flavor fuzz --time 60 -- -max_len=2048
  */
 
 #include "config.h"
@@ -17,13 +19,19 @@
 #include <cstdlib>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "dot11_owe_point.h"
 #include "phy_80211_associds.h"
 
 using namespace dot11_ids;
+
+static std::span<const uint8_t> byte_span(std::string_view s) {
+    return {reinterpret_cast<const uint8_t *>(s.data()), s.size()};
+}
 
 // UNPROTROBUSTACTION's decision written out from 802.11-2020 9.4.1.11 and 9.6, apart from the
 // header's tables: a robust category with the error bit, carrying a station's request or report
@@ -312,9 +320,88 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             abort();
     }
 
-    if (w.owe_dh.has_value()) {
-        const auto o = check_owe_dh(*w.owe_dh);
+    // Every whole OWE Diffie-Hellman element, the first one first, each inside the body
+    size_t owe_seen = 0;
+    // scan_owe_dh's reference: first length fault, first and last key with a curve
+    const char *ref_fault = nullptr, *ref_first = nullptr, *ref_last = nullptr;
+    for_each_owe_dh(w, [&](std::string_view e) {
+        if (e.data() < body.data() || e.data() + e.size() > body.data() + body.size() || e.empty())
+            abort();
+        if (owe_seen == 0 && (!w.owe_dh.has_value() || w.owe_dh->data() != e.data()))
+            abort();
+        owe_seen++;
+
+        const auto o = check_owe_dh(e);
         if (o.fault == owe_dh_fault::none && o.element_len < 3)
+            abort();
+        if (o.fault != owe_dh_fault::none && ref_fault == nullptr)
+            ref_fault = e.data();
+        if (o.fault == owe_dh_fault::none && owe_curve_for(o.group).has_value()) {
+            if (ref_first == nullptr)
+                ref_first = e.data() + 3;
+            else
+                ref_last = e.data() + 3;
+        }
+
+        // OWEDHBADPOINT's curve check on a key of its group's size: x >= p by a reference
+        // compare.  check_failed is allowed only where OpenSSL ran (it may be out of memory)
+        const auto curve = owe_curve_for(o.group);
+        if (o.fault == owe_dh_fault::none && curve.has_value()) {
+            const auto x = byte_span(e.substr(3));
+            const bool ge_p = !std::lexicographical_compare(x.begin(), x.end(), curve->p.begin(), curve->p.end());
+            const auto f = check_owe_point(o.group, x);
+            if ((f == owe_point_fault::x_not_field_element) != ge_p || (ge_p && f == owe_point_fault::check_failed))
+                abort();
+        }
+    });
+    if (std::min<size_t>(owe_seen, UINT8_MAX) != w.owe_dh_count || (owe_seen == 0) == w.owe_dh.has_value())
+        abort();
+    if (w.walked.data() != body.data() || w.walked.size() > body.size())
+        abort();
+
+    // At most two keys reach the curve check (one budget unit), each of its curve's size
+    const auto scan = scan_owe_dh(w);
+    if (scan.key_count != (ref_first == nullptr ? 0 : ref_last == nullptr ? 1 : 2))
+        abort();
+    if (scan.key_count >= 1 && scan.keys[0].key.data() != ref_first)
+        abort();
+    if (scan.key_count == 2 && scan.keys[1].key.data() != ref_last)
+        abort();
+    for (size_t i = 0; i < scan.key_count; i++) {
+        const auto c = owe_curve_for(scan.keys[i].group);
+        if (!c.has_value() || c->p.size() != scan.keys[i].key.size())
+            abort();
+    }
+    if (scan.len_fault.has_value() != (ref_fault != nullptr))
+        abort();
+    if (scan.len_fault.has_value() && scan.len_fault->fault == owe_dh_fault::none)
+        abort();
+
+    // The curve check on the whole body: any size but the group's is refused before OpenSSL
+    const uint16_t point_group = 19 + (flags & 0x03);
+    const auto point_curve = owe_curve_for(point_group);
+    const auto point = check_owe_point(point_group, byte_span(body));
+    if (!(point_curve.has_value() && body.size() == point_curve->p.size()) && point != owe_point_fault::check_failed)
+        abort();
+
+    // The curve check budget from the first 14 body bytes: word, now and limit
+    if (len >= 14) {
+        uint64_t word = 0;
+        for (size_t i = 0; i < 8; i++)
+            word = (word << 8) | static_cast<uint8_t>(body[i]);
+        const uint32_t now = (static_cast<uint32_t>(static_cast<uint8_t>(body[8])) << 24) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(body[9])) << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(body[10])) << 8) | static_cast<uint8_t>(body[11]);
+        const uint32_t limit = (static_cast<uint32_t>(static_cast<uint8_t>(body[12])) << 8) |
+            static_cast<uint8_t>(body[13]);
+        const auto s = owe_point_budget_take(word, now, limit);
+        const auto old_second = static_cast<uint32_t>(word >> 32);
+        const auto new_second = static_cast<uint32_t>(s.word >> 32);
+        const auto new_count = static_cast<uint32_t>(s.word);
+        if (!s.allowed && s.word != word)
+            abort();
+        if (s.allowed && (new_count == 0 || new_count > limit ||
+                    (new_second != now && new_second != old_second)))
             abort();
     }
 
