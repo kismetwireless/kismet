@@ -46,6 +46,7 @@
 #include "devicetracker_component.h"
 #include "dot11_rate_history.h"
 #include "phy_80211_karma.h"
+#include "phy_80211_channel.h"
 #include "entrytracker.h"
 #include "globalregistry.h"
 #include "trackedcomponent.h"
@@ -2085,6 +2086,10 @@ public:
     // tags is parsed once for each
     uint32_t get_last_resp_ie_csum() { return last_resp_ie_csum; }
     void set_last_resp_ie_csum(uint32_t csum) { last_resp_ie_csum = csum; }
+
+    // Where the device channel came from (phy_80211_channel.h); under the device lock
+    const dot11_channel::memo& get_channel_memo() const { return channel_memo; }
+    void set_channel_memo(const dot11_channel::memo& m) { channel_memo = m; }
     std::shared_ptr<dot11_advertised_ssid> get_last_resp_ssid() {
         return last_resp_ssid;
     }
@@ -2531,6 +2536,7 @@ protected:
     // Un-exposed internal tracking options
     uint32_t last_adv_ie_csum;
     uint32_t last_resp_ie_csum = 0;
+    dot11_channel::memo channel_memo;
     std::shared_ptr<dot11_advertised_ssid> last_adv_ssid;
     std::shared_ptr<dot11_advertised_ssid> last_resp_ssid;
 

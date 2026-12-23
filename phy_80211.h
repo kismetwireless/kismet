@@ -920,6 +920,12 @@ protected:
     void handle_duplicate_data(const std::shared_ptr<kis_packet>& in_pack,
             const dot11_packinfo *dot11info);
 
+    // The common update of a device from a frame its 802.11 update doesn't handle (duplicates,
+    // control frames); with UCD_UPDATE_FREQUENCIES the channel follows the frequency it sets, as
+    // in that update.  Called with no device locks held.
+    void update_radio_device(const mac_addr& mac, const std::shared_ptr<kis_packet>& in_pack,
+            unsigned int flags, const std::string& basic_type);
+
     // The transmitter of an OCB frame, locked by the caller: an OCB station with the frame's
     // signal, frequency, location and seen-by, and its GeoNetworking decode, unless
     // dot11_its::ocb_allowed refuses it (then the device is unchanged and the OCB spoof alert

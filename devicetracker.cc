@@ -1450,7 +1450,7 @@ std::shared_ptr<kis_tracked_device_base>
             unsigned int in_flags, const std::string& in_basic_type, bool &new_device) {
     kis_device_lock dlg;
     auto device = update_common_device_impl(in_mac, in_phy, in_pack, in_flags, in_basic_type,
-            new_device, dlg);
+            new_device, dlg, nullptr);
     dlg.unlock();
 
     // Without a packet to carry the new device event, publish it now that the device is
@@ -1469,26 +1469,29 @@ std::shared_ptr<kis_tracked_device_base>
     device_tracker::update_common_device(const mac_addr& in_mac, kis_phy_handler *in_phy,
             const std::shared_ptr<kis_packet>& in_pack,
             unsigned int in_flags, const std::string& in_basic_type,
-            kis_device_lock& held_lock) {
+            kis_device_lock& held_lock, bool *freq_changed) {
     if (in_pack == nullptr)
         throw std::runtime_error("update_common_device with a held lock requires a packet");
 
     bool new_device;
     return update_common_device_impl(in_mac, in_phy, in_pack, in_flags, in_basic_type,
-            new_device, held_lock);
+            new_device, held_lock, freq_changed);
 }
 
 std::shared_ptr<kis_tracked_device_base>
     device_tracker::update_common_device_impl(const mac_addr& in_mac, kis_phy_handler *in_phy,
             const std::shared_ptr<kis_packet>& in_pack,
             unsigned int in_flags, const std::string& in_basic_type, bool &new_device,
-            kis_device_lock& dlg) {
+            kis_device_lock& dlg, bool *freq_changed) {
 
     // Find or create the device under the device list lock, then update it holding only
     // its own lock; a device expired in between is looked up (or created) again
     KIS_CHECK_NO_DEVICE_LOCKS("device_tracker update_common_device");
 
     new_device = false;
+
+    if (freq_changed != nullptr)
+        *freq_changed = false;
 
     std::shared_ptr<kis_tracked_device_base> device;
     device_key key(in_phy->fetch_phyname_hash(), in_mac);
@@ -1582,7 +1585,11 @@ std::shared_ptr<kis_tracked_device_base>
             continue;
         }
 
-        update_common_device_locked(device, in_mac, in_pack, in_flags, new_device);
+        const bool moved = update_common_device_locked(device, in_mac, in_pack, in_flags, new_device);
+
+        if (freq_changed != nullptr)
+            *freq_changed = moved;
+
         break;
     }
 
@@ -1597,8 +1604,10 @@ std::shared_ptr<kis_tracked_device_base>
     return device;
 }
 
-void device_tracker::update_device_radio(const std::shared_ptr<kis_tracked_device_base>& device,
+bool device_tracker::update_device_radio(const std::shared_ptr<kis_tracked_device_base>& device,
         const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags) {
+    bool freq_changed = false;
+
 	if ((in_flags & UCD_UPDATE_FREQUENCIES)) {
         bool set_channel = false;
         bool set_freq = false;
@@ -1612,6 +1621,7 @@ void device_tracker::update_device_radio(const std::shared_ptr<kis_tracked_devic
             // Any phy or source may hand over any value; the int cast needs it in range
             if (freq_bounds::khz_valid(in_pack->common_info.freq_khz)) {
                 set_freq = true;
+                freq_changed = device->get_frequency() != in_pack->common_info.freq_khz;
                 device->set_frequency(in_pack->common_info.freq_khz);
                 device->inc_frequency_count((int) in_pack->common_info.freq_khz);
             }
@@ -1623,6 +1633,7 @@ void device_tracker::update_device_radio(const std::shared_ptr<kis_tracked_devic
             }
 
             if (set_freq == false && freq_bounds::khz_valid(in_pack->signal_info.freq_khz)) {
+                freq_changed = device->get_frequency() != in_pack->signal_info.freq_khz;
                 device->set_frequency(in_pack->signal_info.freq_khz);
                 device->inc_frequency_count((int) in_pack->signal_info.freq_khz);
             }
@@ -1642,6 +1653,8 @@ void device_tracker::update_device_radio(const std::shared_ptr<kis_tracked_devic
         update_location_set(device->get_location(), in_pack->gps_info, in_pack,
                 [&device]() { return device->get_location_cloud(); });
     }
+
+    return freq_changed;
 }
 
 void device_tracker::update_device_seenby(const std::shared_ptr<kis_tracked_device_base>& device,
@@ -1674,7 +1687,7 @@ void device_tracker::update_device_seenby(const std::shared_ptr<kis_tracked_devi
 	}
 }
 
-void device_tracker::update_common_device_locked(const std::shared_ptr<kis_tracked_device_base>& device,
+bool device_tracker::update_common_device_locked(const std::shared_ptr<kis_tracked_device_base>& device,
         const mac_addr& in_mac, const std::shared_ptr<kis_packet>& in_pack,
         unsigned int in_flags, bool new_device) {
     auto pack_tags = in_pack->fetch<kis_devicetag_packetinfo>(pack_comp_devicetag);
@@ -1777,7 +1790,7 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
         }
     }
 
-    update_device_radio(device, in_pack, in_flags);
+    const bool freq_changed = update_device_radio(device, in_pack, in_flags);
 
     // The device's own position is good however weakly it was heard, so the
     // signal threshold doesn't apply
@@ -1795,6 +1808,8 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
             set_device_tag(device, i.first, i.second);
         }
     }
+
+    return freq_changed;
 }
 
 // Sort based on internal kismet ID
