@@ -645,26 +645,43 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     alert_oweassoccrash_ref =
         alertracker->activate_configured_alert("OWEASSOCCRASH",
                 "EXPLOIT", kis_alert_severity::critical,
-                "A station sent an association or reassociation request selecting OWE without the "
-                "OWE Diffie-Hellman parameter element OWE requires, or listing OWE among several "
-                "AKMs.  Such requests make MediaTek's proprietary mt_wifi access point driver "
-                "dereference a NULL key and crash, as published in the SAEnguine research "
-                "(https://subjective.work/blog/saenguine/en.html).  Likely an exploit attempt, not "
-                "proven.",
+                "A station sent an association or reassociation request selecting OWE alone "
+                "without the OWE Diffie-Hellman parameter element OWE requires.  MediaTek's "
+                "proprietary mt_wifi access point driver dereferences the missing key and crashes "
+                "on firmware before GL.iNet 4.11.5, as published in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html); later builds answer without a "
+                "Diffie-Hellman element, and with management frame protection capability set the "
+                "access point can panic building message 1, as published in the PiSKuit research "
+                "(https://subjective.work/blog/piskuit/en.html).  OWE among several AKMs raises "
+                "MULTIAKMASSOC.  Likely an exploit attempt, not proven.",
                 phyid);
     alert_saeassocnomfp_ref =
         alertracker->activate_configured_alert("SAEASSOCNOMFP",
                 "EXPLOIT", kis_alert_severity::medium,
-                "A station sent an association or reassociation request selecting SAE without "
-                "management frame protection capability: one SAE AKM to a network that requires "
+                "A station sent an association or reassociation request selecting SAE alone "
+                "without management frame protection capability, to a network that requires "
                 "management frame protection, or that allows only SAE and OWE, where WPA3 requires "
-                "SAE clients to use it; or several AKMs including SAE to any network, where a "
-                "station selects one.  MediaTek's proprietary mt_wifi access point driver refuses such a "
-                "request but keeps SAE on the station's record, the first step of the published "
-                "zero-PMK attack in the SAEnguine research "
-                "(https://subjective.work/blog/saenguine/en.html).  SAE clients without "
-                "management frame protection joining such a network send it too.  Likely an "
-                "attack, not proven.",
+                "SAE clients to use it.  MediaTek's proprietary mt_wifi access point driver refuses "
+                "such a request but keeps SAE on the station's record, the first step of the "
+                "published zero-PMK attack in the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html), which the PiSKuit research "
+                "(https://subjective.work/blog/piskuit/en.html) builds on.  SAE among several AKMs "
+                "raises MULTIAKMASSOC.  SAE clients without management frame protection joining "
+                "such a network send it too.  Likely an attack, not proven.",
+                phyid);
+    alert_multiakmassoc_ref =
+        alertracker->activate_configured_alert("MULTIAKMASSOC",
+                "EXPLOIT", kis_alert_severity::high,
+                "A station sent an association or reassociation request, or message 2 of the 4-way "
+                "handshake, whose RSN element lists several AKMs, where 802.11 has a station select "
+                "one.  MediaTek's proprietary mt_wifi access point driver accepts the request when "
+                "any listed AKM is offered and stores them all on the station's record, as "
+                "published in the PiSKuit research (https://subjective.work/blog/piskuit/en.html).  "
+                "High severity when the list holds DPP or OWE (logins with an all-zero key, an OWE "
+                "exchange on a password network, or an access point reboot) or SAE without "
+                "management frame protection capability (the zero-PMK primer of the SAEnguine "
+                "research, https://subjective.work/blog/saenguine/en.html), as an exploit attempt, "
+                "not proven; low severity for any other list.",
                 phyid);
     alert_clientremoval_ref =
         alertracker->activate_configured_alert("CLIENTREMOVAL",
@@ -2753,6 +2770,9 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         if (eapol_sta_frame && eapol_bssid_beacons && !eapol_source_beacons &&
                 dot11info->source_dev != nullptr)
             d11phy->check_eapol_sta_invalid(in_pack.get(), dot11info.get());
+
+        if (eapol_sta_frame)
+            d11phy->check_ids_eapol_m2(in_pack.get(), dot11info.get());
 
         if (unprot_data_bss)
             d11phy->raise_unprot_data_rsn(in_pack.get(), dot11info.get());
@@ -7273,8 +7293,7 @@ void kis_80211_phy::check_ids_sae_assoc(uint16_t bss, dot11_packinfo *dot11info)
         return;
 
     const auto& req = dot11info->ids_elements;
-    const auto fault = dot11_ids::sae_assoc_without_mfpc(req, dot11info->frame_uncut, bss,
-            dot11info->owe_assoc_reported);
+    const auto fault = dot11_ids::sae_assoc_without_mfpc(req, bss);
 
     if (fault == sae_nomfp_fault::none)
         return;
@@ -7284,7 +7303,7 @@ void kis_80211_phy::check_ids_sae_assoc(uint16_t bss, dot11_packinfo *dot11info)
         ((bss & dot11_ids::bss_flag::mfpr) ? pending_bss_mfpr : 0);
 
     queue_pending_alert(dot11info, {dot11_pending_alert::kind::sae_assoc_nomfp, dot11info->bssid_mac,
-            dot11info->source_mac, static_cast<uint8_t>(fault), flags, false, req.rsn.akm_count});
+            dot11info->source_mac, static_cast<uint8_t>(fault), flags, false, 0});
 }
 
 void kis_80211_phy::check_ids_wps_assoc(uint16_t bss, dot11_packinfo *dot11info) {
@@ -7478,10 +7497,6 @@ void kis_80211_phy::raise_sae_assoc_nomfp(const std::shared_ptr<kis_packet>& in_
                     "requires management frame protection, so no client may join without it" :
                     "allows only SAE and OWE, and WPA3 requires SAE clients to use management frame protection");
             break;
-        case sae_nomfp_fault::several_akms:
-            what = fmt::format("listing {} AKM suites, SAE among them, without management frame "
-                    "protection capability (MFPC clear), where a station selects one.", a.number);
-            break;
         case sae_nomfp_fault::none:
             break;
     }
@@ -7491,10 +7506,10 @@ void kis_80211_phy::raise_sae_assoc_nomfp(const std::shared_ptr<kis_packet>& in_
 
     auto al = censor::format("Station {} sent network {} {} request {}  A non-compliant request like "
             "this is the first step of the published zero-PMK attack: MediaTek's mt_wifi driver "
-            "refuses it but keeps SAE on the station's record (SAEnguine, {}).  Likely an attack, "
-            "not proven. {}", a.client, a.bssid,
+            "refuses it but keeps SAE on the station's record (SAEnguine, {}; PiSKuit, {}).  Likely "
+            "an attack, not proven. {}", a.client, a.bssid,
             (a.flags & pending_reassoc) ? "a reassociation" : "an association", what,
-            dot11_ids::saenguine_url, ids_fcs_text(in_pack.get()));
+            dot11_ids::saenguine_url, dot11_ids::piskuit_url, ids_fcs_text(in_pack.get()));
 
     alertracker->raise_alert(alert_saeassocnomfp_ref, in_pack.get(),
             dot11info->bssid_mac, dot11info->source_mac,

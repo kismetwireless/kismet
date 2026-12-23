@@ -1099,13 +1099,17 @@ static void test_unclean_tail() {
 static void test_owe_assoc() {
     const auto dh = ie(255, owe(19, 32));
 
-    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({2, 18}, 0))), true) == owe_assoc_fault::several_akms);
-    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({8, 18}, 0x00c0)) + dh), true) ==
-            owe_assoc_fault::several_akms);
     CHECK(check_owe_assoc(elements(ie(48, rsn_akms({18}, 0))), true) == owe_assoc_fault::no_dh);
+    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({18}, 0x80))), true) == owe_assoc_fault::no_dh);
 
-    // Several AKMs are seen in a cut request too; a cut request can't show the element is missing
-    CHECK(check_owe_assoc(elements(ie(48, rsn_akms({2, 18}, 0))), false) == owe_assoc_fault::several_akms);
+    // OWE among several AKMs is MULTIAKMASSOC's, with or without the element, cut or not
+    for (bool uncut : {true, false}) {
+        CHECK(check_owe_assoc(elements(ie(48, rsn_akms({2, 18}, 0))), uncut) == owe_assoc_fault::none);
+        CHECK(check_owe_assoc(elements(ie(48, rsn_akms({18, 18}, 0))), uncut) == owe_assoc_fault::none);
+        CHECK(check_owe_assoc(elements(ie(48, rsn_akms({8, 18}, 0x00c0)) + dh), uncut) == owe_assoc_fault::none);
+    }
+
+    // A cut request can't show the element is missing
     CHECK(check_owe_assoc(elements(ie(48, rsn_akms({18}, 0))), false) == owe_assoc_fault::none);
 
     // A proper OWE request, other AKMs, no RSN, and an AKM list past the element
@@ -1377,75 +1381,57 @@ static void test_sae_nomfp() {
     for (const auto& l : lists) {
         for (int caps : {-1, 0, 0x80, 0xc0, 0x40, 0x3f}) {
             for (const auto& b : bsss) {
-                for (bool uncut : {true, false}) {
-                    for (bool owe_reported : {true, false}) {
-                        const auto f = sae_assoc_without_mfpc(elements(ie(48, rsn_akms(l.akms, caps))), uncut, b.bss,
-                                owe_reported);
-                        auto want = sae_nomfp_fault::none;
-                        // MFPC known and clear; OWE among several AKMs only when OWEASSOCCRASH wasn't raised
-                        if (caps >= 0 && !(caps & 0x80)) {
-                            if (l.s == shape::several_sae || (l.s == shape::owe && !owe_reported))
-                                want = sae_nomfp_fault::several_akms;
-                            else if (l.s == shape::one_sae && b.one_alerts)
-                                want = sae_nomfp_fault::one_akm;
-                        }
-                        CHECK(f == want);
-                    }
-                }
+                const auto f = sae_assoc_without_mfpc(elements(ie(48, rsn_akms(l.akms, caps))), b.bss);
+                // MFPC known and clear, SAE alone; several AKMs are MULTIAKMASSOC's
+                const bool want = caps >= 0 && !(caps & 0x80) && l.s == shape::one_sae && b.one_alerts;
+                CHECK(f == (want ? sae_nomfp_fault::one_akm : sae_nomfp_fault::none));
             }
         }
     }
 
     const auto sae0 = ie(48, rsn_akms({8}, 0));
-    CHECK(sae_assoc_without_mfpc(elements(sae0), true, sae_only, true) == sae_nomfp_fault::one_akm);
+    CHECK(sae_assoc_without_mfpc(elements(sae0), sae_only) == sae_nomfp_fault::one_akm);
 
     // A partial capability field, an AKM list the element can't hold, and an RSN element cut
     // at each byte (not whole, so not seen) say nothing
-    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({8}) + bytes({0}))), true, sae_only, true) == sae_nomfp_fault::none);
+    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({8}) + bytes({0}))), sae_only) == sae_nomfp_fault::none);
     auto over = rsn_akms({8, 2}, 0);
     over[12] = 3;
-    CHECK(sae_assoc_without_mfpc(elements(ie(48, over)), true, sae_only, true) == sae_nomfp_fault::none);
+    CHECK(sae_assoc_without_mfpc(elements(ie(48, over)), sae_only) == sae_nomfp_fault::none);
     for (size_t n = 0; n < sae0.size(); n++)
-        CHECK(sae_assoc_without_mfpc(elements(sae0.substr(0, n)), false, sae_only, true) == sae_nomfp_fault::none);
+        CHECK(sae_assoc_without_mfpc(elements(sae0.substr(0, n)), sae_only) == sae_nomfp_fault::none);
 
     // A stray byte, a partial element or a cut after the whole RSN element doesn't hide it
     for (const auto& tail : {bytes({0xdd}), bytes({0x30}), bytes({0xff, 0x05}), bytes({0xdd, 0x04, 0, 0}),
             bytes({0xdd, 0x60}) + ie(127, bytes({4, 0, 8}))}) {
-        for (bool uncut : {true, false}) {
-            CHECK(sae_assoc_without_mfpc(elements(sae0 + tail), uncut, sae_only, true) == sae_nomfp_fault::one_akm);
-            CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2, 8}, 0)) + tail), uncut, 0, true) ==
-                    sae_nomfp_fault::several_akms);
-        }
+        CHECK(sae_assoc_without_mfpc(elements(sae0 + tail), sae_only) == sae_nomfp_fault::one_akm);
+        CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2, 8}, 0)) + tail), sae_only) == sae_nomfp_fault::none);
     }
 
     // Only the first RSN element counts: a second one with SAE and MFPC clear is MTWIFIIELEN's
-    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2}, 0x80)) + sae0), true, sae_only, true) == sae_nomfp_fault::none);
-    CHECK(sae_assoc_without_mfpc(elements(sae0 + ie(48, rsn_akms({2}, 0x80))), true, sae_only, true) == sae_nomfp_fault::one_akm);
+    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2}, 0x80)) + sae0), sae_only) == sae_nomfp_fault::none);
+    CHECK(sae_assoc_without_mfpc(elements(sae0 + ie(48, rsn_akms({2}, 0x80))), sae_only) == sae_nomfp_fault::one_akm);
     // No RSN element
-    CHECK(sae_assoc_without_mfpc(elements(ie(0, "x")), true, sae_only, true) == sae_nomfp_fault::none);
+    CHECK(sae_assoc_without_mfpc(elements(ie(0, "x")), sae_only) == sae_nomfp_fault::none);
 
-    // OWEASSOCCRASH's requests: several AKMs with OWE, cut or not, reported here only when
-    // OWEASSOCCRASH wasn't raised for them
-    for (bool uncut : {true, false}) {
-        const auto req = elements(ie(48, rsn_akms({8, 18}, 0)));
-        CHECK(check_owe_assoc(req, uncut) == owe_assoc_fault::several_akms);
-        CHECK(sae_assoc_without_mfpc(req, uncut, sae_only, true) == sae_nomfp_fault::none);
-        CHECK(sae_assoc_without_mfpc(req, uncut, sae_only, false) == sae_nomfp_fault::several_akms);
-        CHECK(sae_assoc_without_mfpc(req, uncut, 0, false) == sae_nomfp_fault::several_akms);
+    // Several AKMs with SAE or OWE, cut or not: MULTIAKMASSOC's alone
+    for (const auto& l : {rsn_akms({8, 18}, 0), rsn_akms({2, 8}, 0), rsn_akms({8, 8}, 0)}) {
+        const auto req = elements(ie(48, l));
+        for (bool uncut : {true, false})
+            CHECK(check_owe_assoc(req, uncut) == owe_assoc_fault::none);
+        CHECK(sae_assoc_without_mfpc(req, sae_only) == sae_nomfp_fault::none);
+        CHECK(check_multi_akm(req.rsn).severity == multi_akm_severity::high);
     }
-    // owe_reported doesn't quiet a request OWEASSOCCRASH doesn't judge
-    CHECK(sae_assoc_without_mfpc(elements(sae0), true, sae_only, true) == sae_nomfp_fault::one_akm);
-    CHECK(sae_assoc_without_mfpc(elements(ie(48, rsn_akms({2, 8}, 0))), true, 0, true) == sae_nomfp_fault::several_akms);
 
     // A forged transition-mode probe response after an SAE-only beacon changes nothing
     const auto forged = elements(ie(0, "x") + ie(48, rsn_akms({2, 8}, 0x80)));
-    CHECK(sae_assoc_without_mfpc(elements(sae0), true, next_bss_profile(sae_only, forged, false, true, true), true) ==
+    CHECK(sae_assoc_without_mfpc(elements(sae0), next_bss_profile(sae_only, forged, false, true, true)) ==
             sae_nomfp_fault::one_akm);
     CHECK(bss_wpa3_only(sae_only) && bss_wpa3_only(psk_mfpr) && !bss_wpa3_only(transition) && !bss_wpa3_only(open));
 }
 
-static_assert(sae_assoc_without_mfpc(element_summary{}, true, bss_flag::beaconed | bss_flag::mfpr, false) ==
-        sae_nomfp_fault::none);
+static_assert(sae_assoc_without_mfpc(element_summary{}, bss_flag::beaconed | bss_flag::mfpr) == sae_nomfp_fault::none);
+static_assert(check_multi_akm(rsn_summary{}).severity == multi_akm_severity::none);
 
 static std::string eapol(unsigned int key_info, int desc = 2, bool mic_zero = false, size_t trim = 0) {
     std::string r = bytes({0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e});
@@ -1858,6 +1844,348 @@ static_assert([] {
 }());
 static_assert(!unprot_data_bss(bss_flag::rsn) && unprot_data_bss(bss_flag::beaconed | bss_flag::rsn));
 
+// An RSN element body (version 1, group and one pairwise CCMP) with the given AKM suites as
+// written, then capabilities when caps >= 0
+static std::string rsn_suites(std::initializer_list<std::string> akms, int caps = -1) {
+    std::string r = le16(1) + bytes({0, 0x0f, 0xac, 4}) + le16(1) + bytes({0, 0x0f, 0xac, 4});
+    r += le16(static_cast<unsigned int>(akms.size()));
+    for (const auto& a : akms)
+        r += a;
+    if (caps >= 0)
+        r += le16(static_cast<unsigned int>(caps));
+    return r;
+}
+
+static std::string ieee_akm(int type) {
+    return bytes({0, 0x0f, 0xac, type});
+}
+
+static const std::string dpp_akm = bytes({0x50, 0x6f, 0x9a, 2});
+
+// PoC 10's RSN elements: {PSK, DPP} and {PSK, OWE}, capabilities 0 or 0x0080
+static const std::string poc_dpp = rsn_suites({ieee_akm(2), dpp_akm}, 0);
+static const std::string poc_dpp_pmf = rsn_suites({ieee_akm(2), dpp_akm}, 0x80);
+static const std::string poc_owe = rsn_suites({ieee_akm(2), ieee_akm(18)}, 0);
+static const std::string poc_owe_mfpc = rsn_suites({ieee_akm(2), ieee_akm(18)}, 0x80);
+
+static bool multi_is(const std::string& rsn, multi_akm_severity sev, bool dpp = false, bool owe = false,
+        bool sae_nomfpc = false) {
+    const auto c = check_multi_akm(summarize_rsn(rsn));
+    return c.severity == sev && c.dpp == dpp && c.owe == owe && c.sae_nomfpc == sae_nomfpc;
+}
+
+static void test_multi_akm() {
+    using enum multi_akm_severity;
+
+    // The published element bytes
+    CHECK(poc_dpp == std::string("\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x02\x00\x00\x0f\xac\x02"
+                "\x50\x6f\x9a\x02\x00\x00", 24));
+    CHECK(multi_is(poc_dpp, high, true));
+    CHECK(multi_is(poc_dpp_pmf, high, true));
+    CHECK(multi_is(poc_owe, high, false, true));
+    CHECK(multi_is(poc_owe_mfpc, high, false, true));
+
+    // The SAEnguine primer {PSK, SAE} with capabilities 0, or none (all clear), and FT over SAE
+    CHECK(multi_is(rsn_akms({2, 8}, 0), high, false, false, true));
+    CHECK(multi_is(rsn_akms({2, 8}), high, false, false, true));
+    CHECK(multi_is(rsn_akms({2, 9}, 0x40), high, false, false, true));
+    CHECK(multi_is(rsn_akms({24, 2}, 0), high, false, false, true));
+    // With MFPC, and other lists: low
+    CHECK(multi_is(rsn_akms({2, 8}, 0x80), low));
+    CHECK(multi_is(rsn_akms({24, 25}, 0xc0), low));
+    CHECK(multi_is(rsn_akms({2, 6}, 0), low));
+    CHECK(multi_is(rsn_akms({1, 3, 5}, 0), low));
+    CHECK(multi_is(rsn_akms({2, 2}, 0), low));
+    CHECK(multi_is(rsn_suites({ieee_akm(2), bytes({0x00, 0x40, 0x96, 0})}, 0), low));
+    // Several reasons at once
+    CHECK(multi_is(rsn_suites({dpp_akm, ieee_akm(18), ieee_akm(8)}, 0), high, true, true, true));
+
+    // One AKM of each class, and none
+    for (int t : {1, 2, 4, 6, 8, 9, 18, 24, 25, 0, 200})
+        for (int caps : {-1, 0, 0x80, 0xc0})
+            CHECK(multi_is(rsn_akms({t}, caps), none));
+    CHECK(multi_is(rsn_suites({dpp_akm}, 0), none));
+    CHECK(multi_is(rsn_suites({}, 0), none));
+
+    // Cut at every byte: quiet until the AKM list is whole, then judged on what was read
+    const size_t list_end = poc_dpp.size() - 2;
+    for (size_t n = 0; n <= poc_dpp.size(); n++)
+        CHECK(multi_is(poc_dpp.substr(0, n), n >= list_end ? high : none, n >= list_end));
+    const auto primer = rsn_akms({2, 8}, 0x80);
+    for (size_t n = 0; n <= primer.size(); n++) {
+        // Without the capabilities the primer's MFPC isn't there
+        const auto want = n < primer.size() - 2 ? none : n < primer.size() ? high : low;
+        CHECK(multi_is(primer.substr(0, n), want, false, false, want == high));
+    }
+
+    // A stray trailing byte, PMKIDs and a group management cipher after the capabilities
+    CHECK(multi_is(poc_dpp + bytes({0x00}), high, true));
+    CHECK(multi_is(poc_dpp + le16(1) + std::string(16, 'p') + bytes({0, 0x0f, 0xac, 6}), high, true));
+
+    // AKM counts the element can't hold: not read
+    auto over = poc_dpp;
+    over[12] = 3;
+    CHECK(multi_is(over, none));
+    over[12] = static_cast<char>(0xff);
+    over[13] = static_cast<char>(0xff);
+    CHECK(multi_is(over, none));
+
+    // Through the element walk, with a stray byte after it, and only the first RSN element
+    CHECK(check_multi_akm(elements(ie(48, poc_dpp) + bytes({0xdd})).rsn).severity == high);
+    CHECK(check_multi_akm(elements(ie(48, rsn_akms({2}, 0)) + ie(48, poc_dpp)).rsn).severity == none);
+    CHECK(check_multi_akm(elements(ie(48, poc_owe) + ie(255, owe(19, 32))).rsn).owe);
+}
+
+static void test_akm_suites_text() {
+    CHECK(akm_suites_text(summarize_rsn(poc_dpp)) == "00-0F-AC:2, 50-6F-9A:2");
+    CHECK(akm_suites_text(summarize_rsn(poc_owe)) == "00-0F-AC:2, 00-0F-AC:18");
+    CHECK(akm_suites_text(summarize_rsn(rsn_akms({1, 2, 3, 4, 5, 6}, 0))) ==
+            "00-0F-AC:1, 00-0F-AC:2, 00-0F-AC:3, 00-0F-AC:4 and 2 more");
+    CHECK(akm_suites_text(summarize_rsn(rsn_suites({bytes({0xff, 0xfe, 0xab, 0xff})}, 0))) == "FF-FE-AB:255");
+    // Not read: nothing, even with a count set
+    auto over = poc_dpp;
+    over[12] = 3;
+    CHECK(akm_suites_text(summarize_rsn(over)).empty());
+    CHECK(akm_suites_text(summarize_rsn(rsn_suites({}, 0))).empty());
+    CHECK(!summarize_rsn(over).psk);
+
+    // The longest list text
+    std::string many;
+    for (int i = 0; i < 60; i++)
+        many += bytes({0xff, 0xff, 0xff, 0xff});
+    auto r = summarize_rsn(le16(1) + bytes({0, 0x0f, 0xac, 4}) + le16(0) + le16(60) + many);
+    CHECK(r.akms_read && r.akm_count == 60);
+    CHECK(akm_suites_text(r) == "FF-FF-FF:255, FF-FF-FF:255, FF-FF-FF:255, FF-FF-FF:255 and 56 more");
+
+    CHECK(summarize_rsn(poc_dpp).psk);
+    CHECK(!summarize_rsn(rsn_akms({8, 18}, 0)).psk);
+    // Anywhere in the list, past the four kept for the text
+    CHECK(summarize_rsn(rsn_akms({1, 3, 5, 6, 2}, 0)).psk);
+    CHECK(summarize_rsn(rsn_akms({8, 18, 1, 4, 3, 5, 2}, 0)).psk);
+    CHECK(summarize_rsn(rsn_akms({1, 3, 5, 2, 6}, 0)).psk);
+    // FT-PSK and PSK-SHA256 aren't PSK, nor is 00-0F-AC:2 under another OUI
+    CHECK(!summarize_rsn(rsn_akms({4, 6}, 0)).psk);
+    CHECK(!summarize_rsn(rsn_suites({bytes({0x00, 0x50, 0xf2, 2}), dpp_akm}, 0)).psk);
+}
+
+// DPP classes as akm_flag::other with no auth bit, so profiles don't change with the dpp bit
+static void test_dpp_profile() {
+    using namespace bss_flag;
+
+    CHECK(classify_akm_suite(dpp_akm).akm == akm_flag::other && classify_akm_suite(dpp_akm).auth == 0);
+    const auto dpp_only = elements(ie(0, "x") + ie(48, rsn_suites({dpp_akm}, 0x80)));
+    const auto psk_dpp = elements(ie(0, "x") + ie(48, rsn_suites({ieee_akm(2), dpp_akm}, 0x80)));
+    CHECK(dpp_only.rsn.dpp && psk_dpp.rsn.dpp && !elements(ie(48, rsn_akms({2}, 0))).rsn.dpp);
+    CHECK(bss_profile_flags(dpp_only, true) == (beaconed | rsn | akm_other | mfpc));
+    CHECK(bss_profile_flags(psk_dpp, true) == (beaconed | rsn | akm_psk | akm_other | mfpc));
+    CHECK(bss_profile_flags(psk_dpp, false) == (rsn | akm_psk | akm_other | mfpc));
+}
+
+// An EAPOL-Key frame after the 802.11 header with a MIC of mic_len bytes; body_len overrides
+// the EAPOL body length when >= 0
+static std::string m2(unsigned int key_info, size_t mic_len, const std::string& key_data, int desc = 2,
+        int body_len = -1, int key_data_len = -1) {
+    std::string b = bytes({desc, static_cast<int>((key_info >> 8) & 0xff), static_cast<int>(key_info & 0xff)});
+    b += bytes({0, 16});
+    b += std::string(8, '\0');
+    b += std::string(32, 'n');
+    b += std::string(16, '\0');
+    b += std::string(8, '\0');
+    b += std::string(8, '\0');
+    b += std::string(mic_len, 'm');
+    const unsigned int kdl = key_data_len >= 0 ? static_cast<unsigned int>(key_data_len) :
+        static_cast<unsigned int>(key_data.size());
+    b += bytes({static_cast<int>(kdl >> 8), static_cast<int>(kdl & 0xff)});
+    b += key_data;
+    const unsigned int bl = body_len >= 0 ? static_cast<unsigned int>(body_len) : static_cast<unsigned int>(b.size());
+    return bytes({0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e, 2, 3, static_cast<int>(bl >> 8),
+            static_cast<int>(bl & 0xff)}) + b;
+}
+
+// Fit n of the payload's key data readings is want, inside the payload
+static bool key_data_fit(const eapol_m2& m, const std::string& payload, size_t n, std::string_view want) {
+    if (n >= m.fits)
+        return false;
+    const auto k = m.key_data[n];
+    return k == want && k.data() >= payload.data() && k.data() + k.size() <= payload.data() + payload.size();
+}
+
+// One MIC size fits, with this key data
+static bool key_data_is(const std::string& payload, std::string_view want) {
+    const auto m = eapol_key_data(payload);
+    return m.has_value() && m->fits == 1 && key_data_fit(*m, payload, 0, want);
+}
+
+// Vendor elements of total bytes (at least 2) as key data padding
+static std::string vendor_pad(size_t total) {
+    std::string out;
+    while (total > 0) {
+        const size_t take = std::min<size_t>(total, 257);
+        // Don't leave a single byte
+        const size_t n = total - take == 1 ? take - 2 : take;
+        out += ie(221, std::string(n - 2, 'v'));
+        total -= n;
+    }
+    return out;
+}
+
+static multi_akm_severity m2_severity(const std::string& payload) {
+    const auto m = eapol_key_data(payload);
+    return m.has_value() ? check_m2_multi_akm(*m).check.severity : multi_akm_severity::none;
+}
+
+static void test_eapol_key_data() {
+    const auto kd = ie(48, poc_dpp);
+
+    // Message 2 with each MIC size, the PoC's key info (version 0), and an empty key data
+    for (size_t mic : {16, 24, 32}) {
+        CHECK(key_data_is(m2(0x010a, mic, kd), kd));
+        CHECK(key_data_is(m2(0x0108, mic, kd), kd));
+        CHECK(key_data_is(m2(0x010a, mic, ""), ""));
+        // Bytes after the EAPOL body are padding
+        CHECK(key_data_is(m2(0x010a, mic, kd) + bytes({0, 0, 0}), kd));
+    }
+
+    // Messages 1 and 3, and message 2 with Ack, Request or Encrypted Key Data set or MIC clear
+    for (unsigned int ki : {0x008au, 0x13cau, 0x018au, 0x090au, 0x110au, 0x000au, 0x0b0au})
+        CHECK(!eapol_key_data(m2(ki, 16, kd)).has_value());
+    // Error, the reserved bits, Secure and Install don't matter here: an AP may tell message 2
+    // by its state
+    for (unsigned int ki : {0x050au, 0x013au, 0x030au, 0x0308u, 0x014au, 0x034au})
+        CHECK(key_data_is(m2(ki, 16, kd), kd));
+    CHECK(m2_severity(m2(0x0308, 16, kd)) == multi_akm_severity::high);
+    // A normal message 4: Secure set, no key data
+    const auto m4 = m2(0x030a, 16, "");
+    CHECK(key_data_is(m4, ""));
+    CHECK(m2_severity(m4) == multi_akm_severity::none);
+
+    // WPA and unknown descriptors
+    for (int desc : {254, 1, 0, 3})
+        CHECK(!eapol_key_data(m2(0x010a, 16, kd, desc)).has_value());
+
+    // Not EAPOL-Key, not 802.1X
+    auto p = m2(0x010a, 16, kd);
+    p[9] = 0;
+    CHECK(!eapol_key_data(p).has_value());
+    p = m2(0x010a, 16, kd);
+    p[7] = static_cast<char>(0xc7);
+    CHECK(!eapol_key_data(p).has_value());
+
+    // Key data length past the body, short of it, and a body length past the capture or short
+    // of the fields
+    CHECK(!eapol_key_data(m2(0x010a, 16, kd, 2, -1, static_cast<int>(kd.size()) + 1)).has_value());
+    CHECK(!eapol_key_data(m2(0x010a, 16, kd, 2, -1, static_cast<int>(kd.size()) - 1)).has_value());
+    CHECK(!eapol_key_data(m2(0x010a, 16, kd, 2, -1, 0xffff)).has_value());
+    const size_t whole = 77 + 16 + 2 + kd.size();
+    CHECK(!eapol_key_data(m2(0x010a, 16, kd, 2, static_cast<int>(whole) + 1)).has_value());
+    CHECK(!eapol_key_data(m2(0x010a, 16, kd, 2, 0xffff)).has_value());
+    for (int bl : {0, 1, 3, 77, 92, 94})
+        CHECK(!eapol_key_data(m2(0x010a, 16, kd, 2, bl)).has_value());
+
+    // Cut at every byte: nothing until the whole body is captured
+    const auto full = m2(0x010a, 16, kd);
+    for (size_t n = 0; n < full.size(); n++)
+        CHECK(!eapol_key_data(full.substr(0, n)).has_value());
+    CHECK(key_data_is(full, kd));
+
+    // No size fits, and two sizes fit: a 115-byte body reads key data lengths of 20 after a
+    // 16-byte MIC and 12 after a 24-byte one
+    std::string two(115 - 77 - 16, 'k');
+    two[0] = 0;
+    two[1] = 20;
+    two[8] = 0;
+    two[9] = 12;
+    const auto both = m2(0x010a, 16, two.substr(2), 2, -1, 20);
+    CHECK(both.size() == 12 + 115);
+    const auto both_m = eapol_key_data(both);
+    CHECK(both_m.has_value() && both_m->fits == 2);
+    if (both_m.has_value()) {
+        CHECK(key_data_fit(*both_m, both, 0, std::string_view(both).substr(12 + 95)));
+        CHECK(key_data_fit(*both_m, both, 1, std::string_view(both).substr(12 + 103)));
+        CHECK(both_m->key_data[2].empty());
+    }
+    // Only the 24-byte reading
+    auto one = both;
+    one[12 + 93] = 0;
+    one[12 + 94] = 7;
+    CHECK(key_data_is(one, one.substr(12 + 103)));
+    auto neither = one;
+    neither[12 + 102] = 13;
+    CHECK(!eapol_key_data(neither).has_value());
+
+    // The whole chain: the copy's RSN element lists several AKMs.  The views point into the
+    // payload, which outlives them
+    const auto poc_m2 = m2(0x0108, 16, kd + ie(221, bytes({0x00, 0x0f, 0xac, 1})));
+    const auto kdata = eapol_key_data(poc_m2);
+    CHECK(kdata.has_value() && kdata->key_info == 0x0108);
+    if (kdata.has_value()) {
+        const auto r = check_m2_multi_akm(*kdata);
+        CHECK(r.check.severity == multi_akm_severity::high && r.check.dpp && r.rsn_elements == 1);
+        CHECK(r.rsn.akm_count == 2 && r.rsn.psk);
+    }
+    // A normal client's single AKM
+    const auto normal_m2 = m2(0x010a, 16, ie(48, rsn_akms({2}, 0)));
+    CHECK(m2_severity(normal_m2) == multi_akm_severity::none);
+    CHECK(m2_severity(m2(0x010a, 16, ie(48, rsn_akms({2, 6}, 0)))) == multi_akm_severity::low);
+
+    // Two MIC sizes fit, by a vendor element whose bytes 6-7 read as a 24-byte MIC's key data
+    // length (the audit's probe): the 16-byte reading still holds the list
+    const size_t vend_kd = 8 + kd.size();
+    const auto vend = bytes({0xdd, 0x06, 0x00, 0x11, 0x22, 0x01, static_cast<int>(kd.size() >> 8),
+            static_cast<int>(kd.size() & 0xff)});
+    const auto vend_m2 = m2(0x0108, 16, vend + kd);
+    const auto vend_m = eapol_key_data(vend_m2);
+    CHECK(vend_kd == vend.size() + kd.size() && vend_m.has_value() && vend_m->fits == 2);
+    CHECK(m2_severity(vend_m2) == multi_akm_severity::high);
+
+    // The RSN element's AKM count 02 00 read as a 32-byte MIC's key data length of 512, with
+    // the key data padded to fit it
+    const size_t pad_to = 32 - 16 + 512;
+    const auto count_m2 = m2(0x0108, 16, kd + vendor_pad(pad_to - kd.size()));
+    const auto count_m = eapol_key_data(count_m2);
+    CHECK(count_m.has_value() && count_m->fits == 2);
+    if (count_m.has_value())
+        CHECK(key_data_fit(*count_m, count_m2, 1, std::string_view(count_m2).substr(12 + 77 + 32 + 2)));
+    CHECK(m2_severity(count_m2) == multi_akm_severity::high);
+    // A 32-byte MIC
+    CHECK(m2_severity(m2(0x0108, 32, kd)) == multi_akm_severity::high);
+
+    // Several RSN elements: each is judged, the worst reported with the count
+    const auto one_psk = ie(48, rsn_akms({2}, 0));
+    const std::array<std::pair<std::string, int>, 3> several{{
+        {one_psk + kd, 2}, {kd + one_psk, 2}, {one_psk + ie(221, "v") + kd + one_psk, 3}}};
+    for (const auto& [k2, count] : several) {
+        const auto p2 = m2(0x010a, 16, k2);
+        const auto m = eapol_key_data(p2);
+        CHECK(m.has_value());
+        if (!m.has_value())
+            continue;
+        const auto r = check_m2_multi_akm(*m);
+        CHECK(r.check.severity == multi_akm_severity::high && r.rsn.dpp && r.rsn_elements == count);
+    }
+    // Low then high, high then low
+    const auto low_rsn = ie(48, rsn_akms({2, 6}, 0));
+    for (const auto& k2 : {low_rsn + kd, kd + low_rsn}) {
+        const auto p2 = m2(0x010a, 16, k2);
+        const auto m = eapol_key_data(p2);
+        CHECK(m.has_value() && check_m2_multi_akm(*m).check.severity == multi_akm_severity::high &&
+                check_m2_multi_akm(*m).rsn_elements == 2);
+    }
+    // A cut element ends the walk; the whole elements before it still count
+    const auto cut_m2 = m2(0x010a, 16, kd + bytes({48, 30, 1, 0}));
+    CHECK(m2_severity(cut_m2) == multi_akm_severity::high);
+    CHECK(m2_severity(m2(0x010a, 16, one_psk + bytes({48, 30, 1, 0}))) == multi_akm_severity::none);
+}
+
+static void test_minute_slot() {
+    std::atomic<uint64_t> last{0};
+    CHECK(claim_minute_slot(last, 5));
+    CHECK(!claim_minute_slot(last, 5));
+    CHECK(claim_minute_slot(last, 6));
+    CHECK(!claim_minute_slot(last, 6));
+    CHECK(claim_minute_slot(last, 7) && last.load() == 7);
+}
+
 int main() {
     test_measure_frame();
     test_robust_categories();
@@ -1887,6 +2215,11 @@ int main() {
     test_snap_ethertype();
     test_four_addr_eapol();
     test_unprot_data();
+    test_multi_akm();
+    test_akm_suites_text();
+    test_dpp_profile();
+    test_eapol_key_data();
+    test_minute_slot();
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

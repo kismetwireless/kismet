@@ -50,7 +50,7 @@ struct entry {
     uint8_t flags = 0;
     // Raised below the alert's own severity
     bool weaker = false;
-    // The authentication algorithm (client_removal) or the AKM count (sae_assoc_nomfp)
+    // The authentication algorithm (client_removal)
     uint16_t number = 0;
 };
 

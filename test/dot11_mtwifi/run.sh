@@ -3,7 +3,8 @@
 # NOCLIENTMFP and the client capabilities taken from (re)association requests, the SAEnguine
 # single-frame alerts (UNPROTROBUSTACTION among them), and the SAEnguine association request
 # alerts (WPSASSOCBYPASS, OWEASSOCCRASH, SAEASSOCNOMFP) and authentication alert (CLIENTREMOVAL),
-# and the data and spectrum management alerts (FOURADDREAPOL, UNPROTDATARSN, RADARREPORT).
+# and the data and spectrum management alerts (FOURADDREAPOL, UNPROTDATARSN, RADARREPORT), and the
+# PiSKuit several-AKM alert (MULTIAKMASSOC) on association requests and message 2.
 # Each scenario runs in its own Kismet instance; every JSON
 # reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
 #
@@ -167,11 +168,14 @@ expect() {
         rsn_dup_assoc)              echo "MTWIFIIELEN=1/15 must=carries_2_RSN_elements" ;;
         rsn_dup_decoy_sae_caps0)    echo "MTWIFIIELEN=1/15 NOCLIENTMFP=1 must=carries_2_RSN_elements" ;;  # the IE dissector keeps the last RSN
 
-        owe_psk_owe)                echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
-        owe_psk_owe_cut)            echo "OWEASSOCCRASH=1/20 must=among_the_2_AKM" ;;
-        owe_nodh)                   echo "OWEASSOCCRASH=1/20 must=selects_OWE" ;;
-        owe_sae_owe_then_wps)       echo "OWEASSOCCRASH=1/20 WPSASSOCBYPASS=1/15" ;;
-        owe_sae_owe_wps_one_frame)  echo "OWEASSOCCRASH=1/20 WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;
+        # OWE among several AKMs is MULTIAKMASSOC's
+        owe_psk_owe)                echo "MULTIAKMASSOC=1/15 must=lists_2_AKM_suites_(00-0F-AC:2,_00-0F-AC:18)" \
+                                         "must=management_frame_protection_capability_set_it_panics" ;;
+        owe_psk_owe_cut)            echo "MULTIAKMASSOC=1/15 must=lists_2_AKM_suites" \
+                                         "must=when_a_Diffie-Hellman_element_was_sent" ;;  # absence unknown
+        owe_nodh)                   echo "OWEASSOCCRASH=1/20 must=selects_OWE must=as_it_is_here" ;;
+        owe_sae_owe_then_wps)       echo "MULTIAKMASSOC=1/15 WPSASSOCBYPASS=1/15" ;;
+        owe_sae_owe_wps_one_frame)  echo "MULTIAKMASSOC=1/15 WPSASSOCBYPASS=1/15 must=WPS_goes_with_neither" ;;
         wps_tail_dd|wps_tail_30|wps_tail_ff05|wps_tail_dd04|wps_swallowed)
                                     echo "WPSASSOCBYPASS=1/15 must=WPS_element_is_malformed" ;;
         owe_nodh_tail_dd|owe_nodh_tail_30|owe_nodh_tail_ff05|owe_nodh_tail_dd04|owe_nodh_swallowed)
@@ -225,8 +229,9 @@ expect() {
                                             "must=beacon_says_it_requires_management_frame_protection" ;;  # PoC 02
         sae_assoc_caps0_sae_mfpc_bss)  echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" \
                                             "must=says_it_allows_only_SAE_and_OWE,_and_WPA3_requires_SAE_clients_to_use" ;;
-        psk_sae_assoc_caps0)           echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;  # PoC 02
-        psk_sae_assoc_caps0_no_beacon) echo "SAEASSOCNOMFP=1/10 must=listing_2_AKM_suites" ;;
+        # Several AKMs are MULTIAKMASSOC's
+        psk_sae_assoc_caps0)           echo "MULTIAKMASSOC=1/15 NOCLIENTMFP=1 must=with_SAE_listed" ;;  # PoC 02
+        psk_sae_assoc_caps0_no_beacon) echo "MULTIAKMASSOC=1/15 must=with_SAE_listed" ;;
         sae_assoc_caps0_cut)           echo "SAEASSOCNOMFP=1/10" ;;  # NOCLIENTMFP needs whole tags
         sae_assoc_caps0_tail)          echo "SAEASSOCNOMFP=1/10" ;;
         sae_reassoc_caps0)             echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=a_reassociation_request" ;;
@@ -234,9 +239,10 @@ expect() {
         sae_assoc_caps0_transition_bss) echo "NOCLIENTMFP=1" ;;  # SAE clients without MFP may join
         sae_assoc_mfpc)                echo "" ;;
         sae_assoc_caps_absent)         echo "" ;;
-        sae_owe_caps0)                 echo "OWEASSOCCRASH=1/20 NOCLIENTMFP=1" ;;
-        sae_owe_caps0_noowe)           echo "SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;  # OWEASSOCCRASH disabled
-        sae_owe_caps0_owe_rl)          echo "OWEASSOCCRASH=1/20 SAEASSOCNOMFP=1/10 NOCLIENTMFP=1 must=listing_2_AKM_suites" ;;
+        sae_owe_caps0)                 echo "MULTIAKMASSOC=1/15 NOCLIENTMFP=1 must=with_OWE_listed must=with_SAE_listed" ;;
+        # No stand-in: neither OWEASSOCCRASH disabled nor rate limited makes SAEASSOCNOMFP report it
+        sae_owe_caps0_noowe)           echo "MULTIAKMASSOC=1/15 NOCLIENTMFP=1" ;;
+        sae_owe_caps0_owe_rl)          echo "MULTIAKMASSOC=2/15 NOCLIENTMFP=1" ;;  # burst 2/sec
         sae_assoc_caps0_no_beacon)     echo "" ;;
         sae_assoc_rsn_cut)             echo "" ;;
         sae_assoc_caps0_not_to_bssid)  echo "NOCLIENTMFP=1" ;;  # NOCLIENTMFP doesn't check the receiver
@@ -302,6 +308,34 @@ expect() {
         radar_report_ap_to_sta)     echo "" ;;
         radar_report_broadcast)     echo "" ;;
         radar_tpc_report)           echo "" ;;
+
+        # MULTIAKMASSOC (PiSKuit PoC 10)
+        multiakm_dpp)               echo "MULTIAKMASSOC=1/15 must=lists_2_AKM_suites_(00-0F-AC:2,_50-6F-9A:2)" \
+                                         "must=with_DPP_listed" ;;
+        multiakm_dpp_pmf)           echo "MULTIAKMASSOC=1/15 must=with_DPP_listed" ;;
+        multiakm_dpp_reassoc)       echo "MULTIAKMASSOC=1/15 must=Reassociation_request_from" ;;
+        multiakm_owe_nodh)          echo "MULTIAKMASSOC=1/15 must=no_Diffie-Hellman_element_it_uses_an_all-zero_key" ;;
+        multiakm_owe_mfpc)          echo "MULTIAKMASSOC=1/15 must=it_panics_building_message_1" ;;
+        multiakm_owe_dh)            echo "MULTIAKMASSOC=1/15 must=runs_an_OWE_exchange_on_a_password_network" ;;
+        multiakm_sae_primer)        echo "MULTIAKMASSOC=1/15 NOCLIENTMFP=1 must=with_SAE_listed" ;;  # PoC 02
+        multiakm_generic)           echo "MULTIAKMASSOC=1/5 must=lists_2_AKM_suites_(00-0F-AC:2,_00-0F-AC:6)" \
+                                         "must=none_of_these_is_one_the_published_attacks_use" ;;
+        multiakm_m2_only)           echo "MULTIAKMASSOC=1/15 must=Message_2_of_the_4-way_handshake_from" \
+                                         "must=carries_a_copy_of_its_RSN_element" \
+                                         "must=key_descriptor_version_is_0" ;;
+        multiakm_m2_qos)            echo "MULTIAKMASSOC=1/15 must=carries_a_copy_of_its_RSN_element" ;;
+        multiakm_m2_secure)         echo "MULTIAKMASSOC=1/15 must=Message_2_repeats_the_association_request's_list" ;;
+        multiakm_m2_two_rsn)        echo "MULTIAKMASSOC=1/15 must=carries_2_RSN_elements_in_its_key_data" ;;
+        multiakm_m2_two_mics)       echo "MULTIAKMASSOC=1/15 must=with_DPP_listed" ;;
+        multiakm_assoc_and_m2)      echo "MULTIAKMASSOC=2/15 must=Association_request_from must=Message_2_of_the" ;;
+        multiakm_low_flood)         echo "MULTIAKMASSOC=2 must=none_of_these_is_one_the_published_attacks_use" \
+                                         "must=with_DPP_listed" ;;
+        multiakm_dpp_single)        echo "" ;;
+        multiakm_m2_from_ap)        echo "" ;;
+        multiakm_m2_protected)      echo "" ;;
+        multiakm_m4)                echo "" ;;
+        multiakm_m2_not_to_ap)      echo "" ;;
+        multiakm_m2_cut)            echo "" ;;
         *)                          echo "unknown" ;;
     esac
 }
@@ -360,7 +394,11 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        unprot_protected_arp unprot_from_ap unprot_later_fragment
        radar_report radar_report_tail radar_report_cut_after_map radar_report_cat80 radar_report_cut_before_map
        radar_report_protected measurement_report_no_radar radar_report_ap_to_sta radar_report_broadcast
-       radar_tpc_report"
+       radar_tpc_report
+       multiakm_dpp multiakm_dpp_pmf multiakm_dpp_reassoc multiakm_owe_nodh multiakm_owe_mfpc multiakm_owe_dh
+       multiakm_sae_primer multiakm_generic multiakm_m2_only multiakm_m2_qos multiakm_m2_secure
+       multiakm_m2_two_rsn multiakm_m2_two_mics multiakm_assoc_and_m2 multiakm_low_flood multiakm_dpp_single
+       multiakm_m2_from_ap multiakm_m2_protected multiakm_m4 multiakm_m2_not_to_ap multiakm_m2_cut"
 
 extra() {
     [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
@@ -443,14 +481,14 @@ d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
            "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH",
            "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
-           "RADARREPORT"]
+           "RADARREPORT", "MULTIAKMASSOC"]
 # Headers raised for the client's frames to the AP
 addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH",
              "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
-             "RADARREPORT")
+             "RADARREPORT", "MULTIAKMASSOC")
 # Text every raise of the header carries
 texts = {"NOCLIENTMFP": "does not support management frame protection",
-         "BADFIXLENIE": "HT Operation"}
+         "BADFIXLENIE": "HT Operation", "MULTIAKMASSOC": "PiSKuit"}
 counts = {h: (0, None) for h in checked}
 tx_want = None
 # The other address every checked alert names

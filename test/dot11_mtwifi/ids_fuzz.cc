@@ -1,7 +1,8 @@
 /* libFuzzer harness for the SAEnguine parsers (phy_80211_associds.h): the action body checks
  * and the error-bit robust action decision (against a reference table), the element walk with
  * its RSN count and OWE Diffie-Hellman checks, the RSN summary and the association request
- * decisions (SAEASSOCNOMFP and the AKM profile bits against a reference RSN reader),
+ * decisions (SAEASSOCNOMFP, MULTIAKMASSOC and the AKM profile bits against a reference RSN
+ * reader), message 2's key data against a reference reader,
  * CLIENTREMOVAL against a reference table, the EAPOL-Key reader, and RADARREPORT, FOURADDREAPOL
  * and UNPROTDATARSN against reference readers.  The first byte sets the frame flags, the rest is
  * the body, copied to a buffer of its exact size so any read past it is caught.
@@ -11,10 +12,14 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "phy_80211_associds.h"
 
@@ -56,6 +61,8 @@ struct ref_rsn {
     bool ft = false;
     bool fils = false;
     bool unknown = false;
+    bool dpp = false;
+    bool psk2 = false;
     bool caps = false;
     unsigned int cap_bits = 0;
 };
@@ -100,6 +107,8 @@ static ref_rsn ref_first_rsn(std::string_view ies) {
         r.ft |= ieee && (t == 3 || t == 4 || t == 9 || t == 13 || t == 16 || t == 17 || t == 19 || t == 22 || t == 25);
         r.fils |= ieee && t >= 14 && t <= 17;
         r.unknown |= ieee ? (t == 0 || t > 25) : s != std::string_view("\x50\x6f\x9a\x02", 4);
+        r.dpp |= s == std::string_view("\x50\x6f\x9a\x02", 4);
+        r.psk2 |= ieee && t == 2;
     }
     const size_t cap_at = akm_at + 2 + r.akm_count * 4;
     if (e.size() >= cap_at + 2) {
@@ -179,6 +188,71 @@ static long ref_snap(std::string_view b) {
     if (u(0) != 0xaa || u(1) != 0xaa || u(2) != 3 || u(3) != 0 || u(4) != 0 || (u(5) != 0 && u(5) != 0xf8))
         return -1;
     return static_cast<long>((u(6) << 8) | u(7));
+}
+
+// Message 2 of the 4-way handshake written out from 802.11-2020 12.7.2: LLC/SNAP for 802.1X,
+// an EAPOL-Key packet with the RSN descriptor, MIC set and Ack, Request and Encrypted Key Data
+// clear, captured whole; the key data length field after a 16, 24 or 32 byte MIC, each one
+// that makes the key data end the EAPOL body
+static std::vector<std::string_view> ref_m2_key_data(std::string_view p, size_t *key_info_out) {
+    std::vector<std::string_view> r;
+    const auto u = [&](size_t at) { return static_cast<size_t>(static_cast<uint8_t>(p[at])); };
+    if (p.size() < 15 || p.substr(0, 8) != std::string_view("\xaa\xaa\x03\x00\x00\x00\x88\x8e", 8) ||
+            u(9) != 3 || u(12) != 2)
+        return r;
+    const size_t key_info = (u(13) << 8) | u(14);
+    if (!(key_info & 0x0100) || (key_info & (0x0080 | 0x0800 | 0x1000)))
+        return r;
+    const size_t end = 12 + ((u(10) << 8) | u(11));
+    if (p.size() < end)
+        return r;
+    for (size_t mic : {16, 24, 32}) {
+        const size_t at = 12 + 77 + mic;
+        if (end < at + 2)
+            continue;
+        if (at + 2 + ((u(at) << 8) | u(at + 1)) != end)
+            continue;
+        r.push_back(p.substr(at + 2, end - at - 2));
+    }
+    *key_info_out = key_info;
+    return r;
+}
+
+// MULTIAKMASSOC's severity for one RSN element's reference reading
+static multi_akm_severity ref_multi_severity(const ref_rsn& ref) {
+    if (!(ref.found && ref.akms_whole && ref.akm_count > 1))
+        return multi_akm_severity::none;
+    const bool sae_nomfpc = ref.sae && !(ref.caps && (ref.cap_bits & 0x0080));
+    return (ref.dpp || ref.owe || sae_nomfpc) ? multi_akm_severity::high : multi_akm_severity::low;
+}
+
+// The worst over every whole RSN element of every key data reading, and how many whole RSN
+// elements the key data it came from holds
+static std::pair<multi_akm_severity, int> ref_m2_multi(const std::vector<std::string_view>& kds) {
+    auto worst = multi_akm_severity::none;
+    int count_at_worst = 0;
+    for (const auto kd : kds) {
+        int count = 0;
+        bool worse = false;
+        for (size_t i = 0; i + 2 <= kd.size(); ) {
+            const size_t n = static_cast<uint8_t>(kd[i + 1]);
+            if (i + 2 + n > kd.size())
+                break;
+            if (static_cast<uint8_t>(kd[i]) == 48) {
+                // The count stops at 255
+                count = std::min(count + 1, 255);
+                const auto s = ref_multi_severity(ref_first_rsn(kd.substr(i, 2 + n)));
+                if (s > worst) {
+                    worst = s;
+                    worse = true;
+                }
+            }
+            i += 2 + n;
+        }
+        if (worse)
+            count_at_worst = count;
+    }
+    return {worst, count_at_worst};
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -375,7 +449,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         abort();
 
     const auto oa = check_owe_assoc(req, flags & 1);
-    if (oa != owe_assoc_fault::none && (!req.rsn.akms_read || !(req.rsn.akms & akm_flag::owe)))
+    if (oa != owe_assoc_fault::none && (!req.rsn.akms_read || req.rsn.akm_count != 1 || !(req.rsn.akms & akm_flag::owe)))
         abort();
     if (oa == owe_assoc_fault::no_dh && (!(flags & 1) || req.owe_dh || req.rsn.akm_count != 1))
         abort();
@@ -406,24 +480,55 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                                     !!(prof & bss_flag::akm_fils) != ref.fils))))
         abort();
 
-    // SAEASSOCNOMFP: SAE among a whole AKM list, capabilities captured with MFPC clear, not
-    // OWEASSOCCRASH's several AKMs with OWE when that was raised; several AKMs anywhere, one only
-    // to a beaconed network allowing only SAE and OWE or requiring MFP
-    for (bool owe_reported : {false, true}) {
-        auto sae_want = sae_nomfp_fault::none;
-        if (ref.found && ref.akms_whole && ref.sae && ref.caps && !(ref.cap_bits & 0x0080) &&
-                !(owe_reported && ref.owe && ref.akm_count > 1)) {
-            const bool wpa3_bss = (bss & bss_flag::beaconed) && ((bss & bss_flag::mfpr) ||
-                    ((bss & (bss_flag::akm_sae | bss_flag::akm_owe)) && !(bss & (bss_flag::akm_psk | bss_flag::akm_other))));
-            if (ref.akm_count > 1)
-                sae_want = sae_nomfp_fault::several_akms;
-            else if (wpa3_bss)
-                sae_want = sae_nomfp_fault::one_akm;
-        }
-        for (bool uncut : {false, true})
-            if (sae_assoc_without_mfpc(req, uncut, bss, owe_reported) != sae_want)
+    // SAEASSOCNOMFP: SAE alone in a whole AKM list, capabilities captured with MFPC clear, to a
+    // beaconed network allowing only SAE and OWE or requiring MFP
+    auto sae_want = sae_nomfp_fault::none;
+    if (ref.found && ref.akms_whole && ref.akm_count == 1 && ref.sae && ref.caps && !(ref.cap_bits & 0x0080)) {
+        const bool wpa3_bss = (bss & bss_flag::beaconed) && ((bss & bss_flag::mfpr) ||
+                ((bss & (bss_flag::akm_sae | bss_flag::akm_owe)) && !(bss & (bss_flag::akm_psk | bss_flag::akm_other))));
+        if (wpa3_bss)
+            sae_want = sae_nomfp_fault::one_akm;
+    }
+    if (sae_assoc_without_mfpc(req, bss) != sae_want)
+        abort();
+
+    // MULTIAKMASSOC: any whole list of several AKMs, high with DPP, OWE, or SAE without MFPC
+    // (absent capabilities are all clear); OWEASSOCCRASH and SAEASSOCNOMFP never judge one
+    const auto ma = check_multi_akm(req.rsn);
+    const bool multi = ref.found && ref.akms_whole && ref.akm_count > 1;
+    const bool sae_nomfpc_want = multi && ref.sae && !(ref.caps && (ref.cap_bits & 0x0080));
+    const auto ma_want = !multi ? multi_akm_severity::none :
+        (ref.dpp || ref.owe || sae_nomfpc_want) ? multi_akm_severity::high : multi_akm_severity::low;
+    if (ma.severity != ma_want || (multi && (ma.dpp != ref.dpp || ma.owe != ref.owe || ma.sae_nomfpc != sae_nomfpc_want)))
+        abort();
+    if (multi && (oa != owe_assoc_fault::none || sae_want != sae_nomfp_fault::none))
+        abort();
+    if (req.rsn.psk != (ref.found && ref.akms_whole && ref.psk2))
+        abort();
+    const auto suites = akm_suites_text(req.rsn);
+    if (suites.empty() != !(ref.found && ref.akms_whole && ref.akm_count > 0) || suites.size() > 70)
+        abort();
+
+    // Message 2's key data against the reference
+    const auto kd = eapol_key_data(body);
+    size_t ki_want = 0;
+    const auto kd_want = ref_m2_key_data(body, &ki_want);
+    if (kd.has_value() != !kd_want.empty())
+        abort();
+    if (kd.has_value()) {
+        if (kd->fits != kd_want.size() || kd->key_info != ki_want)
+            abort();
+        for (size_t i = 0; i < kd_want.size(); i++)
+            if (kd->key_data[i].data() != kd_want[i].data() || kd->key_data[i].size() != kd_want[i].size())
                 abort();
-        if (owe_reported && sae_want != sae_nomfp_fault::none && oa != owe_assoc_fault::none)
+        if (!parse_eapol_key(body).has_value() || parse_eapol_key(body)->key_info != kd->key_info)
+            abort();
+        const auto m = check_m2_multi_akm(*kd);
+        const auto [sev_want, count_want] = ref_m2_multi(kd_want);
+        if (m.check.severity != sev_want ||
+                (sev_want != multi_akm_severity::none && m.rsn_elements != count_want))
+            abort();
+        if (sev_want != multi_akm_severity::none && check_multi_akm(m.rsn).severity != sev_want)
             abort();
     }
 
