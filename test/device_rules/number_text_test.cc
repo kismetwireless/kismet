@@ -2,7 +2,7 @@
  * endswith in the device rules: every tracker integer width, signed and unsigned, single
  * fields and fields through a container, through the tree, VM and JIT backends with a
  * stand-in for the device tracker; == and the other comparisons stay numeric, decimal
- * numbers are refused.  Synthetic values only.
+ * numbers are refused.  Also decimal numbers used as true/false.  Synthetic values only.
  *
  *   make test/device_rules/number_text_test && test/device_rules/number_text_test
  */
@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -496,6 +497,56 @@ static void test_missing_real() {
     }
 }
 
+/* A decimal used as true/false is != 0: both zeros are false, NaN and infinities true, a
+ * missing field false; bare, negated and multiplied alike (T-497) */
+static void test_real_bool() {
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    const double vals[] = {0.0, -0.0, nan, inf, -inf, 2.5};
+    const size_t nvals = sizeof(vals) / sizeof(vals[0]);
+
+    std::vector<test_device> v(nvals + 2);
+    for (size_t i = 0; i < nvals; i++) {
+        v[i].reals[f_real] = vals[i];
+        v[i].ints[f_i32] = s(1);
+    }
+    /* Missing decimal after one that was set, and missing integer too */
+    v[nvals].ints[f_i32] = s(1);
+
+    const std::vector<bool> truthy = {false, false, true, true, true, true, false, false};
+    const std::vector<bool> falsy = {true, true, false, false, false, false, true, true};
+    const std::vector<bool> none(v.size(), false);
+
+    for (bool keep : {false, true}) {
+        CHECK(matches(f_real, v, truthy, keep));
+        CHECK(matches(std::string("-") + f_real, v, truthy, keep));
+        CHECK(matches(std::string("--") + f_real, v, truthy, keep));
+        CHECK(matches(f(f_real, "* -1"), v, truthy, keep));
+        CHECK(matches(f(f_real, "* 1"), v, truthy, keep));
+        CHECK(matches(std::string("(") + f_real + ")", v, truthy, keep));
+        CHECK(matches(f(f_real, "!= 0"), v, truthy, keep));
+        /* not and and take it as integers do: not of a missing value is true */
+        CHECK(matches(std::string("not ") + f_real, v, falsy, keep));
+        CHECK(matches(std::string("not -") + f_real, v, falsy, keep));
+        CHECK(matches(f(f_real, "and ") + f_i32, v, truthy, keep));
+        CHECK(matches(f(f_real, "or 0.0"), v, truthy, keep));
+        CHECK(matches(f(f_real, "and 0.0"), v, none, keep));
+        CHECK(matches(f(f_real, "* 0 or ") + f_real, v, truthy, keep));
+        /* Integers for comparison: 1 on every device but the last */
+        CHECK(matches(std::string("not ") + f_i32, v, {false, false, false, false, false, false, false, true}, keep));
+    }
+
+    /* Decimal literals alone */
+    CHECK(matches("0.0", v, none));
+    CHECK(matches("-0.0", v, none));
+    CHECK(matches("0.5", v, std::vector<bool>(v.size(), true)));
+    CHECK(matches("0.5 * 0", v, none));
+
+    /* A decimal is named as one in refusals */
+    CHECK(fails_with(f(f_real, "== \"1\""), "can't compare decimal number to string"));
+    CHECK(fails_with(f(f_real, "or ") + f_name, "expected a true/false value, not a string"));
+}
+
 static void test_rules() {
     /* Rule files take it too, not only device list filters */
     ruleset rs;
@@ -513,6 +564,7 @@ int main() {
     test_text_unchanged();
     test_sort_unchanged();
     test_missing_real();
+    test_real_bool();
     test_rules();
 
     if (failures != 0) {

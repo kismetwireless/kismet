@@ -1704,7 +1704,7 @@ const char *vtype_name(vtype t) {
         case vtype::none: return "none";
         case vtype::boolean: return "boolean";
         case vtype::integer: return "integer";
-        case vtype::real: return "number";
+        case vtype::real: return "decimal number";
         case vtype::string: return "string";
         case vtype::mac: return "mac";
     }

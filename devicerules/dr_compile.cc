@@ -463,15 +463,20 @@ private:
         if (n->type == vtype::boolean)
             return;
 
-        if (n->type != vtype::integer)
+        if (!is_numeric(n->type))
             error(n.get(), std::string("expected a true/false value, not a ") + vtype_name(n->type));
+
+        // A number is true when != 0: a decimal compares as one, so -0.0 is false and NaN true
+        const bool real = n->type == vtype::real;
 
         auto zero = std::make_unique<node>();
         zero->kind = nkind::literal;
-        zero->type = vtype::integer;
+        zero->type = n->type;
         zero->line = n->line;
         zero->col = n->col;
         zero->lit = value{};
+        if (real)
+            zero->lit.f = 0.0;
         zero->lit.valid = 1;
         zero->mask = 0;
         zero->slot = -1;
@@ -487,7 +492,7 @@ private:
         ne->lit = value{};
         ne->mask = 0;
         ne->slot = -1;
-        ne->aux = 0;
+        ne->aux = real ? 1 : 0;
         ne->icase = false;
         ne->a = std::move(n);
         ne->b = std::move(zero);
@@ -611,7 +616,7 @@ private:
                 break;
         }
 
-        if (want_bool && n->type == vtype::integer)
+        if (want_bool && is_numeric(n->type))
             to_bool(n);
     }
 
