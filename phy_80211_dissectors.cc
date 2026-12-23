@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <string_view>
@@ -3553,24 +3554,28 @@ void kis_80211_phy::check_ids_elements(kis_packet *in_pack, dot11_packinfo *pack
     const auto owe_fault = dot11_ids::check_owe_assoc(req, packinfo->frame_uncut);
 
     if (owe_fault != dot11_ids::owe_assoc_fault::none && alertracker->potential_alert(alert_oweassoccrash_ref)) {
-        const auto what = owe_fault == dot11_ids::owe_assoc_fault::several_akms ?
-            censor::format("{} from {} to {} (BSSID {}) lists OWE among the {} AKM suites of its RSN "
-                    "element, where a station selects one.{}", frame_name,
-                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, req.rsn.akm_count,
-                    packinfo->frame_uncut && !req.owe_dh ? "  It carries no OWE Diffie-Hellman parameter element "
-                    "either." : "") :
-            censor::format("{} from {} to {} (BSSID {}) selects OWE but carries no OWE Diffie-Hellman "
-                    "parameter element, which OWE requires.", frame_name,
-                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac);
+        const bool mfpc = req.rsn.capabilities.value_or(0) & dot11_ids::rsn_cap_mfpc;
 
-        // Another packet thread can take the last slot after potential_alert; SAEASSOCNOMFP
-        // then reports a request that also selects SAE
-        packinfo->owe_assoc_reported = alertracker->raise_alert(alert_oweassoccrash_ref, in_pack,
+        alertracker->raise_alert(alert_oweassoccrash_ref, in_pack,
                 packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
                 packinfo->channel,
-                censor::format("{}  Requests like this make MediaTek's mt_wifi driver dereference a "
-                    "NULL OWE key and crash, taking the access point down (SAEnguine, {}); likely an "
-                    "exploit attempt, not proven. {}", what, dot11_ids::saenguine_url, ids_fcs_text(in_pack))) == 1;
+                censor::format("{} from {} to {} (BSSID {}) selects OWE but carries no OWE Diffie-Hellman "
+                    "parameter element, which OWE requires.  MediaTek's mt_wifi driver dereferences the "
+                    "missing OWE key and crashes on firmware before GL.iNet 4.11.5 (SAEnguine, {}); later "
+                    "builds answer without a Diffie-Hellman element, and can panic building message 1 "
+                    "when management frame protection capability is set, as it {} here (PiSKuit, {}).  "
+                    "Likely an exploit attempt, not proven. {}", frame_name,
+                    packinfo->source_mac, packinfo->dest_mac, packinfo->bssid_mac, dot11_ids::saenguine_url,
+                    mfpc ? "is" : "isn't", dot11_ids::piskuit_url, ids_fcs_text(in_pack)));
+    }
+
+    const auto multi = dot11_ids::check_multi_akm(req.rsn);
+
+    if (multi.severity != dot11_ids::multi_akm_severity::none) {
+        // A cut request can't show the Diffie-Hellman element is missing
+        const auto owe_dh = req.owe_dh ? std::optional<bool>(true) :
+            packinfo->frame_uncut ? std::optional<bool>(false) : std::nullopt;
+        raise_multi_akm(in_pack, packinfo, req.rsn, multi, frame_name, owe_dh, nullptr, 0);
     }
 
     if (!walk.owe_dh.has_value())
@@ -3789,6 +3794,119 @@ void kis_80211_phy::check_eapol_sta_invalid(kis_packet *in_pack, const dot11_pac
                 packinfo->source_mac, packinfo->bssid_mac, reason, key_info, dot11_ids::saenguine_url,
                 ids_fcs_text(in_pack)),
             kis_alert_severity::high);
+}
+
+void kis_80211_phy::check_ids_eapol_m2(kis_packet *in_pack, const dot11_packinfo *packinfo) {
+    // Message 2 goes to the AP itself
+    if (packinfo->dest_mac != packinfo->bssid_mac || packinfo->source_mac == packinfo->bssid_mac)
+        return;
+
+    const auto chunk = in_pack->fetch<kis_datachunk>(pack_comp_decap, pack_comp_linkframe);
+
+    if (chunk == nullptr || chunk->dlt != KDLT_IEEE802_11 || packinfo->header_offset >= chunk->length())
+        return;
+
+    // The views point into the chunk, which the packet holds
+    const auto m2 = dot11_ids::eapol_key_data(chunk->substr(packinfo->header_offset));
+
+    if (!m2.has_value())
+        return;
+
+    const auto multi = dot11_ids::check_m2_multi_akm(*m2);
+
+    if (multi.check.severity == dot11_ids::multi_akm_severity::none)
+        return;
+
+    raise_multi_akm(in_pack, packinfo, multi.rsn, multi.check, "Message 2 of the 4-way handshake", std::nullopt,
+            &multi, m2->key_info);
+}
+
+void kis_80211_phy::raise_multi_akm(kis_packet *in_pack, const dot11_packinfo *packinfo,
+        const dot11_ids::rsn_summary& rsn, const dot11_ids::multi_akm_check& c, std::string_view frame_name,
+        std::optional<bool> owe_dh, const dot11_ids::m2_multi_akm *m2, uint16_t m2_key_info) {
+    using dot11_ids::multi_akm_severity;
+
+    if (c.severity == multi_akm_severity::none)
+        return;
+
+    // Low severity takes one slot a minute, so harmless lists leave the alert's budget to the
+    // high cases
+    if (c.severity == multi_akm_severity::low) {
+        const auto minute = std::chrono::duration_cast<std::chrono::minutes>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!dot11_ids::claim_minute_slot(multiakm_low_minute, static_cast<uint64_t>(minute) + 1))
+            return;
+    }
+
+    if (!alertracker->potential_alert(alert_multiakmassoc_ref))
+        return;
+
+    const auto subject = m2 != nullptr ?
+        censor::format("{} from {} to {} (BSSID {}) carries {} in its key data{} lists {} AKM suites "
+                "({}), where 802.11 has a station select one.", frame_name, packinfo->source_mac,
+                packinfo->dest_mac, packinfo->bssid_mac,
+                m2->rsn_elements > 1 ? fmt::format("{} RSN elements", m2->rsn_elements) :
+                std::string("a copy of its RSN element"), m2->rsn_elements > 1 ? "; one" : " that",
+                rsn.akm_count, dot11_ids::akm_suites_text(rsn)) :
+        censor::format("{} from {} to {} (BSSID {}) has an RSN element that lists {} AKM suites ({}), where "
+                "802.11 has a station select one.", frame_name, packinfo->source_mac, packinfo->dest_mac,
+                packinfo->bssid_mac, rsn.akm_count, dot11_ids::akm_suites_text(rsn));
+    const std::string_view stores = m2 != nullptr ?
+        "Message 2 repeats the association request's list.  MediaTek's mt_wifi driver accepts a request when "
+        "any listed AKM is offered and stores them all on the station's record" :
+        "MediaTek's mt_wifi driver accepts the request when any listed AKM is offered and stores them all on "
+        "the station's record";
+
+    if (c.severity == multi_akm_severity::low) {
+        alertracker->raise_alert(alert_multiakmassoc_ref, in_pack,
+                packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+                packinfo->channel,
+                censor::format("{}  {} (PiSKuit, {}); none of these is one the published attacks use. {}",
+                    subject, stores, dot11_ids::piskuit_url, ids_fcs_text(in_pack)),
+                kis_alert_severity::low);
+        return;
+    }
+
+    const bool mfpc = rsn.capabilities.value_or(0) & dot11_ids::rsn_cap_mfpc;
+    std::string why;
+    const auto add = [&why](std::string_view s) {
+        if (!why.empty())
+            why += "; ";
+        why += s;
+    };
+
+    if (c.dpp)
+        add("with DPP listed it skips the master key copy, so the station logs in with an all-zero key");
+
+    if (c.owe && owe_dh == true)
+        add("with OWE listed and a Diffie-Hellman element sent it runs an OWE exchange on a password network, "
+                "so the station logs in without the password");
+    else if (c.owe && owe_dh == false)
+        add(mfpc ? "with OWE listed, no Diffie-Hellman element and management frame protection capability set "
+                "it panics building message 1 and the access point reboots" :
+                "with OWE listed and no Diffie-Hellman element it uses an all-zero key, so the station logs in "
+                "without the password (older firmware crashes instead)");
+    else if (c.owe)
+        add("with OWE listed it runs an OWE exchange on a password network when a Diffie-Hellman element was "
+                "sent, and otherwise uses an all-zero key or, with management frame protection capability set, "
+                "panics building message 1");
+
+    if (c.sae_nomfpc)
+        add(fmt::format("with SAE listed and no management frame protection capability it refuses the request "
+                    "but keeps SAE on the station's record, the first step of the zero-PMK attack (SAEnguine, {})",
+                    dot11_ids::saenguine_url));
+
+    // Supporting text only: the published attack sends message 2 with descriptor version 0,
+    // where PSK (00-0F-AC:2) uses version 2
+    const bool version0_psk = m2 != nullptr && (m2_key_info & dot11_ids::key_info_version_mask) == 0 && rsn.psk;
+    const std::string_view version = version0_psk ? "  Its key descriptor version is 0, where PSK uses 2, "
+        "as the published attack sends it." : "";
+
+    alertracker->raise_alert(alert_multiakmassoc_ref, in_pack,
+            packinfo->bssid_mac, packinfo->source_mac, packinfo->dest_mac, packinfo->other_mac,
+            packinfo->channel,
+            censor::format("{}  {} (PiSKuit, {}): {}.{}  Likely an exploit attempt, not proven. {}", subject,
+                stores, dot11_ids::piskuit_url, why, version, ids_fcs_text(in_pack)));
 }
 
 std::shared_ptr<kis_datachunk> kis_80211_phy::DecryptWEP(const std::shared_ptr<dot11_packinfo>& in_packinfo,

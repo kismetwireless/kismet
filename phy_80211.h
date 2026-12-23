@@ -289,7 +289,6 @@ class dot11_packinfo : public packet_component {
             auth_alg = 0;
             ie_walk_clean = false;
             ids_elements = {};
-            owe_assoc_reported = false;
             ids_unprot_ethertype.reset();
             ids_four_addr_eapol = false;
             ocb = false;
@@ -472,8 +471,6 @@ class dot11_packinfo : public packet_component {
         bool ie_walk_clean;
         // What the element walk of a (re)association request, beacon or probe response found
         dot11_ids::element_summary ids_elements;
-        // OWEASSOCCRASH was raised for this (re)association request, so SAEASSOCNOMFP needn't be
-        bool owe_assoc_reported;
         // The ethertype of an unprotected to-DS data frame UNPROTDATARSN looks at, when the
         // frame alone qualifies
         std::optional<uint16_t> ids_unprot_ethertype;
@@ -1005,9 +1002,16 @@ protected:
     // len_fault: MTWIFIACTIONLEN's fault, named when this raises in its place
     void raise_unprot_robust_action(kis_packet *in_pack, const dot11_packinfo *packinfo,
             uint8_t category, uint8_t action, const dot11_ids::action_result& len_fault);
-    // walk: the frame's elements, whose views point into the packet; sets owe_assoc_reported
+    // walk: the frame's elements, whose views point into the packet
     void check_ids_elements(kis_packet *in_pack, dot11_packinfo *packinfo,
             const dot11_ids::ie_walk& walk, ids_ie_frame kind);
+    // MULTIAKMASSOC once check_multi_akm found a several-AKM list, for the RSN element of a
+    // (re)association request (owe_dh: whether it carries an OWE Diffie-Hellman element, when
+    // that's known) or the key data of message 2 (m2, with its key information); takes the
+    // alert tracker's lock only then
+    void raise_multi_akm(kis_packet *in_pack, const dot11_packinfo *packinfo, const dot11_ids::rsn_summary& rsn,
+            const dot11_ids::multi_akm_check& c, std::string_view frame_name, std::optional<bool> owe_dh,
+            const dot11_ids::m2_multi_akm *m2, uint16_t m2_key_info);
     void check_ids_fragment(kis_packet *in_pack, const dot11_packinfo *packinfo,
             const dot11_ids::data_fragment& frag);
     // BADFIXLENIE for an HT Operation element that isn't 22 bytes
@@ -1015,6 +1019,10 @@ protected:
     // EAPOLSTAINVALID, for an unprotected 3-address data frame to a beaconing BSSID from a
     // sender that doesn't beacon; called with no device lock held
     void check_eapol_sta_invalid(kis_packet *in_pack, const dot11_packinfo *packinfo);
+    // MULTIAKMASSOC for the RSN element in an unprotected message 2 a station sends its AP, for
+    // a 3-address to-DS data frame; called with no device lock held, whatever
+    // EAPOLSTAINVALID does
+    void check_ids_eapol_m2(kis_packet *in_pack, const dot11_packinfo *packinfo);
     // An unprotected data frame, body as captured: sets ids_four_addr_eapol for FOURADDREAPOL,
     // and with dot11.ids.unprot_data ids_unprot_ethertype for UNPROTDATARSN; no device lock held
     void check_ids_unprotected_data(dot11_packinfo *packinfo, std::string_view body,
@@ -1108,6 +1116,8 @@ protected:
         alert_eapolstainvalid_ref, alert_unprotrobustaction_ref;
     // SAEnguine association request alerts
     int alert_wpsassocbypass_ref, alert_oweassoccrash_ref, alert_saeassocnomfp_ref;
+    // PiSKuit association request alerts
+    int alert_multiakmassoc_ref;
     // SAEnguine authentication alert
     int alert_clientremoval_ref;
     // SAEnguine data and spectrum management alerts
@@ -1398,6 +1408,9 @@ protected:
 
     std::shared_ptr<dot11_its_hazard> make_its_hazard(const its_hazard::hazard<device_key>& h);
     std::shared_ptr<tracker_element> its_hazards_endpoint();
+
+    // The monotonic minute (plus 1) of the last low-severity MULTIAKMASSOC, one a minute
+    std::atomic<uint64_t> multiakm_low_minute{0};
 };
 
 struct pcapng_phy80211_accept_ftor {

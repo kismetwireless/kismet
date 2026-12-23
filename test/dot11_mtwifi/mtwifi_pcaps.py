@@ -4,7 +4,7 @@
 # MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, UNPROTROBUSTACTION, and the BADFIXLENIE and LONGSSID
 # extensions), and the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH,
 # SAEASSOCNOMFP) and authentication check (CLIENTREMOVAL), and FOURADDREAPOL, UNPROTDATARSN and
-# RADARREPORT.
+# RADARREPORT, and the PiSKuit MULTIAKMASSOC.
 # Raw 802.11 (DLT 105) without FCS, or radiotap (DLT 127) for the FCS scenarios.  Written
 # from the frame layouts in 802.11-2020, not from the published proof of concept (except
 # WPS_LONG, which keeps the published element's bytes).
@@ -528,6 +528,94 @@ def build_sae_nomfp(name, t):
         return sae + [assoc_with(t, SAE_CAPS0, dst=CLIENT)]
     return None
 
+# MULTIAKMASSOC (PiSKuit PoC 10): an RSN element listing several AKMs in a (re)association
+# request, or in the key data of message 2 of the 4-way handshake
+SUITE_DPP = b"\x50\x6f\x9a\x02"
+AKM_PSK_SHA256 = 6
+
+def ieee(akm): return b"\x00\x0f\xac" + bytes([akm])
+
+# RSN with the given AKM suites as written (4 bytes each) and capabilities
+def rsn_suites(suites, caps):
+    return ie(48, struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + struct.pack("<H", 1) + b"\x00\x0f\xac\x04" +
+              struct.pack("<H", len(suites)) + b"".join(suites) + struct.pack("<H", caps))
+
+PSK_NOMFP_BSS = rsn_akms([AKM_PSK], 0)
+PSK_DPP = rsn_suites([ieee(AKM_PSK), SUITE_DPP], 0)
+PSK_OWE = rsn_akms([AKM_PSK, AKM_OWE], 0)
+# Message 1 from the AP, and message 2 as the PoC sends it: key info 0x0108 (MIC, pairwise,
+# descriptor version 0), the request's RSN element in the key data
+def m1_m2(t, key_data, key_info=0x0108, flags=0):
+    return [data_from_ap(t - 5 * MS, eapol_key(0x008a)), data_to_ap(t, eapol_key(key_info, key_data=key_data), flags=flags)]
+
+def build_multi_akm(name, t):
+    psk = adv_beacons(SSID, PSK_NOMFP_BSS)
+    open_auth = auth(t - 2 * MS, 0, 1, b"")
+    # Positive
+    if name == "multiakm_dpp":
+        return psk + [open_auth, assoc_with(t, PSK_DPP)]
+    if name == "multiakm_dpp_pmf":
+        return psk + [open_auth, assoc_with(t, rsn_suites([ieee(AKM_PSK), SUITE_DPP], MFPC))]
+    if name == "multiakm_dpp_reassoc":
+        return psk + [assoc_with(t, PSK_DPP, reassoc=True)]
+    if name == "multiakm_owe_nodh":
+        return psk + [open_auth, assoc_with(t, PSK_OWE)]
+    if name == "multiakm_owe_mfpc":
+        return psk + [open_auth, assoc_with(t, rsn_akms([AKM_PSK, AKM_OWE], MFPC))]
+    if name == "multiakm_owe_dh":
+        return psk + [open_auth, assoc_with(t, PSK_OWE + OWE_DH)]
+    if name == "multiakm_sae_primer":
+        # PoC 02's transition-mode primer: open auth, then RSN {PSK, SAE} with capabilities 0
+        return adv_beacons(SSID, TRANS_BSS) + [open_auth, assoc_with(t, PSK_SAE_CAPS0)]
+    if name == "multiakm_generic":
+        return psk + [assoc_with(t, rsn_akms([AKM_PSK, AKM_PSK_SHA256], 0))]
+    if name == "multiakm_m2_only":
+        # the association request was missed: only message 2 carries the list
+        return psk + m1_m2(t, PSK_DPP)
+    if name == "multiakm_m2_qos":
+        # a QoS data message 2 with a 24-byte MIC
+        body = eapol_key(0x010b, mic=b"m" * 24, key_data=PSK_OWE)
+        return psk + [(t, hdr(0x88, AP, CLIENT, AP, TO_DS) + b"\x00\x00" + body)]
+    if name == "multiakm_m2_secure":
+        # message 4's Secure bit set on message 2: an AP may still take it as message 2
+        return psk + m1_m2(t, PSK_DPP, key_info=0x0308)
+    if name == "multiakm_m2_two_rsn":
+        # a single-AKM RSN element ahead of the several-AKM one
+        return psk + m1_m2(t, PSK_NOMFP_BSS + PSK_DPP)
+    if name == "multiakm_m2_two_mics":
+        # a vendor element whose bytes 6-7 make a 24-byte MIC fit too
+        vend = ie(221, b"\x00\x11\x22\x01" + struct.pack(">H", len(PSK_DPP)))
+        return psk + m1_m2(t, vend + PSK_DPP)
+    if name == "multiakm_assoc_and_m2":
+        # the request and its message 2 within a second both report
+        return psk + [open_auth, assoc_with(t - 20 * MS, PSK_DPP)] + m1_m2(t, PSK_DPP)
+    if name == "multiakm_low_flood":
+        # harmless lists first don't use up the budget the DPP request needs
+        return psk + [assoc_with(t - (20 - i) * MS, rsn_akms([AKM_PSK, AKM_PSK_SHA256], 0)) for i in range(10)] + \
+            [open_auth, assoc_with(t, PSK_DPP)]
+    # Negative
+    if name == "multiakm_m4":
+        # a normal handshake: message 2 with one AKM, message 4 (Secure) with no key data
+        return psk + m1_m2(t - 10 * MS, PSK_NOMFP_BSS, key_info=0x010a) + \
+            [data_from_ap(t - 5 * MS, eapol_key(0x13ca, key_data=b"\x00" * 56)),
+             data_to_ap(t, eapol_key(0x030a, replay=2))]
+    if name == "multiakm_dpp_single":
+        return adv_beacons(SSID, rsn_suites([SUITE_DPP], MFPC)) + \
+            [open_auth, assoc_with(t, rsn_suites([SUITE_DPP], MFPC))]
+    if name == "multiakm_m2_from_ap":
+        return psk + [data_from_ap(t, eapol_key(0x0108, key_data=PSK_DPP))]
+    if name == "multiakm_m2_protected":
+        return psk + [data_to_ap(t, b"\x00" * 8 + eapol_key(0x0108, key_data=PSK_DPP), flags=PROTECTED)]
+    if name == "multiakm_m2_not_to_ap":
+        # to-DS, but addressed to another station behind the AP
+        body = eapol_key(0x0108, key_data=PSK_DPP)
+        return psk + [(t, hdr(0x08, AP, CLIENT, AP2, TO_DS) + body)]
+    if name == "multiakm_m2_cut":
+        # cut inside the key data: the body isn't captured whole
+        return psk + [data_from_ap(t - 5 * MS, eapol_key(0x008a)),
+                      cut(data_to_ap(t, eapol_key(0x0108, key_data=PSK_DPP)), 3)]
+    return None
+
 # The scenarios whose frames get a radiotap header, and its flags (0x40: failed FCS check)
 RADIOTAP_FLAGS = {"wnm_26_badfcs": 0x40, "wnm_26_radiotap": 0x00}
 
@@ -910,7 +998,7 @@ def build(name):
         return beacons(SSID, 0) + [data_to_ap(t, b"\x01\x00\x00\x20\x00\x00\x00\x00" + b"c" * 40,
                                               flags=MORE_FRAG | PROTECTED)]
 
-    for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp, build_phase5):
+    for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp, build_phase5, build_multi_akm):
         frames = builder(name, t)
         if frames is not None:
             return frames

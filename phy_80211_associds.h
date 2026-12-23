@@ -21,11 +21,14 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "wire_order.h"
@@ -37,6 +40,8 @@
 namespace dot11_ids {
 
 inline constexpr std::string_view saenguine_url = "https://subjective.work/blog/saenguine/en.html";
+// The follow-up research on the same driver
+inline constexpr std::string_view piskuit_url = "https://subjective.work/blog/piskuit/en.html";
 
 namespace detail {
     constexpr uint8_t u8(std::string_view v, size_t pos) {
@@ -51,6 +56,11 @@ namespace detail {
     constexpr uint16_t be16(std::string_view v, size_t pos) {
         const std::array<uint8_t, 2> b{u8(v, pos), u8(v, pos + 1)};
         return kismet::load_be<uint16_t>(std::span<const uint8_t, 2>{b});
+    }
+
+    constexpr uint32_t be32(std::string_view v, size_t pos) {
+        const std::array<uint8_t, 4> b{u8(v, pos), u8(v, pos + 1), u8(v, pos + 2), u8(v, pos + 3)};
+        return kismet::load_be<uint32_t>(std::span<const uint8_t, 4>{b});
     }
 }
 
@@ -730,10 +740,15 @@ namespace akm_auth_flag {
     inline constexpr uint8_t ft = 0x01;
     // FILS-SHA256 (14), FILS-SHA384 (15) and FT-FILS (16, 17): FILS authentication (4-6)
     inline constexpr uint8_t fils = 0x02;
-    // Neither an IEEE suite 1-25 nor Wi-Fi Easy Connect (DPP, 50-6F-9A:2, which uses open
-    // system): a later or vendor suite, which may authenticate with any algorithm
+    // A later IEEE suite (0 or over 25) or a vendor suite, which may authenticate with any
+    // algorithm.  Wi-Fi Easy Connect (DPP, 50-6F-9A:2) is known and uses open system, so it
+    // sets no bit here
     inline constexpr uint8_t unknown = 0x04;
 }
+
+// Wi-Fi Easy Connect (DPP)
+inline constexpr std::string_view akm_suite_dpp{"\x50\x6f\x9a\x02", 4};
+inline constexpr uint32_t akm_suite_psk = 0x000fac02;
 
 // A suite's akm_flag class and akm_auth_flag bits, from one read of its type
 struct akm_classes {
@@ -743,12 +758,11 @@ struct akm_classes {
 
 constexpr akm_classes classify_akm_suite(std::string_view suite) {
     constexpr uint8_t ieee_suite_max = 25;
-    constexpr std::string_view dpp{"\x50\x6f\x9a\x02", 4};
     constexpr uint8_t ft = akm_auth_flag::ft;
     constexpr uint8_t fils = akm_auth_flag::fils;
     constexpr uint8_t unknown = akm_auth_flag::unknown;
 
-    if (suite == dpp)
+    if (suite == akm_suite_dpp)
         return {};
 
     if (suite.size() != 4 || suite.substr(0, 3) != std::string_view("\x00\x0f\xac", 3))
@@ -800,6 +814,14 @@ struct rsn_summary {
     uint8_t akms = 0;
     // akm_auth_flag bits of the listed suites
     uint8_t auth_akms = 0;
+    // DPP is listed; akm_flag classes it as other
+    bool dpp = false;
+    // PSK (00-0F-AC:2) itself is listed, not only its class
+    bool psk = false;
+    // The first listed suites as read, OUI and type, for alert text; akm_count says how many
+    // were listed
+    static constexpr size_t akm_suites_kept = 4;
+    std::array<uint32_t, akm_suites_kept> akm_suites{};
     // WEP-40 or WEP-104 group cipher
     bool group_wep = false;
     std::optional<uint16_t> capabilities;
@@ -850,9 +872,15 @@ inline rsn_summary summarize_rsn(std::string_view rsn) {
             return r;
         r.akms_read = true;
         for (size_t i = 0; i < r.akm_count; i++) {
-            const auto c = classify_akm_suite(rsn.substr(akm_pos + i * suite_len, suite_len));
+            const auto suite = rsn.substr(akm_pos + i * suite_len, suite_len);
+            const auto c = classify_akm_suite(suite);
             r.akms |= c.akm;
             r.auth_akms |= c.auth;
+            const uint32_t selector = detail::be32(suite, 0);
+            r.dpp = r.dpp || suite == akm_suite_dpp;
+            r.psk = r.psk || selector == akm_suite_psk;
+            if (i < r.akm_suites.size())
+                r.akm_suites[i] = selector;
         }
     }
 
@@ -870,6 +898,72 @@ constexpr bool rsn_names_wpa3(const rsn_summary& r) {
 
 inline bool rsn_names_wpa3(std::string_view rsn) {
     return rsn_names_wpa3(summarize_rsn(rsn));
+}
+
+// MULTIAKMASSOC: an RSN element in a (re)association request, or its copy in message 2 of the
+// 4-way handshake, listing several AKMs where a station selects one (802.11-2020
+// 9.4.2.24.3).  mt_wifi accepts the request if any listed AKM is offered and stores them all
+// on the station's record (PiSKuit)
+enum class multi_akm_severity : uint8_t { none, low, high };
+
+struct multi_akm_check {
+    multi_akm_severity severity = multi_akm_severity::none;
+    // What makes it high: DPP (zero-PMK login), OWE (zero-PMK login, OWE exchange on a
+    // password network, or a reboot), SAE or FT over SAE without MFPC (the SAEnguine primer)
+    bool dpp = false;
+    bool owe = false;
+    bool sae_nomfpc = false;
+};
+
+// The AKM list read whole, so a cut request counts.  An RSN element without the capabilities
+// field has them all clear (9.4.2.24.1), and the walk only yields whole elements
+constexpr multi_akm_check check_multi_akm(const rsn_summary& r) {
+    if (!r.akms_read || r.akm_count <= 1)
+        return {};
+
+    multi_akm_check c;
+    c.dpp = r.dpp;
+    c.owe = r.akms & akm_flag::owe;
+    c.sae_nomfpc = (r.akms & (akm_flag::sae | akm_flag::ft_sae)) && !(r.capabilities.value_or(0) & rsn_cap_mfpc);
+    c.severity = (c.dpp || c.owe || c.sae_nomfpc) ? multi_akm_severity::high : multi_akm_severity::low;
+    return c;
+}
+
+// How many of akm_suites hold listed suites; none unless the list was read whole
+constexpr size_t akm_suites_held(const rsn_summary& r) {
+    return r.akms_read ? std::min<size_t>(r.akm_count, r.akm_suites.size()) : 0;
+}
+
+// The listed suites as OUI:type ("00-0F-AC:2, 50-6F-9A:2"), the first akm_suites_kept of them,
+// then "and N more"
+inline std::string akm_suites_text(const rsn_summary& r) {
+    constexpr std::string_view hex = "0123456789ABCDEF";
+    const size_t shown = akm_suites_held(r);
+    std::string s;
+
+    if (!r.akms_read)
+        return s;
+
+    for (size_t i = 0; i < shown; i++) {
+        const uint32_t v = r.akm_suites[i];
+
+        if (i > 0)
+            s += ", ";
+
+        for (int shift = 28; shift >= 8; shift -= 4) {
+            s += hex[(v >> shift) & 0xf];
+            if (shift == 24 || shift == 16)
+                s += '-';
+        }
+
+        s += ':';
+        s += std::to_string(v & 0xff);
+    }
+
+    if (r.akm_count > shown)
+        s += " and " + std::to_string(r.akm_count - shown) + " more";
+
+    return s;
 }
 
 // What the association checks use from one frame's elements
@@ -1082,18 +1176,16 @@ constexpr wps_assoc_check check_wps_assoc(const element_summary& req, bool uncut
     return {};
 }
 
-// OWEASSOCCRASH: a (re)association request listing OWE (00-0F-AC:18) among several AKMs (the
-// whole AKM list read, so a cut frame counts), or an uncut one selecting OWE without an OWE
-// Diffie-Hellman parameter element before any bad length, which is all an AP that stops at the
-// first overrunning element sees; mt_wifi dereferences the missing key (SAEnguine 3.4.1)
-enum class owe_assoc_fault : uint8_t { none, several_akms, no_dh };
+// OWEASSOCCRASH: an uncut (re)association request selecting OWE (00-0F-AC:18) alone without an
+// OWE Diffie-Hellman parameter element before any bad length, which is all an AP that stops at
+// the first overrunning element sees.  mt_wifi dereferences the missing key and crashes on
+// older firmware (SAEnguine 3.4.1); later firmware answers without one, and with MFPC set
+// panics building message 1 (PiSKuit).  OWE among several AKMs is MULTIAKMASSOC's
+enum class owe_assoc_fault : uint8_t { none, no_dh };
 
 constexpr owe_assoc_fault check_owe_assoc(const element_summary& req, bool uncut) {
-    if (!req.rsn_present || !req.rsn.akms_read || !(req.rsn.akms & akm_flag::owe))
+    if (!req.rsn_present || !req.rsn.akms_read || req.rsn.akm_count != 1 || !(req.rsn.akms & akm_flag::owe))
         return owe_assoc_fault::none;
-
-    if (req.rsn.akm_count > 1)
-        return owe_assoc_fault::several_akms;
 
     if (uncut && !req.owe_dh)
         return owe_assoc_fault::no_dh;
@@ -1105,29 +1197,20 @@ constexpr owe_assoc_fault check_owe_assoc(const element_summary& req, bool uncut
 // the AP but leaving SAE set on mt_wifi's station record, the first step of the published
 // zero-PMK attack (SAEnguine).  Legitimate SAE clients without MFP exist, so a single AKM is
 // judged only against a network that requires MFP, or allows only SAE and OWE, where WPA3
-// requires SAE clients to use MFP
+// requires SAE clients to use MFP.  SAE among several AKMs is MULTIAKMASSOC's
 enum class sae_nomfp_fault : uint8_t {
     none,
     // One AKM, SAE or FT over SAE, to a network that allows only SAE and OWE or requires MFP
     one_akm,
-    // Several AKMs, one of them SAE or FT over SAE, where a station selects one
-    several_akms,
 };
 
 // The AKM list read whole and the capabilities present, so a cut request counts.  bss: the
-// profile from the last clean beacon.  owe_reported: OWEASSOCCRASH was raised for this request,
-// which then isn't reported here too; when it's disabled or rate limited this one stands in
-constexpr sae_nomfp_fault sae_assoc_without_mfpc(const element_summary& req, bool uncut, uint16_t bss,
-        bool owe_reported) {
-    if (!req.rsn_present || !req.rsn.akms_read || !(req.rsn.akms & (akm_flag::sae | akm_flag::ft_sae)) ||
+// profile from the last clean beacon
+constexpr sae_nomfp_fault sae_assoc_without_mfpc(const element_summary& req, uint16_t bss) {
+    if (!req.rsn_present || !req.rsn.akms_read || req.rsn.akm_count != 1 ||
+            !(req.rsn.akms & (akm_flag::sae | akm_flag::ft_sae)) ||
             !req.rsn.capabilities.has_value() || (*req.rsn.capabilities & rsn_cap_mfpc))
         return sae_nomfp_fault::none;
-
-    if (owe_reported && check_owe_assoc(req, uncut) != owe_assoc_fault::none)
-        return sae_nomfp_fault::none;
-
-    if (req.rsn.akm_count > 1)
-        return sae_nomfp_fault::several_akms;
 
     if ((bss & bss_flag::beaconed) && bss_wpa3_only(bss))
         return sae_nomfp_fault::one_akm;
@@ -1366,6 +1449,133 @@ constexpr eapol_sta_fault check_station_eapol(const eapol_key& k) {
         return eapol_sta_fault::request_without_mic;
 
     return eapol_sta_fault::none;
+}
+
+// A station's EAPOL-Key frame that may be message 2 of the 4-way handshake, with its key data
+// read for each MIC size that fits
+struct eapol_m2 {
+    uint16_t key_info = 0;
+    static constexpr size_t mic_sizes = 3;
+    std::array<std::string_view, mic_sizes> key_data{};
+    uint8_t fits = 0;
+};
+
+// The key data of an RSN message 2 of the 4-way handshake (802.11-2020 12.7.6.3), which
+// carries a copy of the station's RSN element.  payload: a data frame body after the 802.11
+// header, as captured.  The MIC is 16, 24 or 32 bytes by AKM (Table 12-11), which message 2
+// alone doesn't say: each size whose key data length fills the EAPOL body is kept, since the
+// length field of a longer MIC lies in key data the sender writes.  The body must have been
+// captured whole.  Ack, Request and Encrypted Key Data rule out message 2; Secure and Install
+// don't, as an AP may tell message 2 by its state, and message 4 carries no key data
+inline std::optional<eapol_m2> eapol_key_data(std::string_view payload) {
+    constexpr std::string_view llc{"\xaa\xaa\x03\x00\x00\x00\x88\x8e", 8};
+    constexpr size_t type_pos = llc.size() + 1;
+    constexpr size_t body_len_pos = llc.size() + 2;
+    constexpr uint8_t type_key = 3;
+    constexpr size_t desc_pos = llc.size() + 4;
+    // Descriptor type 1, key info 2, key length 2, replay counter 8, nonce 32, IV 16, RSC 8,
+    // reserved 8, then the MIC
+    constexpr size_t mic_off = 77;
+    constexpr size_t key_data_len_len = 2;
+    constexpr std::array<size_t, 3> mic_lens{16, 24, 32};
+    constexpr uint16_t must_set = key_info_mic;
+    constexpr uint16_t must_clear = key_info_ack | key_info_encrypted_data | key_info_request;
+    static_assert(mic_lens.size() == eapol_m2::mic_sizes);
+
+    if (payload.size() < desc_pos + 3 || payload.substr(0, llc.size()) != llc ||
+            detail::u8(payload, type_pos) != type_key ||
+            detail::u8(payload, desc_pos) != eapol_descriptor_rsn)
+        return std::nullopt;
+
+    const uint16_t key_info = detail::be16(payload, desc_pos + 1);
+
+    if ((key_info & must_set) != must_set || (key_info & must_clear))
+        return std::nullopt;
+
+    const size_t body_len = detail::be16(payload, body_len_pos);
+
+    if (payload.size() - desc_pos < body_len)
+        return std::nullopt;
+
+    const auto body = payload.substr(desc_pos, body_len);
+    eapol_m2 m;
+    m.key_info = key_info;
+
+    for (const size_t mic_len : mic_lens) {
+        const size_t len_pos = mic_off + mic_len;
+
+        if (body.size() < len_pos + key_data_len_len)
+            continue;
+
+        const size_t key_data_len = detail::be16(body, len_pos);
+
+        if (body.size() - len_pos - key_data_len_len != key_data_len)
+            continue;
+
+        m.key_data[m.fits++] = body.substr(len_pos + key_data_len_len);
+    }
+
+    if (m.fits == 0)
+        return std::nullopt;
+
+    return m;
+}
+
+// MULTIAKMASSOC for message 2: every whole RSN element in the key data of every MIC size that
+// fits, as an AP may keep any of them; the worst one is reported
+struct m2_multi_akm {
+    multi_akm_check check;
+    // The RSN element reported, and how many whole RSN elements its key data holds
+    rsn_summary rsn;
+    uint8_t rsn_elements = 0;
+};
+
+inline m2_multi_akm check_m2_multi_akm(const eapol_m2& m) {
+    m2_multi_akm r;
+
+    for (size_t k = 0; k < m.fits && k < m.key_data.size(); k++) {
+        const auto kd = m.key_data[k];
+        uint8_t count = 0;
+        bool worse = false;
+        size_t pos = 0;
+
+        while (pos + 2 <= kd.size()) {
+            const auto tag = detail::u8(kd, pos);
+            const auto len = detail::u8(kd, pos + 1);
+
+            if (pos + 2 + len > kd.size())
+                break;
+
+            if (tag == element_rsn) {
+                if (count < UINT8_MAX)
+                    count++;
+
+                const auto s = summarize_rsn(kd.substr(pos + 2, len));
+                const auto c = check_multi_akm(s);
+
+                if (c.severity > r.check.severity) {
+                    r.check = c;
+                    r.rsn = s;
+                    worse = true;
+                }
+            }
+
+            pos += 2 + len;
+        }
+
+        if (worse)
+            r.rsn_elements = count;
+    }
+
+    return r;
+}
+
+// A slot once per minute for MULTIAKMASSOC's low severity, so harmless lists can't use up the
+// budget a DPP, OWE or SAE list needs.  minute: a monotonic minute count, never 0 (last
+// starts at 0).  Nothing else is ordered by it, so relaxed
+inline bool claim_minute_slot(std::atomic<uint64_t>& last, uint64_t minute) {
+    auto seen = last.load(std::memory_order_relaxed);
+    return seen != minute && last.compare_exchange_strong(seen, minute, std::memory_order_relaxed);
 }
 
 // Data frame fragments mt_wifi reassembles without checking
