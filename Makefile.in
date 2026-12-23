@@ -327,6 +327,11 @@ TEST_DOT11_ASSOCIDS = test/dot11_mtwifi/associds_test
 TEST_DOT11_ASSOCIDS_O = \
 	test/dot11_mtwifi/associds_test.cc.o
 
+# The OWE public key curve check tests; built on request
+TEST_DOT11_OWE_POINT = test/dot11_mtwifi/owe_point_test
+TEST_DOT11_OWE_POINT_O = \
+	test/dot11_mtwifi/owe_point_test.cc.o dot11_owe_point.cc.o
+
 # The UTF-8 validation tests; built on request
 TEST_UTIL_UTF8 = test/util_utf8/utf8_test
 TEST_UTIL_UTF8_O = \
@@ -953,7 +958,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	plugintracker.cc.o alertracker.cc.o alert_config.cc.o timetracker.cc.o \
 	devicetracker.cc.o devicetracker_httpd.cc.o \
 	kis_dlt.cc.o kis_dlt_ppi.cc.o kis_dlt_radiotap.cc.o kis_dlt_btle_radio.cc.o \
-	dot11_phy_rate.cc.o dot11_rate_history.cc.o \
+	dot11_phy_rate.cc.o dot11_rate_history.cc.o dot11_owe_point.cc.o \
 	kis_dlt_loratap.cc.o \
 	kaitaistream.cc.o \
 	$(PARSERS) \
@@ -1076,6 +1081,9 @@ $(TEST_DOT11_PENDING_ALERT):	$(TEST_DOT11_PENDING_ALERT_O)
 
 $(TEST_DOT11_ASSOCIDS):	$(TEST_DOT11_ASSOCIDS_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DOT11_ASSOCIDS) $(TEST_DOT11_ASSOCIDS_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DOT11_OWE_POINT):	$(TEST_DOT11_OWE_POINT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_OWE_POINT) $(TEST_DOT11_OWE_POINT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_UTIL_UTF8):	$(TEST_UTIL_UTF8_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UTIL_UTF8) $(TEST_UTIL_UTF8_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -2078,7 +2086,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/dot11_cut_frames/*.o $(TEST_DOT11_CUT_FRAME)
 	@-rm -f test/dot11_channel/*.o $(TEST_DOT11_CHANNEL)
 	@-rm -f test/dot11_crypt_change/*.o $(TEST_DOT11_CRYPT_CHANGE)
-	@-rm -f test/dot11_mtwifi/*.o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_ASSOCIDS)
+	@-rm -f test/dot11_mtwifi/*.o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_ASSOCIDS) $(TEST_DOT11_OWE_POINT)
 	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT) $(TEST_DEVICE_RULES_NUMBER_TEXT)
 	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
 	@-rm -f test/device_periodic/*.o $(TEST_DEVICE_PERIODIC)

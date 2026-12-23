@@ -611,6 +611,10 @@ struct ie_walk {
     // A whole RSN element after the first names SAE or OWE or requires MFP
     bool later_rsn_wpa3 = false;
     std::optional<std::string_view> owe_dh;
+    // Whole OWE Diffie-Hellman parameter elements, saturating; for_each_owe_dh visits them all
+    uint8_t owe_dh_count = 0;
+    // The whole elements the walk read, from the start
+    std::string_view walked;
     // The length of the first HT Operation element that isn't 22 bytes
     std::optional<uint8_t> bad_ht_op_len;
     // Elements found before the walk ended
@@ -626,10 +630,16 @@ inline ie_walk walk_ies(std::string_view ies, ie_walk_end end = ie_walk_end::bod
         const auto tag = detail::u8(ies, pos);
         const auto len = detail::u8(ies, pos + 1);
 
-        if (pos + 2 + len > ies.size())
+        if (pos + 2 + len > ies.size()) {
+            r.walked = ies.substr(0, pos);
             return r;
+        }
 
         const auto body = ies.substr(pos + 2, len);
+        const bool owe_dh = tag == element_extension && len >= 1 && detail::u8(body, 0) == extension_owe_dh;
+
+        if (owe_dh && r.owe_dh_count < UINT8_MAX)
+            r.owe_dh_count++;
 
         if (tag == element_rsn && r.rsn_count < UINT8_MAX && (r.rsn_count == 0 || len >= rsn_version_len))
             r.rsn_count++;
@@ -639,8 +649,7 @@ inline ie_walk walk_ies(std::string_view ies, ie_walk_end end = ie_walk_end::bod
         } else if (tag == element_rsn) {
             r.rsn = body;
             fils = end == ie_walk_end::fils_session && rsn_has_fils_akm(body);
-        } else if (tag == element_extension && len >= 1 && detail::u8(body, 0) == extension_owe_dh &&
-                !r.owe_dh.has_value())
+        } else if (owe_dh && !r.owe_dh.has_value())
             r.owe_dh = body;
         else if (tag == element_ht_operation && len != ht_operation_len && !r.bad_ht_op_len.has_value())
             r.bad_ht_op_len = len;
@@ -653,12 +662,37 @@ inline ie_walk walk_ies(std::string_view ies, ie_walk_end end = ie_walk_end::bod
 
         if (fils && tag == element_extension && len >= 1 && detail::u8(body, 0) == extension_fils_session) {
             r.clean = true;
+            r.walked = ies.substr(0, pos);
             return r;
         }
     }
 
     r.clean = pos == ies.size();
+    r.walked = ies.substr(0, pos);
     return r;
+}
+
+// Calls f with the body (from the extension id on) of every OWE Diffie-Hellman parameter
+// element the walk found whole, in order
+template <typename F>
+void for_each_owe_dh(const ie_walk& w, F&& f) {
+    const auto ies = w.walked;
+    size_t pos = 0;
+
+    while (pos + 2 <= ies.size()) {
+        const auto tag = detail::u8(ies, pos);
+        const auto len = detail::u8(ies, pos + 1);
+
+        if (pos + 2 + len > ies.size())
+            return;
+
+        const auto body = ies.substr(pos + 2, len);
+
+        if (tag == element_extension && len >= 1 && detail::u8(body, 0) == extension_owe_dh)
+            f(body);
+
+        pos += 2 + len;
+    }
 }
 
 // RSN element counts that claim more suites or PMKIDs than the element holds
@@ -1359,6 +1393,43 @@ inline owe_dh_check check_owe_dh(std::string_view body) {
     } else if (r.key_len > owe_dh_key_len_max) {
         r.fault = owe_dh_fault::unknown_group_long;
     }
+
+    return r;
+}
+
+// The whole OWE Diffie-Hellman elements of a request, for MTWIFIIELEN and OWEDHBADPOINT: the
+// first length fault, and the first and the last key of a known group's size (only the first
+// when there's one), which are the keys the curve check reads
+struct owe_dh_key {
+    uint16_t group = 0;
+    // The public key, after the group
+    std::string_view key;
+};
+
+struct owe_dh_scan {
+    std::optional<owe_dh_check> len_fault;
+    std::array<owe_dh_key, 2> keys;
+    size_t key_count = 0;
+};
+
+inline owe_dh_scan scan_owe_dh(const ie_walk& w) {
+    owe_dh_scan r;
+
+    for_each_owe_dh(w, [&r](std::string_view body) {
+        const auto c = check_owe_dh(body);
+
+        if (c.fault != owe_dh_fault::none) {
+            if (!r.len_fault.has_value())
+                r.len_fault = c;
+            return;
+        }
+
+        if (!owe_group_key_len(c.group).has_value())
+            return;
+
+        r.keys[r.key_count == 0 ? 0 : 1] = owe_dh_key{c.group, body.substr(3)};
+        r.key_count = r.key_count == 0 ? 1 : 2;
+    });
 
     return r;
 }

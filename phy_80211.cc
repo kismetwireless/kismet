@@ -228,6 +228,9 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     pack_comp_json =
         packetchain->register_packet_component("JSON");
 
+    pack_comp_datasrc =
+        packetchain->register_packet_component("KISDATASRC");
+
     // Every Wi-Fi device is of type "Wi-Fi", shown by what it does
     devtype_adhoc = devicetracker->get_cached_display_type("Wi-Fi Ad-Hoc", "Wi-Fi");
     devtype_ap = devicetracker->get_cached_display_type("Wi-Fi AP", "Wi-Fi");
@@ -598,8 +601,9 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "MediaTek's proprietary mt_wifi access point driver, as published in the "
                 "SAEnguine research (https://subjective.work/blog/saenguine/en.html): RSN "
                 "elements whose cipher, AKM or PMKID counts exceed the element, (re)association "
-                "requests with more than one RSN element, and OWE "
-                "Diffie-Hellman elements whose key doesn't match its group.  Likely an exploit "
+                "requests with more than one RSN element or more than one OWE Diffie-Hellman "
+                "element, and OWE Diffie-Hellman elements whose key doesn't match its group.  "
+                "Likely an exploit "
                 "attempt, not proven.",
                 phyid);
     alert_mtwifi_frag_ref =
@@ -682,6 +686,21 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "management frame protection capability (the zero-PMK primer of the SAEnguine "
                 "research, https://subjective.work/blog/saenguine/en.html), as an exploit attempt, "
                 "not proven; low severity for any other list.",
+                phyid);
+    alert_owedhbadpoint_ref =
+        alertracker->activate_configured_alert("OWEDHBADPOINT",
+                "EXPLOIT", kis_alert_severity::high,
+                "A station sent an association or reassociation request whose OWE Diffie-Hellman "
+                "public key (group 19, 20 or 21) has an x coordinate with no point on the curve, or "
+                "is malformed with an x coordinate not below the field prime.  For a key with no "
+                "point, MediaTek's proprietary mt_wifi access point driver searches for the missing "
+                "y coordinate in an endless loop: the access point stops answering but keeps "
+                "beaconing, and needs a power cycle, as published in the PiSKuit research "
+                "(https://subjective.work/blog/piskuit/en.html).  The first and last key in the "
+                "request are checked against the curve, for at most dot11.ids.owe_point_checks "
+                "requests a second per capture source; keys not below the field prime are always "
+                "reported unless that option is 0, and a request with more than one key raises "
+                "MTWIFIIELEN.  Likely an exploit attempt, not proven.",
                 phyid);
     alert_clientremoval_ref =
         alertracker->activate_configured_alert("CLIENTREMOVAL",
@@ -1073,6 +1092,23 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     dhcp_names = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.dhcp_names", true);
 
     ids_unprot_data = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.ids.unprot_data", false);
+
+    owe_point_checks = Globalreg::globalreg->kismet_config->fetch_opt_uint("dot11.ids.owe_point_checks",
+            owe_point_checks_default);
+
+    if (owe_point_checks > owe_point_checks_max) {
+        _MSG_ERROR("dot11.ids.owe_point_checks must be at most {}; using {}", owe_point_checks_max,
+                owe_point_checks_max);
+        owe_point_checks = owe_point_checks_max;
+    }
+
+    if (owe_point_checks == 0)
+        _MSG_INFO("Not checking OWE public keys against their curve (dot11.ids.owe_point_checks=0); "
+                "the OWEDHBADPOINT alert is off.");
+
+    // Rates are fixed when the alert is activated, and nothing has been sent yet, so this only
+    // fails when the alert is missing or limited to 0
+    owe_point_alert_live = alertracker->potential_alert(alert_owedhbadpoint_ref) != 0;
 
     infer_clients = track_control &&
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.infer_clients.enabled", false);
@@ -8660,10 +8696,34 @@ int kis_80211_phy::timetracker_event(int eventid) {
                     drops - pending_alert_drops_logged, dot11_pending_alert::max_entries);
             pending_alert_drops_logged = drops;
         }
+
+        log_owe_point_skips();
     }
 
     // Loop
     return 1;
+}
+
+void kis_80211_phy::log_owe_point_skips() {
+    if (owe_point_checks == 0 || !owe_point_alert_live)
+        return;
+
+    const auto skips = owe_point_budgets.skipped_since_last();
+
+    if (skips.empty())
+        return;
+
+    std::vector<std::string> labels;
+    labels.reserve(skips.size());
+
+    {
+        kis_lock_guard<kis_mutex> lk(owe_point_labels_mutex, "kis_80211_phy log_owe_point_skips");
+        for (const auto& s : skips)
+            labels.push_back(owe_point_labels[s.slot]);
+    }
+
+    for (size_t i = 0; i < skips.size(); i++)
+        _MSG_ERROR("{}", dot11_ids::owe_point_skip_text(skips[i], labels[i], owe_point_checks));
 }
 
 void kis_80211_phy::load_phy_storage(shared_tracker_element in_storage, shared_tracker_element in_device) {

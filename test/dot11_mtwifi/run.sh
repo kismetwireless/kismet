@@ -4,7 +4,8 @@
 # single-frame alerts (UNPROTROBUSTACTION among them), and the SAEnguine association request
 # alerts (WPSASSOCBYPASS, OWEASSOCCRASH, SAEASSOCNOMFP) and authentication alert (CLIENTREMOVAL),
 # and the data and spectrum management alerts (FOURADDREAPOL, UNPROTDATARSN, RADARREPORT), and the
-# PiSKuit several-AKM alert (MULTIAKMASSOC) on association requests and message 2.
+# PiSKuit several-AKM alert (MULTIAKMASSOC) on association requests and message 2, and the
+# PiSKuit OWE public key alert (OWEDHBADPOINT).
 # Each scenario runs in its own Kismet instance; every JSON
 # reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
 #
@@ -38,8 +39,9 @@ VICTIM=02:00:5E:10:00:11
 STA_MLD=02:00:5E:10:00:23
 WIRED_PC=02:00:5E:10:00:25
 
-# Expected alerts per scenario as HEADER=count or HEADER=count/severity; every checked header
-# not listed must stay at 0.  tx=N checks the client's max_tx_power.
+# Expected alerts per scenario as HEADER=count or HEADER=count/severity, where count may be a
+# range lo-hi; every checked header not listed must stay at 0.  tx=N checks the client's
+# max_tx_power.
 expect() {
     case "$1" in
         assoc_mfpc_bss)     echo "NOCLIENTMFP=1 tx=20" ;;  # client without MFP, BSS MFP capable
@@ -336,6 +338,46 @@ expect() {
         multiakm_m4)                echo "" ;;
         multiakm_m2_not_to_ap)      echo "" ;;
         multiakm_m2_cut)            echo "" ;;
+
+        # OWEDHBADPOINT (PiSKuit PoC 10 --akm owe-badx)
+        owe_badx_psk)               echo "OWEDHBADPOINT=1/15 MULTIAKMASSOC=1/15" \
+                                         "must=public_key_for_group_19_whose_x_coordinate_has_no_point_on_the_curve" \
+                                         "must=keeps_beaconing,_and_needs_a_power_cycle" \
+                                         "must=runs_an_OWE_exchange_on_a_password_network" ;;
+        owe_badx_owe_only)          echo "OWEDHBADPOINT=1/15 must=Association_request_from" ;;
+        owe_badx_reassoc)           echo "OWEDHBADPOINT=1/15 must=Reassociation_request_from" ;;
+        owe_badx_p384)              echo "OWEDHBADPOINT=1/15 must=for_group_20_whose_x_coordinate_has_no_point" ;;
+        owe_badx_p521)              echo "OWEDHBADPOINT=1/15 must=for_group_21_whose_x_coordinate_has_no_point" ;;
+        owe_x_ge_p)                 echo "OWEDHBADPOINT=1/15" \
+                                         "must=carries_a_malformed_OWE_Diffie-Hellman_public_key_for_group_19:_its_x_coordinate_is_not_below" ;;
+        owe_x_ge_p_p521)            echo "OWEDHBADPOINT=1/15 must=is_not_below_the_field_prime" ;;
+        owe_badx_tail)              echo "OWEDHBADPOINT=1/15" ;;
+        owe_badx_radiotap)          echo "OWEDHBADPOINT=1/15 must=did_not_report_whether_the_frame's_FCS_was_valid" ;;
+        owe_badx_cut_after)         echo "OWEDHBADPOINT=1/15" ;;  # the element is whole
+        owe_badx_budget)            echo "OWEDHBADPOINT=2-4/15" ;;  # 2 checks a second, 20 keys
+        # A request with more than one OWE element raises MTWIFIIELEN once, with any length fault
+        owe_dup_badx_second)        echo "OWEDHBADPOINT=1/15 MTWIFIIELEN=1/15" \
+                                         "must=for_group_19_whose_x_coordinate_has_no_point" \
+                                         "must=carries_2_OWE_Diffie-Hellman_parameter_elements,_where_a_station_sends_one." ;;
+        owe_dup_long_second)        echo "MTWIFIIELEN=1/15 must=public_key_of_197_bytes_is_the_wrong_size" \
+                                         "must=It_carries_2_OWE_Diffie-Hellman_parameter_elements,_where" ;;
+        owe_dup_badx_both)          echo "OWEDHBADPOINT=1/15 MTWIFIIELEN=1/15 must=for_group_19_whose" ;;  # one a frame
+        owe_dup_long_then_badx)     echo "MTWIFIIELEN=1/15 OWEDHBADPOINT=1/15" ;;
+        owe_dup_badx_middle)        echo "MTWIFIIELEN=1/15" ;;  # only the first and last key are curve checked
+        # 100 requests of 59 valid keys each, then a bad key: one budget unit a request
+        owe_multi_flood)            echo "OWEDHBADPOINT=1/15 MTWIFIIELEN=1-10/15 must=carries_59_OWE" ;;
+        owe_multi_flood_hi)         echo "OWEDHBADPOINT=1/15 MTWIFIIELEN=1-10/15" ;;
+        owe_two_sources)            echo "OWEDHBADPOINT=1/15" ;;  # a flood on one source, the bad key on another
+        owe_valid_flood)            echo "" ;;
+        owe_valid_g19)              echo "" ;;
+        owe_valid_g20)              echo "" ;;
+        owe_valid_g21)              echo "" ;;
+        owe_valid_psk_owe)          echo "MULTIAKMASSOC=1/15" ;;
+        owe_badx_cut)               echo "" ;;     # cut inside the element
+        owe_badx_off)               echo "" ;;     # dot11.ids.owe_point_checks=0
+        owe_badx_badfcs)            echo "" ;;     # failed FCS check
+        owe_badx_group22)           echo "" ;;
+        owe_badx_assoc_resp)        echo "" ;;
         *)                          echo "unknown" ;;
     esac
 }
@@ -398,7 +440,12 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        multiakm_dpp multiakm_dpp_pmf multiakm_dpp_reassoc multiakm_owe_nodh multiakm_owe_mfpc multiakm_owe_dh
        multiakm_sae_primer multiakm_generic multiakm_m2_only multiakm_m2_qos multiakm_m2_secure
        multiakm_m2_two_rsn multiakm_m2_two_mics multiakm_assoc_and_m2 multiakm_low_flood multiakm_dpp_single
-       multiakm_m2_from_ap multiakm_m2_protected multiakm_m4 multiakm_m2_not_to_ap multiakm_m2_cut"
+       multiakm_m2_from_ap multiakm_m2_protected multiakm_m4 multiakm_m2_not_to_ap multiakm_m2_cut
+       owe_badx_psk owe_badx_owe_only owe_badx_reassoc owe_badx_p384 owe_badx_p521 owe_x_ge_p owe_x_ge_p_p521
+       owe_badx_tail owe_badx_radiotap owe_badx_cut_after owe_badx_budget owe_valid_flood owe_valid_g19 owe_valid_g20
+       owe_valid_g21 owe_valid_psk_owe owe_badx_cut owe_badx_off owe_badx_badfcs owe_badx_group22
+       owe_badx_assoc_resp owe_dup_badx_second owe_dup_long_second owe_dup_badx_both owe_dup_long_then_badx
+       owe_two_sources owe_dup_badx_middle owe_multi_flood owe_multi_flood_hi"
 
 extra() {
     [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
@@ -417,6 +464,14 @@ extra() {
         *_noowe)
             printf "alerts.rate.oweassoccrash.limit=0/min\n"
             printf "alerts.rate.oweassoccrash.burst=0/sec\n" ;;
+        owe_badx_off)
+            printf "dot11.ids.owe_point_checks=0\n" ;;
+        owe_badx_budget|owe_valid_flood|owe_two_sources)
+            printf "dot11.ids.owe_point_checks=2\n"
+            printf "alerts.rate.owedhbadpoint.limit=100/min\n"
+            printf "alerts.rate.owedhbadpoint.burst=100/sec\n" ;;
+        owe_multi_flood_hi)
+            printf "dot11.ids.owe_point_checks=100000\n" ;;
         *_owe_rl)
             printf "alerts.rate.oweassoccrash.limit=1/min\n"
             printf "alerts.rate.oweassoccrash.burst=10/sec\n"
@@ -436,11 +491,18 @@ for sc in ${@:-$ORDER}; do
     # earlier frame (a client seen first) handled before the one they check
     realtime=false
     case "$sc" in
-        fouraddr_eapol_spoof|fouraddr_eapol_mlo) realtime=true ;;
+        fouraddr_eapol_spoof|fouraddr_eapol_mlo|owe_two_sources) realtime=true ;;
     esac
 
     mkdir -p "$WORK/$sc/home"
     python3 -I "$HERE/mtwifi_pcaps.py" "$sc" "$WORK/$sc" > /dev/null || { echo "FAIL $sc: no pcap"; fail=1; continue; }
+
+    # A second capture source, for the scenarios the generator writes one for
+    sources=("-c" "$WORK/$sc/$sc.pcap:type=pcapfile,realtime=$realtime")
+    if [ -f "$WORK/$sc/$sc-b.pcap" ]; then
+        sources+=("-c" "$WORK/$sc/$sc-b.pcap:type=pcapfile,realtime=$realtime")
+    fi
+    nsources=$(( ${#sources[@]} / 2 ))
 
     # Scenario lines first: the first copy of a key in an override file wins
     { extra "$sc"
@@ -449,13 +511,13 @@ for sc in ${@:-$ORDER}; do
 
     (cd "$K" && KISMET_LOCK_ORDER_ABORT=1 exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/$sc/home" \
         --confdir "$K/conf" --datadir "$K" --no-ncurses --override "$WORK/$sc/override.conf" \
-        -c "$WORK/$sc/$sc.pcap:type=pcapfile,realtime=$realtime" > "$WORK/$sc/kismet.log" 2>&1 < /dev/null) &
+        "${sources[@]}" > "$WORK/$sc/kismet.log" 2>&1 < /dev/null) &
     pid=$!
 
     done_reading=0
     for i in $(seq 1 240); do
         kill -0 $pid 2>/dev/null || break
-        if grep -q "end of pcapfile reached" "$WORK/$sc/kismet.log"; then
+        if [ "$(grep -c "end of pcapfile reached" "$WORK/$sc/kismet.log")" -ge "$nsources" ]; then
             done_reading=1
             break
         fi
@@ -481,15 +543,15 @@ d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
            "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH",
            "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
-           "RADARREPORT", "MULTIAKMASSOC"]
+           "RADARREPORT", "MULTIAKMASSOC", "OWEDHBADPOINT"]
 # Headers raised for the client's frames to the AP
 addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH",
              "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
-             "RADARREPORT", "MULTIAKMASSOC")
+             "RADARREPORT", "MULTIAKMASSOC", "OWEDHBADPOINT")
 # Text every raise of the header carries
 texts = {"NOCLIENTMFP": "does not support management frame protection",
-         "BADFIXLENIE": "HT Operation", "MULTIAKMASSOC": "PiSKuit"}
-counts = {h: (0, None) for h in checked}
+         "BADFIXLENIE": "HT Operation", "MULTIAKMASSOC": "PiSKuit", "OWEDHBADPOINT": "PiSKuit"}
+counts = {h: (0, 0, None) for h in checked}
 tx_want = None
 # The other address every checked alert names
 other_want = None
@@ -510,13 +572,14 @@ for w in want:
         distinct = re.compile(v.replace("_", " "))
     else:
         n, _, sev = v.partition("/")
-        counts[k] = (int(n), int(sev) if sev else None)
+        lo, _, hi = n.partition("-")
+        counts[k] = (int(lo), int(hi or lo), int(sev) if sev else None)
 alerts = load(d + "/alerts.json")
 bad = []
 for h in checked:
     mine = [a for a in alerts if a["kismet.alert.header"] == h]
-    n, sev = counts[h]
-    if len(mine) != n:
+    lo, hi, sev = counts[h]
+    if not lo <= len(mine) <= hi:
         bad.append("%s:%d" % (h, len(mine)))
     for a in mine:
         if sev is not None and a["kismet.alert.severity"] != sev:

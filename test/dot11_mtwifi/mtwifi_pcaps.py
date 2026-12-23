@@ -4,7 +4,7 @@
 # MTWIFIACTIONLEN, MTWIFIIELEN, MTWIFIFRAG, UNPROTROBUSTACTION, and the BADFIXLENIE and LONGSSID
 # extensions), and the SAEnguine association request checks (WPSASSOCBYPASS, OWEASSOCCRASH,
 # SAEASSOCNOMFP) and authentication check (CLIENTREMOVAL), and FOURADDREAPOL, UNPROTDATARSN and
-# RADARREPORT, and the PiSKuit MULTIAKMASSOC.
+# RADARREPORT, and the PiSKuit MULTIAKMASSOC and OWEDHBADPOINT.
 # Raw 802.11 (DLT 105) without FCS, or radiotap (DLT 127) for the FCS scenarios.  Written
 # from the frame layouts in 802.11-2020, not from the published proof of concept (except
 # WPS_LONG, which keeps the published element's bytes).
@@ -616,8 +616,104 @@ def build_multi_akm(name, t):
                       cut(data_to_ap(t, eapol_key(0x0108, key_data=PSK_DPP)), 3)]
     return None
 
+# OWEDHBADPOINT: the primes and generator x coordinates of P-256, P-384 and P-521 (FIPS 186-4
+# D.1.2), and the x-only key sizes (RFC 8110 4.4)
+OWE_CURVES = {
+    19: (32, 2**256 - 2**224 + 2**192 + 2**96 - 1,
+         0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296),
+    20: (48, 2**384 - 2**128 - 2**96 + 2**32 - 1,
+         0xaa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7),
+    21: (66, 2**521 - 1,
+         0xc6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66),
+}
+
+# An OWE Diffie-Hellman element with this x; the smallest x >= 5 with no point is 7 on P-256
+# (PoC 10 --akm owe-badx) and 5 on P-384 and P-521
+def owe_dh_x(group, x, size=None):
+    size = size or OWE_CURVES[group][0]
+    return ie(255, bytes([32]) + struct.pack("<H", group) + x.to_bytes(size, "big"))
+
+OWE_BADX = owe_dh_x(19, 7)
+OWE_REQ = rsn_akms([AKM_OWE], MFPC)
+
+def owe_gx(group): return owe_dh_x(group, OWE_CURVES[group][2])
+
+def build_owe_point(name, t):
+    psk = adv_beacons(SSID, PSK_NOMFP_BSS)
+    owe = adv_beacons(SSID, OWE_BSS)
+    open_auth = auth(t - 2 * MS, 0, 1, b"")
+    # Positive
+    if name == "owe_badx_psk":
+        # PoC 10 --akm owe-badx: {PSK, OWE} to a password network
+        return psk + [open_auth, assoc_with(t, PSK_OWE + OWE_BADX)]
+    if name == "owe_badx_owe_only":
+        return owe + [open_auth, assoc_with(t, OWE_REQ + OWE_BADX)]
+    if name == "owe_badx_reassoc":
+        return owe + [assoc_with(t, OWE_REQ + OWE_BADX, reassoc=True)]
+    if name == "owe_badx_p384":
+        return owe + [assoc_with(t, OWE_REQ + owe_dh_x(20, 5))]
+    if name == "owe_badx_p521":
+        return owe + [assoc_with(t, OWE_REQ + owe_dh_x(21, 5))]
+    if name == "owe_x_ge_p":
+        return owe + [assoc_with(t, OWE_REQ + owe_dh_x(19, OWE_CURVES[19][1]))]
+    if name == "owe_x_ge_p_p521":
+        return owe + [assoc_with(t, OWE_REQ + owe_dh_x(21, OWE_CURVES[21][1] + 1))]
+    if name == "owe_badx_tail":
+        # a stray byte after the element
+        return owe + [assoc_with(t, OWE_REQ + OWE_BADX + b"\xdd")]
+    if name == "owe_badx_cut_after":
+        # cut in an element after the whole Diffie-Hellman element
+        return owe + [cut(assoc_with(t, OWE_REQ + OWE_BADX + EXT_CAPS), 3)]
+    # Every element is checked, not only the first; one alert of each kind a frame
+    if name == "owe_dup_badx_second":
+        return owe + [assoc_with(t, OWE_REQ + owe_gx(19) + OWE_BADX)]
+    if name == "owe_dup_long_second":
+        return owe + [assoc_with(t, OWE_REQ + owe_gx(19) + owe_dh_x(19, 7, 197))]
+    if name == "owe_dup_badx_both":
+        return owe + [assoc_with(t, OWE_REQ + OWE_BADX + owe_dh_x(20, 5))]
+    if name == "owe_dup_badx_middle":
+        return owe + [assoc_with(t, OWE_REQ + owe_gx(19) + OWE_BADX + owe_gx(19))]
+    if name in ("owe_multi_flood", "owe_multi_flood_hi"):
+        # from the audit's probe: 59 elements a request once used 59 checks of the budget
+        return owe + [assoc_with(t + i * MS, OWE_REQ + owe_gx(19) * 59) for i in range(100)] + \
+            [assoc_with(t + 100 * MS, OWE_REQ + OWE_BADX)]
+    if name == "owe_dup_long_then_badx":
+        return owe + [assoc_with(t, OWE_REQ + owe_dh_x(19, 7, 197) + OWE_BADX)]
+    if name == "owe_two_sources":
+        # source A: valid keys every 2 ms for 3 s, far over run.sh's 2 checks a second; source B
+        # (owe_two_sources_b, run.sh adds it): one bad key in the middle of the flood
+        return owe + [assoc_with(500 * MS + i * 2 * MS, OWE_REQ + owe_gx(19)) for i in range(1500)]
+    if name == "owe_two_sources_b":
+        return owe + [assoc_with(t, OWE_REQ + OWE_BADX)]
+    if name in ("owe_badx_budget", "owe_valid_flood"):
+        # run.sh allows 2 checks a second
+        dh = OWE_BADX if name == "owe_badx_budget" else owe_gx(19)
+        return owe + [assoc_with(t + i * MS, OWE_REQ + dh) for i in range(20)]
+    # Negative
+    if name in ("owe_valid_g19", "owe_valid_g20", "owe_valid_g21"):
+        return owe + [open_auth, assoc_with(t, OWE_REQ + owe_gx(int(name[-2:])))]
+    if name == "owe_valid_psk_owe":
+        # a valid key among several AKMs is MULTIAKMASSOC's only
+        return psk + [open_auth, assoc_with(t, PSK_OWE + owe_gx(19))]
+    if name == "owe_badx_cut":
+        # cut inside the Diffie-Hellman element: no whole key to check
+        return owe + [cut(assoc_with(t, OWE_REQ + OWE_BADX), 3)]
+    # the plain request, run with the check off, with radiotap saying the FCS check failed, and
+    # (raising it) with radiotap saying nothing about the FCS
+    if name in ("owe_badx_off", "owe_badx_badfcs", "owe_badx_radiotap"):
+        return owe + [assoc_with(t, OWE_REQ + OWE_BADX)]
+    if name == "owe_badx_group22":
+        # an unknown group of a known key size isn't checked
+        return owe + [assoc_with(t, OWE_REQ + owe_dh_x(22, 7, 32))]
+    if name == "owe_badx_assoc_resp":
+        # the AP's own element in its association response
+        body = struct.pack("<HHH", CAPABILITY, 0, 0xc001) + RATES + OWE_REQ + OWE_BADX
+        return owe + [(t, hdr(0x10, CLIENT, AP, AP) + body)]
+    return None
+
 # The scenarios whose frames get a radiotap header, and its flags (0x40: failed FCS check)
-RADIOTAP_FLAGS = {"wnm_26_badfcs": 0x40, "wnm_26_radiotap": 0x00}
+RADIOTAP_FLAGS = {"wnm_26_badfcs": 0x40, "wnm_26_radiotap": 0x00, "owe_badx_badfcs": 0x40,
+                  "owe_badx_radiotap": 0x00}
 
 # UNPROTROBUSTACTION: robust categories with the error bit (bit 7) set.  The neighbor report
 # request is the layout PoC 09 sends: category, action 4, dialog token, the network's SSID element
@@ -918,7 +1014,7 @@ def build(name):
     if name == "wnm_26_cut":
         # captured 26 bytes of a 40 byte frame: can't be judged short
         return beacons(SSID, 0) + [action(t, bytes([10, 26])) + (40,)]
-    if name in RADIOTAP_FLAGS:
+    if name in ("wnm_26_badfcs", "wnm_26_radiotap"):
         return [action(t, bytes([10, 26]))]
     if name == "btm_short":
         return beacons(SSID, 0) + [action(t, bytes([10, 6, 1]))]
@@ -998,7 +1094,8 @@ def build(name):
         return beacons(SSID, 0) + [data_to_ap(t, b"\x01\x00\x00\x20\x00\x00\x00\x00" + b"c" * 40,
                                               flags=MORE_FRAG | PROTECTED)]
 
-    for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp, build_phase5, build_multi_akm):
+    for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp, build_phase5, build_multi_akm,
+                    build_owe_point):
         frames = builder(name, t)
         if frames is not None:
             return frames
@@ -1008,10 +1105,15 @@ def build(name):
 def radiotap(flags):
     return struct.pack("<BBHIB", 0, 0, 9, 0x02, flags)
 
-def write(name, outdir):
+# Scenarios replayed from two capture sources, and the frames of the second
+SECOND_SOURCE = {"owe_two_sources": "owe_two_sources_b"}
+
+def write(name, outdir, path=None):
+    if path is None and name in SECOND_SOURCE:
+        write(SECOND_SOURCE[name], outdir, "%s/%s-b.pcap" % (outdir, name))
     frames = sorted(build(name), key=lambda f: f[0])
     rt = RADIOTAP_FLAGS.get(name)
-    with open("%s/%s.pcap" % (outdir, name), "wb") as f:
+    with open(path or "%s/%s.pcap" % (outdir, name), "wb") as f:
         f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535,
                             DLT_IEEE802_11 if rt is None else DLT_RADIOTAP))
         for frame in frames:

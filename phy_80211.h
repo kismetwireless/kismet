@@ -29,6 +29,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
@@ -66,6 +67,8 @@
 #include "kis_net_beast_httpd.h"
 #include "phy_80211_components.h"
 #include "phy_80211_directed_beacon.h"
+#include "censor.h"
+#include "dot11_owe_point.h"
 #include "phy_80211_associds.h"
 #include "phy_80211_pending_alert.h"
 #include "phy_80211_its_tracked.h"
@@ -1005,6 +1008,21 @@ protected:
     // walk: the frame's elements, whose views point into the packet
     void check_ids_elements(kis_packet *in_pack, dot11_packinfo *packinfo,
             const dot11_ids::ie_walk& walk, ids_ie_frame kind);
+    struct owe_point_verdict {
+        uint16_t group;
+        dot11_ids::owe_point_fault fault;
+    };
+    // OWEDHBADPOINT's verdict on up to two keys of one (re)association request (from
+    // dot11_ids::scan_owe_dh): the first fault, or nothing when the keys are fine or weren't
+    // checked.  The curve checks take one unit of the capture source's budget of
+    // owe_point_checks requests a wall second; no device lock held
+    std::optional<owe_point_verdict> owe_dh_point_verdict(const kis_packet *in_pack,
+            std::span<const dot11_ids::owe_dh_key> keys);
+    // The checks each source's budget skipped since the last call; pending alert timer only
+    void log_owe_point_skips();
+    // several: text naming the element count, when the frame carries more than one
+    void raise_owe_dh_point(kis_packet *in_pack, const dot11_packinfo *packinfo, uint16_t group,
+            dot11_ids::owe_point_fault fault, std::string_view frame_name, const censor::marked_string& several);
     // MULTIAKMASSOC once check_multi_akm found a several-AKM list, for the RSN element of a
     // (re)association request (owe_dh: whether it carries an OWE Diffie-Hellman element, when
     // that's known) or the key data of message 2 (m2, with its key information); takes the
@@ -1073,7 +1091,7 @@ protected:
     int pack_comp_80211, pack_comp_basicdata, pack_comp_mangleframe,
         pack_comp_checksum, pack_comp_linkframe,
         pack_comp_decap, pack_comp_datapayload, pack_comp_json,
-        pack_comp_remoteid;
+        pack_comp_remoteid, pack_comp_datasrc;
 
     // Do we do any data dissection or do we hide it all (legal safety
     // cutout)
@@ -1117,7 +1135,7 @@ protected:
     // SAEnguine association request alerts
     int alert_wpsassocbypass_ref, alert_oweassoccrash_ref, alert_saeassocnomfp_ref;
     // PiSKuit association request alerts
-    int alert_multiakmassoc_ref;
+    int alert_multiakmassoc_ref, alert_owedhbadpoint_ref;
     // SAEnguine authentication alert
     int alert_clientremoval_ref;
     // SAEnguine data and spectrum management alerts
@@ -1289,6 +1307,22 @@ protected:
     std::atomic<uint64_t> pending_alert_drops{0};
     uint64_t pending_alert_drops_logged = 0;
     int pending_alert_timer = -1;
+
+    // dot11.ids.owe_point_checks: requests whose OWE public keys are curve checked a wall
+    // second per capture source, 0 for none; above one channel's airtime of OWE requests
+    // (about 4000 a second)
+    static constexpr uint32_t owe_point_checks_default = 5000;
+    static constexpr uint32_t owe_point_checks_max = 100'000;
+    uint32_t owe_point_checks = owe_point_checks_default;
+    // OWEDHBADPOINT can fire at all (alert rates are fixed when it's activated)
+    bool owe_point_alert_live = true;
+    // Per-source budgets; skipped checks are counted by the packet path and logged from the
+    // pending alert timer
+    dot11_ids::owe_point_budgets owe_point_budgets;
+    // The source each budget slot was claimed for, for the log.  Written once per slot by the
+    // packet path, read by the timer; no other lock is held with it
+    kis_mutex owe_point_labels_mutex;
+    std::array<std::string, dot11_ids::owe_point_budgets::slot_count> owe_point_labels;
 
     // Clients holding a history.  Lock order: device lock -> holders mutex (update_rate_history
     // adds under the device pair lock); the reclaim never holds both.
