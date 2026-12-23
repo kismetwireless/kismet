@@ -1495,25 +1495,30 @@ static bool freq_sets_channel(double in_khz, const std::shared_ptr<kis_tracked_d
         (in_khz != dev->get_frequency() || dev->get_channel().empty());
 }
 
-// A BSS role (AP or client) overrides the peer role OCB frames gave this address before; the
-// device keeps DOT11_DEVICE_TYPE_OCB as a record that it sent them.  An IBSS peer role is
-// kept.  When the common update gave the device this frame's frequency (freq_applied), this
-// frame's channel also replaces the OCB one: a channel from the frequency is otherwise only set
-// on a device without one, since that update has already moved the device frequency.  A frame
-// with no channel leaves it as it was.  Caller holds the device.
-static void clear_ocb_peer(const std::shared_ptr<kis_tracked_device_base>& dev,
+// Whether the caller gives the device the BSS role (AP or client) of this frame; false keeps an
+// OCB station's roles when the frame only names it (dot11_its::ocb_bss_role_change).  A frame
+// the OCB station sent itself (sent: it is address 2) moves it to the BSS: the role overrides
+// the peer role OCB frames gave it, unless it already has a BSS role (a WDS AP), and the device keeps
+// DOT11_DEVICE_TYPE_OCB as a record that it sent them.  An IBSS peer role is kept.  When the
+// common update gave the device this frame's frequency (freq_applied), this frame's channel also
+// replaces the OCB one: a channel from the frequency is otherwise only set on a device without
+// one, since that update has already moved the device frequency.  A frame with no channel leaves
+// it as it was.  Caller holds the device.
+[[nodiscard]] static bool take_bss_role(const std::shared_ptr<kis_tracked_device_base>& dev,
         const std::shared_ptr<dot11_tracked_device>& dot11,
         const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
-        bool freq_applied) {
-    if (!dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_OCB) ||
-            dot11->bitcheck_type_set(DOT11_DEVICE_TYPE_ADHOC) ||
-            !(dev->get_basic_type_set() & KIS_DEVICE_BASICTYPE_PEER))
-        return;
+        bool sent, bool freq_applied) {
+    const auto change = dot11_its::ocb_bss_role_change(dot11->get_type_set(), dev->get_basic_type_set(), sent);
+
+    if (change == dot11_its::ocb_bss_role::ignore)
+        return false;
+    if (change == dot11_its::ocb_bss_role::apply)
+        return true;
 
     dev->bitclear_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
 
     if (!freq_applied)
-        return;
+        return true;
 
     const auto& sig = in_pack->signal_info;
 
@@ -1523,6 +1528,8 @@ static void clear_ocb_peer(const std::shared_ptr<kis_tracked_device_base>& dev,
         dev->set_channel(sig.channel);
     else if (sig.data_ok && freq_bounds::khz_valid(sig.freq_khz))
         dev->set_channel(kis_80211_phy::khz_to_channel(sig.freq_khz));
+
+    return true;
 }
 
 std::string kis_80211_phy::khz_to_channel(const double in_khz) {
@@ -1782,6 +1789,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         // Raised once the BSSID's lock is released
         std::optional<directed_beacon_alert> directed_beacon;
 
+        // False when the BSSID is an OCB station the frame only names (not address 2): it takes
+        // no AP, IBSS, beacon or probe response role, channel, BSS timestamp or clients from it
+        bool bss_role = true;
+
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
 
@@ -1820,7 +1831,14 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             dot11info->bssid_dot11->set_last_bssid(dot11info->bssid_dev->get_macaddr());
 
-            if (!dot11info->channel.empty() && dot11info->channel != "0") {
+            const bool bssid_sent = dot11info->source_mac == dot11info->bssid_mac;
+            bss_role =
+                dot11_its::ocb_bss_role_change(dot11info->bssid_dot11->get_type_set(),
+                        dot11info->bssid_dev->get_basic_type_set(), bssid_sent) != dot11_its::ocb_bss_role::ignore;
+
+            if (!bss_role) {
+                // Keeps the OCB channel
+            } else if (!dot11info->channel.empty() && dot11info->channel != "0") {
                 dot11info->bssid_dev->set_channel(dot11info->channel);
             } else if (in_pack->signal_info.data_ok &&
                     freq_sets_channel(in_pack->signal_info.freq_khz, dot11info->bssid_dev)) {
@@ -1832,7 +1850,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
 
             // Look at the BSS TS & other trends
-            if (dot11info->subtype == packet_sub_beacon && dot11info->distrib != distrib_adhoc) {
+            if (bss_role && dot11info->subtype == packet_sub_beacon && dot11info->distrib != distrib_adhoc) {
                 auto bsts = dot11info->bssid_dot11->get_bss_timestamp();
                 dot11info->bssid_dot11->set_bss_timestamp(dot11info->timestamp);
 
@@ -1879,14 +1897,15 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
 
             // Detect if we're an adhoc bssid
-            if (dot11info->ibss) {
+            if (!bss_role) {
+                // Only named by the frame
+            } else if (dot11info->ibss) {
                 dot11info->bssid_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
                 dot11info->bssid_dev->set_display_type(d11phy->devtype_adhoc);
                 dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
                 dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
-            } else {
-                clear_ocb_peer(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
-                        dot11info->source_mac == dot11info->bssid_mac);
+            } else if (take_bss_role(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
+                        bssid_sent, bssid_sent)) {
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
 
                 // Don't override WDS AP flags
@@ -1894,7 +1913,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             }
 
             // Do some maintenance on the bssid device if we're a beacon or other ssid-carrying
-            // packet...
+            // packet; the SSID alerts always run, but an OCB station only named as the BSSID
+            // takes no AP type (or channel, in handle_ssid) from someone else's beacon
 
             if (dot11info->subtype == packet_sub_beacon) {
                 // Needs only addr1, so it runs before handle_ssid skips repeated tags
@@ -1903,14 +1923,18 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
                 d11phy->handle_ssid(dot11info->bssid_dev, dot11info->bssid_dot11,
 						in_pack, dot11info);
-                dot11info->bssid_dot11->set_last_beacon_timestamp(in_pack->ts.tv_sec);
-                dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_BEACON_AP);
-                dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
+                if (bss_role) {
+                    dot11info->bssid_dot11->set_last_beacon_timestamp(in_pack->ts.tv_sec);
+                    dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_BEACON_AP);
+                    dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
+                }
             } else if (dot11info->subtype == packet_sub_probe_resp) {
                 d11phy->handle_ssid(dot11info->bssid_dev, dot11info->bssid_dot11,
 						in_pack, dot11info);
-                dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_PROBE_AP);
-                dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
+                if (bss_role) {
+                    dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_PROBE_AP);
+                    dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
+                }
             }
 
             if (dot11info->subtype == packet_sub_beacon ||
@@ -1995,10 +2019,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->source_dev->set_display_type(d11phy->devtype_adhoc);
                 dot11info->source_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
                 dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
-            } else {
+            } else if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+                        true, true)) {
                 // If it's the source of a mgmt packet, it's got to be a wifi device of
                 // some sort and not just bridged
-                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(), true);
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
                 dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
@@ -2045,9 +2069,9 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             if (dot11info->ocb) {
                 d11phy->handle_ocb_dest(dot11info->dest_dev, dot11info->dest_dot11);
-            } else {
+            } else if (take_bss_role(dot11info->dest_dev, dot11info->dest_dot11, in_pack, dot11info.get(),
+                        false, false)) {
                 // If it's receiving a management packet, it must be a wifi device
-                clear_ocb_peer(dot11info->dest_dev, dot11info->dest_dot11, in_pack, dot11info.get(), false);
                 dot11info->dest_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->dest_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
                 dot11info->dest_dot11->update_randomized_mac(*dot11info->dest_dev);
@@ -2075,9 +2099,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             // Perform multi-device correlation under devicelist lock
 
             // Now we've instantiated and mapped all the possible devices and dot11 devices; now
-            // populate the per-client records for any which have mgmt communication
+            // populate the per-client records for any which have mgmt communication; an OCB
+            // station only named as the BSSID gets no clients from the frame
 
-            if (dot11info->source_dev != nullptr)
+            if (bss_role && dot11info->source_dev != nullptr)
                 d11phy->process_client(dot11info->bssid_dev, dot11info->bssid_dot11,
                         dot11info->source_dev, dot11info->source_dot11,
                         in_pack, dot11info, pack_datainfo);
@@ -2087,7 +2112,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             // frame to an address only updates a client record created by a frame from it;
             // it never makes it a client (client map, last_bssid) on its own.  Probe responses
             // come from every AP in range while the client scans, so they don't count at all.
-            if (dot11info->dest_dev != nullptr) {
+            if (dot11info->dest_dev != nullptr && bss_role) {
                 if (dot11info->type == packet_management &&
                         dot11info->subtype == packet_sub_probe_resp) {
                     // Don't map probe respsonses as clients
@@ -2282,6 +2307,9 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         bool unprot_data_bss = false;
         // FOURADDREAPOL: whether address 4 is a client of address 1, read under address 1's lock
         bool four_addr_known_client = false;
+        // The BSSID is an OCB station the frame only names (not from-DS, nor an ad-hoc source
+        // with no BSSID): it takes no channel, role or clients from the frame
+        bool bssid_named_only = false;
 
         if (dot11info->bssid_mac != Globalreg::globalreg->empty_mac &&
                 !(dot11info->bssid_mac.bitwise_and(Globalreg::globalreg->multicast_mac)) ) {
@@ -2318,9 +2346,18 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
 
             dot11info->bssid_dot11->set_last_bssid(dot11info->bssid_dev->get_macaddr());
 
+            // The BSSID sent the frame (address 2) from-DS, or as an ad-hoc source with no BSSID
+            bssid_named_only =
+                dot11_its::ocb_bss_role_change(dot11info->bssid_dot11->get_type_set(),
+                        dot11info->bssid_dev->get_basic_type_set(),
+                        dot11info->distrib == distrib_from || dot11info->source_mac == dot11info->bssid_mac) ==
+                dot11_its::ocb_bss_role::ignore;
+
             // Only apply channel when we're to-ds
 
-            if (!dot11info->channel.empty() && dot11info->channel != "0") {
+            if (bssid_named_only) {
+                // Keeps the OCB channel
+            } else if (!dot11info->channel.empty() && dot11info->channel != "0") {
                 dot11info->bssid_dev->set_channel(dot11info->channel);
             } else if (in_pack->signal_info.data_ok &&
                     freq_sets_channel(in_pack->signal_info.freq_khz, dot11info->bssid_dev)) {
@@ -2331,18 +2368,19 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 }
             }
 
-            if (dot11info->distrib == distrib_adhoc) {
+            if (bssid_named_only) {
+                // Only named by the frame
+            } else if (dot11info->distrib == distrib_adhoc) {
                 // Otherwise, we're some sort of adhoc device
                 dot11info->bssid_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
                 dot11info->bssid_dev->set_display_type(d11phy->devtype_adhoc);
             } else if (dot11info->distrib == distrib_inter) {
                 // We don't change the type of the presumed bssid device here because it's not an AP;
                 // not entirely sure how to record this relationship currently
-            } else if (dot11info->distrib == distrib_from) {
-                clear_ocb_peer(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
-                        dot11info->source_mac == dot11info->bssid_mac);
-
-                // If we're the bssid, sending an ess data frame, we must be an access point
+            } else if (dot11info->distrib == distrib_from &&
+                    take_bss_role(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack, dot11info.get(),
+                        true, dot11info->source_mac == dot11info->bssid_mac)) {
+                // If we're the bssid, sending (address 2) an ess data frame, we must be an access point
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
                 dot11info->bssid_dev->set_display_type(d11phy->devtype_ap);
 
@@ -2441,22 +2479,30 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 }
             }
 
+            // The source is address 2 only to-DS and outside a BSS; from-DS and WDS frames name
+            // it in address 3 or 4
+            const bool source_sent = dot11info->distrib == distrib_to || dot11info->distrib == distrib_adhoc;
+
             if (dot11info->ocb) {
                 d11phy->handle_ocb_source(dot11info->source_dev, dot11info->source_dot11, in_pack,
                         dot11info.get(), update_flags & UCD_UPDATE_DEFER_VIEWS);
             } else if (dot11info->subtype == packet_sub_data_null ||
                     dot11info->subtype == packet_sub_data_qos_null) {
                 // Only wireless devices can send null function data
-                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
-                        dot11info->distrib == distrib_to);
-                dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
-                dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
-                dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
+                if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+                            source_sent, dot11info->distrib == distrib_to)) {
+                    dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
+                    dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
+                    dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
+                }
             } else if (dot11info->distrib == distrib_inter) {
                 // If it's from the ess, we're some sort of wired device; set the type
-                // accordingly
-                dot11info->source_dev->set_display_type_ifonly(d11phy->devtype_wds, KIS_DEVICE_BASICTYPE_PEER | KIS_DEVICE_BASICTYPE_DEVICE);
-                dot11info->source_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+                // accordingly.  Address 4 only names it, so an OCB station keeps its type.
+                if (dot11_its::ocb_bss_role_change(dot11info->source_dot11->get_type_set(),
+                            dot11info->source_dev->get_basic_type_set(), false) != dot11_its::ocb_bss_role::ignore) {
+                    dot11info->source_dev->set_display_type_ifonly(d11phy->devtype_wds, KIS_DEVICE_BASICTYPE_PEER | KIS_DEVICE_BASICTYPE_DEVICE);
+                    dot11info->source_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+                }
 
             } else if (dot11info->distrib == distrib_adhoc && dot11info->ibss) {
                 // We're some sort of adhoc device
@@ -2465,9 +2511,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             } else if (dot11info->distrib == distrib_from) {
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_bridged, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_wired();
-            } else {
-                clear_ocb_peer(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
-                        dot11info->distrib == distrib_to);
+            } else if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack, dot11info.get(),
+                        source_sent, dot11info->distrib == distrib_to)) {
                 dot11info->source_dev->set_display_type_ifnotany(d11phy->devtype_client, (KIS_DEVICE_BASICTYPE_CLIENT | KIS_DEVICE_BASICTYPE_AP));
                 dot11info->source_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_CLIENT);
                 dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
@@ -2525,17 +2570,24 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             // If it's from the ess, we're some sort of wired device; set the type
             // accordingly
             if (dot11info->distrib == distrib_inter) {
-                dot11info->dest_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+                // An OCB station it only names keeps its type
+                if (dot11_its::ocb_bss_role_change(dot11info->dest_dot11->get_type_set(),
+                            dot11info->dest_dev->get_basic_type_set(), false) != dot11_its::ocb_bss_role::ignore) {
+                    dot11info->dest_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
 
-                dot11info->dest_dev->set_display_type_ifonly(d11phy->devtype_wds, KIS_DEVICE_BASICTYPE_PEER | KIS_DEVICE_BASICTYPE_DEVICE);
+                    dot11info->dest_dev->set_display_type_ifonly(d11phy->devtype_wds, KIS_DEVICE_BASICTYPE_PEER | KIS_DEVICE_BASICTYPE_DEVICE);
+                }
             } else if (dot11info->ocb) {
                 // Unicast OCB frames (GeoNetworking unicast, location service replies) go to
                 // another OCB station, not an ad-hoc network
                 d11phy->handle_ocb_dest(dot11info->dest_dev, dot11info->dest_dot11);
             } else if (dot11info->distrib == distrib_adhoc) {
-                // Otherwise, we're some sort of adhoc device
-                dot11info->dest_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
-                dot11info->dest_dev->set_display_type(d11phy->devtype_adhoc);
+                // Otherwise, we're some sort of adhoc device; an OCB station receiving it keeps its type
+                if (dot11_its::ocb_bss_role_change(dot11info->dest_dot11->get_type_set(),
+                            dot11info->dest_dev->get_basic_type_set(), false) != dot11_its::ocb_bss_role::ignore) {
+                    dot11info->dest_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+                    dot11info->dest_dev->set_display_type(d11phy->devtype_adhoc);
+                }
             } else {
                 // We can't define the type with only a destination device; we can't
                 // call it wired or wireless until it talks itself
@@ -2611,9 +2663,12 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 }
             }
 
-            dot11info->transmit_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
-                    KIS_DEVICE_BASICTYPE_PEER);
-            dot11info->transmit_dev->set_display_type(d11phy->devtype_wds_ap);
+            if (take_bss_role(dot11info->transmit_dev, dot11info->transmit_dot11, in_pack, dot11info.get(),
+                        true, true)) {
+                dot11info->transmit_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
+                        KIS_DEVICE_BASICTYPE_PEER);
+                dot11info->transmit_dev->set_display_type(d11phy->devtype_wds_ap);
+            }
 
             dot11info->transmit_dot11->inc_datasize(dot11info->datasize);
 
@@ -2660,9 +2715,13 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->new_device = true;
             }
 
-            dot11info->receive_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
-                    KIS_DEVICE_BASICTYPE_PEER);
-            dot11info->receive_dev->set_display_type(d11phy->devtype_wds_ap);
+            // Address 1 only: an OCB station a WDS frame is addressed to keeps its role
+            if (take_bss_role(dot11info->receive_dev, dot11info->receive_dot11, in_pack, dot11info.get(),
+                        false, false)) {
+                dot11info->receive_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
+                        KIS_DEVICE_BASICTYPE_PEER);
+                dot11info->receive_dev->set_display_type(d11phy->devtype_wds_ap);
+            }
 
             dot11info->receive_dot11->inc_datasize(dot11info->datasize);
 
@@ -2694,7 +2753,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         if (dot11info->ids_four_addr_eapol)
             d11phy->raise_four_addr_eapol(in_pack.get(), dot11info.get(), four_addr_known_client);
 
-        if (dot11info->bssid_dev != nullptr) {
+        if (dot11info->bssid_dev != nullptr && !bssid_named_only) {
             // Map clients
             if (dot11info->source_dev != nullptr) {
                 d11phy->process_client(dot11info->bssid_dev, dot11info->bssid_dot11,
@@ -4334,20 +4393,7 @@ void kis_80211_phy::handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_bas
         // Set the type
         ssid->set_ssid_beacon(true);
     } else if (dot11info->subtype == packet_sub_probe_resp) {
-        if (mac_addr((uint8_t *) "\x00\x13\x37\x00\x00\x00", 6, 24) ==
-                dot11info->source_mac) {
-
-            if (alertracker->potential_alert(alert_l33t_ref)) {
-                std::string al = "IEEE80211 probe response from OUI 00:13:37 seen, "
-                    "which typically implies a Karma AP impersonation attack.";
-
-                alertracker->raise_alert(alert_l33t_ref, in_pack,
-                        dot11info->bssid_mac, dot11info->source_mac,
-                        dot11info->dest_mac, dot11info->other_mac,
-                        dot11info->channel, al);
-            }
-
-        }
+        raise_l33t_alert(in_pack, dot11info);
 
         ssid->set_ssid_probe_response(true);
     }
@@ -4653,6 +4699,143 @@ static bool broadcom_wps_defaults(const dot11_packinfo *dot11info) {
     return n >= 2;
 }
 
+void kis_80211_phy::raise_ssid_text_alerts(const mac_addr& bssid, const std::string& ssid_s,
+        const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info) {
+    if (alertracker->potential_alert(alert_formatstring_ref)) {
+        if (ssid_s.find("%s") != std::string::npos ||
+                ssid_s.find("%n") != std::string::npos ||
+                ssid_s.find("%p") != std::string::npos ||
+                ssid_s.find("%@") != std::string::npos) {
+
+            auto al = censor::format("IEEE80211 Access Point {} broadcasting SSID \"{}\" "
+                    "which contains special formatting characters which may crash some "
+                    "devices", bssid, censor::ssid(ssid_s));
+            alertracker->raise_alert(alert_formatstring_ref, in_pack,
+                    dot11info->bssid_mac, dot11info->source_mac,
+                    dot11info->dest_mac, dot11info->other_mac,
+                    dot11info->channel, al);
+        }
+    }
+
+    if (dot11info->ssid_len != 0 && alertracker->potential_alert(alert_ssidcanary_ref)) {
+        auto ntype =
+            dot11info->subtype == packet_sub_beacon ? std::string("advertising") :
+            std::string("responding for");
+
+        for (const auto& c : ssid_canaries) {
+            if (c.re.match(ssid_s)) {
+                const auto al = censor::format("IEEE80211 Access Point {} {} canary "
+                        "SSID {} ({})", bssid, ntype, c.name, c.regex);
+                alertracker->raise_alert(alert_ssidcanary_ref, in_pack,
+                        dot11info->bssid_mac, dot11info->source_mac,
+                        dot11info->dest_mac, dot11info->other_mac,
+                        dot11info->channel, al);
+            }
+        }
+    }
+
+    if (alertracker->potential_alert(alert_airjackssid_ref) && ssid_s == "AirJack") {
+        auto al = censor::format("IEEE80211 Access Point BSSID {} broadcasting SSID "
+            "\"AirJack\" which implies an attempt to disrupt networks.", bssid);
+
+        alertracker->raise_alert(alert_airjackssid_ref, in_pack,
+                dot11info->bssid_mac, dot11info->source_mac,
+                dot11info->dest_mac, dot11info->other_mac,
+                dot11info->channel, al);
+    }
+
+    // Regex compares to see if we trigger apspoof
+    if (dot11info->ssid_len != 0 && alertracker->potential_alert(alert_ssidmatch_ref)) {
+        for (const auto& s : *ssid_regex_vec) {
+            auto sa = static_cast<dot11_tracked_ssid_alert *>(s.get());
+
+            if (sa->compare_ssid(dot11info->ssid, dot11info->source_mac)) {
+                std::string ntype =
+                    dot11info->subtype == packet_sub_beacon ? std::string("advertising") :
+                    std::string("responding for");
+
+                auto al = censor::format("IEEE80211 Unauthorized device ({}) {} for SSID "
+                    "'{}', matching APSPOOF rule {} which may indicate spoofing or "
+                    "impersonation.", dot11info->source_mac, ntype,
+                    censor::ssid(dot11info->ssid), sa->get_group_name());
+
+                alertracker->raise_alert(alert_ssidmatch_ref, in_pack,
+                        dot11info->bssid_mac,
+                        dot11info->source_mac,
+                        dot11info->dest_mac,
+                        dot11info->other_mac,
+                        dot11info->channel, al);
+                break;
+            }
+        }
+    }
+}
+
+void kis_80211_phy::raise_l33t_alert(const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info) {
+    if (mac_addr((uint8_t *) "\x00\x13\x37\x00\x00\x00", 6, 24) != dot11info->source_mac)
+        return;
+
+    if (alertracker->potential_alert(alert_l33t_ref)) {
+        std::string al = "IEEE80211 probe response from OUI 00:13:37 seen, "
+            "which typically implies a Karma AP impersonation attack.";
+
+        alertracker->raise_alert(alert_l33t_ref, in_pack,
+                dot11info->bssid_mac, dot11info->source_mac,
+                dot11info->dest_mac, dot11info->other_mac,
+                dot11info->channel, al);
+    }
+}
+
+void kis_80211_phy::raise_bcmwps_alert(const mac_addr& bssid, const std::string& ssid_s,
+        const std::shared_ptr<kis_packet>& in_pack,
+        const std::shared_ptr<dot11_packinfo>& dot11info) {
+    auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" advertises "
+            "WPS with the Broadcom SDK's default {} and likely runs Broadcom's "
+            "wps_monitor, which may be vulnerable to WPS fragment reassembly attacks",
+            bssid, censor::ssid(ssid_s),
+            dot11info->wps_broadcom_uuid ? "UUID" : "identity");
+
+    alertracker->raise_alert(alert_bcmwps_ref, in_pack,
+            dot11info->bssid_mac, dot11info->source_mac,
+            dot11info->dest_mac, dot11info->other_mac,
+            dot11info->channel, al);
+}
+
+// Only the alerts that read the frame alone: the others (BEACONRATE, 802.11d, channel changes)
+// compare the frame with the SSID's record, which a station that didn't send it has none of.
+// Like a recorded SSID's cached tags, a frame whose tags match the last one judged is skipped;
+// tags that alternate are judged each time, within the alerts' own rate limits.
+void kis_80211_phy::handle_named_ocb_ssid(const mac_addr& bssid, const std::shared_ptr<dot11_tracked_device>& dot11dev,
+        const std::shared_ptr<kis_packet>& in_pack, const std::shared_ptr<dot11_packinfo>& dot11info) {
+    const auto ie_csum = dot11_cut_frame::cached_ie_csum(dot11info->ietag_csum, dot11info->cut);
+
+    if (ie_csum == dot11dev->named_ocb_ie_csum)
+        return;
+
+    dot11dev->named_ocb_ie_csum = ie_csum;
+
+    if (packet_dot11_ie_dissector(in_pack.get(), dot11info.get()) < 0)
+        return;
+
+    // A frame cut before its SSID element doesn't say which SSID it's for
+    if (!dot11_cut_frame::element_known(dot11info->cut, dot11info->ie_tags.tags_map().count(0) != 0))
+        return;
+
+    raise_ssid_text_alerts(bssid, dot11info->ssid, in_pack, dot11info);
+
+    if (dot11info->subtype == packet_sub_probe_resp)
+        raise_l33t_alert(in_pack, dot11info);
+
+    if (!dot11dev->named_ocb_bcmwps_alerted && dot11info->wps != DOT11_WPS_NO_WPS &&
+            (dot11info->wps_broadcom_uuid || broadcom_wps_defaults(dot11info.get())) &&
+            alertracker->potential_alert(alert_bcmwps_ref)) {
+        dot11dev->named_ocb_bcmwps_alerted = true;
+        raise_bcmwps_alert(bssid, dot11info->ssid, in_pack, dot11info);
+    }
+}
+
 void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& basedev,
         const std::shared_ptr<dot11_tracked_device>& dot11dev,
         const std::shared_ptr<kis_packet>& in_pack,
@@ -4660,6 +4843,14 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
     std::shared_ptr<dot11_advertised_ssid> ssid;
 
     if (dot11info->subtype != packet_sub_beacon && dot11info->subtype != packet_sub_probe_resp) {
+        return;
+    }
+
+    // An OCB station only named as the BSSID of a frame someone else sent: its content is no
+    // record of the station's, but still alerts
+    if (dot11_its::ocb_bss_role_change(dot11dev->get_type_set(), basedev->get_basic_type_set(),
+                dot11info->source_mac == basedev->get_macaddr()) == dot11_its::ocb_bss_role::ignore) {
+        handle_named_ocb_ssid(basedev->get_macaddr(), dot11dev, in_pack, dot11info);
         return;
     }
 
@@ -4982,81 +5173,7 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         if (!dot11dev->ssids_trimmed)
             _MSG_INFO("802.11 Wi-Fi device {} advertising {}", basedev->get_macaddr(), ssidstr);
 
-        if (alertracker->potential_alert(alert_formatstring_ref)) {
-            auto ssidtxt = ssid->get_ssid();
-
-            if (ssidtxt.find("%s") != std::string::npos ||
-                    ssidtxt.find("%n") != std::string::npos ||
-                    ssidtxt.find("%p") != std::string::npos ||
-                    ssidtxt.find("%@") != std::string::npos) {
-
-                auto al = censor::format("IEEE80211 Access Point {} broadcasting SSID \"{}\" "
-                        "which contains special formatting characters which may crash some "
-                        "devices", basedev->get_macaddr(), censor::ssid(ssidtxt));
-                alertracker->raise_alert(alert_formatstring_ref, in_pack,
-                        dot11info->bssid_mac, dot11info->source_mac,
-                        dot11info->dest_mac, dot11info->other_mac,
-                        dot11info->channel, al);
-            }
-        }
-
-        if (dot11info->ssid_len != 0 && alertracker->potential_alert(alert_ssidcanary_ref)) {
-            auto ntype =
-                dot11info->subtype == packet_sub_beacon ? std::string("advertising") :
-                std::string("responding for");
-            const auto ssid_s = ssid->get_ssid();
-
-            for (const auto& c : ssid_canaries) {
-                if (c.re.match(ssid_s)) {
-                    const auto al = censor::format("IEEE80211 Access Point {} {} canary "
-                            "SSID {} ({})", basedev->get_macaddr(), ntype, c.name, c.regex);
-                    alertracker->raise_alert(alert_ssidcanary_ref, in_pack,
-                            dot11info->bssid_mac, dot11info->source_mac,
-                            dot11info->dest_mac, dot11info->other_mac,
-                            dot11info->channel, al);
-                }
-            }
-        }
-
-        if (alertracker->potential_alert(alert_airjackssid_ref) &&
-                ssid->get_ssid() == "AirJack" ) {
-
-            auto al = censor::format("IEEE80211 Access Point BSSID {} broadcasting SSID "
-                "\"AirJack\" which implies an attempt to disrupt networks.",
-                basedev->get_macaddr());
-
-            alertracker->raise_alert(alert_airjackssid_ref, in_pack,
-                    dot11info->bssid_mac, dot11info->source_mac,
-                    dot11info->dest_mac, dot11info->other_mac,
-                    dot11info->channel, al);
-        }
-
-        // If we have a new ssid and we can consider raising an alert, do the
-        // regex compares to see if we trigger apspoof
-        if (dot11info->ssid_len != 0 && alertracker->potential_alert(alert_ssidmatch_ref)) {
-            for (const auto& s : *ssid_regex_vec) {
-                auto sa = static_cast<dot11_tracked_ssid_alert *>(s.get());
-
-                if (sa->compare_ssid(dot11info->ssid, dot11info->source_mac)) {
-                    std::string ntype =
-                        dot11info->subtype == packet_sub_beacon ? std::string("advertising") :
-                        std::string("responding for");
-
-                    auto al = censor::format("IEEE80211 Unauthorized device ({}) {} for SSID "
-                        "'{}', matching APSPOOF rule {} which may indicate spoofing or "
-                        "impersonation.", dot11info->source_mac, ntype,
-                        censor::ssid(dot11info->ssid), sa->get_group_name());
-
-                    alertracker->raise_alert(alert_ssidmatch_ref, in_pack,
-                            dot11info->bssid_mac,
-                            dot11info->source_mac,
-                            dot11info->dest_mac,
-                            dot11info->other_mac,
-                            dot11info->channel, al);
-                    break;
-                }
-            }
-        }
+        raise_ssid_text_alerts(basedev->get_macaddr(), ssid->get_ssid(), in_pack, dot11info);
     } else {
         ssid->set_if_earlier_first_time(in_pack->ts.tv_sec);
         ssid->set_if_lt_last_time(in_pack->ts.tv_sec);
@@ -5274,20 +5391,7 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
 
         }
     } else if (dot11info->subtype == packet_sub_probe_resp) {
-        if (mac_addr((uint8_t *) "\x00\x13\x37\x00\x00\x00", 6, 24) ==
-                dot11info->source_mac) {
-
-            if (alertracker->potential_alert(alert_l33t_ref)) {
-                std::string al = "IEEE80211 probe response from OUI 00:13:37 seen, "
-                    "which typically implies a Karma AP impersonation attack.";
-
-                alertracker->raise_alert(alert_l33t_ref, in_pack,
-                        dot11info->bssid_mac, dot11info->source_mac,
-                        dot11info->dest_mac, dot11info->other_mac,
-                        dot11info->channel, al);
-            }
-
-        }
+        raise_l33t_alert(in_pack, dot11info);
 
         ssid->set_ssid_probe_response(true);
     }
@@ -5433,17 +5537,7 @@ void kis_80211_phy::handle_ssid(const std::shared_ptr<kis_tracked_device_base>& 
         if (bcm_level >= 2 && ssid->wps_broadcom_alerted < bcm_level &&
                 alertracker->potential_alert(alert_bcmwps_ref)) {
             ssid->wps_broadcom_alerted = bcm_level;
-
-            auto al = censor::format("IEEE80211 Access Point BSSID {} SSID \"{}\" advertises "
-                    "WPS with the Broadcom SDK's default {} and likely runs Broadcom's "
-                    "wps_monitor, which may be vulnerable to WPS fragment reassembly attacks",
-                    basedev->get_macaddr(), censor::ssid(ssid->get_ssid()),
-                    dot11info->wps_broadcom_uuid ? "UUID" : "identity");
-
-            alertracker->raise_alert(alert_bcmwps_ref, in_pack,
-                    dot11info->bssid_mac, dot11info->source_mac,
-                    dot11info->dest_mac, dot11info->other_mac,
-                    dot11info->channel, al);
+            raise_bcmwps_alert(basedev->get_macaddr(), ssid->get_ssid(), in_pack, dot11info);
         }
     }
 

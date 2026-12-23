@@ -4,7 +4,11 @@
 # Writes <scenario>-0.pcap (read at full speed) and, for scenarios with a second phase,
 # <scenario>-1.pcap (read throttled, so it follows every frame of the first).
 # Locally administered MACs and generic names only.
-import struct, sys
+import os, struct, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gen_its as g
+import gen_uper as u
 
 def mac(s): return bytes.fromhex(s.replace(":", ""))
 BC = mac("ff:ff:ff:ff:ff:ff")
@@ -30,6 +34,18 @@ OCB_AP = mac("02:00:00:00:45:33")   # OCB first, then beacons on another channel
 OCB_CL = mac("06:00:00:00:45:34")   # OCB first, then to-DS data to OCB_AP
 OCB_DST = mac("06:00:00:00:45:35")  # OCB first, then receives a probe response from OCB_AP
 OCB_NOFREQ = mac("02:00:00:00:45:36")  # OCB first, then beacons without a frequency
+RX_ONLY = mac("02:00:00:00:45:37")  # CAMs; forged frames to it and naming it as BSSID; CAMs
+FORGER = mac("02:00:00:00:45:38")   # sends the forged frames
+MOVER = mac("06:00:00:00:45:39")    # CAMs; a forged deauth to it, then its own association
+OCB_WDS = mac("02:00:00:00:45:44")  # OCB first, then a WDS transmitter, a beacon and null data
+WDS_NAMED = mac("02:00:00:00:45:45")  # OCB first, named as a WDS source (addr4), then associates
+# CAMs, then named by one forged frame from FORGER: as the BSSID of a beacon, of a probe
+# response, of an IBSS beacon, as the receiver of a WDS frame, as the BSSID of a beacon whose
+# SSID trips the format string, AP spoof and SSID canary alerts, as the BSSID (addr1) of to-DS
+# data, as the receiver of ad-hoc data, and as the destination (addr3) and source (addr4) of
+# WDS frames
+NAMED = [mac("02:00:00:00:45:7%x" % i) for i in (1, 2, 3, 4, 5, 6, 7, 0xa, 0xb)]
+NAMED_DST = mac("02:00:00:00:45:79")
 T0 = 1_790_000_000
 
 OCB_MHZ = 5900      # ITS-G5 control channel, 10 MHz
@@ -75,9 +91,28 @@ def probe_resp(src, dst, seq): return beacon(src, seq, dst, 0x50)
 def to_ds(src, bssid, seq):
     return hdr(0x08, 0x01, bssid, src, bssid, seq) + snap(0x0800, bytes(28))
 
-# Four-address frame from WTA to WRA carrying W's traffic
-def wds(seq):
-    return hdr(0x08, 0x03, WRA, WTA, BC, seq) + W + snap(0x0800, bytes(28))
+# Four-address frame from ta (WTA by default) to WRA carrying the traffic of src (W by default)
+def wds(seq, src=W, ta=WTA):
+    return hdr(0x08, 0x03, WRA, ta, BC, seq) + src + snap(0x0800, bytes(28))
+
+def null_to_ds(src, bssid, seq): return hdr(0x48, 0x01, bssid, src, bssid, seq)
+
+def deauth(src, dst, bssid, seq): return hdr(0xc0, 0x00, dst, src, bssid, seq) + struct.pack("<H", 7)
+
+# Public action frame (category 4)
+def action(src, dst, bssid, seq): return hdr(0xd0, 0x00, dst, src, bssid, seq) + b"\x04\x00"
+
+def assoc_req(src, bssid, seq):
+    return hdr(0x00, 0x00, bssid, src, bssid, seq) + struct.pack("<HH", 0x0001, 10) + b"\x00" + bytes([len(SSID)]) + SSID
+
+# A CAM from tx in an OCB QoS data frame; n makes each one newer than the last
+def cam(tx, station, n, seq):
+    body = bytes.fromhex(u.cam("x", station=station, gdt=12345 + n * 100)["pdu"])
+    llc = bytes.fromhex(g.build("x", tx=tx, so=g.pv(tx, tst=0x12345678 + n * 100), body=body)["llc"])
+    return hdr(0x88, 0x00, BC, tx, BC, seq) + b"\x00\x00" + llc
+
+def cams(tx, station, dbm, start, first, n=5):
+    return [(start + i * 100_000, OCB_MHZ, dbm, cam(tx, station, first + i, first + i)) for i in range(n)]
 
 def ocb_frames(src, dbm, start, n=10):
     out = []
@@ -136,8 +171,8 @@ def build(name):
     if name == "ocb_ap":
         # OCB stations on 5900 MHz, then one beacons on 5180 MHz (no DS Parameter Set), one sends
         # it to-DS data and one receives its probe response; one beacons with no frequency in
-        # its radiotap header; then OCB frames from all of them again.  STA1 stays an OCB
-        # station throughout.
+        # its radiotap header; then OCB frames from all of them again.  STA1, and the receiver
+        # of the probe response, stay OCB stations throughout.
         later = []
         for i in range(10):
             later.append((i * 102_400, AP_MHZ, -60, beacon(OCB_AP, i)))
@@ -151,6 +186,48 @@ def build(name):
         first += ocb_frames(OCB_DST, -40, 50_000) + ocb_frames(STA1, -55, 75_000)
         first += ocb_frames(OCB_NOFREQ, -40, 60_000)
         return [first, later]
+    if name == "rx_only":
+        # Two ITS stations send CAMs; then forged frames from another address: a deauth and a
+        # probe response to RX_ONLY, an action frame to it naming it as BSSID, a deauth to MOVER.
+        # MOVER then associates to the AP itself; then both send CAMs again, louder.
+        first = cams(RX_ONLY, 0x0a000037, -40, 0, 0) + cams(MOVER, 0x0a000039, -40, 50_000, 0)
+        later = [(0, AP_MHZ, -20, deauth(FORGER, RX_ONLY, FORGER, 0)),
+                (10_000, AP_MHZ, -20, probe_resp(FORGER, RX_ONLY, 1)),
+                (20_000, AP_MHZ, -20, action(FORGER, RX_ONLY, RX_ONLY, 2)),
+                (30_000, AP_MHZ, -20, deauth(FORGER, MOVER, FORGER, 3)),
+                (40_000, AP_MHZ, -50, assoc_req(MOVER, AP, 0))]
+        later += cams(RX_ONLY, 0x0a000037, -30, 1_000_000, 5) + cams(MOVER, 0x0a000039, -30, 1_050_000, 5)
+        return [first, later]
+    if name == "named_bss":
+        # Each NAMED station sends CAMs; then one forged frame from FORGER names it; then CAMs again
+        body = beacon(FORGER, 0)[24:]
+        forged = [hdr(0x80, 0x00, BC, FORGER, NAMED[0], 0) + body,
+                hdr(0x50, 0x00, NAMED_DST, FORGER, NAMED[1], 1) + body,
+                hdr(0x80, 0x00, BC, FORGER, NAMED[2], 2) + struct.pack("<QHH", 1, 100, 0x0002) + b"\x00\x01x",
+                hdr(0x08, 0x03, NAMED[3], FORGER, BC, 3) + NAMED_DST + snap(0x0800, bytes(28)),
+                hdr(0x80, 0x00, BC, FORGER, NAMED[4], 4) + struct.pack("<QHH", 1, 100, 0x0001) +
+                    b"\x00\x0eFoobarCanary%n" + b"\x01\x01\x8c",
+                to_ds(FORGER, NAMED[5], 5),
+                hdr(0x08, 0x00, NAMED[6], FORGER, NAMED_DST, 6) + snap(0x0800, bytes(28)),
+                hdr(0x08, 0x03, NAMED_DST, FORGER, NAMED[7], 7) + NAMED_DST + snap(0x0800, bytes(28)),
+                hdr(0x08, 0x03, NAMED_DST, FORGER, BC, 8) + NAMED[8] + snap(0x0800, bytes(28))]
+        # The WDS frames come after the last CAMs, which would show the ITS type again
+        first, later = [], []
+        for i, v in enumerate(NAMED):
+            first += cams(v, 0x0a000071 + i, -40, i * 20_000, 0)
+            later.append(((3_000_000 if i >= 7 else 0) + i * 10_000, AP_MHZ, -20, forged[i]))
+            later += cams(v, 0x0a000071 + i, -30, 1_000_000 + i * 20_000, 5)
+        return [first, later]
+    if name == "ocb_wds":
+        # OCB_WDS sends OCB frames, then transmits four-address WDS frames, then a beacon and
+        # to-DS null data.  WDS_NAMED sends OCB frames, is named as the source (addr4) of a
+        # forged WDS frame, then associates to the AP.
+        later = [(i * 100_000, AP_MHZ, -60, wds(i, ta=OCB_WDS)) for i in range(5)]
+        later.append((600_000, AP_MHZ, -60, beacon(OCB_WDS, 20)))
+        later += [(1_000_000 + i * 100_000, AP_MHZ, -50, null_to_ds(OCB_WDS, AP, 10 + i)) for i in range(3)]
+        later.append((50_000, AP_MHZ, -20, wds(30, src=WDS_NAMED)))
+        later.append((1_500_000, AP_MHZ, -50, assoc_req(WDS_NAMED, AP, 0)))
+        return [ocb_frames(OCB_WDS, -40, 0) + ocb_frames(WDS_NAMED, -40, 25_000), later]
     if name == "wds":
         return [[(i * 100_000, AP_MHZ, -60, wds(i)) for i in range(10)], ocb_frames(W, -30, 0)]
     if name == "logs":

@@ -752,6 +752,26 @@ protected:
             const std::shared_ptr<kis_packet>& in_pack,
             const std::shared_ptr<dot11_packinfo>& dot11info);
 
+    // A beacon or probe response naming an OCB station as its BSSID that the station didn't
+    // send: the alerts on the frame's own content only, with nothing user-visible recorded on
+    // the station
+    void handle_named_ocb_ssid(const mac_addr& bssid, const std::shared_ptr<dot11_tracked_device>& dot11dev,
+            const std::shared_ptr<kis_packet>& in_pack, const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    // Alerts on an advertised SSID's text: format strings, canaries, AirJack, APSPOOF rules
+    void raise_ssid_text_alerts(const mac_addr& bssid, const std::string& ssid_s,
+            const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    // A probe response from OUI 00:13:37 (the Karma tools)
+    void raise_l33t_alert(const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info);
+
+    // A Broadcom SDK WPS identity (level 2, see handle_ssid)
+    void raise_bcmwps_alert(const mac_addr& bssid, const std::string& ssid_s,
+            const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<dot11_packinfo>& dot11info);
+
     void handle_ssid_s1g(const std::shared_ptr<kis_tracked_device_base>& basedev,
             const std::shared_ptr<dot11_tracked_device>& dot11dev,
             const std::shared_ptr<kis_packet>& in_pack,

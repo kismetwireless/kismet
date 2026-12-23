@@ -3,7 +3,11 @@
 # device list (ocb_check.py): OCB stations shown as "Wi-Fi OCB" with their signal, a unicast OCB
 # receiver not shown as ad-hoc, and APs, clients and WDS devices whose addresses OCB frames claim
 # keeping their type, signal and per-source records, in either order; "ocb_ap" that OCB stations
-# that become an AP or its clients take the BSS channel.  "logs" also checks that
+# that become an AP or its clients take the BSS channel; "rx_only" that forged frames to an ITS
+# station leave it an ITS station, and its own association makes it a client; "named_bss" that
+# forged beacons, probe responses, IBSS beacons and WDS frames naming one do too, while the SSID
+# alerts still fire; "ocb_wds" that an OCB station seen as a WDS source keeps that role when it
+# sends null data.  "logs" also checks that
 # the live WiGLE CSV and kismetdb_to_wiglecsv list the AP from its beacons only; "subtype6" that
 # management subtype 6 frames outside OCB stay unclassified, as before; "dupes_ta" that a
 # duplicate Timing Advertisement adds its signal.  Each scenario runs in its own Kismet instance;
@@ -18,7 +22,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 K=$(cd "${1:-$HERE/../..}" && pwd) || exit 1
 shift
 PORT=${ITS_TEST_PORT:-2681}
-ORDER="ocb forged forged_dupes forged_persource order ocb_ap wds logs subtype6 dupes_ta"
+ORDER="ocb forged forged_dupes forged_persource order ocb_ap rx_only named_bss ocb_wds wds logs subtype6 dupes_ta"
 
 for b in kismet kismet_cap_pcapfile log_tools/kismetdb_to_wiglecsv; do
     [ -x "$K/$b" ] || { echo "FAIL $K/$b not built"; exit 1; }
@@ -97,6 +101,8 @@ for sc in ${@:-$ORDER}; do
 
     curl -s -u itstest:itstest -o "$d/devices.json" \
         http://127.0.0.1:$PORT/devices/views/all/last-time/0/devices.json
+    [ "$sc" = named_bss ] && curl -s -u itstest:itstest -o "$d/alerts.json" \
+        http://127.0.0.1:$PORT/alerts/all_alerts.json
     kill $pid
     for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
     kill -0 $pid 2>/dev/null && { kill -KILL $pid; echo "FAIL $sc: Kismet did not stop"; fail=1; }
@@ -107,6 +113,7 @@ for sc in ${@:-$ORDER}; do
     fi
 
     logs=()
+    [ "$sc" = named_bss ] && logs=("$d/alerts.json")
     if [ "$sc" = logs ] || [ "$sc" = subtype6 ]; then
         live=$(ls "$d"/logs/*.wiglecsv 2>/dev/null | head -1)
         db=$(ls "$d"/logs/*.kismet 2>/dev/null | head -1)
