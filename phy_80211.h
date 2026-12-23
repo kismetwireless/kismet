@@ -290,8 +290,12 @@ class dot11_packinfo : public packet_component {
             action_code = 0;
             auth_parsed = false;
             auth_alg = 0;
+            auth_seq = 0;
+            auth_status = 0;
             ie_walk_clean = false;
             ids_elements = {};
+            ids_ssid = {};
+            ids_ssid_count = 0;
             ids_unprot_ethertype.reset();
             ids_four_addr_eapol = false;
             ocb = false;
@@ -465,15 +469,27 @@ class dot11_packinfo : public packet_component {
         bool action_parsed;
         uint8_t action_category;
         uint8_t action_code;
-        // Algorithm of an unprotected authentication frame, for the element walk gate and
-        // CLIENTREMOVAL
+        // Algorithm, transaction sequence number and status of an unprotected authentication
+        // frame, for the element walk gate, CLIENTREMOVAL and SAEOPENLOGIN
         bool auth_parsed;
         uint16_t auth_alg;
+        uint16_t auth_seq;
+        uint16_t auth_status;
         // The elements of the frame were walked and fill its body exactly, with no partial
         // element at the end and no parse error
         bool ie_walk_clean;
         // What the element walk of a (re)association request, beacon or probe response found
         dot11_ids::element_summary ids_elements;
+        // A (re)association request's first and last SSID elements from the walk, and how many
+        // there are, for ASSOCSSIDMISMATCH; a named SSID is hashed as ssid_csum is and made
+        // printable.  The IE tag dissector stops at a bad element, the walk only after it
+        struct ids_ssid_element {
+            dot11_ids::assoc_ssid_name name = dot11_ids::assoc_ssid_name::missing;
+            uint32_t csum = 0;
+            std::string text;
+        };
+        std::array<ids_ssid_element, 2> ids_ssid;
+        uint8_t ids_ssid_count;
         // The ethertype of an unprotected to-DS data frame UNPROTDATARSN looks at, when the
         // frame alone qualifies
         std::optional<uint16_t> ids_unprot_ethertype;
@@ -994,6 +1010,10 @@ protected:
             const dot11_pending_alert::entry& a);
     void raise_ocb_spoof(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
+    void raise_sae_open_login(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
+    void raise_assoc_ssid_mismatch(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
 
     // SAEnguine single-frame checks (phy_80211_associds.h).  The dissector runs them with no
     // device lock held, on frames whose FCS isn't known to be bad.
@@ -1065,6 +1085,17 @@ protected:
     void check_ids_client_auth(uint16_t bss, dot11_packinfo *dot11info);
     void check_ids_wps_assoc(uint16_t bss, dot11_packinfo *dot11info);
     void check_ids_sae_assoc(uint16_t bss, dot11_packinfo *dot11info);
+    // SAEOPENLOGIN: keeps the client record's authentication and request times, on the source
+    // pass (the client's frames) and the destination pass (the AP's authentication frames),
+    // and queues the alert for the client's request; under the pair lock like
+    // check_ids_client_mgmt
+    void track_sae_login(uint16_t bss, dot11_client& client_record, const kis_packet *in_pack,
+            dot11_packinfo *dot11info, bool from_client);
+    // ASSOCSSIDMISMATCH for the client's (re)association request; under the pair lock.
+    // other_bss: the client has records for other BSSIDs; first_frame: this request made its
+    // record for this one
+    void check_ids_assoc_ssid(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
+            dot11_packinfo *dot11info, bool other_bss, bool first_frame);
     void queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
 
     // A broadcast DHCP offer or ACK names its client only in chaddr
@@ -1135,7 +1166,7 @@ protected:
     // SAEnguine association request alerts
     int alert_wpsassocbypass_ref, alert_oweassoccrash_ref, alert_saeassocnomfp_ref;
     // PiSKuit association request alerts
-    int alert_multiakmassoc_ref, alert_owedhbadpoint_ref;
+    int alert_multiakmassoc_ref, alert_owedhbadpoint_ref, alert_saeopenlogin_ref, alert_assocssidmismatch_ref;
     // SAEnguine authentication alert
     int alert_clientremoval_ref;
     // SAEnguine data and spectrum management alerts

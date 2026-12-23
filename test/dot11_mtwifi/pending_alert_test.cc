@@ -20,7 +20,7 @@ static int failures = 0;
     } \
 } while (0)
 
-static_assert(max_entries == 4);
+static_assert(max_entries == 6);
 
 static mac_addr m(const char *s) {
     mac_addr r(s);
@@ -75,7 +75,14 @@ static void test_queue() {
     // The 16-bit number keeps every value
     CHECK(q.push(entry{kind::client_removal, bssid, m("02:00:5e:10:00:32"), 1, 0, false, 0xfffe}));
     CHECK(q.push(entry{kind::sae_assoc_nomfp, bssid, m("02:00:5e:10:00:33"), 2, 0x01, false, 0xffff}));
+    // One request can queue all five association kinds, plus one more
+    CHECK(q.push(entry{kind::sae_open_login, bssid, m("02:00:5e:10:00:34"), 60, 0x21, true, 3000}));
+    CHECK(q.push(entry{kind::assoc_ssid_mismatch, bssid, m("02:00:5e:10:00:35"), 0, 0xc1}));
     CHECK(q.size() == max_entries);
+    CHECK(!q.push(entry{kind::noclientmfp, bssid, m("02:00:5e:10:00:36")}));
+    CHECK((q.begin() + 4)->what == kind::sae_open_login && (q.begin() + 4)->number == 3000 &&
+            (q.begin() + 4)->reason == 60 && (q.begin() + 4)->weaker);
+    CHECK((q.begin() + 5)->what == kind::assoc_ssid_mismatch && (q.begin() + 5)->flags == 0xc1);
     CHECK((q.begin() + 2)->what == kind::client_removal && (q.begin() + 2)->number == 0xfffe);
     CHECK((q.begin() + 3)->what == kind::sae_assoc_nomfp && (q.begin() + 3)->number == 0xffff &&
             (q.begin() + 3)->flags == 0x01);

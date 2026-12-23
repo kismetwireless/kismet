@@ -702,6 +702,41 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                 "reported unless that option is 0, and a request with more than one key raises "
                 "MTWIFIIELEN.  Likely an exploit attempt, not proven.",
                 phyid);
+    alert_saeopenlogin_ref =
+        alertracker->activate_configured_alert("SAEOPENLOGIN",
+                "EXPLOIT", kis_alert_severity::high,
+                "A station authenticated to a network advertising SAE with open system "
+                "authentication, then within 3 seconds sent an association or reassociation request "
+                "selecting SAE alone with no PMKID, with no SAE authentication frame from the "
+                "station, no successful SAE confirm from the access point and no request naming a "
+                "PMKID between them.  A real SAE client authenticates with SAE, "
+                "or names a cached PMKSA after open system authentication and falls back to SAE "
+                "when the access point refuses it.  MediaTek's proprietary mt_wifi access point "
+                "driver admits such a login with an all-zero PMK once an earlier SAE exchange left "
+                "SAE on the station's record, as published in the PiSKuit research "
+                "(https://subjective.work/blog/piskuit/en.html), building on the SAEnguine research "
+                "(https://subjective.work/blog/saenguine/en.html).  High severity when the network "
+                "requires management frame protection or allows only SAE and OWE, medium "
+                "otherwise.  Missing every SAE frame of a real login while hopping channels, or "
+                "capture sources with skewed clocks, can raise it falsely.  Likely a zero-PMK login "
+                "attempt, not proven.",
+                phyid);
+    alert_assocssidmismatch_ref =
+        alertracker->activate_configured_alert("ASSOCSSIDMISMATCH",
+                "EXPLOIT", kis_alert_severity::medium,
+                "A station sent an association or reassociation request naming an SSID its BSSID "
+                "has not advertised in a beacon or named in a probe response, or an empty, all-NUL "
+                "or oversized SSID or none; with several SSID elements, the first is checked, and "
+                "the last when it names an SSID.  MediaTek's "
+                "proprietary mt_wifi access point driver, and hostapd, remove a station named in such "
+                "a request from the access point's other network it is associated with, even one "
+                "using management frame protection, as published in the PiSKuit research "
+                "(https://subjective.work/blog/piskuit/en.html), so a request forged with a client's "
+                "address disconnects it.  Only checked for a BSSID with a cleanly parsed beacon and "
+                "at least one SSID it has named, nor for an SSID dropped from its full SSID list "
+                "(dot11.ssids.max_per_device).  A client with a stale profile sends these too.  "
+                "Likely an attempt to remove the client, not proven.",
+                phyid);
     alert_clientremoval_ref =
         alertracker->activate_configured_alert("CLIENTREMOVAL",
                 "EXPLOIT", kis_alert_severity::medium,
@@ -5715,6 +5750,10 @@ bool kis_80211_phy::trim_device_ssids(const std::shared_ptr<dot11_tracked_device
         if (!probed && oldest->second != nullptr)
             dot11dev->forget_cached_ssid(static_cast<dot11_advertised_ssid *>(oldest->second.get()));
 
+        // ASSOCSSIDMISMATCH skips an evicted SSID the device may still name
+        if (!probed)
+            dot11dev->ssid_dropped(static_cast<uint32_t>(oldest->first));
+
         ssid_map->erase(oldest);
     }
 
@@ -7062,10 +7101,22 @@ void kis_80211_phy::process_client(const std::shared_ptr<kis_tracked_device_base
     clientdot11->set_last_bssid(bssiddev->get_macaddr());
 
     if (dot11info->type == packet_management) {
+        const bool from_client = dot11info->source_mac == clientdev->get_macaddr() &&
+            dot11info->source_mac != bssiddev->get_macaddr();
+
         // Only on the source pass, so a frame addressed to its own sender is checked once
-        if (!existing_only && dot11info->source_mac == clientdev->get_macaddr() &&
-                dot11info->source_mac != bssiddev->get_macaddr())
+        if (!existing_only && from_client) {
             check_ids_client_mgmt(bssiddot11, dot11info.get());
+            track_sae_login(bssiddot11->bss_sec, *client_record, in_pack.get(), dot11info.get(), true);
+
+            if (dot11info->subtype == packet_sub_association_req ||
+                    dot11info->subtype == packet_sub_reassociation_req)
+                check_ids_assoc_ssid(bssiddot11, dot11info.get(), client_map->size() > 1, new_client_record);
+        } else if (existing_only && dot11info->source_mac == bssiddev->get_macaddr() &&
+                dot11info->dest_mac == clientdev->get_macaddr()) {
+            // The AP's authentication frames to a client it already has a record for
+            track_sae_login(bssiddot11->bss_sec, *client_record, in_pack.get(), dot11info.get(), false);
+        }
 
         // The client's own (re)association request, its IE tags dissected by the classifier;
         // a failed dissection may have left them half parsed
@@ -7278,6 +7329,12 @@ namespace {
     constexpr uint8_t pending_request_rsn = 0x04;
     constexpr uint8_t pending_bss_wps = 0x08;
     constexpr uint8_t pending_bss_mfpr = 0x10;
+    // SAEOPENLOGIN: an SAE authentication within sae_login_prior_us before the open one
+    constexpr uint8_t pending_sae_before = 0x20;
+    // ASSOCSSIDMISMATCH: the client has records for other BSSIDs; the request created its record
+    // for this BSSID
+    constexpr uint8_t pending_other_bss = 0x40;
+    constexpr uint8_t pending_first_frame = 0x80;
 }
 
 void kis_80211_phy::queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e) {
@@ -7340,6 +7397,163 @@ void kis_80211_phy::check_ids_sae_assoc(uint16_t bss, dot11_packinfo *dot11info)
 
     queue_pending_alert(dot11info, {dot11_pending_alert::kind::sae_assoc_nomfp, dot11info->bssid_mac,
             dot11info->source_mac, static_cast<uint8_t>(fault), flags, false, 0});
+}
+
+void kis_80211_phy::track_sae_login(uint16_t bss, dot11_client& client_record, const kis_packet *in_pack,
+        dot11_packinfo *dot11info, bool from_client) {
+    using dot11_ids::sae_login_auth;
+
+    const bool auth = dot11info->subtype == packet_sub_authentication;
+    const bool request = from_client && (dot11info->subtype == packet_sub_association_req ||
+            dot11info->subtype == packet_sub_reassociation_req);
+
+    // A protected body is ciphertext
+    if ((!auth && !request) || dot11info->mgmt_protected || (auth && !dot11info->auth_parsed))
+        return;
+
+    const auto t = dot11_ids::ids_packet_time_us(in_pack->ts.tv_sec, in_pack->ts.tv_usec,
+            Globalreg::globalreg->last_tv_sec);
+
+    if (!t.has_value())
+        return;
+
+    auto& times = client_record.ids_sae_login();
+
+    if (auth) {
+        const bool to_bssid = from_client && dot11info->dest_mac == dot11info->bssid_mac;
+        const bool from_bssid = !from_client && dot11info->source_mac == dot11info->bssid_mac;
+
+        switch (dot11_ids::classify_sae_login_auth(dot11info->auth_alg, dot11info->auth_seq,
+                    dot11info->auth_status, to_bssid, from_bssid)) {
+            case sae_login_auth::open:
+                dot11_ids::note_open_auth(times, *t);
+                break;
+            case sae_login_auth::sae:
+                dot11_ids::note_sae_auth(times, *t);
+                break;
+            case sae_login_auth::none:
+                break;
+        }
+
+        return;
+    }
+
+    // Only a request addressed to the BSSID reaches the AP
+    if (dot11info->dest_mac != dot11info->bssid_mac)
+        return;
+
+    const auto& req = dot11info->ids_elements;
+
+    if (dot11_ids::request_names_pmkid(req)) {
+        dot11_ids::note_pmkid_assoc(times, *t);
+        return;
+    }
+
+    if (!dot11_ids::sae_login_request(req) || !dot11_ids::sae_login_bss(bss))
+        return;
+
+    const auto c = dot11_ids::sae_open_login(times, *t);
+
+    if (!c.fire)
+        return;
+
+    // Retries and repeats of the request answer the same open authentication
+    dot11_ids::note_login_alerted(times);
+
+    if (!alertracker->potential_alert(alert_saeopenlogin_ref))
+        return;
+
+    constexpr uint64_t us_per_ms = 1000;
+    const bool sae_before = c.sae_before_us.has_value() && *c.sae_before_us <= dot11_ids::sae_login_prior_us;
+
+    const uint8_t flags =
+        (dot11info->subtype == packet_sub_reassociation_req ? pending_reassoc : 0) |
+        (sae_before ? pending_sae_before : 0);
+    const auto before_s = sae_before ? static_cast<uint8_t>(*c.sae_before_us / dot11_ids::us_per_s) : uint8_t{0};
+    // At most sae_login_window_us
+    const auto delay_ms = static_cast<uint16_t>(c.delay_us / us_per_ms);
+
+    queue_pending_alert(dot11info, {dot11_pending_alert::kind::sae_open_login, dot11info->bssid_mac,
+            dot11info->source_mac, before_s, flags, !dot11_ids::bss_wpa3_only(bss), delay_ms});
+}
+
+void kis_80211_phy::check_ids_assoc_ssid(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
+        dot11_packinfo *dot11info, bool other_bss, bool first_frame) {
+    using dot11_ids::assoc_ssid_name;
+
+    if (dot11info->dest_mac != dot11info->bssid_mac || dot11info->mgmt_protected ||
+            !dot11_ids::assoc_ssid_checkable(bssiddot11->bss_sec, dot11info->ids_ssid_count,
+                dot11info->ie_walk_clean && dot11info->frame_uncut) ||
+            !alertracker->potential_alert(alert_assocssidmismatch_ref))
+        return;
+
+    // The first SSID element, and the last when there are several and it names an SSID; an AP
+    // may read either.  Zero bytes at the end of a frame read as an empty SSID element
+    const size_t checked = (dot11info->ids_ssid_count > 1 &&
+            dot11info->ids_ssid[1].name == assoc_ssid_name::named) ? 2 : 1;
+
+    // An SSID left out of the BSSID's full list (dot11.ssids.max_per_device) may be its own
+    for (size_t i = 0; i < checked; i++) {
+        const auto& e = dot11info->ids_ssid[i];
+        if (e.name == assoc_ssid_name::named && bssiddot11->ssid_recently_dropped(e.csum))
+            return;
+    }
+
+    // Per element, matched; named is shared
+    std::array<dot11_ids::assoc_ssid_known, 2> known;
+    bool named = false;
+
+    // Every SSID the BSSID advertised or named in a probe response counts; the maps are capped
+    // at dot11.ssids.max_per_device
+    const auto look = [&](const std::shared_ptr<tracker_element_hashkey_map>& ssid_map) {
+        for (size_t i = 0; i < checked; i++) {
+            const auto& e = dot11info->ids_ssid[i];
+            if (e.name == assoc_ssid_name::named && ssid_map->find(e.csum) != ssid_map->end())
+                known[i].matched = true;
+        }
+
+        if (named)
+            return;
+
+        for (const auto& entry : *ssid_map) {
+            if (entry.second == nullptr)
+                continue;
+
+            const auto ssid = static_cast<const dot11_advertised_ssid *>(entry.second.get());
+
+            if (!ssid->get_ssid_cloaked() && ssid->get_ssid_len() > 0) {
+                named = true;
+                return;
+            }
+        }
+    };
+
+    // The has_ checks keep a client-only device from growing empty maps
+    if (bssiddot11->has_advertised_ssid_map())
+        look(bssiddot11->get_advertised_ssid_map());
+
+    if (bssiddot11->has_responded_ssid_map())
+        look(bssiddot11->get_responded_ssid_map());
+
+    // The first element not known, which the alert names
+    std::optional<uint8_t> unknown;
+
+    for (size_t i = 0; i < checked && !unknown.has_value(); i++) {
+        known[i].named = named;
+        if (dot11_ids::assoc_ssid_mismatch(known[i]))
+            unknown = static_cast<uint8_t>(i);
+    }
+
+    if (!unknown.has_value())
+        return;
+
+    const uint8_t flags =
+        (dot11info->subtype == packet_sub_reassociation_req ? pending_reassoc : 0) |
+        (other_bss ? pending_other_bss : 0) |
+        (first_frame ? pending_first_frame : 0);
+
+    queue_pending_alert(dot11info, {dot11_pending_alert::kind::assoc_ssid_mismatch, dot11info->bssid_mac,
+            dot11info->source_mac, *unknown, flags, false, dot11info->ids_ssid_count});
 }
 
 void kis_80211_phy::check_ids_wps_assoc(uint16_t bss, dot11_packinfo *dot11info) {
@@ -7464,6 +7678,14 @@ void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_p
             case dot11_pending_alert::kind::ocb_spoof:
                 raise_ocb_spoof(in_pack, dot11info, a);
                 break;
+
+            case dot11_pending_alert::kind::sae_open_login:
+                raise_sae_open_login(in_pack, dot11info, a);
+                break;
+
+            case dot11_pending_alert::kind::assoc_ssid_mismatch:
+                raise_assoc_ssid_mismatch(in_pack, dot11info, a);
+                break;
         }
     }
 
@@ -7548,6 +7770,67 @@ void kis_80211_phy::raise_sae_assoc_nomfp(const std::shared_ptr<kis_packet>& in_
             dot11_ids::saenguine_url, dot11_ids::piskuit_url, ids_fcs_text(in_pack.get()));
 
     alertracker->raise_alert(alert_saeassocnomfp_ref, in_pack.get(),
+            dot11info->bssid_mac, dot11info->source_mac,
+            dot11info->dest_mac, dot11info->other_mac,
+            dot11info->channel, al);
+}
+
+void kis_80211_phy::raise_sae_open_login(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info, const dot11_pending_alert::entry& a) {
+    if (!alertracker->potential_alert(alert_saeopenlogin_ref))
+        return;
+
+    // a.reason: whole seconds
+    const std::string before = !(a.flags & pending_sae_before) ? std::string() :
+        a.reason == 0 ? std::string("  An SAE authentication with the station came under 1 s before the "
+                "open system authentication.") :
+        fmt::format("  An SAE authentication with the station came {} s before the open system "
+                "authentication.", a.reason);
+
+    auto al = censor::format("Station {} sent network {} {} request selecting SAE alone with no PMKID "
+            "{} ms after open system authentication, with no SAE authentication frame from the station, "
+            "no SAE confirm from the access point and no request naming a PMKID between them; a real "
+            "SAE client authenticates with SAE or names a cached PMKSA.{}  MediaTek's mt_wifi driver admits such a login with an all-zero PMK "
+            "once an earlier SAE exchange left SAE on the station's record (PiSKuit, {}; SAEnguine, "
+            "{}).  Likely a zero-PMK login attempt, not proven. {}", a.client, a.bssid,
+            (a.flags & pending_reassoc) ? "a reassociation" : "an association", a.number, before,
+            dot11_ids::piskuit_url, dot11_ids::saenguine_url, ids_fcs_text(in_pack.get()));
+
+    alertracker->raise_alert(alert_saeopenlogin_ref, in_pack.get(),
+            dot11info->bssid_mac, dot11info->source_mac,
+            dot11info->dest_mac, dot11info->other_mac,
+            dot11info->channel, al,
+            a.weaker ? kis_alert_severity::medium : kis_alert_severity::high);
+}
+
+void kis_80211_phy::raise_assoc_ssid_mismatch(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info, const dot11_pending_alert::entry& a) {
+    if (!alertracker->potential_alert(alert_assocssidmismatch_ref))
+        return;
+
+    const std::string_view other_bss = (a.flags & pending_other_bss) ?
+        "  The station has been seen with another BSSID." : "";
+    const std::string_view first_frame = (a.flags & pending_first_frame) ?
+        "  Kismet had no record of the station with this BSSID before the request." : "";
+
+    // a.reason: the element named, 0 first or 1 last; a.number: SSID elements in the request
+    const auto& e = dot11info->ids_ssid[a.reason < dot11info->ids_ssid.size() ? a.reason : 0];
+    const std::string_view quote = e.name == dot11_ids::assoc_ssid_name::named ? "'" : "";
+    const std::string count = a.number > 1 ?
+        fmt::format(" in the {} of its {} SSID elements", a.reason == 0 ? "first" : "last", a.number) :
+        std::string();
+
+    auto al = censor::format("Station {} sent network {} {} request naming SSID {}{}{}{}{}, which the "
+            "network's beacons and probe responses never named.{}{}  MediaTek's mt_wifi driver, and "
+            "hostapd, remove a station named in such a request from the access point's other network "
+            "it is associated with, even one using management frame protection (PiSKuit, {}).  A "
+            "client with a stale profile sends these too.  Likely an attempt to remove client {} "
+            "from another network of this access point, not proven. {}", a.client, a.bssid,
+            (a.flags & pending_reassoc) ? "a reassociation" : "an association",
+            quote, censor::ssid(e.text), quote, dot11_ids::assoc_ssid_label(e.name), count, other_bss, first_frame, dot11_ids::piskuit_url, a.client,
+            ids_fcs_text(in_pack.get()));
+
+    alertracker->raise_alert(alert_assocssidmismatch_ref, in_pack.get(),
             dot11info->bssid_mac, dot11info->source_mac,
             dot11info->dest_mac, dot11info->other_mac,
             dot11info->channel, al);
