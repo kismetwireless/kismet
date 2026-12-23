@@ -1287,8 +1287,22 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                     dot11_ids::ie_walk_end::fils_session);
             packinfo->ie_walk_clean = walk.clean;
 
-            if (kind == ids_ie_frame::assoc_request)
+            if (kind == ids_ie_frame::assoc_request) {
                 packinfo->ids_elements = dot11_ids::summarize_elements(walk);
+
+                const auto note_ssid = [](dot11_packinfo::ids_ssid_element& e, std::optional<std::string_view> body) {
+                    e.name = dot11_ids::classify_assoc_ssid(body);
+                    if (e.name != dot11_ids::assoc_ssid_name::named)
+                        return;
+                    e.csum = static_cast<uint32_t>(ssid_hash(*body, static_cast<unsigned int>(body->size())));
+                    e.text = munge_to_printable(body->data(), body->size());
+                };
+
+                packinfo->ids_ssid_count = walk.ssid_count;
+                note_ssid(packinfo->ids_ssid[0], walk.ssid);
+                if (walk.ssid_count > 1)
+                    note_ssid(packinfo->ids_ssid[1], walk.ssid_last);
+            }
 
             if (ids_checks)
                 check_ids_elements(in_pack, packinfo.get(), walk, kind);
@@ -1612,6 +1626,8 @@ int kis_80211_phy::packet_dot11_dissector(kis_packet* in_pack) {
                 if (!fc.wep() && chunk->length() >= mgmt_hdr + 6) {
                     packinfo->auth_parsed = true;
                     packinfo->auth_alg = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr);
+                    packinfo->auth_seq = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 2);
+                    packinfo->auth_status = kismet::load_le<uint16_t>(mgmt_data + mgmt_hdr + 4);
 
                     if (packinfo->auth_alg <= dot11_ids::auth_alg_ft || packinfo->auth_alg == dot11_ids::auth_alg_fils_sk)
                         walk_elements(mgmt_hdr + 6, ids_ie_frame::authentication);

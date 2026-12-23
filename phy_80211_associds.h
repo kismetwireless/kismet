@@ -611,6 +611,10 @@ struct ie_walk {
     // A whole RSN element after the first names SAE or OWE or requires MFP
     bool later_rsn_wpa3 = false;
     std::optional<std::string_view> owe_dh;
+    // The bodies of the first and last SSID elements, and how many there are, saturating
+    std::optional<std::string_view> ssid;
+    std::optional<std::string_view> ssid_last;
+    uint8_t ssid_count = 0;
     // Whole OWE Diffie-Hellman parameter elements, saturating; for_each_owe_dh visits them all
     uint8_t owe_dh_count = 0;
     // The whole elements the walk read, from the start
@@ -651,7 +655,13 @@ inline ie_walk walk_ies(std::string_view ies, ie_walk_end end = ie_walk_end::bod
             fils = end == ie_walk_end::fils_session && rsn_has_fils_akm(body);
         } else if (owe_dh && !r.owe_dh.has_value())
             r.owe_dh = body;
-        else if (tag == element_ht_operation && len != ht_operation_len && !r.bad_ht_op_len.has_value())
+        else if (tag == element_ssid) {
+            if (!r.ssid.has_value())
+                r.ssid = body;
+            r.ssid_last = body;
+            if (r.ssid_count < UINT8_MAX)
+                r.ssid_count++;
+        } else if (tag == element_ht_operation && len != ht_operation_len && !r.bad_ht_op_len.has_value())
             r.bad_ht_op_len = len;
 
         note_presence(r.presence, tag, body);
@@ -859,6 +869,12 @@ struct rsn_summary {
     // WEP-40 or WEP-104 group cipher
     bool group_wep = false;
     std::optional<uint16_t> capabilities;
+    // The PMKID count when its field was captured, whether or not the list fits
+    // (check_rsn_counts judges that)
+    std::optional<uint16_t> pmkid_count;
+    // The AKM list was read and fewer than 2 bytes are left where the capabilities or the PMKID
+    // count would start, so the element names no PMKID; an AP reads a stray byte the same way
+    bool pmkid_count_absent = false;
 };
 
 // The same layout check_rsn_counts reads, up to the capabilities; never reads past the body
@@ -918,8 +934,18 @@ inline rsn_summary summarize_rsn(std::string_view rsn) {
         }
     }
 
-    if (!ends() && room(2))
-        r.capabilities = detail::le16(rsn, pos);
+    if (!room(2)) {
+        r.pmkid_count_absent = true;
+        return r;
+    }
+
+    r.capabilities = detail::le16(rsn, pos);
+    pos += 2;
+
+    if (room(2))
+        r.pmkid_count = detail::le16(rsn, pos);
+    else
+        r.pmkid_count_absent = true;
 
     return r;
 }
@@ -1332,6 +1358,220 @@ constexpr client_removal_fault client_removal_auth(uint16_t alg, uint16_t bss) {
 // A protected authentication frame; its body is ciphertext and isn't read
 constexpr client_removal_fault client_removal_protected(uint16_t bss) {
     return bss_rsn_without_wep(bss) ? client_removal_fault::protected_auth : client_removal_fault::none;
+}
+
+// Packet times for the checks that span frames, in microseconds since the epoch; 0 is never a
+// time.  Nothing before 1970 or over a day past the wall clock is kept, so one future-dated
+// frame can't hold a window open
+inline constexpr uint64_t us_per_s = 1'000'000;
+inline constexpr int64_t ids_future_skew_s = 86'400;
+
+constexpr std::optional<uint64_t> ids_packet_time_us(int64_t sec, int64_t usec, int64_t wall_sec) {
+    constexpr int64_t sec_max = INT64_MAX / static_cast<int64_t>(us_per_s);
+
+    if (sec <= 0 || sec > sec_max || usec < 0 || usec >= static_cast<int64_t>(us_per_s) ||
+            sec - ids_future_skew_s > wall_sec)
+        return std::nullopt;
+
+    return static_cast<uint64_t>(sec) * us_per_s + static_cast<uint64_t>(usec);
+}
+
+// SAEOPENLOGIN: open system authentication, then within 3 s a (re)association request selecting
+// SAE alone with no PMKID, with no SAE authentication frame from the station, no SAE confirm
+// from the AP and no request naming a PMKID between them.  A real SAE client authenticates
+// with SAE, or names a cached PMKSA after open system authentication (802.11-2020 12.6.10.3),
+// and falls back to SAE when the AP refuses it.  mt_wifi admits such a login with an all-zero
+// PMK once an SAE exchange left SAE on the station's record (PiSKuit)
+inline constexpr uint64_t sae_login_window_us = 3 * us_per_s;
+// An SAE exchange this long before the open authentication is named in the text
+inline constexpr uint64_t sae_login_prior_us = 60 * us_per_s;
+
+// A frame's earliest and latest times, and the earliest at or after the open authentication (0
+// for none), so one in the window still counts after a later one outside it.  Any order of an
+// open authentication and two frames gives the same answer; with more frames before a newer
+// open authentication, one between the earliest and latest can be missed
+struct sae_login_mark {
+    uint64_t earliest_us = 0;
+    uint64_t latest_us = 0;
+    uint64_t since_open_us = 0;
+};
+
+// Per client and BSSID; frames reordered across threads and sources give the same answer
+struct sae_login_times {
+    // Open system authentication, sequence 1, unprotected, from the client to the BSSID
+    uint64_t open_auth_us = 0;
+    // SAE authentication counted by classify_sae_login_auth
+    sae_login_mark sae;
+    // A (re)association request from the client naming a PMKID
+    sae_login_mark pmkid;
+    // The open authentication SAEOPENLOGIN last fired for, so a request's retries and repeats in
+    // the same window don't fire again
+    uint64_t alerted_open_us = 0;
+};
+
+// A newer open authentication keeps the earliest time at or after it, or else takes the earliest
+// or latest time at or after it
+constexpr void restart_mark(sae_login_mark& m, uint64_t t_o) {
+    if (m.since_open_us >= t_o)
+        return;
+
+    m.since_open_us = m.earliest_us >= t_o ? m.earliest_us : m.latest_us >= t_o ? m.latest_us : 0;
+}
+
+constexpr void note_mark(sae_login_mark& m, uint64_t t_o, uint64_t t) {
+    m.earliest_us = m.earliest_us == 0 ? t : std::min(m.earliest_us, t);
+    m.latest_us = std::max(m.latest_us, t);
+
+    if (t_o != 0 && t >= t_o && (m.since_open_us == 0 || t < m.since_open_us))
+        m.since_open_us = t;
+}
+
+constexpr void note_open_auth(sae_login_times& s, uint64_t t) {
+    if (t <= s.open_auth_us)
+        return;
+
+    s.open_auth_us = t;
+    restart_mark(s.sae, t);
+    restart_mark(s.pmkid, t);
+}
+
+constexpr void note_sae_auth(sae_login_times& s, uint64_t t) {
+    note_mark(s.sae, s.open_auth_us, t);
+}
+
+constexpr void note_pmkid_assoc(sae_login_times& s, uint64_t t) {
+    note_mark(s.pmkid, s.open_auth_us, t);
+}
+
+struct sae_login_check {
+    bool fire = false;
+    // From the open authentication to the request
+    uint64_t delay_us = 0;
+    // The latest SAE authentication came before the open authentication, this long
+    std::optional<uint64_t> sae_before_us;
+};
+
+// assoc_us: the time of a request selecting SAE alone with no PMKID (sae_login_request).  Once
+// per open authentication: the caller marks it with note_login_alerted
+constexpr sae_login_check sae_open_login(const sae_login_times& s, uint64_t assoc_us) {
+    const uint64_t t_o = s.open_auth_us;
+
+    if (t_o == 0 || s.alerted_open_us == t_o || assoc_us < t_o || assoc_us - t_o > sae_login_window_us)
+        return {};
+
+    const auto between = [&](uint64_t t) { return t != 0 && t >= t_o && t <= assoc_us; };
+    const auto in_window = [&](const sae_login_mark& m) { return between(m.latest_us) || between(m.since_open_us); };
+
+    if (in_window(s.sae) || in_window(s.pmkid))
+        return {};
+
+    sae_login_check c;
+    c.fire = true;
+    c.delay_us = assoc_us - t_o;
+    if (s.sae.latest_us != 0 && s.sae.latest_us < t_o)
+        c.sae_before_us = t_o - s.sae.latest_us;
+    return c;
+}
+
+constexpr void note_login_alerted(sae_login_times& s) {
+    s.alerted_open_us = s.open_auth_us;
+}
+
+// The authentication frames the check records
+enum class sae_login_auth : uint8_t { none, open, sae };
+
+inline constexpr uint16_t auth_seq_sae_confirm = 2;
+
+// alg, seq, status: from an unprotected frame; to_bssid: sent by the client to the BSSID;
+// from_bssid: sent by the BSSID to the client.  Every SAE frame from the client counts; from
+// the AP only a successful confirm, which a forged or refused commit doesn't bring.  No other
+// algorithm counts, so frames the station sends can't quiet it
+constexpr sae_login_auth classify_sae_login_auth(uint16_t alg, uint16_t seq, uint16_t status, bool to_bssid,
+        bool from_bssid) {
+    if (alg == auth_alg_open)
+        return (to_bssid && seq == 1) ? sae_login_auth::open : sae_login_auth::none;
+
+    if (alg != auth_alg_sae)
+        return sae_login_auth::none;
+
+    if (to_bssid || (from_bssid && seq == auth_seq_sae_confirm && status == 0))
+        return sae_login_auth::sae;
+
+    return sae_login_auth::none;
+}
+
+// The request names a PMKID: a count over 0, whether or not the list fits
+constexpr bool request_names_pmkid(const element_summary& req) {
+    return req.rsn_present && req.rsn.pmkid_count.value_or(0) > 0;
+}
+
+// The request selects SAE or SAE with extended key alone and names no PMKID: a count of 0, or
+// an element ending before the count; FT over SAE authenticates with FT, and only a whole RSN
+// element counts (walk_ies)
+constexpr bool sae_login_request(const element_summary& req) {
+    return req.rsn_present && req.rsn.akms_read && req.rsn.akm_count == 1 && req.rsn.akms == akm_flag::sae &&
+        (req.rsn.pmkid_count == uint16_t{0} || (!req.rsn.pmkid_count.has_value() && req.rsn.pmkid_count_absent));
+}
+
+// The network's last clean beacon advertises SAE
+constexpr bool sae_login_bss(uint16_t bss) {
+    return (bss & bss_flag::beaconed) && (bss & bss_flag::akm_sae);
+}
+
+// ASSOCSSIDMISMATCH: an unprotected (re)association request to a BSSID naming an SSID the BSSID
+// never advertised in a beacon or probe response.  mt_wifi and hostapd remove the station from
+// the AP's other network it is associated with, MFP or not (PiSKuit)
+struct assoc_ssid_known {
+    // The request's SSID is in the advertised or responded SSID records
+    bool matched = false;
+    // A record names a non-empty, uncloaked SSID
+    bool named = false;
+};
+
+// What a request's SSID element holds; only named can match a record, and every other one is a
+// mismatch for a BSSID that named an SSID
+enum class assoc_ssid_name : uint8_t { named, empty, all_nul, oversized, missing };
+
+// body: the element's body, or none when the request has no SSID element
+constexpr assoc_ssid_name classify_assoc_ssid(std::optional<std::string_view> body) {
+    if (!body.has_value())
+        return assoc_ssid_name::missing;
+    if (body->empty())
+        return assoc_ssid_name::empty;
+    if (body->size() > ssid_len_max)
+        return assoc_ssid_name::oversized;
+    if (body->find_first_not_of('\0') == std::string_view::npos)
+        return assoc_ssid_name::all_nul;
+    return assoc_ssid_name::named;
+}
+
+// The text an alert prints for an SSID that isn't named
+constexpr std::string_view assoc_ssid_label(assoc_ssid_name n) {
+    switch (n) {
+        case assoc_ssid_name::empty:
+            return "(empty)";
+        case assoc_ssid_name::all_nul:
+            return "(all NUL bytes)";
+        case assoc_ssid_name::oversized:
+            return "(over 32 bytes)";
+        case assoc_ssid_name::missing:
+            return "(no SSID element)";
+        case assoc_ssid_name::named:
+            break;
+    }
+    return {};
+}
+
+// The walk read an SSID element, or read the whole request and found none.  The walk reads the
+// elements an AP reads, so a bad element after the SSID doesn't hide it.  bss: the profile from
+// the last clean beacon, which S1G beacons never set
+constexpr bool assoc_ssid_checkable(uint16_t bss, uint8_t ssid_count, bool walk_clean) {
+    return (bss & bss_flag::beaconed) && (ssid_count > 0 || walk_clean);
+}
+
+// The BSSID named some SSID, and never the request's
+constexpr bool assoc_ssid_mismatch(const assoc_ssid_known& known) {
+    return !known.matched && known.named;
 }
 
 // OWE Diffie-Hellman parameter elements (RFC 8110 4.3) mt_wifi copies without checking

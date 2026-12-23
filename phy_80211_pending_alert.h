@@ -39,6 +39,10 @@ enum class kind : uint8_t {
     // An OCB frame from the address of an AP, client, WDS peer or bridged device; flags hold
     // the roles it has (dot11_its::claim_*)
     ocb_spoof,
+    // number: the delay from the open authentication in ms; reason: seconds since an earlier
+    // SAE authentication, when flags say there was one
+    sae_open_login,
+    assoc_ssid_mismatch,
 };
 
 struct entry {
@@ -50,12 +54,14 @@ struct entry {
     uint8_t flags = 0;
     // Raised below the alert's own severity
     bool weaker = false;
-    // The authentication algorithm (client_removal)
+    // The authentication algorithm (client_removal), the delay (sae_open_login)
     uint16_t number = 0;
 };
 
-// A packet decides only a few alerts; a full queue drops the new one, and the caller counts it
-constexpr size_t max_entries = 4;
+// A packet decides only a few alerts; a full queue drops the new one, and the caller counts it.
+// One (re)association request can queue NOCLIENTMFP, WPSASSOCBYPASS, SAEASSOCNOMFP,
+// SAEOPENLOGIN and ASSOCSSIDMISMATCH
+constexpr size_t max_entries = 6;
 
 class queue {
 public:

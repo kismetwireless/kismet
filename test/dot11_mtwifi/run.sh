@@ -5,7 +5,8 @@
 # alerts (WPSASSOCBYPASS, OWEASSOCCRASH, SAEASSOCNOMFP) and authentication alert (CLIENTREMOVAL),
 # and the data and spectrum management alerts (FOURADDREAPOL, UNPROTDATARSN, RADARREPORT), and the
 # PiSKuit several-AKM alert (MULTIAKMASSOC) on association requests and message 2, and the
-# PiSKuit OWE public key alert (OWEDHBADPOINT).
+# PiSKuit OWE public key alert (OWEDHBADPOINT), and the PiSKuit login and removal alerts
+# (SAEOPENLOGIN, ASSOCSSIDMISMATCH).
 # Each scenario runs in its own Kismet instance; every JSON
 # reply is parsed as strict UTF-8, and a scenario whose check fails or crashes fails.
 #
@@ -53,8 +54,9 @@ expect() {
         reassoc_nomfp_bss)  echo "tx=20" ;;
         assoc_client_mfpc)  echo "tx=20" ;;                # client supports MFP
         assoc_unknown_bss)  echo "tx=20" ;;                # nothing heard from the BSS
-        assoc_other_ssid)   echo "tx=20" ;;                # only another SSID of the BSS has MFPC
-        assoc_no_ssid)      echo "tx=20" ;;                # the same, request without an SSID element
+        assoc_other_ssid)   echo "tx=20 ASSOCSSIDMISMATCH=1/10" ;;  # only another SSID of the BSS has MFPC;
+                                                                     # the BSS never named the request's
+        assoc_no_ssid)      echo "tx=20 ASSOCSSIDMISMATCH=1/10" ;;  # the same, request without an SSID element
         assoc_bad_ie)       echo "tx=0" ;;                 # IE dissection fails after the RSN element
 
         eapol_01ff_to_ap)           echo "EAPOLSTAINVALID=1/20" ;;  # the message 3 sent to the AP
@@ -368,6 +370,79 @@ expect() {
         owe_multi_flood)            echo "OWEDHBADPOINT=1/15 MTWIFIIELEN=1-10/15 must=carries_59_OWE" ;;
         owe_multi_flood_hi)         echo "OWEDHBADPOINT=1/15 MTWIFIIELEN=1-10/15" ;;
         owe_two_sources)            echo "OWEDHBADPOINT=1/15" ;;  # a flood on one source, the bad key on another
+
+        # SAEOPENLOGIN (PiSKuit PoC 11 step 4, PoC 03, PoC 02)
+        sae_open_login)             echo "SAEOPENLOGIN=1/15 must=an_association_request_selecting_SAE_alone_with_no_PMKID_2_ms_after" ;;
+        sae_open_login_poc11)       echo "SAEOPENLOGIN=1/15 must=came_1_s_before_the_open_system_authentication" ;;
+        sae_open_login_after_victim_sae)
+                                    echo "SAEOPENLOGIN=1/15 must=came_1_s_before_the_open_system_authentication" ;;
+        sae_open_login_transition)  echo "SAEOPENLOGIN=1/10" ;;
+        sae_open_login_reassoc)     echo "SAEOPENLOGIN=1/15 must=a_reassociation_request" ;;
+        sae_open_login_sae_ext)     echo "SAEOPENLOGIN=1/15" ;;
+        sae_open_login_pmkid0)      echo "SAEOPENLOGIN=1/15" ;;
+        sae_open_login_window_edge) echo "SAEOPENLOGIN=1/15 must=no_PMKID_3000_ms_after" ;;
+        # No suppression either way
+        sae_open_login_poc02_default)
+                                    echo "SAEOPENLOGIN=1/15 SAEASSOCNOMFP=1/10 NOCLIENTMFP=1" ;;
+        sae_open_login_poc02_transition)
+                                    echo "SAEOPENLOGIN=1/10 MULTIAKMASSOC=1/15 WPSASSOCBYPASS=1/15 NOCLIENTMFP=1" ;;
+        sae_login_normal)           echo "" ;;
+        sae_login_pmksa)            echo "" ;;
+        sae_login_pmksa_fallback)   echo "" ;;  # its SAE frames missed: the PMKID request counts
+        sae_login_ap_sae_only)      echo "" ;;  # the client's SAE frames missed; the AP's confirm counts
+        sae_open_login_ap_commit_only)     echo "SAEOPENLOGIN=1/15" ;;
+        sae_open_login_ap_confirm_refused) echo "SAEOPENLOGIN=1/15" ;;
+        sae_open_login_retry)       echo "SAEOPENLOGIN=1/15" ;;  # repeats 1.5 s and 2.9 s later
+        sae_open_login_rsn_stray_byte) echo "SAEOPENLOGIN=1/15" ;;  # the AP reads no PMKID
+        sae_login_aud_stray_byte)   echo "SAEOPENLOGIN=1/15" ;;
+        # Audit (kismet-audit round 1): forged or unanswered frames don't quiet it
+        sae_login_aud_forged_ap)    echo "SAEOPENLOGIN=1/15" ;;
+        sae_login_aud_immediate)    echo "SAEOPENLOGIN=1/15 must=came_under_1_s_before" ;;
+        sae_login_aud_junk_alg)     echo "SAEOPENLOGIN=1/15 CLIENTREMOVAL=1" ;;
+        sae_login_ft_sae)           echo "" ;;
+        sae_login_dpp)              echo "" ;;
+        sae_login_open_refused)     echo "" ;;
+        sae_login_ml)               echo "" ;;
+        sae_login_late)             echo "" ;;  # 3001 ms
+        sae_login_no_beacon)        echo "" ;;
+        sae_login_psk_bss)          echo "" ;;
+        sae_login_not_to_bssid)     echo "" ;;
+        sae_login_two_akms)         echo "MULTIAKMASSOC=1/5" ;;
+        sae_open_login_cut_after_rsn) echo "SAEOPENLOGIN=1/15" ;;
+        sae_login_rsn_cut)          echo "" ;;
+
+        # ASSOCSSIDMISMATCH (PiSKuit PoC 12)
+        ssid_mismatch)              echo "ASSOCSSIDMISMATCH=1/10 must=naming_SSID_'x' must=has_been_seen_with_another_BSSID." \
+                                         "must=Kismet_had_no_record_of_the_station_with_this_BSSID_before_the_request." ;;
+        ssid_mismatch_own_ssid)     echo "ASSOCSSIDMISMATCH=1/10 must=has_been_seen_with_another_BSSID." ;;
+        ssid_mismatch_reassoc)      echo "ASSOCSSIDMISMATCH=1/10 must=a_reassociation_request" ;;
+        ssid_mismatch_hidden_named) echo "ASSOCSSIDMISMATCH=1/10" ;;
+        ssid_mismatch_mbssid)       echo "ASSOCSSIDMISMATCH=1/10 bssid=02:00:5E:10:00:03" ;;
+        ssid_mismatch_cut)          echo "ASSOCSSIDMISMATCH=1/10" ;;  # captured short after the SSID
+        ssid_mismatch_bad_tail)     echo "ASSOCSSIDMISMATCH=1/10" ;;  # an overrunning element after it
+        ssid_empty_request)         echo "ASSOCSSIDMISMATCH=1/10 must=naming_SSID_(empty)," ;;
+        ssid_nul_request)           echo "ASSOCSSIDMISMATCH=1/10 must=naming_SSID_(all_NUL_bytes)," ;;
+        ssid_aud_long_ssid)         echo "ASSOCSSIDMISMATCH=1/10 LONGSSID=1 notext=LONGSSID must=naming_SSID_(over_32_bytes)," ;;
+        ssid_missing)               echo "ASSOCSSIDMISMATCH=1/10 must=naming_SSID_(no_SSID_element)," ;;
+        ssid_aud_dup_ssid)          echo "ASSOCSSIDMISMATCH=1/10 must=naming_SSID_'x'_in_the_last_of_its_2_SSID_elements" ;;
+        ssid_dup_first_unknown)     echo "ASSOCSSIDMISMATCH=1/10 must=naming_SSID_'x'_in_the_first_of_its_3_SSID_elements" ;;
+        ssid_aud_hostile_ssid)      echo "ASSOCSSIDMISMATCH=1/10" ;;
+        ssid_aud_full_map)          echo "ASSOCSSIDMISMATCH=1/10" ;;  # a full list doesn't hide an SSID never named
+        ssid_empty_last)            echo "ASSOCSSIDMISMATCH=1/10 must=naming_SSID_'x'_in_the_first_of_its_2_SSID_elements" ;;
+        ssid_match)                 echo "" ;;
+        ssid_roam)                  echo "" ;;
+        ssid_hidden_unnamed)        echo "" ;;
+        ssid_probe_resp_only_match) echo "" ;;
+        ssid_multi_ssid)            echo "" ;;
+        ssid_mbssid_match)          echo "" ;;
+        ssid_s1g)                   echo "" ;;
+        ssid_no_beacon)             echo "" ;;
+        ssid_not_to_bssid)          echo "" ;;
+        ssid_dup_known)             echo "" ;;  # only the first and last are read
+        ssid_missing_bad_tail)      echo "" ;;
+        ssid_full_map)              echo "" ;;  # an SSID left out of the full list
+        ssid_full_map_evicted)      echo "" ;;  # an SSID evicted from it
+        ssid_aud_trailing_zero)     echo "" ;;  # 00 00 at the end reads as an empty last SSID element
         owe_valid_flood)            echo "" ;;
         owe_valid_g19)              echo "" ;;
         owe_valid_g20)              echo "" ;;
@@ -445,7 +520,22 @@ ORDER="assoc_mfpc_bss reassoc_mfpc_bss assoc_mfpr_bss hidden_probe_resp hidden_b
        owe_badx_tail owe_badx_radiotap owe_badx_cut_after owe_badx_budget owe_valid_flood owe_valid_g19 owe_valid_g20
        owe_valid_g21 owe_valid_psk_owe owe_badx_cut owe_badx_off owe_badx_badfcs owe_badx_group22
        owe_badx_assoc_resp owe_dup_badx_second owe_dup_long_second owe_dup_badx_both owe_dup_long_then_badx
-       owe_two_sources owe_dup_badx_middle owe_multi_flood owe_multi_flood_hi"
+       owe_two_sources owe_dup_badx_middle owe_multi_flood owe_multi_flood_hi
+       sae_open_login sae_open_login_poc11 sae_open_login_after_victim_sae sae_open_login_transition
+       sae_open_login_reassoc sae_open_login_sae_ext sae_open_login_pmkid0 sae_open_login_window_edge
+       sae_open_login_poc02_default sae_open_login_poc02_transition
+       sae_login_normal sae_login_pmksa sae_login_pmksa_fallback sae_login_ap_sae_only sae_login_ft_sae
+       sae_login_dpp sae_login_open_refused sae_login_ml sae_login_late sae_login_no_beacon sae_login_psk_bss
+       sae_login_not_to_bssid sae_login_two_akms sae_open_login_cut_after_rsn sae_login_rsn_cut
+       sae_open_login_ap_commit_only sae_open_login_ap_confirm_refused sae_open_login_retry
+       sae_open_login_rsn_stray_byte sae_login_aud_forged_ap sae_login_aud_immediate sae_login_aud_junk_alg
+       sae_login_aud_stray_byte
+       ssid_mismatch ssid_mismatch_own_ssid ssid_mismatch_reassoc ssid_mismatch_hidden_named ssid_mismatch_mbssid
+       ssid_mismatch_cut ssid_mismatch_bad_tail ssid_empty_request ssid_nul_request ssid_aud_long_ssid
+       ssid_missing ssid_aud_dup_ssid ssid_dup_first_unknown ssid_aud_hostile_ssid ssid_aud_full_map ssid_empty_last
+       ssid_match ssid_roam ssid_hidden_unnamed ssid_probe_resp_only_match ssid_multi_ssid ssid_mbssid_match
+       ssid_s1g ssid_no_beacon ssid_not_to_bssid ssid_dup_known ssid_missing_bad_tail ssid_full_map
+       ssid_full_map_evicted ssid_aud_trailing_zero"
 
 extra() {
     [ -n "$GLOBAL_LOCK" ] && echo "dot11.global_device_lock=true"
@@ -466,6 +556,8 @@ extra() {
             printf "alerts.rate.oweassoccrash.burst=0/sec\n" ;;
         owe_badx_off)
             printf "dot11.ids.owe_point_checks=0\n" ;;
+        ssid_full_map|ssid_full_map_evicted)
+            printf "dot11.ssids.max_per_device=2\n" ;;
         owe_badx_budget|owe_valid_flood|owe_two_sources)
             printf "dot11.ids.owe_point_checks=2\n"
             printf "alerts.rate.owedhbadpoint.limit=100/min\n"
@@ -492,6 +584,10 @@ for sc in ${@:-$ORDER}; do
     realtime=false
     case "$sc" in
         fouraddr_eapol_spoof|fouraddr_eapol_mlo|owe_two_sources) realtime=true ;;
+        # 70 s of capture; one source and the request a second after the last beacon
+        ssid_full_map_evicted) ;;
+        # the AP's authentication frames, and a client seen with another BSSID first
+        sae_open_login*|sae_login_*|ssid_*) realtime=true ;;
     esac
 
     mkdir -p "$WORK/$sc/home"
@@ -543,14 +639,15 @@ d, ap, client, want = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 checked = ["NOCLIENTMFP", "EAPOLSTAINVALID", "MTWIFIACTIONLEN", "MTWIFIIELEN", "MTWIFIFRAG",
            "LONGSSID", "BADFIXLENIE", "RSNLOOP", "WPSASSOCBYPASS", "OWEASSOCCRASH",
            "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
-           "RADARREPORT", "MULTIAKMASSOC", "OWEDHBADPOINT"]
+           "RADARREPORT", "MULTIAKMASSOC", "OWEDHBADPOINT", "SAEOPENLOGIN", "ASSOCSSIDMISMATCH"]
 # Headers raised for the client's frames to the AP
 addressed = ("NOCLIENTMFP", "EAPOLSTAINVALID", "WPSASSOCBYPASS", "OWEASSOCCRASH",
              "UNPROTROBUSTACTION", "CLIENTREMOVAL", "SAEASSOCNOMFP", "FOURADDREAPOL", "UNPROTDATARSN",
-             "RADARREPORT", "MULTIAKMASSOC", "OWEDHBADPOINT")
+             "RADARREPORT", "MULTIAKMASSOC", "OWEDHBADPOINT", "SAEOPENLOGIN", "ASSOCSSIDMISMATCH")
 # Text every raise of the header carries
 texts = {"NOCLIENTMFP": "does not support management frame protection",
-         "BADFIXLENIE": "HT Operation", "MULTIAKMASSOC": "PiSKuit", "OWEDHBADPOINT": "PiSKuit"}
+         "BADFIXLENIE": "HT Operation", "MULTIAKMASSOC": "PiSKuit", "OWEDHBADPOINT": "PiSKuit",
+         "SAEOPENLOGIN": "PiSKuit", "ASSOCSSIDMISMATCH": "PiSKuit"}
 counts = {h: (0, 0, None) for h in checked}
 tx_want = None
 # The other address every checked alert names
@@ -564,12 +661,18 @@ for w in want:
     k, v = w.split("=")
     if k == "tx":
         tx_want = int(v)
+    elif k == "bssid":
+        # the request went to another BSSID than AP
+        ap = v
     elif k == "other":
         other_want = v
     elif k == "must":
         musts.append(v.replace("_", " "))
     elif k == "distinct":
         distinct = re.compile(v.replace("_", " "))
+    elif k == "notext":
+        # a header raised here by another path, with its own text
+        texts[v] = ""
     else:
         n, _, sev = v.partition("/")
         lo, _, hi = n.partition("-")

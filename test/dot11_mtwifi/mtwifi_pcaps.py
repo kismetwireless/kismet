@@ -948,6 +948,284 @@ def build_phase5(name, t):
         return b + [action(t, measurement_report(action_code=3))]
     return None
 
+# SAEOPENLOGIN (PiSKuit PoC 11 step 4, PoC 03, PoC 02): open system authentication, then an
+# association request selecting SAE alone with no PMKID
+SAE_CONFIRM = struct.pack("<H", 1) + b"c" * 32
+PMKID = b"p" * 16
+
+def rsn_pmkids(akms, caps, n):
+    body = struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + struct.pack("<H", 1) + b"\x00\x0f\xac\x04" + \
+        struct.pack("<H", len(akms)) + b"".join(b"\x00\x0f\xac" + bytes([a]) for a in akms) + \
+        struct.pack("<HH", caps, n) + PMKID * n
+    return ie(48, body)
+
+def auth_from_ap(t, alg, seq, status=0, body=b""):
+    return (t, hdr(0xb0, CLIENT, AP, AP) + struct.pack("<HHH", alg, seq, status) + body)
+
+# A whole SAE exchange from t: commits, then confirms, both ways
+def sae_exchange(t, client=True, ap=True):
+    out = []
+    if client:
+        out += [auth(t, 3, 1, SAE_COMMIT), auth(t + 4 * MS, 3, 2, SAE_CONFIRM)]
+    if ap:
+        out += [auth_from_ap(t + 2 * MS, 3, 1, body=SAE_COMMIT), auth_from_ap(t + 6 * MS, 3, 2, body=SAE_CONFIRM)]
+    return out
+
+# The PoC's request: capabilities 0x1431, listen interval 10, RSN {SAE} with MFP required
+POC_CAPAB = 0x1431
+POC_SAE_RSN = rsn_akms([AKM_SAE], MFPC | MFPR)
+
+def assoc_ssid(t, ssid, elements, bssid=AP, capab=CAPABILITY, reassoc=False):
+    fixed = struct.pack("<HH", capab, 10) + (bssid if reassoc else b"")
+    return (t, hdr(0x20 if reassoc else 0x00, bssid, CLIENT, bssid) + fixed + ie(0, ssid) + RATES +
+            ie(33, bytes([POWER_MIN, POWER_MAX])) + elements)
+
+def build_sae_login(name, t):
+    sae = adv_beacons(SSID, SAE_BSS)
+    trans = adv_beacons(SSID, TRANS_BSS)
+    open_auth = auth(t - 2 * MS, 0, 1, b"")
+    open_ok = auth_from_ap(t - MS, 0, 2)
+    poc_req = assoc_ssid(t, SSID, POC_SAE_RSN, capab=POC_CAPAB)
+    # Positive
+    if name == "sae_open_login":
+        # PoC 11 step 4 and PoC 03: WPA3-only, high
+        return sae + [open_auth, open_ok, poc_req]
+    if name == "sae_open_login_poc11":
+        # step 2's commit with the client's address and the AP's answer, then the login
+        return sae + [auth(t - 1_500 * MS, 3, 1, SAE_COMMIT), auth_from_ap(t - 1_498 * MS, 3, 1, body=SAE_COMMIT),
+                      open_auth, open_ok, poc_req]
+    if name == "sae_open_login_after_victim_sae":
+        # the victim's own SAE login before the attacker's open authentication
+        return sae + sae_exchange(t - 2_000 * MS) + [assoc_ssid(t - 1_990 * MS, SSID, POC_SAE_RSN),
+                                                     open_auth, open_ok, poc_req]
+    if name == "sae_open_login_transition":
+        return trans + [open_auth, open_ok, assoc_ssid(t, SSID, rsn_akms([AKM_SAE], MFPC))]
+    if name == "sae_open_login_reassoc":
+        return sae + [open_auth, open_ok, assoc_ssid(t, SSID, POC_SAE_RSN, reassoc=True)]
+    if name == "sae_open_login_sae_ext":
+        return adv_beacons(SSID, rsn_akms([AKM_SAE_EXT], MFPC | MFPR)) + \
+            [open_auth, open_ok, assoc_ssid(t, SSID, rsn_akms([AKM_SAE_EXT], MFPC | MFPR))]
+    if name == "sae_open_login_pmkid0":
+        # a PMKID count of 0 names no PMKID
+        return sae + [open_auth, open_ok, assoc_ssid(t, SSID, rsn_pmkids([AKM_SAE], MFPC | MFPR, 0))]
+    if name == "sae_open_login_window_edge":
+        return sae + [auth(t - 3_000 * MS, 0, 1, b""), poc_req]
+    if name == "sae_open_login_cut_after_rsn":
+        # captured short inside an element after a whole RSN element, whose PMKID count is absent
+        return sae + [open_auth, open_ok, cut(assoc_ssid(t, SSID, POC_SAE_RSN + EXT_CAPS), 4)]
+    if name == "sae_open_login_poc02_default":
+        # PoC 02's default primer RSN {SAE} capabilities 0: SAEASSOCNOMFP too, never MULTIAKMASSOC
+        return sae + [open_auth, open_ok, assoc_ssid(t, SSID, SAE_CAPS0)]
+    if name == "sae_open_login_poc02_transition":
+        # PoC 02's transition primer {PSK, SAE} capabilities 0 (MULTIAKMASSOC), then its third
+        # frame RSN {SAE, MFP} with WPS, which is the login
+        return trans + [auth(t - 30 * MS, 0, 1, b""), assoc_ssid(t - 20 * MS, SSID, PSK_SAE_CAPS0),
+                        assoc_ssid(t, SSID, POC_SAE_RSN + WPS_SHORT)]
+    # Negative
+    if name == "sae_login_normal":
+        return sae + sae_exchange(t - 20 * MS) + [poc_req]
+    if name == "sae_login_pmksa":
+        # PMKSA caching: open authentication and a request naming the PMKID
+        return sae + [open_auth, open_ok, assoc_ssid(t, SSID, rsn_pmkids([AKM_SAE], MFPC | MFPR, 1))]
+    if name == "sae_login_pmksa_fallback":
+        # the AP refuses the PMKID; the SAE frames were missed; the final request has none
+        return sae + [auth(t - 40 * MS, 0, 1, b""), assoc_ssid(t - 30 * MS, SSID, rsn_pmkids([AKM_SAE], MFPC | MFPR, 1)),
+                      poc_req]
+    if name == "sae_open_login_ap_commit_only":
+        # an AP commit alone (a refused or forged commit) doesn't count
+        return sae + [open_auth, auth_from_ap(t - MS, 3, 1, body=SAE_COMMIT), poc_req]
+    if name == "sae_open_login_ap_confirm_refused":
+        # nor does an AP confirm with a failure status
+        return sae + [open_auth, auth_from_ap(t - MS, 3, 2, 1, SAE_CONFIRM), poc_req]
+    if name == "sae_open_login_retry":
+        # the request repeated in the window answers the same open authentication
+        return sae + [open_auth, open_ok, poc_req, assoc_ssid(t + 1_500 * MS, SSID, POC_SAE_RSN, capab=POC_CAPAB),
+                      assoc_ssid(t + 2_900 * MS, SSID, POC_SAE_RSN, capab=POC_CAPAB)]
+    if name == "sae_open_login_rsn_stray_byte":
+        # a stray byte where the PMKID count goes: the AP reads no PMKID
+        return sae + [open_auth, open_ok, assoc_ssid(t, SSID, ie(48, POC_SAE_RSN[2:] + b"\x00"))]
+    if name == "sae_login_aud_stray_byte":
+        # one stray byte after the capabilities, where a PMKID count would start
+        rsn = ie(48, POC_SAE_RSN[2:] + b"\x00")
+        return sae + [open_auth, open_ok, assoc_ssid(t, SSID, rsn, capab=POC_CAPAB)]
+    if name == "sae_login_aud_forged_ap":
+        # a forged AP-direction SAE commit the AP never receives
+        return sae + [open_auth, auth_from_ap(t - 1_500, 3, 1, body=SAE_COMMIT), open_ok, poc_req]
+    if name == "sae_login_aud_immediate":
+        # PoC 11 immediate mode: forged commit, open auth, the AP answer lands after the open auth
+        return sae + [auth(t - 5 * MS, 3, 1, SAE_COMMIT), open_auth,
+                      auth_from_ap(t - 1_500, 3, 1, body=SAE_COMMIT), open_ok, poc_req]
+    if name == "sae_login_aud_junk_alg":
+        # an authentication frame with an unknown algorithm from the client between
+        return sae + [open_auth, auth(t - 1_500, 0x1234, 1, b""), open_ok, poc_req]
+    if name == "sae_login_ap_sae_only":
+        # the client's commit and confirm were missed; the AP's successful confirm counts
+        return sae + [auth(t - 40 * MS, 0, 1, b"")] + sae_exchange(t - 30 * MS, client=False) + [poc_req]
+    if name == "sae_login_ft_sae":
+        return adv_beacons(SSID, rsn_akms([AKM_FT_SAE], MFPC | MFPR), MDE) + \
+            [ft_auth(t - 2 * MS, rsn_akms([AKM_FT_SAE], MFPC | MFPR) + MDE),
+             assoc_ssid(t, SSID, rsn_akms([AKM_FT_SAE], MFPC | MFPR) + MDE, reassoc=True)]
+    if name == "sae_login_dpp":
+        return adv_beacons(SSID, rsn_suites([SUITE_DPP], MFPC | MFPR)) + \
+            [open_auth, open_ok, assoc_ssid(t, SSID, rsn_suites([SUITE_DPP], MFPC | MFPR))]
+    if name == "sae_login_open_refused":
+        # open authentication refused (status 13), then SAE, then the request
+        return sae + [auth(t - 50 * MS, 0, 1, b""), auth_from_ap(t - 49 * MS, 0, 2, 13)] + \
+            sae_exchange(t - 30 * MS) + [poc_req]
+    if name == "sae_login_ml":
+        # an SAE login with a basic Multi-Link element
+        return sae + sae_exchange(t - 20 * MS) + \
+            [assoc_ssid(t, SSID, POC_SAE_RSN + ie(255, b"\x6b\x00\x00\x07" + dev(0x24)))]
+    if name == "sae_login_late":
+        return sae + [auth(t - 3_001 * MS, 0, 1, b""), poc_req]
+    if name == "sae_login_no_beacon":
+        return [open_auth, open_ok, poc_req]
+    if name == "sae_login_psk_bss":
+        return adv_beacons(SSID, PSK_BSS) + [open_auth, open_ok, poc_req]
+    if name == "sae_login_not_to_bssid":
+        return sae + [open_auth, open_ok, (t, hdr(0x00, dev(0x30), CLIENT, AP) + poc_req[1][24:])]
+    if name == "sae_login_rsn_cut":
+        # captured short inside the RSN element: nothing is judged
+        return sae + [open_auth, open_ok, cut(poc_req, 1)]
+    if name == "sae_login_two_akms":
+        return sae + [open_auth, open_ok, assoc_ssid(t, SSID, rsn_akms([AKM_SAE, AKM_SAE_EXT], MFPC | MFPR))]
+    return None
+
+# ASSOCSSIDMISMATCH (PiSKuit PoC 12): an association request to one BSSID of an AP naming an SSID
+# it never named, from the address of a client of another BSSID
+OTHER_SSID = b"guest-net"
+HOSTED = dev(0x03)
+
+def mbssid_ie(profiles):
+    # nontransmitted profiles (ssid, index), max BSSID indicator 2
+    body = b""
+    for ssid, idx in profiles:
+        prof = b"\x53\x02\x11\x04" + ie(0, ssid) + b"\x55\x03" + bytes([idx, 1, 0])
+        body += b"\x00" + bytes([len(prof)]) + prof
+    return ie(71, b"\x02" + body)
+
+def mb_beacons(profiles, count=20):
+    out = []
+    for i in range(count):
+        t = i * 102_400
+        body = struct.pack("<QHH", 50_000_000 + t, 100, CAPABILITY) + ie(0, SSID) + RATES + ie(3, b"\x06") + \
+            rsn_ie(MFPC) + ht_op() + mbssid_ie(profiles)
+        out.append((t, hdr(0x80, BC, AP, AP) + body))
+    return out
+
+# An S1G beacon (extension frame, subtype 1) with an SSID element and no compressed SSID
+def s1g_beacons(ssid, count=20):
+    out = []
+    for i in range(count):
+        t = i * 102_400
+        out.append((t, b"\x1c\x00" + b"\x00\x00" + AP + struct.pack("<IB", t, 0) + ie(0, ssid) +
+                    rsn_akms([AKM_SAE], MFPC | MFPR)))
+    return out
+
+def build_ssid_mismatch(name, t):
+    # the target BSSID names guest-net; the client's own network test-net is AP2's
+    guest = beacons(OTHER_SSID, MFPC)
+    home = beacons(SSID, MFPC, src=AP2)
+    seen = data_to_ap(t - 500 * MS, b"\x01\x00\x00\x20\x00\x00\x00\x00" + b"c" * 24, bssid=AP2, flags=PROTECTED)
+    poc = assoc_ssid(t, b"x", rsn_ie(0) + ie(45, b"\x00" * 26), capab=POC_CAPAB)
+    # Positive
+    if name == "ssid_mismatch":
+        # PoC 12: one request to the other BSSID with a client of the first
+        return guest + home + [seen, poc]
+    if name == "ssid_mismatch_own_ssid":
+        # the client's own network's SSID, to the other BSSID
+        return guest + home + [seen, assoc_ssid(t, SSID, rsn_ie(MFPC))]
+    if name == "ssid_mismatch_reassoc":
+        return guest + [assoc_ssid(t, b"x", rsn_ie(MFPC), reassoc=True)]
+    if name == "ssid_mismatch_hidden_named":
+        # hidden beacons, a probe response naming the SSID
+        return beacons(b"", MFPC) + [probe_resp(t - 100 * MS, SSID, MFPC), assoc_ssid(t, b"x", rsn_ie(MFPC))]
+    if name == "ssid_mismatch_cut":
+        # captured short inside the last element; the SSID element was whole
+        return guest + [cut(assoc_ssid(t, b"x", rsn_ie(MFPC) + EXT_CAPS), 4)]
+    if name == "ssid_mismatch_bad_tail":
+        # an element overrunning the frame after the SSID: the IE tag dissector gives up, the
+        # AP and the walk read the SSID anyway
+        return guest + [assoc_ssid(t, b"x", rsn_ie(MFPC) + b"\xdd\x40\x00\x50")]
+    if name == "ssid_mismatch_mbssid":
+        # a wrong SSID to a nontransmitted BSSID
+        return mb_beacons([(OTHER_SSID, 2)]) + [assoc_ssid(t, b"x", rsn_ie(MFPC), bssid=HOSTED)]
+    if name == "ssid_empty_request":
+        return guest + [assoc_ssid(t, b"", rsn_ie(MFPC))]
+    if name == "ssid_nul_request":
+        return guest + [assoc_ssid(t, b"\x00" * 9, rsn_ie(MFPC))]
+    if name == "ssid_aud_long_ssid":
+        return guest + [assoc_ssid(t, b"x" * 33, rsn_ie(MFPC))]
+    if name == "ssid_missing":
+        # no SSID element at all
+        req = assoc_ssid(t, OTHER_SSID, rsn_ie(MFPC))
+        ssid_at = 24 + 4
+        return guest + [(t, req[1][:ssid_at] + req[1][ssid_at + 2 + len(OTHER_SSID):])]
+    if name == "ssid_aud_dup_ssid":
+        # the known SSID first, the forged one second (a last-wins parser acts on "x")
+        return guest + [assoc_ssid(t, OTHER_SSID, ie(0, b"x") + rsn_ie(MFPC))]
+    if name == "ssid_dup_first_unknown":
+        # the forged SSID first, the known one last
+        return guest + [assoc_ssid(t, b"x", ie(0, b"y") + ie(0, OTHER_SSID) + rsn_ie(MFPC))]
+    if name == "ssid_aud_hostile_ssid":
+        return guest + [assoc_ssid(t, b'a"b\\c\x00\x01\x1b[31m\xff\xfe<i>%s{}', rsn_ie(MFPC))]
+    if name == "ssid_aud_full_map":
+        # forged probe responses from the BSSID fill its SSID list once, then the PoC request
+        flood = [probe_resp(t - 1_000 * MS + i * MS, b"junk-%03d" % i, MFPC) for i in range(140)]
+        return guest + flood + [assoc_ssid(t, b"x", rsn_ie(MFPC))]
+    if name == "ssid_empty_last":
+        # a named but unknown SSID first, an empty one last: the first decides
+        return guest + [assoc_ssid(t, b"x", rsn_ie(MFPC) + ie(0, b""))]
+    # Negative
+    if name == "ssid_match":
+        return guest + home + [seen, assoc_ssid(t, OTHER_SSID, rsn_ie(MFPC))]
+    if name == "ssid_roam":
+        # a roaming client: the same SSID at a second BSSID
+        return beacons(SSID, MFPC) + home + [seen, assoc_ssid(t, SSID, rsn_ie(MFPC), reassoc=True)]
+    if name == "ssid_hidden_unnamed":
+        # hidden beacons only: nothing names an SSID
+        return beacons(b"", MFPC) + [assoc_ssid(t, b"x", rsn_ie(MFPC))]
+    if name == "ssid_probe_resp_only_match":
+        # the beacons name test-net; only a probe response names guest-net
+        return beacons(SSID, MFPC) + [probe_resp(t - 100 * MS, OTHER_SSID, MFPC),
+                                      assoc_ssid(t, OTHER_SSID, rsn_ie(MFPC))]
+    if name == "ssid_multi_ssid":
+        # one BSSID beaconing two SSIDs
+        return beacons(SSID, MFPC, 10) + beacons(OTHER_SSID, MFPC, 10, start=1_000 * MS) + \
+            [assoc_ssid(t, SSID, rsn_ie(MFPC))]
+    if name == "ssid_mbssid_match":
+        return mb_beacons([(OTHER_SSID, 2)]) + [assoc_ssid(t, OTHER_SSID, rsn_ie(MFPC), bssid=HOSTED)]
+    if name == "ssid_s1g":
+        # S1G beacons never set the profile, so an S1G BSS isn't checked
+        return s1g_beacons(b"halow-net") + [assoc_ssid(t, b"x", POC_SAE_RSN)]
+    if name == "ssid_no_beacon":
+        return [probe_resp(t - 100 * MS, SSID, MFPC), assoc_ssid(t, b"x", rsn_ie(MFPC))]
+    if name == "ssid_dup_known":
+        # the known SSID twice, an unknown one between: only the first and last are read
+        return guest + [assoc_ssid(t, OTHER_SSID, ie(0, b"x") + ie(0, OTHER_SSID) + rsn_ie(MFPC))]
+    if name == "ssid_missing_bad_tail":
+        # no SSID element before an overrunning one: the AP may read one the walk can't
+        req = assoc_ssid(t, OTHER_SSID, rsn_ie(MFPC) + b"\xdd\x40\x00\x50")
+        ssid_at = 24 + 4
+        return guest + [(t, req[1][:ssid_at] + req[1][ssid_at + 2 + len(OTHER_SSID):])]
+    if name == "ssid_aud_trailing_zero":
+        # a correct request whose capture ends in two zero bytes (padding, or an FCS starting 00 00)
+        return guest + [assoc_ssid(t, OTHER_SSID, rsn_ie(MFPC) + b"\x00\x00")]
+    if name == "ssid_full_map_evicted":
+        # with dot11.ssids.max_per_device=2, a third SSID 70 s later evicts the idle first one,
+        # which a request then names
+        late = 70_000 * MS
+        return beacons(OTHER_SSID, MFPC, 5) + beacons(SSID, MFPC, 5, start=600 * MS) + \
+            beacons(b"third-net", MFPC, 5, start=late) + [assoc_ssid(late + 1_000 * MS, OTHER_SSID, rsn_ie(MFPC))]
+    if name == "ssid_full_map":
+        # the BSSID beacons more SSIDs than dot11.ssids.max_per_device (2 here) keeps, then a
+        # request names the one left out
+        return beacons(OTHER_SSID, MFPC, 5) + beacons(SSID, MFPC, 5, start=600 * MS) + \
+            beacons(b"third-net", MFPC, 5, start=1_200 * MS) + [assoc_ssid(t, b"third-net", rsn_ie(MFPC))]
+    if name == "ssid_not_to_bssid":
+        return guest + [(t, hdr(0x00, dev(0x30), CLIENT, AP) + poc[1][24:])]
+    return None
+
 def build(name):
     t = 2_500 * MS
     if name == "assoc_mfpc_bss":
@@ -1095,7 +1373,7 @@ def build(name):
                                               flags=MORE_FRAG | PROTECTED)]
 
     for builder in (build_assoc_checks, build_client_removal, build_sae_nomfp, build_phase5, build_multi_akm,
-                    build_owe_point):
+                    build_owe_point, build_sae_login, build_ssid_mismatch):
         frames = builder(name, t)
         if frames is not None:
             return frames

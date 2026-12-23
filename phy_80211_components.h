@@ -45,6 +45,7 @@
 
 #include "devicetracker_component.h"
 #include "dot11_rate_history.h"
+#include "phy_80211_associds.h"
 #include "phy_80211_karma.h"
 #include "phy_80211_channel.h"
 #include "entrytracker.h"
@@ -1165,6 +1166,10 @@ public:
 
     __ProxyFullyDynamicTrackable(location, kis_tracked_location, location_id);
 
+    // SAEOPENLOGIN's authentication and request times, not tracked or exported; caller holds
+    // the BSSID and client pair lock
+    dot11_ids::sae_login_times& ids_sae_login() { return ids_sae_login_; }
+
 protected:
     virtual void register_fields() override {
         register_field("dot11.client.bssid", "bssid", &bssid);
@@ -1227,6 +1232,8 @@ protected:
     std::shared_ptr<tracker_element_uint64> num_retries;
 
     uint16_t location_id;
+
+    dot11_ids::sae_login_times ids_sae_login_;
 };
 
 // Control frames naming a known device; added on the first one, so devices never
@@ -2030,7 +2037,7 @@ public:
     }
     uint32_t mbssid_alerted_key = 0;
 
-    // SSIDs left out of a full list; caller holds the device lock
+    // SSIDs left out of a full list or evicted from it; caller holds the device lock
     bool ssid_recently_dropped(uint32_t hash) const {
         return dropped_ssids_ != nullptr && dropped_ssids_->contains(hash);
     }

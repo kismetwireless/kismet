@@ -15,6 +15,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -445,6 +446,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         abort();
     if (!rs.akms_read && rs.akms != 0)
         abort();
+    // The PMKID count follows whole capabilities
+    if (rs.pmkid_count.has_value() && (!rs.capabilities.has_value() || static_cast<size_t>(rs.akm_count) * 4 + 14 > len))
+        abort();
+    // A read AKM list ends with a PMKID count or none, never both or neither
+    if (rs.akms_read && rs.pmkid_count.has_value() == rs.pmkid_count_absent)
+        abort();
 
     // The association decisions over the walk's elements and a BSS profile from the flags
     const auto req = summarize_elements(w);
@@ -476,6 +483,67 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (next_bss_profile(bss, req, flags & 2, true, true) !=
             merge_bss_profile(bss, bss_profile_flags(req, flags & 2), flags & 2))
         abort();
+
+    // SAEOPENLOGIN: a request naming a PMKID is never the login, which selects SAE alone
+    if (sae_login_request(req) && (request_names_pmkid(req) || req.rsn.akm_count != 1 || req.rsn.akms != akm_flag::sae))
+        abort();
+
+    // Its state over times from the bytes, in any order: the decision fires only inside the
+    // window with no SAE frame or PMKID request between, and matches a full replay when the
+    // frames come in time order or there are at most two SAE and two PMKID frames
+    if (len >= 9) {
+        struct ev { uint8_t kind; uint64_t t; };
+        std::array<ev, 4> evs{};
+        const uint64_t base = 1'000'000'000ULL * us_per_s;
+        for (size_t i = 0; i < 4; i++)
+            evs[i] = {static_cast<uint8_t>(data[1 + 2 * i] & 3), base + static_cast<uint64_t>(data[2 + 2 * i]) * 100'000};
+        const uint64_t ta = base + static_cast<uint64_t>(data[8]) * 100'000;
+
+        const auto replay = [&](const std::array<ev, 4>& order) {
+            sae_login_times st;
+            for (const auto& e : order) {
+                switch (e.kind) {
+                    case 0: note_open_auth(st, e.t); break;
+                    case 1: note_sae_auth(st, e.t); break;
+                    case 2: note_pmkid_assoc(st, e.t); break;
+                    default: break;
+                }
+            }
+            return st;
+        };
+
+        uint64_t t_o = 0;
+        for (const auto& e : evs)
+            if (e.kind == 0)
+                t_o = std::max(t_o, e.t);
+        bool quiet = t_o == 0 || ta < t_o || ta - t_o > sae_login_window_us;
+        for (const auto& e : evs)
+            if ((e.kind == 1 || e.kind == 2) && e.t >= t_o && e.t <= ta)
+                quiet = true;
+
+        const auto st = replay(evs);
+        const auto c = sae_open_login(st, ta);
+        if (c.fire && (st.open_auth_us != t_o || ta < t_o || ta - t_o > sae_login_window_us || c.delay_us != ta - t_o))
+            abort();
+        for (const auto* m : {&st.sae, &st.pmkid})
+            if (m->since_open_us != 0 && (m->since_open_us < st.open_auth_us || m->since_open_us > m->latest_us ||
+                        m->since_open_us < m->earliest_us))
+                abort();
+
+        // At most two frames of each kind: exact in this order
+        size_t n_sae = 0, n_pmkid = 0;
+        for (const auto& e : evs) {
+            n_sae += e.kind == 1;
+            n_pmkid += e.kind == 2;
+        }
+        if (n_sae <= 2 && n_pmkid <= 2 && c.fire == quiet)
+            abort();
+
+        auto sorted = evs;
+        std::stable_sort(sorted.begin(), sorted.end(), [](const ev& a, const ev& b) { return a.t < b.t; });
+        if (sae_open_login(replay(sorted), ta).fire == quiet)
+            abort();
+    }
 
     // The WPS tiers: what each needs from the request and the BSS
     const auto wa = check_wps_assoc(req, judged, bss);

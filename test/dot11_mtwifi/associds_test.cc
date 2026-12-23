@@ -5,6 +5,8 @@
 
 #include "config.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -2271,6 +2273,305 @@ static void test_minute_slot() {
     CHECK(claim_minute_slot(last, 7) && last.load() == 7);
 }
 
+static void test_pmkid_count() {
+    // Absent: ending after the capabilities, the AKM list, or a partial count
+    CHECK(!summarize_rsn(rsn_akms({8}, 0xc0)).pmkid_count.has_value());
+    CHECK(!summarize_rsn(rsn_akms({8})).pmkid_count.has_value());
+    CHECK(!summarize_rsn(rsn_akms({8}, 0xc0) + bytes({1})).pmkid_count.has_value());
+    CHECK(!summarize_rsn(rsn_akms({8}) + bytes({0xc0})).pmkid_count.has_value());
+
+    CHECK(summarize_rsn(rsn_akms({8}, 0xc0, 0)).pmkid_count == 0);
+    CHECK(summarize_rsn(rsn_akms({8}, 0xc0, 1)).pmkid_count == 1);
+    CHECK(summarize_rsn(rsn_akms({8}, 0xc0, 2)).pmkid_count == 2);
+    // A count the element can't hold, and a cut list: read, so the request names a PMKID
+    CHECK(summarize_rsn(rsn_akms({8}, 0xc0) + le16(0xffff)).pmkid_count == 0xffff);
+    const auto two = rsn_akms({8}, 0xc0, 2);
+    CHECK(summarize_rsn(two.substr(0, two.size() - 1)).pmkid_count == 2);
+    // A count of 0 and a group management cipher
+    CHECK(summarize_rsn(rsn_akms({8}, 0xc0, 0) + bytes({0, 0x0f, 0xac, 6})).pmkid_count == 0);
+    // The capabilities field cut: neither is read
+    const auto cut = summarize_rsn(rsn_akms({8}, 0xc0, 0).substr(0, rsn_akms({8}).size() + 1));
+    CHECK(!cut.capabilities.has_value() && !cut.pmkid_count.has_value());
+}
+
+static void test_packet_time() {
+    constexpr int64_t wall = 1'800'000'000;
+    CHECK(ids_packet_time_us(wall, 5, wall) == static_cast<uint64_t>(wall) * us_per_s + 5);
+    CHECK(ids_packet_time_us(1, 0, wall) == us_per_s);
+    CHECK(ids_packet_time_us(wall + ids_future_skew_s, 999'999, wall).has_value());
+    CHECK(!ids_packet_time_us(wall + ids_future_skew_s + 1, 0, wall).has_value());
+    CHECK(!ids_packet_time_us(0, 0, wall).has_value());
+    CHECK(!ids_packet_time_us(-1, 0, wall).has_value());
+    CHECK(!ids_packet_time_us(-(INT64_C(1) << 31), 0, wall).has_value());
+    CHECK(!ids_packet_time_us(wall, -1, wall).has_value());
+    CHECK(!ids_packet_time_us(wall, 1'000'000, wall).has_value());
+    CHECK(!ids_packet_time_us(INT64_MAX - ids_future_skew_s, 0, wall).has_value());
+    CHECK(!ids_packet_time_us(INT64_MAX, 0, INT64_MAX).has_value());
+    CHECK(ids_packet_time_us(5, 0, INT64_MAX) == 5 * us_per_s);
+    CHECK(!ids_packet_time_us(5, 0, INT64_MIN).has_value());
+}
+
+static void test_sae_open_login() {
+    constexpr uint64_t s = us_per_s;
+    constexpr uint64_t t_o = 1'800'000'000 * s;
+
+    const auto opened = [&](uint64_t t) {
+        sae_login_times x;
+        note_open_auth(x, t);
+        return x;
+    };
+
+    // The window edges: 0, 3 s, 3 s + 1 us; a request before the open authentication
+    auto x = opened(t_o);
+    CHECK(sae_open_login(x, t_o).fire && sae_open_login(x, t_o).delay_us == 0);
+    CHECK(sae_open_login(x, t_o + 3 * s).fire && sae_open_login(x, t_o + 3 * s).delay_us == 3 * s);
+    CHECK(!sae_open_login(x, t_o + 3 * s + 1).fire);
+    CHECK(!sae_open_login(x, t_o - 1).fire);
+    CHECK(!sae_open_login(sae_login_times{}, t_o).fire);
+    CHECK(!sae_open_login(x, t_o).sae_before_us.has_value());
+
+    // SAE authentication inside the window, at each edge, either way (the AP's frames count the
+    // same), and in any order
+    for (const uint64_t sae : {t_o, t_o + 1, t_o + 2 * s, t_o + 3 * s}) {
+        x = opened(t_o);
+        note_sae_auth(x, sae);
+        CHECK(!sae_open_login(x, t_o + 3 * s).fire);
+
+        sae_login_times y;
+        note_sae_auth(y, sae);
+        note_open_auth(y, t_o);
+        CHECK(!sae_open_login(y, t_o + 3 * s).fire);
+    }
+
+    // An SAE frame in the window processed before a later one past the request still counts
+    x = opened(t_o);
+    note_sae_auth(x, t_o + s);
+    note_sae_auth(x, t_o + 10 * s);
+    CHECK(x.sae.since_open_us == t_o + s);
+    CHECK(!sae_open_login(x, t_o + 2 * s).fire);
+    // and in the other order
+    x = opened(t_o);
+    note_sae_auth(x, t_o + 10 * s);
+    note_sae_auth(x, t_o + s);
+    CHECK(!sae_open_login(x, t_o + 2 * s).fire);
+
+    // SAE before the open authentication (the victim's own login): fires, naming it within 60 s
+    x = sae_login_times{};
+    note_sae_auth(x, t_o - 20 * s);
+    note_open_auth(x, t_o);
+    auto c = sae_open_login(x, t_o + s);
+    CHECK(c.fire && c.sae_before_us == 20 * s && c.delay_us == s);
+    x = sae_login_times{};
+    note_sae_auth(x, t_o - 90 * s);
+    note_open_auth(x, t_o);
+    c = sae_open_login(x, t_o + s);
+    CHECK(c.fire && c.sae_before_us == 90 * s && *c.sae_before_us > sae_login_prior_us);
+    // SAE only after the request
+    x = opened(t_o);
+    note_sae_auth(x, t_o + 5 * s);
+    CHECK(sae_open_login(x, t_o + s).fire);
+
+    // A newer open authentication restarts the earliest SAE time; an older one changes nothing
+    x = opened(t_o);
+    note_sae_auth(x, t_o + s);
+    note_open_auth(x, t_o + 10 * s);
+    CHECK(x.sae.since_open_us == 0);
+    CHECK(sae_open_login(x, t_o + 11 * s).fire);
+    note_open_auth(x, t_o);
+    CHECK(x.open_auth_us == t_o + 10 * s && sae_open_login(x, t_o + 11 * s).fire);
+    // A newer open authentication processed after a later SAE frame keeps that frame
+    x = opened(t_o);
+    note_sae_auth(x, t_o + 11 * s);
+    note_open_auth(x, t_o + 10 * s);
+    CHECK(x.sae.since_open_us == t_o + 11 * s);
+    CHECK(!sae_open_login(x, t_o + 12 * s).fire);
+
+    // open(10) SAE(16) SAE(20) open(15) req(17): the SAE frame at 16 is in the later window, and
+    // stays counted though the latest is at 20; every order agrees
+    {
+        const uint64_t o1 = t_o + 10 * s, a1 = t_o + 16 * s, a2 = t_o + 20 * s, o2 = t_o + 15 * s;
+        const std::array<std::pair<bool, uint64_t>, 4> ev{{{true, o1}, {false, a1}, {false, a2}, {true, o2}}};
+        std::array<size_t, 4> order{0, 1, 2, 3};
+        do {
+            sae_login_times y;
+            for (const auto i : order) {
+                if (ev[i].first)
+                    note_open_auth(y, ev[i].second);
+                else
+                    note_sae_auth(y, ev[i].second);
+            }
+            CHECK(y.open_auth_us == o2 && y.sae.since_open_us == a1);
+            CHECK(!sae_open_login(y, t_o + 17 * s).fire);
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
+    // The same for a PMKID request
+    {
+        sae_login_times y;
+        note_open_auth(y, t_o + 10 * s);
+        note_pmkid_assoc(y, t_o + 16 * s);
+        note_pmkid_assoc(y, t_o + 20 * s);
+        note_open_auth(y, t_o + 15 * s);
+        CHECK(y.pmkid.since_open_us == t_o + 16 * s);
+        CHECK(!sae_open_login(y, t_o + 17 * s).fire);
+    }
+
+    // Once per open authentication: a retry of the request doesn't fire again, a new open
+    // authentication does
+    x = opened(t_o);
+    CHECK(sae_open_login(x, t_o + s).fire);
+    note_login_alerted(x);
+    CHECK(!sae_open_login(x, t_o + s).fire && !sae_open_login(x, t_o + 2 * s).fire);
+    note_open_auth(x, t_o + 5 * s);
+    CHECK(sae_open_login(x, t_o + 6 * s).fire);
+
+    // A request naming a PMKID in the window (the PMKSA cache fallback with its SAE frames
+    // missed), at each edge; before the window it doesn't count
+    for (const uint64_t p : {t_o, t_o + s, t_o + 2 * s}) {
+        x = opened(t_o);
+        note_pmkid_assoc(x, p);
+        CHECK(!sae_open_login(x, t_o + 2 * s).fire);
+    }
+    x = opened(t_o);
+    note_pmkid_assoc(x, t_o - 1);
+    CHECK(sae_open_login(x, t_o + s).fire);
+    note_pmkid_assoc(x, t_o - 2);
+    CHECK(x.pmkid.latest_us == t_o - 1);
+
+    // A future-dated time is never stored (ids_packet_time_us); a late open authentication
+    // after the request leaves it quiet
+    x = opened(t_o + 5 * s);
+    CHECK(!sae_open_login(x, t_o + s).fire);
+
+    // Authentication frames: open sequence 1 to the BSSID only; SAE from the client in any
+    // sequence and status; from the AP only a successful confirm; no other algorithm
+    CHECK(classify_sae_login_auth(auth_alg_open, 1, 0, true, false) == sae_login_auth::open);
+    CHECK(classify_sae_login_auth(auth_alg_open, 2, 0, true, false) == sae_login_auth::none);
+    CHECK(classify_sae_login_auth(auth_alg_open, 2, 0, false, true) == sae_login_auth::none);
+    CHECK(classify_sae_login_auth(auth_alg_open, 1, 0, false, false) == sae_login_auth::none);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 1, 0, true, false) == sae_login_auth::sae);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 2, 0, true, false) == sae_login_auth::sae);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 1, 77, true, false) == sae_login_auth::sae);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 2, 0, false, true) == sae_login_auth::sae);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 1, 0, false, true) == sae_login_auth::none);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 2, 1, false, true) == sae_login_auth::none);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 2, 77, false, true) == sae_login_auth::none);
+    CHECK(classify_sae_login_auth(auth_alg_sae, 1, 0, false, false) == sae_login_auth::none);
+    for (const uint16_t alg : {auth_alg_shared_key, auth_alg_ft, auth_alg_fils_sk, auth_alg_pasn, auth_alg_vendor,
+            uint16_t{0x1234}}) {
+        CHECK(classify_sae_login_auth(alg, 1, 0, true, false) == sae_login_auth::none);
+        CHECK(classify_sae_login_auth(alg, 2, 0, false, true) == sae_login_auth::none);
+    }
+}
+
+static void test_sae_login_request() {
+    // SAE and SAE with extended key alone, PMKID count absent or 0
+    for (int akm : {8, 24}) {
+        CHECK(sae_login_request(elements(ie(48, rsn_akms({akm}, 0xc0)))));
+        CHECK(sae_login_request(elements(ie(48, rsn_akms({akm}, 0xc0, 0)))));
+        CHECK(sae_login_request(elements(ie(48, rsn_akms({akm})))));
+        CHECK(!sae_login_request(elements(ie(48, rsn_akms({akm}, 0xc0, 1)))));
+        CHECK(request_names_pmkid(elements(ie(48, rsn_akms({akm}, 0xc0, 1)))));
+        CHECK(!request_names_pmkid(elements(ie(48, rsn_akms({akm}, 0xc0, 0)))));
+    }
+
+    // FT over SAE, PSK, OWE, several AKMs, no RSN element, a cut AKM list
+    for (const auto& r : {rsn_akms({9}, 0xc0), rsn_akms({25}, 0xc0), rsn_akms({2}, 0xc0), rsn_akms({18}, 0xc0),
+            rsn_akms({8, 2}, 0xc0), rsn_akms({8, 8}, 0xc0)})
+        CHECK(!sae_login_request(elements(ie(48, r))));
+    CHECK(!sae_login_request(elements(ie(221, bytes({0x50, 0x6f, 0x9a, 0x09})))));
+    auto over = rsn_akms({8}, 0xc0);
+    over[12] = 2;
+    CHECK(!sae_login_request(elements(ie(48, over))));
+
+    // A cut PMKID list names a PMKID; a stray byte where the capabilities or the PMKID count
+    // would start leaves no count, as an AP reads it
+    const auto two = rsn_akms({8}, 0xc0, 2);
+    CHECK(request_names_pmkid(elements(ie(48, two.substr(0, two.size() - 3)))));
+    CHECK(sae_login_request(elements(ie(48, rsn_akms({8}, 0xc0) + bytes({1})))));
+    CHECK(!request_names_pmkid(elements(ie(48, rsn_akms({8}, 0xc0) + bytes({1})))));
+    const auto caps = rsn_akms({8}, 0xc0);
+    CHECK(sae_login_request(elements(ie(48, caps.substr(0, caps.size() - 1)))));
+    CHECK(summarize_rsn(caps).pmkid_count_absent && !summarize_rsn(caps).pmkid_count.has_value());
+    CHECK(summarize_rsn(rsn_akms({8})).pmkid_count_absent);
+    CHECK(summarize_rsn(caps + bytes({1})).pmkid_count_absent);
+    CHECK(summarize_rsn(caps.substr(0, caps.size() - 1)).pmkid_count_absent);
+    CHECK(!summarize_rsn(rsn_akms({8}, 0xc0, 0)).pmkid_count_absent);
+    CHECK(!summarize_rsn(two).pmkid_count_absent);
+
+    // An RSN element the capture cut isn't walked, so nothing is judged
+    const auto whole = ie(48, rsn_akms({8}, 0xc0));
+    CHECK(!sae_login_request(elements(whole.substr(0, whole.size() - 1))));
+    CHECK(!request_names_pmkid(elements(ie(48, two).substr(0, 20))));
+
+    // The network: a clean beacon advertising SAE
+    CHECK(sae_login_bss(bss_flag::beaconed | bss_flag::rsn | bss_flag::akm_sae));
+    CHECK(!sae_login_bss(bss_flag::rsn | bss_flag::akm_sae));
+    CHECK(!sae_login_bss(bss_flag::beaconed | bss_flag::rsn | bss_flag::akm_psk));
+    CHECK(!sae_login_bss(bss_flag::beaconed | bss_flag::rsn | bss_flag::akm_owe));
+}
+
+static void test_assoc_ssid() {
+    constexpr uint16_t beaconed = bss_flag::beaconed | bss_flag::rsn | bss_flag::akm_psk;
+
+    const auto checkable = [](uint16_t bss, const std::string& ies) {
+        const auto w = walk_ies(ies);
+        return assoc_ssid_checkable(bss, w.ssid_count, w.clean);
+    };
+
+    // Any SSID element, or none in a clean walk
+    for (const auto& s : {std::string("x"), std::string(32, 'n'), std::string(), std::string(33, 'n'),
+            std::string(5, '\0')})
+        CHECK(checkable(beaconed, ie(0, s)));
+    CHECK(checkable(beaconed, ie(1, "x")));
+    CHECK(checkable(beaconed, ""));
+    // A probe response alone, or an S1G BSS, never sets beaconed
+    CHECK(!checkable(bss_flag::rsn | bss_flag::akm_psk, ie(0, "x")));
+    CHECK(!checkable(0, ie(0, "x")));
+
+    CHECK(classify_assoc_ssid(std::string_view("x")) == assoc_ssid_name::named);
+    CHECK(classify_assoc_ssid(std::string_view("\0x", 2)) == assoc_ssid_name::named);
+    const std::string n32(32, 'n'), n33(33, 'n'), z5(5, '\0'), z33(33, '\0');
+    CHECK(classify_assoc_ssid(std::string_view(n32)) == assoc_ssid_name::named);
+    CHECK(classify_assoc_ssid(std::string_view(n33)) == assoc_ssid_name::oversized);
+    CHECK(classify_assoc_ssid(std::string_view(z33)) == assoc_ssid_name::oversized);
+    CHECK(classify_assoc_ssid(std::string_view()) == assoc_ssid_name::empty);
+    CHECK(classify_assoc_ssid(std::string_view(z5)) == assoc_ssid_name::all_nul);
+    CHECK(classify_assoc_ssid(std::nullopt) == assoc_ssid_name::missing);
+    CHECK(assoc_ssid_label(assoc_ssid_name::empty) == "(empty)");
+    CHECK(assoc_ssid_label(assoc_ssid_name::oversized) == "(over 32 bytes)");
+    CHECK(assoc_ssid_label(assoc_ssid_name::missing) == "(no SSID element)");
+    CHECK(assoc_ssid_label(assoc_ssid_name::named).empty());
+
+    // The first and last SSID elements and their count; a bad element after them doesn't hide
+    // them; a cut SSID element isn't read
+    const std::string req = ie(0, "x") + ie(48, rsn_akms({2}, 0)) + ie(0, "mid") + ie(0, "second");
+    auto w = walk_ies(req);
+    CHECK(w.ssid == std::string_view("x") && w.ssid_last == std::string_view("second") && w.ssid_count == 3);
+    const std::string one = ie(0, "x");
+    w = walk_ies(one);
+    CHECK(w.ssid == w.ssid_last && w.ssid_count == 1);
+    const std::string tail = ie(0, "guest") + bytes({0xdd, 0x40, 1, 2});
+    w = walk_ies(tail);
+    CHECK(!w.clean && w.ssid == std::string_view("guest") && w.ssid_count == 1);
+    CHECK(checkable(beaconed, tail));
+    const std::string cut = ie(0, "guest").substr(0, 4);
+    w = walk_ies(cut);
+    CHECK(!w.ssid.has_value() && w.ssid_count == 0);
+    CHECK(!checkable(beaconed, cut));
+    // No SSID element and a bad tail: the AP may have read one past it
+    CHECK(!checkable(beaconed, ie(48, rsn_akms({2}, 0)) + bytes({0xdd, 0x40, 1, 2})));
+    std::string many;
+    for (int i = 0; i < 300; i++)
+        many += ie(0, "s");
+    CHECK(walk_ies(many).ssid_count == UINT8_MAX);
+
+    CHECK(assoc_ssid_mismatch({false, true}));
+    CHECK(!assoc_ssid_mismatch({true, true}));
+    CHECK(!assoc_ssid_mismatch({true, false}));
+    // Nothing named: all hidden, or only empty names
+    CHECK(!assoc_ssid_mismatch({false, false}));
+}
+
 int main() {
     test_measure_frame();
     test_robust_categories();
@@ -2307,6 +2608,11 @@ int main() {
     test_dpp_profile();
     test_eapol_key_data();
     test_minute_slot();
+    test_pmkid_count();
+    test_packet_time();
+    test_sae_open_login();
+    test_sae_login_request();
+    test_assoc_ssid();
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);
