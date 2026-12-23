@@ -1,7 +1,8 @@
 /* Tests for the OCB (802.11p) frame and device decisions (phy_80211_its.h): which frames are
- * sent outside a BSS, which devices an OCB frame may show as an OCB station and which roles the
- * spoof alert names, and the ITS station values (message kinds, station type names, the device
- * type each station type shows and which source sets the type, reported position units).  The replays are ocb_run.sh and its_run.sh.
+ * sent outside a BSS, which devices an OCB frame may show as an OCB station, which BSS frames
+ * end an OCB station's role and which roles the spoof alert names, and the ITS station values
+ * (message kinds, station type names, the device type each station type shows and which source
+ * sets the type, reported position units).  The replays are ocb_run.sh and its_run.sh.
  *
  *   make test/its/its_classify_test && test/its/its_classify_test
  */
@@ -155,6 +156,76 @@ static void test_ocb_allowed() {
 
     // {no bits, ocb only, ocb + peer}
     CHECK(allowed == 3);
+}
+
+static_assert(ocb_bss_role_change(dot11_type_ocb, basic_type_peer, false) == ocb_bss_role::ignore);
+static_assert(ocb_bss_role_change(dot11_type_ocb, basic_type_peer, true) == ocb_bss_role::end_peer);
+
+static void test_bss_role() {
+    // A deauth or action frame to an OCB station, or naming it as BSSID: no role change
+    CHECK(ocb_bss_role_change(dot11_type_ocb, basic_type_peer, false) == ocb_bss_role::ignore);
+    CHECK(ocb_bss_role_change(dot11_type_ocb | dot11_type_its, basic_type_peer, false) == ocb_bss_role::ignore);
+
+    // The station sent a BSS frame itself: it moved to the BSS
+    CHECK(ocb_bss_role_change(dot11_type_ocb, basic_type_peer, true) == ocb_bss_role::end_peer);
+    CHECK(ocb_bss_role_change(dot11_type_ocb | dot11_type_its, basic_type_peer, true) == ocb_bss_role::end_peer);
+
+    // Not an OCB-only peer: the BSS role applies whoever sent the frame
+    for (bool sent : {false, true}) {
+        CHECK(ocb_bss_role_change(0, 0, sent) == ocb_bss_role::apply);
+        // A WDS peer that never sent OCB frames
+        CHECK(ocb_bss_role_change(0, basic_type_peer, sent) == ocb_bss_role::apply);
+        // OCB frames sent, but the peer role already ended (a client) or never given (refused)
+        CHECK(ocb_bss_role_change(dot11_type_ocb, basic_type_client, sent) == ocb_bss_role::apply);
+        CHECK(ocb_bss_role_change(dot11_type_ocb, 0, sent) == ocb_bss_role::apply);
+        // An IBSS peer
+        CHECK(ocb_bss_role_change(dot11_type_ocb | dot11_type_adhoc, basic_type_peer, sent) == ocb_bss_role::apply);
+        // A peer that already has a BSS role: a WDS AP (transmitted 4-address frames), a WDS AP
+        // that is also a client, bridged
+        CHECK(ocb_bss_role_change(dot11_type_ocb, basic_type_peer | basic_type_ap, sent) == ocb_bss_role::apply);
+        CHECK(ocb_bss_role_change(dot11_type_ocb, basic_type_peer | basic_type_ap | basic_type_client, sent) ==
+                ocb_bss_role::apply);
+        CHECK(ocb_bss_role_change(dot11_type_ocb, basic_type_peer | basic_type_wired, sent) == ocb_bss_role::apply);
+    }
+
+    // Every combination of the bits read, and two it doesn't read: only an OCB-only peer (OCB,
+    // peer, not ad-hoc, no AP, client or bridged role) is ever kept or ended, kept exactly when it
+    // didn't send the frame
+    const std::array<uint64_t, 4> d11_bits{dot11_type_ocb, dot11_type_adhoc, dot11_type_its, dot11_type_beacon_ap};
+    const std::array<uint64_t, 4> basic_bits{basic_type_peer, basic_type_client, basic_type_ap, basic_type_wired};
+    unsigned int ignored = 0, ended = 0;
+
+    for (unsigned int dm = 0; dm < (1U << d11_bits.size()); dm++) {
+        for (unsigned int bm = 0; bm < (1U << basic_bits.size()); bm++) {
+            uint64_t d11 = 0, basic = 0;
+            for (size_t i = 0; i < d11_bits.size(); i++)
+                if (dm & (1U << i))
+                    d11 |= d11_bits[i];
+            for (size_t i = 0; i < basic_bits.size(); i++)
+                if (bm & (1U << i))
+                    basic |= basic_bits[i];
+
+            const bool ocb_peer = (d11 & dot11_type_ocb) && !(d11 & dot11_type_adhoc) && basic == basic_type_peer;
+
+            for (bool sent : {false, true}) {
+                const auto got = ocb_bss_role_change(d11, basic, sent);
+
+                if (!ocb_peer)
+                    CHECK(got == ocb_bss_role::apply);
+                else if (!sent)
+                    CHECK(got == ocb_bss_role::ignore);
+                else
+                    CHECK(got == ocb_bss_role::end_peer);
+
+                ignored += got == ocb_bss_role::ignore;
+                ended += got == ocb_bss_role::end_peer;
+            }
+        }
+    }
+
+    // OCB-only peers: {its, beacon} = 4, each kept when named and ended when it sent the frame
+    CHECK(ignored == 4);
+    CHECK(ended == 4);
 }
 
 // A stored OCB data frame from 02:00:00:00:45:11: 802.11 header only
@@ -666,6 +737,7 @@ int main() {
     test_wildcard();
     test_is_ocb();
     test_ocb_allowed();
+    test_bss_role();
     test_stored_frames();
     test_claimed_roles();
     test_messages();

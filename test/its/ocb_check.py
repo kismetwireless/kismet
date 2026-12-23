@@ -1,11 +1,14 @@
 # Checks the device list of one ocb_run.sh scenario, and for "logs" and "subtype6" the kismetdb
 # log, the live WiGLE CSV and the kismetdb_to_wiglecsv output.
-# Usage: ocb_check.py <scenario> <devices.json> [kismetdb live.wiglecsv converted.csv]
+# Usage: ocb_check.py <scenario> <devices.json> [kismetdb live.wiglecsv converted.csv | alerts.json]
 # Prints one summary line; exits 1 with the failed checks listed.
 import csv, io, json, sqlite3, sys
 
 OCB_BIT = 1 << 10
+ITS_BIT = 1 << 11
 BEACON_AP_BIT = 1 << 0
+ADHOC_BIT = 1 << 1
+PROBE_AP_BIT = 1 << 8
 BASIC_AP, BASIC_CLIENT, BASIC_PEER = 1, 2, 8
 NO_MAC = "00:00:00:00:00:00"
 
@@ -169,15 +172,87 @@ elif scenario == "order":
     if d is not None:
         expect("02:00:00:00:45:31", "beacon bit", bool(typeset(d) & BEACON_AP_BIT), True)
 elif scenario == "ocb_ap":
-    # The senders of beacons and data take 5180 MHz; the receiver of the probe response sent
-    # nothing since, and the beacons without a frequency gave none, so those two keep the OCB
-    # channel and frequency
+    # The senders of beacons and data take 5180 MHz; the beacons without a frequency gave none,
+    # so that AP keeps the OCB channel and frequency.  Receiving a probe response is no BSS role
+    # of its own, so its receiver stays an OCB station and its later OCB frames count.
     became("02:00:00:00:45:33", "Wi-Fi AP", BASIC_AP, -40, "36", 5180000)
     became("06:00:00:00:45:34", "Wi-Fi Client", BASIC_CLIENT, -40, "36", 5180000)
-    became("06:00:00:00:45:35", "Wi-Fi Client", BASIC_CLIENT, -40, "180", 5900000)
+    ocb_station("06:00:00:00:45:35", -30)
     became("02:00:00:00:45:36", "Wi-Fi AP", BASIC_AP, -40, "180", 5900000)
     ocb_station("02:00:00:00:45:11", -55)
     expect("all", "device count", len(devs), 5)
+elif scenario == "rx_only":
+    # Forged frames to an ITS station, or naming it as BSSID, change nothing: it keeps its
+    # role, its later CAMs decode and their signal counts
+    m = "02:00:00:00:45:37"
+    d = dev(m)
+    if d is not None:
+        expect(m, "basic", basic(d), BASIC_PEER)
+        expect(m, "ocb, its bits", typeset(d) & (OCB_BIT | ITS_BIT), OCB_BIT | ITS_BIT)
+        expect(m, "max signal", max_signal(d), -30)
+        expect(m, "channel", d["kismet.device.base.channel"], "180")
+        expect(m, "frequency", d["kismet.device.base.frequency"], 5900000)
+        expect(m, "cam packets", d.get("its.device", {}).get("its.device.cam_packets"), 10)
+    # Its own association moves MOVER to the BSS: a client on the AP's channel, no longer an ITS
+    # station, and its later CAMs are refused
+    m = "06:00:00:00:45:39"
+    d = dev(m)
+    if d is not None:
+        expect(m, "type", d["kismet.device.base.type"], "Wi-Fi Client")
+        expect(m, "basic", basic(d), BASIC_CLIENT)
+        expect(m, "ocb, its bits", typeset(d) & (OCB_BIT | ITS_BIT), OCB_BIT)
+        expect(m, "its.device", "its.device" in d, False)
+        expect(m, "max signal", max_signal(d), -40)
+        expect(m, "channel", d["kismet.device.base.channel"], "36")
+        expect(m, "frequency", d["kismet.device.base.frequency"], 5180000)
+elif scenario == "named_bss":
+    # An ITS station named as BSSID (beacon, probe response, IBSS beacon, to-DS data) or as the
+    # receiver (WDS, ad-hoc data) by a frame it didn't send keeps its role, type and channel,
+    # records nothing of the frame, and its CAMs decode; the SSID alerts still see the beacons
+    if len(logs) != 1:
+        errors.append("want the alerts, got %d files" % len(logs))
+    else:
+        with open(logs[0], "rb") as f:
+            headers = {a["kismet.alert.header"] for a in strict_json(f.read())}
+        for h in ("APSPOOF", "FORMATSTRING", "SSIDCANARY"):
+            expect("alerts", h, h in headers, True)
+    for m in ("02:00:00:00:45:%x" % i for i in (0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x7a, 0x7b)):
+        d = dev(m)
+        if d is None:
+            continue
+        expect(m, "type", d["kismet.device.base.type"], "ITS Vehicle")
+        expect(m, "basic", basic(d), BASIC_PEER)
+        expect(m, "ocb, its bits", typeset(d) & (OCB_BIT | ITS_BIT), OCB_BIT | ITS_BIT)
+        expect(m, "ap, probe, adhoc bits", typeset(d) & (BEACON_AP_BIT | PROBE_AP_BIT | ADHOC_BIT), 0)
+        expect(m, "max signal", max_signal(d), -30)
+        expect(m, "channel", d["kismet.device.base.channel"], "180")
+        expect(m, "cam packets", d.get("its.device", {}).get("its.device.cam_packets"), 10)
+        # Nothing of the forged frame is recorded on the station
+        d11 = d.get("dot11.device", {})
+        expect(m, "advertised ssids", len(d11.get("dot11.device.advertised_ssid_map") or {}), 0)
+        expect(m, "responded ssids", len(d11.get("dot11.device.responded_ssid_map") or {}), 0)
+        for f in ("kismet.device.base.name", "kismet.device.base.commonname"):
+            expect(m, f + " not the forged ssid", d.get(f, "") in ("FoobarCanary%n", "its-test-ap"), False)
+        expect(m, "associated clients", len(d11.get("dot11.device.associated_client_map") or {}), 0)
+        expect(m, "client count", d11.get("dot11.device.num_associated_clients", 0), 0)
+elif scenario == "ocb_wds":
+    # An OCB station that transmitted WDS frames keeps the WDS AP role when it beacons and sends
+    # null data
+    m = "02:00:00:00:45:44"
+    d = dev(m)
+    if d is not None:
+        expect(m, "type", d["kismet.device.base.type"], "Wi-Fi WDS AP")
+        expect(m, "basic", basic(d), BASIC_AP | BASIC_PEER | BASIC_CLIENT)
+        expect(m, "ocb bit", bool(typeset(d) & OCB_BIT), True)
+    # Named as the source of a forged WDS frame is no WDS role: its own association still makes
+    # it a client on the AP's channel
+    m = "02:00:00:00:45:45"
+    d = dev(m)
+    if d is not None:
+        expect(m, "type", d["kismet.device.base.type"], "Wi-Fi Client")
+        expect(m, "basic", basic(d), BASIC_CLIENT)
+        expect(m, "ocb bit", bool(typeset(d) & OCB_BIT), True)
+        expect(m, "channel", d["kismet.device.base.channel"], "36")
 elif scenario == "wds":
     d = dev("02:00:00:00:45:41")
     if d is not None:
@@ -185,6 +260,11 @@ elif scenario == "wds":
         expect("02:00:00:00:45:41", "basic", basic(d), BASIC_PEER)
         expect("02:00:00:00:45:41", "ocb bit", bool(typeset(d) & OCB_BIT), False)
         expect("02:00:00:00:45:41", "signal", max_signal(d), None)
+    # The transmitter of the WDS frames is the WDS AP
+    d = dev("02:00:00:00:45:43")
+    if d is not None:
+        expect("02:00:00:00:45:43", "type", d["kismet.device.base.type"], "Wi-Fi WDS AP")
+        expect("02:00:00:00:45:43", "basic", basic(d), BASIC_AP | BASIC_PEER)
 elif scenario == "logs":
     ocb_station("02:00:00:00:45:11", -55)
     ocb_station("02:00:00:00:45:14", -70)

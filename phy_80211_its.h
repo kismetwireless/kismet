@@ -163,6 +163,32 @@ constexpr bool ocb_allowed(uint64_t dot11_type_set, uint64_t basic_type_set) {
     return true;
 }
 
+// What a BSS frame (management, null data, data outside OCB) does to the roles of an address
+// it names as AP or client:
+//  apply     not an OCB-only peer (a WDS AP has the AP role too): take the BSS role as before,
+//            keeping any peer role
+//  ignore    an OCB peer the frame only names (receiver, or a BSSID the frame wasn't sent
+//            from): no role change, so a forged frame to a station can't end its OCB role
+//  end_peer  an OCB peer that sent the frame itself (address 2): it moved to a BSS; the peer
+//            role OCB frames gave it ends and the BSS role applies
+enum class ocb_bss_role : uint8_t {
+    apply,
+    ignore,
+    end_peer,
+};
+
+constexpr ocb_bss_role ocb_bss_role_change(uint64_t dot11_type_set, uint64_t basic_type_set, bool sent) {
+    // Not an OCB-only peer: no OCB frames, an IBSS role, no peer role, or already a BSS role
+    if ((dot11_type_set & dot11_type_ocb) == 0 || (dot11_type_set & dot11_type_adhoc) != 0 ||
+            (basic_type_set & basic_type_peer) == 0 || (basic_type_set & infra_basic_types) != 0)
+        return ocb_bss_role::apply;
+
+    if (!sent)
+        return ocb_bss_role::ignore;
+
+    return ocb_bss_role::end_peer;
+}
+
 // The roles an address an OCB frame claims already has, for the OCB spoof alert
 constexpr uint8_t claim_ap = 0x01;
 constexpr uint8_t claim_client = 0x02;

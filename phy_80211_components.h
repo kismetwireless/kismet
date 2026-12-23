@@ -2468,6 +2468,11 @@ protected:
     // here they fill padding before last_csa_time
     uint16_t directed_beacons_ = 0;
     bool directed_beacon_alerted_ = false;
+    // Beacons and probe responses that name this OCB station as their BSSID but that it didn't
+    // send (kis_80211_phy::handle_named_ocb_ssid): the IE checksum last judged, so a repeated
+    // frame isn't parsed and alerted on again, and whether BCMWPS was raised; not exported
+    bool named_ocb_bcmwps_alerted = false;
+    uint32_t named_ocb_ie_csum = 0;
 	time_t last_csa_time;
 
     dot11_beacon_ref beacon_ref_;
