@@ -43,6 +43,8 @@ enum class kind : uint8_t {
     // SAE authentication, when flags say there was one
     sae_open_login,
     assoc_ssid_mismatch,
+    // reason: the dot11_adhoc_conflict::change
+    adhoc_conflict,
 };
 
 struct entry {

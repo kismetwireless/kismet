@@ -45,6 +45,7 @@
 
 #include "devicetracker_component.h"
 #include "dot11_rate_history.h"
+#include "phy_80211_adhoc_conflict.h"
 #include "phy_80211_associds.h"
 #include "phy_80211_karma.h"
 #include "phy_80211_channel.h"
@@ -1972,6 +1973,9 @@ public:
     __Proxy(bss_timestamp, uint64_t, uint64_t, uint64_t, bss_timestamp);
     time_t last_bss_invalid;
     unsigned int bss_invalid_count;
+
+    // The role this BSSID's own frames last showed, for ADHOCCONFLICT
+    dot11_adhoc_conflict::role adhoc_conflict_role = dot11_adhoc_conflict::role::none;
 
     __Proxy(num_fragments, uint64_t, uint64_t, uint64_t, num_fragments);
     __ProxyIncDec(num_fragments, uint64_t, uint64_t, num_fragments);

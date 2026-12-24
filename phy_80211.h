@@ -1014,6 +1014,12 @@ protected:
             const dot11_pending_alert::entry& a);
     void raise_assoc_ssid_mismatch(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
+    void raise_adhoc_conflict(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
+
+    // Records the role the frame showed for its BSSID and queues ADHOCCONFLICT when it changed;
+    // caller holds the BSSID device
+    void note_adhoc_conflict_role(dot11_packinfo *dot11info, dot11_adhoc_conflict::role seen);
 
     // SAEnguine single-frame checks (phy_80211_associds.h).  The dissector runs them with no
     // device lock held, on frames whose FCS isn't known to be bad.

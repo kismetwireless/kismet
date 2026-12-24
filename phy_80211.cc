@@ -381,8 +381,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
     alert_adhoc_ref =
         alertracker->activate_configured_alert("ADHOCCONFLICT",
                 "SPOOF", kis_alert_severity::high,
-                "The same SSID is being advertised as an access point and as an "
-                "ad-hoc network.  This may indicate a misconfigured or misbehaving "
+                "The same BSSID is seen as an access point and as an ad-hoc "
+                "network.  This may indicate a misconfigured or misbehaving "
                 "device, or could indicate an attempt at spoofing or an 'evil twin' "
                 "attack.",
                 phyid);
@@ -2025,6 +2025,12 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->bssid_dev->set_display_type_ifnot(d11phy->devtype_ap, (KIS_DEVICE_BASICTYPE_AP | KIS_DEVICE_BASICTYPE_PEER));
             }
 
+            if (bss_role)
+                d11phy->note_adhoc_conflict_role(dot11info.get(), dot11_adhoc_conflict::advertised_role(
+                            dot11info->subtype == packet_sub_beacon ||
+                            dot11info->subtype == packet_sub_probe_resp,
+                            dot11info->ess, dot11info->ibss, bssid_sent));
+
             // Do some maintenance on the bssid device if we're a beacon or other ssid-carrying
             // packet; the SSID alerts always run, but an OCB station only named as the BSSID
             // takes no AP type (or channel, in handle_ssid) from someone else's beacon
@@ -2192,7 +2198,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         dev_held.unlock();
 
         // The OCB spoof alerts for a Timing Advertisement, and for a revoked ITS station when
-        // there's no BSSID device to raise them below
+        // there's no BSSID device to raise them below, and ADHOCCONFLICT
         if (!dot11info->pending_alerts.empty())
             d11phy->raise_pending_alerts(in_pack, dot11info.get());
 
@@ -2492,19 +2498,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
                 dot11info->bssid_dev->set_display_type(d11phy->devtype_ap);
 
-                // Throw alert if device changes between bss and adhoc
-                if (dot11info->bssid_dev->bitcheck_basic_type_set(DOT11_DEVICE_TYPE_ADHOC) &&
-                        !dot11info->bssid_dev->bitcheck_basic_type_set(DOT11_DEVICE_TYPE_BEACON_AP) &&
-                        d11phy->alertracker->potential_alert(d11phy->alert_adhoc_ref)) {
-                    auto al = censor::format("IEEE80211 Network BSSID {} previously advertised "
-                        "as AP network, now advertising as Ad-Hoc/WDS which may indicate AP "
-                        "spoofing/impersonation", dot11info->bssid_mac);
-
-                    d11phy->alertracker->raise_alert(d11phy->alert_adhoc_ref, in_pack,
-                            dot11info->bssid_mac, dot11info->source_mac,
-                            dot11info->dest_mac, dot11info->other_mac,
-                            dot11info->channel, al);
-                }
+                d11phy->note_adhoc_conflict_role(dot11info.get(), dot11_adhoc_conflict::role::ap);
             }
 
             dot11info->bssid_dot11->inc_datasize(dot11info->datasize);
@@ -2833,8 +2827,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         d11phy->revoke_its_station(dot11info->receive_dev, dot11info->receive_dot11, dot11info.get());
         dev_held.unlock();
 
-        // The OCB spoof alerts, decided under the device locks: an OCB frame refused, or an ITS
-        // station revoked by this frame; nothing else is queued yet on this path
+        // The alerts decided under the device locks: OCB spoof (an OCB frame refused, or an ITS
+        // station revoked by this frame) and ADHOCCONFLICT; nothing else is queued yet on this path
         if (!dot11info->pending_alerts.empty())
             d11phy->raise_pending_alerts(in_pack, dot11info.get());
 
@@ -7686,6 +7680,10 @@ void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_p
             case dot11_pending_alert::kind::assoc_ssid_mismatch:
                 raise_assoc_ssid_mismatch(in_pack, dot11info, a);
                 break;
+
+            case dot11_pending_alert::kind::adhoc_conflict:
+                raise_adhoc_conflict(in_pack, dot11info, a);
+                break;
         }
     }
 
@@ -7801,6 +7799,33 @@ void kis_80211_phy::raise_sae_open_login(const std::shared_ptr<kis_packet>& in_p
             dot11info->dest_mac, dot11info->other_mac,
             dot11info->channel, al,
             a.weaker ? kis_alert_severity::medium : kis_alert_severity::high);
+}
+
+void kis_80211_phy::note_adhoc_conflict_role(dot11_packinfo *dot11info, dot11_adhoc_conflict::role seen) {
+    const auto c = dot11_adhoc_conflict::observe(dot11info->bssid_dot11->adhoc_conflict_role, seen);
+
+    if (c != dot11_adhoc_conflict::change::none)
+        queue_pending_alert(dot11info, {dot11_pending_alert::kind::adhoc_conflict, dot11info->bssid_mac,
+                dot11info->source_mac, static_cast<uint8_t>(c)});
+}
+
+void kis_80211_phy::raise_adhoc_conflict(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info, const dot11_pending_alert::entry& a) {
+    if (!alertracker->potential_alert(alert_adhoc_ref))
+        return;
+
+    const bool to_ap = static_cast<dot11_adhoc_conflict::change>(a.reason) ==
+        dot11_adhoc_conflict::change::adhoc_to_ap;
+
+    auto al = censor::format("IEEE80211 network BSSID {} switched from {} to {}; a BSSID seen in "
+            "both roles may indicate spoofing or an 'evil twin' attack", a.bssid,
+            to_ap ? "ad-hoc" : "access point",
+            to_ap ? "access point" : "ad-hoc");
+
+    alertracker->raise_alert(alert_adhoc_ref, in_pack.get(),
+            dot11info->bssid_mac, dot11info->source_mac,
+            dot11info->dest_mac, dot11info->other_mac,
+            dot11info->channel, al);
 }
 
 void kis_80211_phy::raise_assoc_ssid_mismatch(const std::shared_ptr<kis_packet>& in_pack,
