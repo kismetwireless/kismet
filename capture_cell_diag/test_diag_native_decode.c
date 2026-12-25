@@ -149,6 +149,12 @@ static const char *kHex_b821_sib1_v12_synthetic =
 static const expect_t kExp_b821_sib1_v12_synthetic[] = {
         {"NR", 0xB821, 7, 100, false, false, 0.0, false, 0.0, true, "001", "01", 0x1234, 0xABCDE1},
 };
+/* The same SIB1 behind the version 19 header (32 bytes), so the same row. */
+static const char *kHex_b821_sib1_v19_synthetic =
+        "130000000f0000070000000000000000006400000000000002020000000e0000400008200201001234000abcde18";
+static const expect_t kExp_b821_sib1_v19_synthetic[] = {
+        {"NR", 0xB821, 7, 100, false, false, 0.0, false, 0.0, true, "001", "01", 0x1234, 0xABCDE1},
+};
 /* NR meas, v7 SDX55 -- carries a serving flag AND an absent-rsrp sentinel cell
  * Source fixture: nr5g_meas_db_update_b97f_rm500q_sdx55_168B.bin (168 B) */
 static const char *kHex_b97f_rm500q_sdx55_v7 =
@@ -2975,6 +2981,9 @@ int main(void) {
     ok &= check("b821_sib1_v12_synthetic", 0xB821, kHex_b821_sib1_v12_synthetic,
                 kExp_b821_sib1_v12_synthetic,
                 sizeof(kExp_b821_sib1_v12_synthetic) / sizeof(kExp_b821_sib1_v12_synthetic[0]));
+    ok &= check("b821_sib1_v19_synthetic", 0xB821, kHex_b821_sib1_v19_synthetic,
+                kExp_b821_sib1_v19_synthetic,
+                sizeof(kExp_b821_sib1_v19_synthetic) / sizeof(kExp_b821_sib1_v19_synthetic[0]));
     {
         /* Positive control for the fixture itself: the cross-record map path,
          * which predates the identity row, takes the same record as a SIB1. */
