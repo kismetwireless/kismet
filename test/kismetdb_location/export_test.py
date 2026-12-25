@@ -6,6 +6,7 @@ build directory to compare the complete XML and diagnostics byte for byte.
 from contextlib import closing
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -93,6 +94,12 @@ def points(fmt, raw):
             result.append((node.findtext("name"), float(node.get("lat")),
                            float(node.get("lon")), float(node.findtext("ele"))))
     else:
+        # Colors are aabbggrr with no '#', and a style in the same file is linked with one
+        styles = {"#" + node.get("id") for node in root.findall(".//{*}Style")}
+        for node in root.findall(".//{*}color"):
+            assert re.fullmatch("[0-9a-fA-F]{8}", node.text), node.text
+        for node in root.findall(".//{*}styleUrl"):
+            assert node.text in styles, node.text
         for node in root.findall(".//{*}Placemark"):
             lon, lat, alt = map(float, node.findtext("{*}Point/{*}coordinates").split(","))
             result.append((node.findtext("{*}name"), lat, lon, alt))
