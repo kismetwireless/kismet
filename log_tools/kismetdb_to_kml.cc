@@ -249,7 +249,7 @@ void add_placemarks_from_vec(FILE* ofile, std::vector<kml_placemark>& placemark_
         fmt::print(ofile, "<name>{}</name>", MungeForXML(pl.name));
 
         // style based on phy layer
-        fmt::print(ofile, "<styleUrl>{}</styleUrl>", style_name);
+        fmt::print(ofile, "<styleUrl>#{}</styleUrl>", style_name);
 
         // add description
         pl.description = "Name:" + MungeForXML(pl.name) + "\n";
@@ -658,14 +658,14 @@ int main(int argc, char *argv[]) {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             "<kml xmlns=\"http://www.opengis.net/kml/2.2\" xmlns:gx=\"http://www.google.com/kml/ext/2.2\">\n"
             "<Document id=\"1\">\n"
-            "<Style id=\"btle\"><LabelStyle><color>#ffFF0000</color></LabelStyle><IconStyle><color>#ffFF0000</color></IconStyle></Style>\n"
-            "<Style id=\"zigbee\"><LabelStyle><color>#ffFF00FF</color></LabelStyle><IconStyle><color>#ffFF00FF</color></IconStyle></Style>\n"
-            "<Style id=\"wifi-ap-open\"><LabelStyle><color>#ff00FF00</color></LabelStyle><IconStyle><color>#ff00FF00</color></IconStyle></Style>\n"
-            "<Style id=\"wifi-ap-wep\"><LabelStyle><color>#ff0080FF</color></LabelStyle><IconStyle><color>#ff0080FF</color></IconStyle></Style>\n"
-            "<Style id=\"wifi-ap-wpa\"><LabelStyle><color>#ff0000FF</color></LabelStyle><IconStyle><color>#ff0000FF</color></IconStyle></Style>\n"
-            "<Style id=\"wifi-client\"><LabelStyle><color>#ff00FFFF</color></LabelStyle><IconStyle><color>#ff00FFFF</color></IconStyle></Style>\n"
-            "<Style id=\"other\"><LabelStyle><color>#ff00AAFF</color></LabelStyle><IconStyle><color>#ff00AAFF</color></IconStyle></Style>\n"
-            "<Style id=\"cell\"><LabelStyle><color>#ffFFFF00</color></LabelStyle><IconStyle><color>#ffFFFF00</color></IconStyle></Style>\n"
+            "<Style id=\"btle\"><LabelStyle><color>ffFF0000</color></LabelStyle><IconStyle><color>ffFF0000</color></IconStyle></Style>\n"
+            "<Style id=\"zigbee\"><LabelStyle><color>ffFF00FF</color></LabelStyle><IconStyle><color>ffFF00FF</color></IconStyle></Style>\n"
+            "<Style id=\"wifi-ap-open\"><LabelStyle><color>ff00FF00</color></LabelStyle><IconStyle><color>ff00FF00</color></IconStyle></Style>\n"
+            "<Style id=\"wifi-ap-wep\"><LabelStyle><color>ff0080FF</color></LabelStyle><IconStyle><color>ff0080FF</color></IconStyle></Style>\n"
+            "<Style id=\"wifi-ap-wpa\"><LabelStyle><color>ff0000FF</color></LabelStyle><IconStyle><color>ff0000FF</color></IconStyle></Style>\n"
+            "<Style id=\"wifi-client\"><LabelStyle><color>ff00FFFF</color></LabelStyle><IconStyle><color>ff00FFFF</color></IconStyle></Style>\n"
+            "<Style id=\"other\"><LabelStyle><color>ff00AAFF</color></LabelStyle><IconStyle><color>ff00AAFF</color></IconStyle></Style>\n"
+            "<Style id=\"cell\"><LabelStyle><color>ffFFFF00</color></LabelStyle><IconStyle><color>ffFFFF00</color></IconStyle></Style>\n"
             "<name>Kismet</name>\n"
             "<open>1</open>");
 
@@ -726,11 +726,11 @@ int main(int argc, char *argv[]) {
 
             // style based on phy layer
             if (pl.phy_layer == "Bluetooth" || pl.phy_layer == "BTLE") {
-                fmt::print(ofile, "<styleUrl>btle</styleUrl>");
+                fmt::print(ofile, "<styleUrl>#btle</styleUrl>");
             } else if (pl.phy_layer == "802.15.4") {
-                fmt::print(ofile, "<styleUrl>zigbee</styleUrl>");
+                fmt::print(ofile, "<styleUrl>#zigbee</styleUrl>");
             } else if (pl.phy_layer == "Cellular") {
-                fmt::print(ofile, "<styleUrl>cell</styleUrl>");
+                fmt::print(ofile, "<styleUrl>#cell</styleUrl>");
             }
 
             // add description
