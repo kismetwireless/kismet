@@ -63,18 +63,19 @@ inline const std::map<int, std::string>& v20_channel_names() {
 // Per-wire-version channel enums for the non-v20 parse path, each pinned by a byte-identical qcsuper GSMTAP byte-join. Only OBSERVED+joined channel_type values are mapped; extend a version only from a fresh join.
 inline const std::map<int, std::map<int, std::string>>& nonv20_channel_names() {
     static const std::map<int, std::map<int, std::string>> kTable = {
-        {2, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}}},
+        {1, {{2, "BCCH-DL-SCH"}, {3, "PCCH"}, {4, "DL-CCCH"}, {5, "DL-DCCH"}, {6, "UL-CCCH"}, {7, "UL-DCCH"}}},
+        {2, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}, {7, "UL-CCCH"}}},
         {6, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}, {5, "DL-CCCH"}, {6, "DL-DCCH"}, {7, "UL-CCCH"}, {8, "UL-DCCH"}}},
         {7, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}, {5, "DL-CCCH"}, {6, "DL-DCCH"}, {7, "UL-CCCH"}, {8, "UL-DCCH"}}},
-        {9, {{9, "BCCH-DL-SCH"}, {11, "PCCH"}}},
-        {12, {{9, "BCCH-DL-SCH"}, {11, "PCCH"}}},
-        {13, {{4, "PCCH"}}},
+        {9, {{9, "BCCH-DL-SCH"}, {11, "PCCH"}, {12, "DL-CCCH"}, {13, "DL-DCCH"}, {14, "UL-CCCH"}, {15, "UL-DCCH"}}},
+        {12, {{9, "BCCH-DL-SCH"}, {11, "PCCH"}, {12, "DL-CCCH"}, {13, "DL-DCCH"}, {14, "UL-CCCH"}, {15, "UL-DCCH"}}},
+        {13, {{2, "BCCH-DL-SCH"}, {4, "PCCH"}, {5, "DL-CCCH"}, {6, "DL-DCCH"}, {7, "UL-CCCH"}, {8, "UL-DCCH"}}},
         {14, {{5, "PCCH"}}},
         {15, {{2, "BCCH-DL-SCH"}, {5, "PCCH"}, {6, "DL-CCCH"}, {7, "DL-DCCH"}, {8, "UL-CCCH"}, {9, "UL-DCCH"}}},
         {24, {{2, "BCCH-DL-SCH"}, {5, "PCCH"}, {6, "DL-CCCH"}, {7, "DL-DCCH"}, {8, "UL-CCCH"}, {9, "UL-DCCH"}}},
         {26, {{3, "BCCH-DL-SCH"}, {7, "PCCH"}, {8, "DL-CCCH"}, {9, "DL-DCCH"}, {10, "UL-CCCH"}, {11, "UL-DCCH"}}},
         {27, {{3, "BCCH-DL-SCH"}, {7, "PCCH"}, {8, "DL-CCCH"}, {9, "DL-DCCH"}, {10, "UL-CCCH"}, {11, "UL-DCCH"}}},
-        {30, {{3, "BCCH-DL-SCH"}, {7, "PCCH"}}},
+        {30, {{3, "BCCH-DL-SCH"}, {7, "PCCH"}, {8, "DL-CCCH"}, {9, "DL-DCCH"}, {10, "UL-CCCH"}, {11, "UL-DCCH"}}},
     };
     return kTable;
 }

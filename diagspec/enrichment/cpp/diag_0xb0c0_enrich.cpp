@@ -16,10 +16,15 @@
 // can be linked into another program.
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 #include "diag_0xb0c0_enrich.h"
+
+#include "kaitai/kaitaistream.h"
+#include "diag_0xb0c0.h"
 
 // The v20 / non-v20 channel-name enums are generated into diagspec::lte_rrc from
 // shared_data/enrichment_tables.yaml, with drift caught by the shared-table drift
@@ -75,19 +80,91 @@ std::vector<int> sibs_present(uint32_t sib_mask) {
     return out;
 }
 
-// Versions whose header always carries the u32 SIB bitmap (17 bytes before the
-// PDU): v6 over a 504-record census (#792), v7 on every fixture. The parse
-// falls back to the bitmap-less 13-byte v2 shape for a record too short for
-// the bitmap, or one whose bitmap low half equals len - 13; for these versions
-// that fallback reads the bitmap's high half (or a header 4 bytes short) as
-// the PDU.
-static constexpr bool always_has_sib_mask(uint8_t version) {
-    return version == 0x06 || version == 0x07;
+// v6 and v7 always carry the u32 SIB bitmap, which puts the PDU at 17: v6 over
+// a 504-record census, v7 on every fixture. A record whose lengths only fit a
+// header 4 bytes short of it would be read at the wrong place.
+bool lacks_sib_mask(const std::string& p) {
+    const size_t n = p.size();
+    if (n < 13 || (p[0] != 0x06 && p[0] != 0x07))
+        return false;
+    auto u16 = [&p](size_t i) {
+        return static_cast<size_t>(static_cast<unsigned char>(p[i])) |
+               (static_cast<size_t>(static_cast<unsigned char>(p[i + 1])) << 8);
+    };
+    if (n < 17)
+        return 13 + u16(11) <= n;
+    return 13 + u16(11) == n && 17 + u16(15) != n;
 }
 
-bool pdu_layout_trusted(uint8_t version, bool nonv20_has_mask) {
-    const bool mask_layout = version == 20 || nonv20_has_mask;
-    return mask_layout || !always_has_sib_mask(version);
+namespace {
+
+// Fill `out` from one layout's body. False when the body is not that type,
+// which the switch below rules out; kept so a mismatch refuses rather than
+// dereferencing a null. Every layout names these fields alike; sfn / subfn
+// are the type's value instances (the 10-bit SFN mask lives in the .ksy).
+template <class Body>
+bool flatten(kaitai::kstruct* raw_body, Record* out) {
+    Body* body = dynamic_cast<Body*>(raw_body);
+    if (body == nullptr)
+        return false;
+    out->rrc_release = body->rrc_release();
+    out->channel_type = body->channel_type();
+    out->pci = body->pci();
+    out->earfcn = static_cast<uint32_t>(body->earfcn());
+    out->sfn = static_cast<uint16_t>(body->sfn());
+    out->subfn = static_cast<uint8_t>(body->subfn());
+    out->msg_length = body->msg_length();
+    out->msg_data = body->msg_data();
+    return true;
+}
+
+// Every layout but the v1 / v2 one carries the u32 sib_mask between channel_type
+// and msg_length.
+template <class Body>
+bool flatten_masked(kaitai::kstruct* raw_body, Record* out) {
+    if (!flatten<Body>(raw_body, out))
+        return false;
+    Body* body = dynamic_cast<Body*>(raw_body);
+    out->has_sib_mask = true;
+    out->sib_mask = body->sib_mask();
+    return true;
+}
+
+}  // namespace
+
+bool parse_record(const std::string& payload, Record* out) {
+    if (lacks_sib_mask(payload))
+        return false;
+    // Refused: a version with no known layout, or a payload shorter than its
+    // version's header + msg_length, which is an EOF in the generated parser.
+    try {
+        kaitai::kstream ks(payload);
+        diag_0xb0c0_t rec(&ks);
+        Record r;
+        r.version = rec.version();
+        bool known = false;
+        switch (rec.version()) {
+            case 0x14: known = flatten_masked<diag_0xb0c0_t::v20_t>(rec.body(), &r); break;
+            case 0x01: case 0x02:
+                       known = flatten<diag_0xb0c0_t::narrow_t>(rec.body(), &r); break;
+            case 0x06: case 0x07:
+                       known = flatten_masked<diag_0xb0c0_t::narrow_rb_t>(rec.body(), &r); break;
+            case 0x09: case 0x0c: case 0x0d: case 0x0e: case 0x0f:
+                       known = flatten_masked<diag_0xb0c0_t::wide_t>(rec.body(), &r); break;
+            case 0x18: known = flatten_masked<diag_0xb0c0_t::wide_rb_t>(rec.body(), &r); break;
+            case 0x1a: case 0x1b:
+                       known = flatten_masked<diag_0xb0c0_t::bearer_t>(rec.body(), &r); break;
+            case 0x1e: known = flatten_masked<diag_0xb0c0_t::bearer_pad_t>(rec.body(), &r); break;
+            default: break;                       // unknown_version
+        }
+        if (!known)
+            return false;
+        if (out != nullptr)
+            *out = std::move(r);
+        return true;
+    } catch (const std::exception&) {
+        return false;                             // EOF: a truncated record
+    }
 }
 
 // ---------------------------------------------------------------------------

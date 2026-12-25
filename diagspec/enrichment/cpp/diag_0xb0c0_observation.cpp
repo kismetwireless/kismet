@@ -26,8 +26,6 @@
 #include <string>
 #include <vector>
 
-#include "kaitai/kaitaistream.h"
-#include "diag_0xb0c0.h"
 #include "diag_0xb0c0_enrich.h"
 #include "lte_rrc_sib.h"
 
@@ -83,7 +81,7 @@ std::vector<CellObservation> observations(const std::string& payload,
     // abort the stream — so a parse failure yields zero observations.
     // The parse's first gate: an empty payload or a version byte outside the
     // allowlist below is refused, before any header is read.
-    static const uint8_t kVersions[] = {0x02, 0x06, 0x07, 0x09, 0x0C, 0x0D,
+    static const uint8_t kVersions[] = {0x01, 0x02, 0x06, 0x07, 0x09, 0x0C, 0x0D,
                                         0x0E, 0x0F, 0x14, 0x18, 0x1A, 0x1B,
                                         0x1E};
     bool known = false;
@@ -96,16 +94,14 @@ std::vector<CellObservation> observations(const std::string& payload,
     }
 
     try {
-        kaitai::kstream ks(payload);
-        diag_0xb0c0_t rec(&ks);
-
-        // A declared PDU that overruns the record is a truncated payload, which
-        // the parse refuses. The .ksy clamps msg_data to empty there,
-        // so without this test the record would read as a parsed non-SIB1.
-        // The header is checked first: when it overruns the record, the
-        // non-v20 msg_length was never read and must not be used.
-        const size_t hdr = static_cast<size_t>(rec.header_size());
-        if (hdr > payload.size() || hdr + rec.msg_length() > payload.size()) {
+        diag_0xb0c0_enrich::Record rec;
+        const bool no_mask = diag_0xb0c0_enrich::lacks_sib_mask(payload);
+        if (no_mask) {
+            // The channel byte precedes the bitmap, so the channel gate below
+            // still holds; nothing after it does.
+            rec.version = static_cast<uint8_t>(payload[0]);
+            rec.channel_type = static_cast<uint8_t>(payload[10]);
+        } else if (!diag_0xb0c0_enrich::parse_record(payload, &rec)) {
             note(why, Decline::kTruncated);
             return out;
         }
@@ -113,8 +109,8 @@ std::vector<CellObservation> observations(const std::string& payload,
         // Gate part 1: channel NAME must be BCCH-DL-SCH (resolved off the
         // per-version channel_type enum, not the raw integer, since v20 and the
         // non-v20 path encode BCCH-DL-SCH under different values).
-        const uint8_t ver = rec.version();
-        const uint8_t ct = rec.channel_type();
+        const uint8_t ver = rec.version;
+        const uint8_t ct = rec.channel_type;
         if (!diag_0xb0c0_enrich::channel_known(ver, ct)) {
             // An unnamed value (BCCH-BCH, MCCH, a channel no join pinned) can
             // be BCCH-DL-SCH only when the table doesn't already name that
@@ -128,17 +124,13 @@ std::vector<CellObservation> observations(const std::string& payload,
             return out;
         }
 
-        // A v6/v7 record laid out without its SIB bitmap: msg_data() is not
-        // the PDU, so nothing read from it can be trusted. The channel byte
-        // precedes the bitmap, so the gate above holds in either layout.
-        if (!diag_0xb0c0_enrich::pdu_layout_trusted(ver, rec.nonv20_has_mask())) {
+        if (no_mask) {
             note(why, Decline::kNoSibMask);
             return out;
         }
 
-        // msg_data() is the raw RRC PDU bytes (KS_STR_ENCODING_NONE); an empty PDU
-        // has no SIB1 to decode.
-        const std::string& pdu = rec.msg_data();
+        // msg_data is the raw RRC PDU; an empty one has no SIB1 to decode.
+        const std::string& pdu = rec.msg_data;
         if (pdu.empty()) {
             note(why, Decline::kEmptyPdu);
             return out;
@@ -146,12 +138,9 @@ std::vector<CellObservation> observations(const std::string& payload,
 
         // BCCH-DL-SCH-MessageType is c1 (bit 0 clear) choosing systemInformation
         // (bit 1 clear) or systemInformationBlockType1: a SystemInformation
-        // message carries SIB2+, never a cell identity.  Only trusted when the
-        // header used the sib_mask layout: a non-v20 record too short for the
-        // mask reads the mask's low half as msg_length, and the "PDU" is then
-        // the mask's zero high half.  A real SystemInformation is never one byte.
-        const bool mask_layout = ver == 20 || rec.nonv20_has_mask();
-        if (mask_layout && pdu.size() >= 2 &&
+        // message carries SIB2+, never a cell identity.  A real SystemInformation
+        // is never one byte.
+        if (pdu.size() >= 2 &&
                 (static_cast<uint8_t>(pdu[0]) & 0xC0) == 0x00) {
             note(why, Decline::kSystemInfo);
             return out;
@@ -184,8 +173,8 @@ std::vector<CellObservation> observations(const std::string& payload,
         }
 
         CellObservation obs;
-        obs.pci = static_cast<int32_t>(rec.pci());
-        obs.earfcn = static_cast<int32_t>(rec.earfcn());
+        obs.pci = static_cast<int32_t>(rec.pci);
+        obs.earfcn = static_cast<int32_t>(rec.earfcn);
         obs.mcc = sib1.plmn_list[0].mcc;
         obs.mnc = sib1.plmn_list[0].mnc;
         obs.tac = sib1.tracking_area_code;
