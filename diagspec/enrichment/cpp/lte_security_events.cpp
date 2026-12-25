@@ -251,7 +251,9 @@ std::vector<Event> process(State& state, uint16_t log_code, const std::string& p
         kaitai::kstream ks(payload);
         if (log_code == 0xB0EC) {
             diag_0xb0ec_t rec(&ks);
-            pdu = rec.nas_pdu();
+            if (dynamic_cast<diag_0xb0ec_t::v01_t*>(rec.body()) == nullptr)
+                return out;
+            pdu = payload.substr(4);   // after the 4-octet wrapper
         } else {
             diag_0xb0ed_t rec(&ks);
             pdu = rec.nas_pdu();
