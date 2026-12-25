@@ -2305,6 +2305,8 @@ static bool check_gsmtap_frame(void) {
      * with its mandatory EMM cause missing fails the TS 24.301 structure
      * check, so it is declined. */
     static const struct { uint16_t code; const char *in, *want; } nas[] = {
+        /* A wrapper version with no known layout is declined */
+        { 0xB0E2, "020905000761", NULL },
         { 0xB0E2, "010905000761", "020412000000000000000000000000000761" },
         { 0xB0ED, "010905000761", "020412004000000000000000000000000761" },
         { 0xB0E1, "010905002700000000055201c1",
