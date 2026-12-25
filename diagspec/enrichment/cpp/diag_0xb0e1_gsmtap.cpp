@@ -29,19 +29,20 @@ bool diag_0xb0e1_to_gsmtap(const uint8_t* payload, std::size_t len,
     kaitai::kstream ks(blob);
     diag_0xb0e1_t rec(&ks);
     if (rec.version() != 1) return false;
-    if (rec.sec_hdr_type() != 2 || rec.prot_disc() != 7) return false;
+    auto* v01 = dynamic_cast<diag_0xb0e1_t::v01_t*>(rec.body());
+    if (v01 == nullptr) return false;
+    if (v01->sec_hdr_type() != 2 || v01->prot_disc() != 7) return false;
 
-    // nas_pdu is the whole security-protected PDU, from the security-header
+    // The frame holds the whole security-protected PDU, from the security-header
     // octet to the end of the record: what GSMTAP frames, so nas-eps can
     // dissect the MAC and sequence number.
-    const std::string pdu = rec.nas_pdu();
-    std::vector<uint8_t> msg(pdu.begin(), pdu.end());
+    std::vector<uint8_t> msg(payload + 4, payload + len);
 
     // 0xB0E1 is the security-protected outer message: it
     // exposes sec_hdr_type 2, so the sub-type is SEC_HEADER, and it is the
     // UE's send path, so the frame carries the uplink flag.
     const bool has_sec = true;
-    const int sec_hdr_type = rec.sec_hdr_type();
+    const int sec_hdr_type = v01->sec_hdr_type();
 
     gsmtap::GsmtapFrame frame;
     if (!gsmtap::encode_lte_nas(has_sec, sec_hdr_type, /*is_uplink=*/true, msg,
