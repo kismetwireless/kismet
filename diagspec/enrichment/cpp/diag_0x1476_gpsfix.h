@@ -10,23 +10,22 @@
 // temperature-sensor reading per record) and carries no position, so there is
 // no 0x14D8 leg here.
 //
-// The layout regime is the hard part. 0x1476 lands the fix fields at four
-// different bases depending on (version, payload_size), and the reference
-// modem uses one the .ksy's `seq` does NOT model:
+// The layout regime is the hard part. 0x1476 lands the fix fields at different
+// bases depending on the version (and, for v2, on the record). The .ksy has one
+// type per regime, picked by its `version` switch:
 //
-//   `_POS_FMT` v1/v2/v7/v8/v10      week@23 lat@40 lon@48 alt@56   (the seq)
-//   mdm9600 gpsOne                  week@19 lat@36 lon@44 alt@52   (version==2 && size==797)
-//   compact v4/v6 | v11 | v12       week@19 | 23 | 24, lat/lon/alt at +17/+25/+33
-//   v13 (SDX55) / v24 (SDX62+)      week@32 lat@49 lon@57 alt@65   (version>=13 && size>=407)
-//   / v30 (SDX72)
+//   type                   versions               week  lat  lon  alt
+//   v00                    v0                       its own flat header
+//   v02 -> pos_fmt         v2, u16@19 == 0          23   40   48   56
+//   v02 -> mdm9600         v2, u16@19 != 0          19   36   44   52
+//   v07_v08_v0a            v7 / v8 / v10            23   40   48   56
+//   compact                v4 v6 | v11 | v12   19 | 23 | 24, then +17 / +25 / +33
+//   v0d / v15 / v18_v1a    v13 / v21 / v24 v26 v30  32   49   57   65
 //
-// RM520N-GL records are version=24. Read through the seq offsets they yield
-// lat=0.0 and a ~1e185 lon, which the validity gate rejects, so a leg built on
-// the seq accessors emits zero fixes on a modem that is reporting good ones, and
-// "no fixes" is indistinguishable from "no sky view". This leg therefore reads
-// the regime-resolving `fix_lat_rad()` / `fix_lon_rad()` / `fix_alt_m()` /
-// `fix_gps_week()` / `fix_gps_tow_ms()` instances in the .ksy, never the seq's
-// `lat_rad()` / `lon_rad()` / `alt_m()` / `gps_week()` / `gps_tow_ms()`.
+// RM520N-GL records are version=24. Read at the _POS_FMT offsets they yield
+// lat=0.0 and a ~1e185 lon, which the validity gate rejects, so a leg reading
+// the wrong regime emits zero fixes on a modem that is reporting good ones, and
+// "no fixes" is indistinguishable from "no sky view".
 //
 // EQUIVALENCE CONTRACT: the fixes this leg emits must equal the reference
 // decoder's 0x1476 fixes — same accept/reject decision AND the same rounded

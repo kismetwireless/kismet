@@ -59,15 +59,17 @@ bool is_placeholder_position(double lat_deg, double lon_deg) {
 
 namespace {
 
+const size_t kPosMdm9600Sz = 797;    // the v2 MDM9600 record
+
 // The record-level declines: the version allowlist, the per-version
 // size rules, and the final `size < kPosSz` gate of the 291 B path. Each one
 // refuses the record, so no parse ran and no fix exists, whatever bytes happen to sit where
 // the generated reader would look. The census counts such a record DROPPED.
 bool layout_refused(const std::string& p) {
-    static const uint8_t kVersions[] = {0x02, 0x04, 0x06, 0x07, 0x08, 0x0A,
+    static const uint8_t kVersions[] = {0x00, 0x02, 0x04, 0x06, 0x07, 0x08, 0x0A,
                                         0x0B, 0x0C, 0x0D, 0x15, 0x18, 0x1A,
                                         0x1E};
-    const size_t kPosSz = 291, kPosMdm9600Sz = 797;
+    const size_t kPosSz = 291;
     const size_t kPosV13FixedSz = 2477, kPosV13MinSz = 407, kSv30Stride = 30;
     if (p.empty())
         return true;
@@ -80,6 +82,7 @@ bool layout_refused(const std::string& p) {
     const size_t n = p.size();
     bool compact = false;
     switch (v) {          // per-version size rules
+    case 0x00: if (n != 777) return true; break;
     case 0x04: if (n != 1151) return true; compact = true; break;   // _COMPACT_FIXED_SZ
     case 0x06: if (n != 1175) return true; compact = true; break;
     case 0x0B: if (n != 2244) return true; compact = true; break;
@@ -95,8 +98,9 @@ bool layout_refused(const std::string& p) {
     case 0x1E: if (n < 1215 || (n - 1215) % kSv30Stride) return true; break;
     default: break;
     }
-    if (compact || (v == 0x02 && n == kPosMdm9600Sz) || (v >= 13 && n >= kPosV13MinSz))
-        return false;     // the compact / MDM9600 / v13 sub-parsers
+    if (compact || v == 0x00 || (v == 0x02 && n == kPosMdm9600Sz) ||
+        (v >= 13 && n >= kPosV13MinSz))
+        return false;     // the compact / v0 / MDM9600 / v13 sub-parsers
     return n < kPosSz;    // the 291 B _POS_FMT path
 }
 
@@ -105,9 +109,9 @@ bool layout_refused(const std::string& p) {
 // GPS week-number "unknown" sentinel: the record has no time solution.
 const uint16_t kGpsWeekUnknown = 0xFFFF;
 
-// Every fix field is read through a generated `fix_*()` instance, which
-// resolves the layout regime from (version, payload_size). Do not
-// hand-roll those offsets here: they would duplicate the .ksy gates.
+// Every fix field is read from the type the generated parser picked for the
+// record's layout regime. Do not hand-roll those offsets here: they would
+// duplicate the .ksy gates.
 
 namespace {
 
@@ -126,6 +130,19 @@ struct Reading {
     uint32_t gps_tow_ms;
 };
 
+// The (gps_week, fix_block) pair of one per-version body type, or false when
+// `body` is another type. Every type that carries a fix names them alike.
+template <class T>
+bool take(kaitai::kstruct* body, uint16_t* week,
+          diag_0x1476_t::fix_block_t** fix) {
+    T* t = dynamic_cast<T*>(body);
+    if (t == nullptr)
+        return false;
+    *week = t->gps_week();
+    *fix = t->fix();
+    return true;
+}
+
 Reading read_record(const std::string& payload) {
     Reading r;
     r.parsed = false;
@@ -141,25 +158,55 @@ Reading read_record(const std::string& payload) {
     try {
         kaitai::kstream ks(payload);
         diag_0x1476_t rec(&ks);
-        // Regime-resolving instances -- see the header's table.
-        const double lat_rad = rec.fix_lat_rad();
-        const double lon_rad = rec.fix_lon_rad();
-        r.alt_m = rec.fix_alt_m();
-        // Read here, not at the gates below: the generated instance THROWS on a
-        // payload too short to hold it rather than returning a sentinel. Either
-        // way the result is "no fix". week and tow precede lat in every regime
-        // (B < B+2 < B+17), so this cannot actually throw once lat parsed, but
-        // keeping it inside the try means the equivalence does not rest on that
-        // ordering holding forever.
-        r.gps_week = rec.fix_gps_week();
-        r.gps_tow_ms = rec.fix_gps_tow_ms();
-        // The mdm9600 regime's structural guard: a 797 B v2 record with an
-        // implausible clock or out-of-range radians is refused outright ("no
-        // record"). Without it this leg would accept -- and fold the clock of --
+        // One type per layout regime -- see the header's table.
+        kaitai::kstruct* body = rec.body();
+        bool mdm9600 = false;
+        if (auto* v2 = dynamic_cast<diag_0x1476_t::v02_t*>(body)) {
+            // v2 forks on the u16 at 19 in the parser and on the length (797 B)
+            // here. Where the two disagree the record is refused: a 797 B record
+            // with week 0 is not a fix, and no other size with a non-zero u16
+            // there has been seen.
+            mdm9600 = payload.size() == kPosMdm9600Sz;
+            body = v2->form();
+            if (mdm9600 != (dynamic_cast<diag_0x1476_t::mdm9600_t*>(body) != nullptr))
+                return r;
+        }
+        double lat_rad, lon_rad;
+        uint16_t week = 0;
+        diag_0x1476_t::fix_block_t* fix = nullptr;
+        // v0 (MDM9600) has no fix block: its header is flat. Every v0 record
+        // seen so far has week 0xFFFF, so the time gate gives it no fix.
+        auto* v0 = dynamic_cast<diag_0x1476_t::v00_t*>(body);
+        if (v0 != nullptr) {
+            lat_rad = v0->lat_rad();
+            lon_rad = v0->lon_rad();
+            r.alt_m = v0->alt_m();
+            r.gps_week = v0->gps_week();
+            r.gps_tow_ms = v0->gps_tow_ms();
+        } else if (take<diag_0x1476_t::pos_fmt_t>(body, &week, &fix) ||
+                   take<diag_0x1476_t::mdm9600_t>(body, &week, &fix) ||
+                   take<diag_0x1476_t::v07_v08_v0a_t>(body, &week, &fix) ||
+                   take<diag_0x1476_t::compact_t>(body, &week, &fix) ||
+                   take<diag_0x1476_t::v0d_t>(body, &week, &fix) ||
+                   take<diag_0x1476_t::v15_t>(body, &week, &fix) ||
+                   take<diag_0x1476_t::v18_v1a_t>(body, &week, &fix)) {
+            lat_rad = fix->lat_rad();
+            lon_rad = fix->lon_rad();
+            r.alt_m = fix->alt_m();
+            r.gps_week = week;
+            r.gps_tow_ms = fix->gps_tow_ms();
+        } else {
+            return r;
+        }
+        // The structural guard of the two MDM9600 layouts: a record with an
+        // implausible clock (v2) or out-of-range radians is refused outright.
+        // Week 0xFFFF is the no-time value: kept, and declined by the time gate.
+        // Without it this leg would accept -- and fold the clock of --
         // a record that is not a fix at all. The comparisons are written so a
         // NaN fails them, as a chained `lo <= x <= hi` does.
-        if (rec.is_mdm9600()) {
-            const bool time_ok = 0 < r.gps_week && r.gps_tow_ms < 604800000u;
+        if (mdm9600 || v0 != nullptr) {
+            const bool time_ok = v0 != nullptr || r.gps_week == kGpsWeekUnknown ||
+                                 (0 < r.gps_week && r.gps_tow_ms < 604800000u);
             const bool pos_ok = -kPi / 2 <= lat_rad && lat_rad <= kPi / 2 &&
                                 -kPi <= lon_rad && lon_rad <= kPi;
             if (!(time_ok && pos_ok))

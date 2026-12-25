@@ -727,7 +727,13 @@ static const gnss_case_t kGnssCases[] = {
       /* A real week: the mdm9600 layout refuses week 0 (its structural
        * guard), and this leg declines such a record UNPARSEABLE. */
       1397, DIAG_NATIVE_GPS_DECLINE_NONE},
-    /* ...and that guard, pinned: the same record at week 0 is refused, not a
+    /* v0 (MDM9600): the same offsets behind a header of its own, 777 bytes. */
+    {"v0_777",       0,  777, 36, 44, 52,  0.5, -1.0,  1418.0f, true,
+      28.64788975654116, -57.29577951308232, 1418.0,
+      1397, DIAG_NATIVE_GPS_DECLINE_NONE},
+    {"reject_v0_size", 0, 778, 36, 44, 52, 0.5, -1.0, 1418.0f, false,
+      0, 0, 0, 1397, DIAG_NATIVE_GPS_DECLINE_UNPARSEABLE},
+    /* The mdm9600 guard, pinned: that record at week 0 is refused, not a
      * fix. */
     {"reject_mdm9600_week0", 2, 797, 36, 44, 52, 0.5, -1.0, 1418.0f, false,
       0, 0, 0, 0, DIAG_NATIVE_GPS_DECLINE_UNPARSEABLE},
