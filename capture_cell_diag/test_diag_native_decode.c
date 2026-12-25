@@ -2309,6 +2309,8 @@ static bool check_gsmtap_frame(void) {
         { 0xB0ED, "010905000761", "020412004000000000000000000000000761" },
         { 0xB0E1, "010905002700000000055201c1",
           "020412004000000000000000010000002700000000055201c1" },
+        /* A wrapper version with no known layout is declined */
+        { 0xB0ED, "020905000761", NULL },
         { 0xB0E2, "010905000744", NULL },
     };
     for (size_t i = 0; i < sizeof(nas) / sizeof(nas[0]); i++) {

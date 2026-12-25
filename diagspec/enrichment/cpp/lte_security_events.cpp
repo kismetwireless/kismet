@@ -254,7 +254,9 @@ std::vector<Event> process(State& state, uint16_t log_code, const std::string& p
             pdu = rec.nas_pdu();
         } else {
             diag_0xb0ed_t rec(&ks);
-            pdu = rec.nas_pdu();
+            if (dynamic_cast<diag_0xb0ed_t::v01_t*>(rec.body()) == nullptr)
+                return out;
+            pdu = payload.substr(4);   // after the 4-octet wrapper
         }
     } catch (const std::exception&) {
         return out;
