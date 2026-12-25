@@ -6,26 +6,23 @@
 //
 // Output contract (pinned by the equivalence harness against the reference
 // decoder):
-//   * earfcn     == body.earfcn()   (u16 on v3, u32-low18 elsewhere; carrier-level,
-//                                    shared by every cell of the record)
+//   * earfcn     == the body's earfcn() (u16 on v3 / v6, u32-low18 elsewhere;
+//                                    carrier-level, shared by every cell of the record)
 //   * pci        == (u32 @ cell_offset + version_pci_off) & 0x1FF, gated to <= 503
 //   * is_serving == serving_flag == 1 where a flag is GROUNDED, else index == 0
 //   * rsrp/rsrq  == present only on the version/shape combinations with an RE'd
 //                   scale (see the header) — absent, never 0.0, everywhere else
 //   * a payload the reference parser refuses, or that yields no entries, -> zero observations
 //
-// DIVISION OF LABOUR WITH THE .ksy. The generated parser supplies every LAYOUT
-// quantity: the version bytes, earfcn, num_cells, the version-dependent cell base
-// (8 / 12 on v48 / 4 on v3), the per-cell stride (fixed slot or derived), and the v3/v18 inline
-// serving PCIs. This file supplies the ENRICHMENT: which in-cell offset holds the
-// PCI on a given subpacket version, the v59-family bitpacked field extraction, the
-// per-version signal scales and their refutation gates, and the closed version
-// allowlist. In-cell reads go to ABSOLUTE offsets in the subpacket rather than into
-// the .ksy's opaque per-cell slices, because that is how the reference parser reads them —
-// its `min_cell_record` bound is against len(sp), not against the stride, so a
-// slice-relative read would differ on a final cell whose fields run past its own
-// stride. Equality with the reference is the contract; matching its addressing is
-// how that is obtained by construction rather than by testing.
+// DIVISION OF LABOUR WITH THE .ksy. The generated parser is the published diagspec
+// one (https://github.com/lukejenkins/diagspec, ksy/diag_0xb193.ksy). It has one body
+// type per subpacket version and supplies every LAYOUT quantity: the version bytes,
+// earfcn, the cell count, where the cells start, the size of a cell or slot, and the
+// v3 / v6 / v18 inline serving PCIs. read_layout() collects those. This file supplies
+// the ENRICHMENT: which in-cell offset holds the PCI on a given subpacket version, the
+// v59-family bitpacked field extraction, the per-version signal scales and their
+// refutation gates, and the closed version allowlist. In-cell reads go to ABSOLUTE
+// offsets in the subpacket, so one loop serves every version.
 
 #include "diag_0xb193_observation.h"
 
@@ -50,7 +47,6 @@ void note(Decline* why, Decline d) {
 const size_t kMinPayload = 14;
 const size_t kSubpacketHeaderOffset = 4;   // id, version, size(u16)
 const size_t kSubpacketDataOffset = 8;
-const size_t kMinStride = 4;
 
 const uint8_t kV3 = 3;
 const uint8_t kV6 = 6;
@@ -287,6 +283,65 @@ std::vector<CellObservation> to_observations(const std::vector<Entry>& entries) 
     return out;
 }
 
+// What the generated parser says about where things are in the subpacket body.
+struct Layout {
+    int32_t earfcn = 0;
+    bool inline_serving = false;   // v3 / v6 / v18: no cell array
+    int32_t inline_pci = 0;
+    int32_t cell_count = 0;
+    size_t cell_base = 0;          // first cell, from the start of the body
+    size_t stride = 0;             // bytes per cell or slot; 0 when there are none
+};
+
+const size_t kCarrierHeader = 8;   // earfcn, num_cells, num_rx_antennas
+
+template <typename Body>
+void set_cells(Body* b, int32_t count, size_t base,
+               const std::vector<std::string>* raw, Layout* out) {
+    out->earfcn = b->earfcn();
+    out->cell_count = count;
+    out->cell_base = base;
+    out->stride = raw->empty() ? 0 : raw->front().size();
+}
+
+// False for a body type this file does not decode.
+bool read_layout(kaitai::kstruct* body, Layout* out) {
+    typedef diag_0xb193_t T;
+    if (auto* b = dynamic_cast<T::serving_v3_t*>(body)) {
+        out->earfcn = b->earfcn();
+        out->inline_serving = true;
+        out->inline_pci = b->pci();
+    } else if (auto* b = dynamic_cast<T::serving_v18_t*>(body)) {
+        out->earfcn = b->earfcn();
+        out->inline_serving = true;
+        out->inline_pci = b->pci();
+    } else if (auto* b = dynamic_cast<T::v22_t*>(body)) {
+        set_cells(b, b->num_cells(), kCarrierHeader, b->_raw_slots(), out);
+    } else if (auto* b = dynamic_cast<T::v35_t*>(body)) {
+        set_cells(b, b->num_cells(), kCarrierHeader, b->_raw_slots(), out);
+    } else if (auto* b = dynamic_cast<T::v36_t*>(body)) {
+        set_cells(b, b->num_cells(), kCarrierHeader, b->_raw_slots(), out);
+    } else if (auto* b = dynamic_cast<T::v40_t*>(body)) {
+        set_cells(b, b->num_cells(), kCarrierHeader, b->_raw_slots(), out);
+    } else if (auto* b = dynamic_cast<T::v41_t*>(body)) {
+        set_cells(b, b->num_cells(), kCarrierHeader, b->_raw_slots(), out);
+    } else if (auto* b = dynamic_cast<T::v48_t*>(body)) {
+        // v48 carries four more header bytes than the rest
+        set_cells(b, b->num_cells(), kCarrierHeader + b->antenna_idx().size(),
+                  b->_raw_cells(), out);
+    } else if (auto* b = dynamic_cast<T::v50_t*>(body)) {
+        set_cells(b, b->num_cells(), kCarrierHeader, b->_raw_cells(), out);
+    } else if (auto* b = dynamic_cast<T::v59_t*>(body)) {
+        set_cells(b, b->num_cells(), kCarrierHeader, b->_raw_cells(), out);
+    } else if (auto* b = dynamic_cast<T::v60_t*>(body)) {
+        // v60's count is the low three bits of num_cells
+        set_cells(b, b->cell_count(), kCarrierHeader, b->_raw_cells(), out);
+    } else {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 std::vector<CellObservation> observations(const std::string& payload, Decline* why) {
@@ -305,26 +360,19 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
     if (static_cast<unsigned char>(payload[0]) != 1)
         { note(why, Decline::kRefused); return out; }                                  // outer version gate
 
+    if (static_cast<unsigned char>(payload[1]) < 1)
+        return out;                                  // no subpacket, so no entries
+
     try {
-        kaitai::kstream ks(payload);
-        diag_0xb193_t rec(&ks);
-
-        if (rec.num_subpackets() < 1)
-            return out;                              // record, but no entries
-
         // A record shorter than the subpacket size it declares was truncated.
         // The size (u16 @6) counts its own 4-byte header and runs to the end
-        // of the record, so the derived per-cell stride would floor-divide the
-        // loss away; the record is refused.
+        // of the record; the record is refused.
         uint16_t subpacket_size = 0;
         if (!read_u16le(payload, 6, &subpacket_size) ||
             payload.size() < kSubpacketHeaderOffset + subpacket_size)
             { note(why, Decline::kRefused); return out; }
 
-        const uint8_t sp_ver = rec.subpacket_version();
-        diag_0xb193_t::serving_body_t* body = rec.body();
-        if (body == nullptr)
-            { note(why, Decline::kRefused); return out; }
+        const uint8_t sp_ver = static_cast<uint8_t>(payload[5]);
 
         // `sp` is the subpacket body: payload[8:]. Every in-cell offset below is
         // relative to it, matching the parser.
@@ -339,7 +387,6 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
         // v3 and v6 are read through v6's signal block, so the record needs
         // the whole block (kV6MinBody, sp+32's u32) and is refused for a shorter
         // body, even though the inline identity would fit in 4 bytes.
-        const size_t kCarrierHeader = 8;
         if (is_v3_family(sp_ver)) {
             if (sp_len < kV6MinBody) {
                 note(why, Decline::kRefused);
@@ -350,24 +397,27 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
             return out;
         }
 
-        const int32_t earfcn = body->earfcn();
+        // ---- un-RE'd subpacket version: never guessed -----------------------
+        if (!is_decoded_version(sp_ver))
+            return out;
+
+        // The parser throws on a body too short for its cells or slots, and the
+        // record is refused below.
+        kaitai::kstream ks(payload);
+        diag_0xb193_t rec(&ks);
+        auto* v01 = dynamic_cast<diag_0xb193_t::v01_t*>(rec.body());
+        Layout layout;
+        if (v01 == nullptr || !read_layout(v01->body(), &layout))
+            { note(why, Decline::kRefused); return out; }
+
+        const int32_t earfcn = layout.earfcn;
 
         // ---- v3 / v6 / v18: no cell array; the serving cell is INLINE -------
-        // All take their PCI straight off the .ksy (v3_pci covers the v3
-        // family, v18_pci). Each carries one x16 signal block: v3/v6 at kV6*,
-        // v18 at kV18* (v6's block shifted +8 by v18's wider header).
-        if (is_v3_family(sp_ver) || sp_ver == kV18) {
+        // All take their PCI straight off the .ksy. Each carries one x16 signal
+        // block: v3/v6 at kV6*, v18 at kV18* (v6's block shifted +8 by v18's wider header).
+        if (layout.inline_serving) {
             const bool v3_family = is_v3_family(sp_ver);
-            int32_t pci;
-            if (v3_family) {
-                if (body->_is_null_v3_pci())
-                    return out;
-                pci = static_cast<int32_t>(body->v3_pci());
-            } else {
-                if (body->_is_null_v18_pci())
-                    return out;
-                pci = body->v18_pci();
-            }
+            const int32_t pci = layout.inline_pci;
             const size_t rsrp_off = v3_family ? kV6RsrpOff : kV18RsrpOff;
             const size_t rsrq_off = v3_family ? kV6RsrqOff : kV18RsrqOff;
             const size_t min_body = v3_family ? kV6MinBody : kV18MinBody;
@@ -419,36 +469,11 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
             return to_observations(entries);
         }
 
-        // ---- un-RE'd subpacket version: carrier header only, never guessed ----
-        if (!is_decoded_version(sp_ver))
+        if (layout.cell_count <= 0 || layout.stride == 0)
             return out;
-
-        // The count and the stride are LAYOUT, so they come from the generated
-        // parser: `cell_count` carries v60's bits0..2 mask, and
-        // `cell_stride` is the fixed slot of v22/v35/v36/v40/v41
-        // (is_fixed_slots) or the derived (len(sp) - cell_base) / cell_count. The .ksy's body runs to end of
-        // payload (size-eos), so its _io.size is this leg's sp_len. cell_stride
-        // is null exactly when cell_count == 0 or the body ends at cell_base,
-        // the case that yields no entries.
-        if (body->_is_null_cell_count())
-            return out;
-        const int32_t cell_count = body->cell_count();
-        if (cell_count <= 0 || body->_is_null_cell_stride())
-            return out;
-        const uint16_t num_cells = static_cast<uint16_t>(cell_count);
-        const size_t cell_base = static_cast<size_t>(body->cell_base());
-
-        // A DERIVED stride (the wire carries no stride field) floor-divides a
-        // garbage num_cells toward 0, and every "cell" would re-read offset 0,
-        // emitting num_cells IDENTICAL duplicates. Reject below the 4-byte minimum
-        // rather than ship fabricated rows. The fixed-slot versions' strides are
-        // substituted BEFORE this floor and never trip it: a garbage count there
-        // is bounded by the per-cell length check below instead.
-        // The floor stays HERE: the .ksy gates only its `cells` slices on it,
-        // and cell_stride itself is non-null below 4.
-        const size_t stride = static_cast<size_t>(body->cell_stride());
-        if (stride < kMinStride)
-            return out;
+        const uint16_t num_cells = static_cast<uint16_t>(layout.cell_count);
+        const size_t cell_base = layout.cell_base;
+        const size_t stride = layout.stride;
 
         // ---- per-version in-cell geometry (a CLOSED allowlist) ----------------
         size_t pci_off;
