@@ -25,8 +25,12 @@ bool diag_0xb0e3_to_gsmtap(const uint8_t* payload, std::size_t len,
     kaitai::kstream ks(blob);
     diag_0xb0e3_t rec(&ks);
 
-    const std::string& pdu = rec.nas_pdu();
-    std::vector<uint8_t> msg(pdu.begin(), pdu.end());
+    // Any other wrapper version has no known layout and is declined.
+    auto* v01 = dynamic_cast<diag_0xb0e3_t::v01_t*>(rec.body());
+    if (v01 == nullptr) return false;
+
+    // The NAS PDU is everything after the 4-octet wrapper.
+    std::vector<uint8_t> msg(payload + 4, payload + len);
 
     // The wrapper has no length field, so a truncated record is caught from
     // the NAS message's own structure, as the reference decoder's shared NAS-OTA
@@ -39,11 +43,12 @@ bool diag_0xb0e3_to_gsmtap(const uint8_t* payload, std::size_t len,
       return false;
     }
 
-    // sec_hdr_type is an `if:`-gated instance (null on ESM / absent branch); the
+    // Only an EMM message has a security header type (ESM has none); the
     // GSMTAP sub-type is SEC_HEADER only when it is present AND protected
     // (1-4/12), else PLAIN — i.e. exactly `sec_hdr_type in {1,2,3,4,12}`.
-    const bool has_sec = !rec._is_null_sec_hdr_type();
-    const int sec_hdr_type = has_sec ? rec.sec_hdr_type() : 0;
+    auto* emm = dynamic_cast<diag_0xb0e3_t::emm_t*>(v01->nas());
+    const bool has_sec = emm != nullptr;
+    const int sec_hdr_type = has_sec ? emm->sec_hdr_type() : 0;
 
     gsmtap::GsmtapFrame frame;
     if (!gsmtap::encode_lte_nas(has_sec, sec_hdr_type, /*is_uplink=*/true, msg,
