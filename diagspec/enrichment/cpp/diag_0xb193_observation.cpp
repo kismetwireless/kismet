@@ -59,6 +59,7 @@ const uint8_t kV41 = 41;
 const uint8_t kV48 = 48;
 const uint8_t kV50 = 50;
 const uint8_t kV56 = 56;
+const uint8_t kV57 = 57;   // SDX62; the v56 layout under a new number
 const uint8_t kV59 = 59;
 // v60 (SDX72 T99W640): v59 family on a new chipset. Its u16 at sp+4
 // carries an unidentified flag at bit3 (reads 9 on single-cell records), so the
@@ -171,7 +172,7 @@ const double kRsrqLo = -34.0, kRsrqHi = 2.5;
 const uint16_t kMaxPci = 503;        // 3GPP: PCI is 0..503
 
 bool is_v59_family(uint8_t v) {
-    return v == kV50 || v == kV56 || v == kV59 || v == kV60;
+    return v == kV50 || v == kV56 || v == kV57 || v == kV59 || v == kV60;
 }
 
 // v3 and v6 share the small-header layout (the .ksy's is_v3_family).
@@ -550,7 +551,7 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
                         has_rsrq = false;
                     }
                 } else {
-                    // v50/v56: bit15 is NOT a serving flag (the AT-matched serving
+                    // v50/v56/v57: bit15 is NOT a serving flag (the AT-matched serving
                     // cell has bit15=0 on all 1,408 grounded records), so the v59
                     // neighbour gate must NOT be applied. Every corpus v50/v56
                     // record is single-cell and that cell IS serving (AT #RFSTS,
