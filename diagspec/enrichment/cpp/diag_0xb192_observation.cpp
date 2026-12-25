@@ -8,13 +8,14 @@
 // Output contract (pinned by the equivalence harness over the 6 committed
 // lte_ml1_neighbor_b192_*.bin fixtures):
 //   * pci    == cell.pci_raw & 0x1ff       (the .ksy computes this as cell.pci())
-//   * earfcn == response_body carrier scalar (u16 on MDM9200 ver=2, u32-low18
-//               elsewhere — the .ksy's earfcn() ternary)
+//   * earfcn == the response body's (u16 on MDM9600 ver=1 and MDM9200 ver=2,
+//               u32-low18 elsewhere)
 //   * count  == min(num_cells, cells_fit)   (the length-derived clamp; the .ksy
 //               sizes cells() to n_cells: a cell that does not fit ends the walk)
-//   * a record whose resp_idx subpacket is NOT the id=27 response subpacket
-//     yields zero observations — the whole record is refused, so no cells
-//     reach the sink (guarded here on sp_id() == 27).
+//   * the response is the last id=27 subpacket; a subpacket too small for its
+//     own header ends the walk. A record with no response subpacket yields
+//     zero observations — the whole record is refused, so no cells reach the
+//     sink.
 //
 // No rsrp: 0xB192 carries AGC-flattened energy, not calibrated dBm.
 //
@@ -46,9 +47,9 @@
 
 namespace diag_0xb192_observation {
 
-// The id=27 subpacket is the response (neighbor-cell) subpacket. resp_idx picks
-// it; if the picked subpacket is anything else (e.g. a request-only id=26
-// record), the record is refused and no observations are emitted.
+// The id=27 subpacket is the response (neighbor-cell) subpacket. A record
+// without one (e.g. a request-only id=26 record) is refused and no observations
+// are emitted.
 static const int kResponseSpId = 27;
 
 // Outer DIAG log version. 0x01 in every observed record, and
@@ -92,6 +93,17 @@ static inline void note(Decline* why, Decline d) {
         *why = d;
 }
 
+// Every response layout names its EARFCN and its cells alike.
+template <typename Body>
+static void add_cells(Body& body, std::vector<CellObservation>* out) {
+    for (const auto& cell : *body.cells()) {
+        CellObservation obs;
+        obs.pci = cell->pci();
+        obs.earfcn = body.earfcn();
+        out->push_back(obs);
+    }
+}
+
 std::vector<CellObservation> observations(const std::string& payload,
                                           Decline* why) {
     std::vector<CellObservation> out;
@@ -112,8 +124,8 @@ std::vector<CellObservation> observations(const std::string& payload,
     }
 
     // A truncated or internally-inconsistent record makes the generated Kaitai
-    // parser throw (short read, or a resp_idx that indexes past the subpacket
-    // list). Such a record is refused, i.e. an EMPTY observation list — so this
+    // parser throw (short read). Such a record is refused, i.e. an EMPTY
+    // observation list — so this
     // leg must answer that too. The capture helper's shim
     // (diag_native_decode.cpp) has its own catch-all, but relying on it would put
     // the leg's contract one layer above the leg, where the equivalence harness
@@ -122,32 +134,34 @@ std::vector<CellObservation> observations(const std::string& payload,
         kaitai::kstream ks(payload);
         diag_0xb192_t rec(&ks);
 
+        auto* v01 = dynamic_cast<diag_0xb192_t::v01_t*>(rec.body());
+        if (v01 == nullptr) {   // unreachable past the version gate above
+            note(why, Decline::kOuterVersion);
+            return out;
+        }
+
+        kaitai::kstruct* resp = nullptr;
+        for (const auto& sp : *v01->subpackets()) {
+            if (sp->_is_null_body())
+                break;
+            if (sp->sp_id() == kResponseSpId)
+                resp = sp->body();
+        }
         // Guard: no response subpacket -> record refused -> zero observations.
-        // Reading resp() when the picked subpacket is a request_body would
-        // static_cast across incompatible types (the generated resp() does an
-        // unchecked cast).
-        diag_0xb192_t::subpacket_t* sp = rec.subpackets()->at(rec.resp_idx()).get();
-        if (sp->sp_id() != kResponseSpId) {
+        if (resp == nullptr) {
             note(why, Decline::kNotResponseSubpacket);
             return out;
         }
 
-        diag_0xb192_t::response_body_t* body = rec.resp();
-        int32_t earfcn = body->earfcn();
-
-        std::vector<std::unique_ptr<diag_0xb192_t::response_cell_t>>* cells =
-            body->cells();
-        if (cells == nullptr) {
+        // One body type per response layout.
+        if (auto* v1 = dynamic_cast<diag_0xb192_t::response_v1_t*>(resp)) {
+            add_cells(*v1, &out);
+        } else if (auto* v2 = dynamic_cast<diag_0xb192_t::response_v2_t*>(resp)) {
+            add_cells(*v2, &out);
+        } else if (auto* m = dynamic_cast<diag_0xb192_t::response_modern_t*>(resp)) {
+            add_cells(*m, &out);
+        } else {
             note(why, Decline::kNullCells);
-            return out;
-        }
-
-        out.reserve(cells->size());
-        for (const auto& cell : *cells) {
-            CellObservation obs;
-            obs.pci = cell->pci();
-            obs.earfcn = earfcn;
-            out.push_back(obs);
         }
     } catch (const std::exception&) {
         note(why, Decline::kThrew);

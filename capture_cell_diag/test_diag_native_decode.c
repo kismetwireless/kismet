@@ -102,6 +102,16 @@ static const char *kHex_b192_eg25g_mdm9207 =
 static const expect_t kExp_b192_eg25g_mdm9207[] = {
         {"LTE", 0xB192, 6, 2000, false, false, 0.0, false, 0.0, false, "", "", 0, 0},
 };
+/* Response version 1 (MDM9600), built by hand: a 4 byte carrier header and
+ * 40 byte cells. PCI 1 and 2, EARFCN 100. Read with the later 52 byte cells it
+ * gives cells that are not there. */
+static const char *kHex_b192_v1_synthetic =
+        "010100001b01580064000200010000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000002000000000000000000000000000000000000000000000000000000000000000000000000000000";
+static const expect_t kExp_b192_v1_synthetic[] = {
+        {"LTE", 0xB192, 1, 100, false, false, 0, false, 0, false, "", "", 0, 0},
+        {"LTE", 0xB192, 2, 100, false, false, 0, false, 0, false, "", "", 0, 0},
+};
 /* LTE connected neighbors, sp_ver=40 body-derived-count branch, 2 cells
  * Source fixture: lte_ml1_conn_neighbor_b195_lv55_sdx55_168B_v40.bin (168 B) */
 static const char *kHex_b195_lv55_sdx55_168B =
@@ -2960,6 +2970,9 @@ int main(void) {
                 sizeof(kExp_b192_rm520ngl_sdx62) / sizeof(kExp_b192_rm520ngl_sdx62[0]));
     ok &= check("b192_eg25g_mdm9207", 0xB192, kHex_b192_eg25g_mdm9207, kExp_b192_eg25g_mdm9207,
                 sizeof(kExp_b192_eg25g_mdm9207) / sizeof(kExp_b192_eg25g_mdm9207[0]));
+    ok &= check("b192_v1_synthetic", 0xB192, kHex_b192_v1_synthetic,
+                kExp_b192_v1_synthetic,
+                sizeof(kExp_b192_v1_synthetic) / sizeof(kExp_b192_v1_synthetic[0]));
     ok &= check("b195_lv55_sdx55_168B", 0xB195, kHex_b195_lv55_sdx55_168B, kExp_b195_lv55_sdx55_168B,
                 sizeof(kExp_b195_lv55_sdx55_168B) / sizeof(kExp_b195_lv55_sdx55_168B[0]));
     ok &= check("b0c0_ident_eg25g_v20", 0xB0C0, kHex_b0c0_ident_eg25g_v20, kExp_b0c0_ident_eg25g_v20,
