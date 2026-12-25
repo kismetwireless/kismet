@@ -35,7 +35,7 @@
 //     array both STARTS and is STRIDED four bytes later than the rest.
 //   * v40 (SDX24) is the only FIXED-stride array (4 x 132 B slots); every other
 //     version derives its stride from the body length and num_cells.
-//   * v50/v56/v59 (the "v59 family") bitpack RSRP and RSRQ into 12-bit slices of
+//   * v50/v56/v57/v59 (the "v59 family") bitpack RSRP and RSRQ into 12-bit slices of
 //     u32 words at cell+44 and cell+56, and put the PCI at cell+8 rather than
 //     cell+0.
 //
@@ -58,7 +58,8 @@
 // emits must equal the reference decoder's 0xB193 observations over every
 // committed lte_ml1_serving_b193_*.bin fixture,
 // which between them walk v3 / v6 / v18 / v22 / v35 / v36 / v40 / v41 / v48 /
-// v50 / v56 / v59 / v60 -- so no switch arm ships unexercised.
+// v50 / v56 / v59 / v60. v57 has no such fixture; test_diag_native_decode.c covers
+// it, so no switch arm ships unexercised.
 #ifndef DIAGSPEC_DIAG_0XB193_OBSERVATION_H
 #define DIAGSPEC_DIAG_0XB193_OBSERVATION_H
 

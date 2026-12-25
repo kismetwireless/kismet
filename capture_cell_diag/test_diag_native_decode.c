@@ -363,6 +363,32 @@ static const char *kHex_b193_v56_synthetic =
 static const expect_t kExp_b193_v56_synthetic[] = {
         {"LTE", 0xB193, 1, 100, true, true, -102.62, true, -13.62, false, "", "", 0, 0},
 };
+/* v57 SDX62 -- v56's layout under a new number
+ * 180 B. The v56 record above with the subpacket version changed: same
+ * cell, so the same expected row. */
+static const char *kHex_b193_v57_synthetic =
+        "01019a041939b0006400000001000000030000000001ffff0180000080260000aaab0200d5550114805e1300d7444900"
+        "940400006009960000702500d7644d000821b40bbb000000082164108fca14000000000099020000fdfffcff00000000"
+        "330035000000000000000000770d0100fb5400000000000000000000cb32010000000000000000000000000000000000"
+        "00000000000000000000000000000000080100008e000000d2f8ffff0000000000000000";
+static const expect_t kExp_b193_v57_synthetic[] = {
+        {"LTE", 0xB193, 1, 100, true, true, -102.62, true, -13.62, false, "", "", 0, 0},
+};
+/* v57, two cells: 344 B = 16 + 2 x 164. Synthetic identities (PCI 1 and 2);
+ * a multi-cell record carries identity only. */
+static const char *kHex_b193_v57_2cell_synthetic =
+        "01019a04193954016400000002000000030000000001ffff0180000080260000aaab0200d5550114805e1300d7444900"
+        "940400006009960000702500d7644d000821b40bbb000000082164108fca14000000000099020000fdfffcff00000000"
+        "330035000000000000000000770d0100fb5400000000000000000000cb32010000000000000000000000000000000000"
+        "00000000000000000000000000000000080100008e000000d2f8ffff0000000000000000030000000001ffff02800000"
+        "80260000aaab0200d5550114805e1300d7444900940400006009960000702500d7644d000821b40bbb00000008216410"
+        "8fca14000000000099020000fdfffcff00000000330035000000000000000000770d0100fb5400000000000000000000"
+        "cb3201000000000000000000000000000000000000000000000000000000000000000000080100008e000000d2f8ffff"
+        "0000000000000000";
+static const expect_t kExp_b193_v57_2cell_synthetic[] = {
+        {"LTE", 0xB193, 1, 100, true, false, 0, false, 0, false, "", "", 0, 0},
+        {"LTE", 0xB193, 2, 100, false, false, 0, false, 0, false, "", "", 0, 0},
+};
 /* v60 SDX72 -- v59 family on a new chipset
  * 164 B. Synthetic identity (PCI 1, EARFCN 100) over a real
  * record's measured signal bytes; expected rows from a reference decode of
@@ -3007,6 +3033,12 @@ int main(void) {
     ok &= check("b193_v56_synthetic", 0xB193, kHex_b193_v56_synthetic,
                 kExp_b193_v56_synthetic,
                 sizeof(kExp_b193_v56_synthetic) / sizeof(kExp_b193_v56_synthetic[0]));
+    ok &= check("b193_v57_synthetic", 0xB193, kHex_b193_v57_synthetic,
+                kExp_b193_v57_synthetic,
+                sizeof(kExp_b193_v57_synthetic) / sizeof(kExp_b193_v57_synthetic[0]));
+    ok &= check("b193_v57_2cell_synthetic", 0xB193, kHex_b193_v57_2cell_synthetic,
+                kExp_b193_v57_2cell_synthetic,
+                sizeof(kExp_b193_v57_2cell_synthetic) / sizeof(kExp_b193_v57_2cell_synthetic[0]));
     ok &= check("b193_v60_synthetic", 0xB193, kHex_b193_v60_synthetic,
                 kExp_b193_v60_synthetic,
                 sizeof(kExp_b193_v60_synthetic) / sizeof(kExp_b193_v60_synthetic[0]));
