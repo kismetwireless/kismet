@@ -25,12 +25,16 @@ bool diag_0xb808_to_exported_pdu(const uint8_t* payload, std::size_t len,
     kaitai::kstream ks(blob);
     diag_0xb808_t rec(&ks);
 
-    // nas_pdu() is the raw OTA 5GS NAS PDU (Kaitai returns it as a std::string of
-    // bytes under KS_STR_ENCODING_NONE); it starts at the EPD and includes any
-    // 5GS security header. An empty PDU makes the encoder decline — so a
+    // Any other wrapper version has no known layout and is declined.
+    if (dynamic_cast<diag_0xb808_t::v01_t*>(rec.body()) == nullptr) {
+      return false;
+    }
+
+    // After the 7-octet wrapper is the raw OTA 5GS NAS PDU; it starts at the
+    // EPD and includes any 5GS security header. An empty PDU makes the encoder
+    // decline — so a
     // wrapper-only/truncated record yields no frame.
-    const std::string& pdu = rec.nas_pdu();
-    std::vector<uint8_t> msg(pdu.begin(), pdu.end());
+    std::vector<uint8_t> msg(payload + 7, payload + len);
 
     exported_pdu::ExportedPduFrame frame;
     if (!exported_pdu::encode_nr_nas(msg, frame)) {
