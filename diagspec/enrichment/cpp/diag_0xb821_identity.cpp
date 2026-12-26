@@ -6,8 +6,6 @@
 #include <exception>
 #include <vector>
 
-#include "kaitai/kaitaistream.h"
-#include "diag_0xb821.h"
 #include "diag_0xb821_enrich.h"
 #include "nr5g_rrc.h"
 #include "nr_rrc_sib.h"
@@ -33,7 +31,8 @@ static_assert(kAbsent == diagspec::nr_rrc::kNrAbsent,
 CellIdentity identity(const std::string& payload, Decline* why) {
     CellIdentity out;
     note(why, Decline::kNone);
-    if (diag_0xb821_enrich::record_refused(payload)) {
+    diag_0xb821_enrich::Record rec;
+    if (!diag_0xb821_enrich::parse_record(payload, &rec)) {
         note(why, Decline::kRefused);    // the 0xB821 parse refuses it
         return out;
     }
@@ -42,20 +41,18 @@ CellIdentity identity(const std::string& payload, Decline* why) {
     // a truncated / malformed buffer; a capture source must decline the record,
     // not abort the stream — so a parse failure yields an invalid entry.
     try {
-        kaitai::kstream ks(payload);
-        diag_0xb821_t rec(&ks);
 
         // Gate part 1: the resolved channel NAME must be BCCH-DL-SCH. The
         // SIB1 dispatch keys on the NAME because a byte[5]==0x90 test fires on
         // PCCH records that happen to share that rrc_rel_min value. An unmapped (version, pdu_id) yields "" and declines.
         const std::string chan =
-            diag_0xb821_enrich::channel_name(rec.version(), rec.pdu_id());
+            diag_0xb821_enrich::channel_name(rec.version, rec.pdu_id);
         if (chan != kSib1Channel)
             return out;
 
-        // msg_data() is the raw ASN.1 PER RRC PDU (KS_STR_ENCODING_NONE). An
+        // msg_data is the raw ASN.1 PER RRC PDU (KS_STR_ENCODING_NONE). An
         // empty PDU has no SIB1 to decode.
-        const std::string& pdu = rec.msg_data();
+        const std::string& pdu = rec.msg_data;
         if (pdu.empty())
             return out;
 
@@ -68,8 +65,8 @@ CellIdentity identity(const std::string& payload, Decline* why) {
             return out;
 
         out.valid = true;
-        out.pci = static_cast<int32_t>(rec.pci());
-        out.arfcn = static_cast<int32_t>(rec.arfcn());
+        out.pci = static_cast<int32_t>(rec.pci);
+        out.arfcn = static_cast<int32_t>(rec.arfcn);
         out.mcc = sib1.mcc;
         out.mnc = sib1.mnc;
         out.tac = sib1.tac;
@@ -96,23 +93,22 @@ CellIdentity identity(const std::string& payload, Decline* why) {
 CellScs mib_scs(const std::string& payload, Decline* why) {
     CellScs out;
     note(why, Decline::kNone);
-    if (diag_0xb821_enrich::record_refused(payload)) {
+    diag_0xb821_enrich::Record rec;
+    if (!diag_0xb821_enrich::parse_record(payload, &rec)) {
         note(why, Decline::kRefused);    // the 0xB821 parse refuses it
         return out;
     }
     try {
-        kaitai::kstream ks(payload);
-        diag_0xb821_t rec(&ks);
-        if (diag_0xb821_enrich::channel_name(rec.version(), rec.pdu_id()) != kMibChannel)
+        if (diag_0xb821_enrich::channel_name(rec.version, rec.pdu_id) != kMibChannel)
             return out;
-        const std::string& pdu = rec.msg_data();
+        const std::string& pdu = rec.msg_data;
         if (pdu.empty())
             return out;
         const std::vector<uint8_t> msg(pdu.begin(), pdu.end());
         diagspec::nr5g_rrc::NrMib mib;
         if (!diagspec::nr5g_rrc::decode_mib(msg, mib))
             return out;
-        const int32_t arfcn = static_cast<int32_t>(rec.arfcn());
+        const int32_t arfcn = static_cast<int32_t>(rec.arfcn);
         const bool fr2 = arfcn >= kFr2ArfcnFloor;
         if (mib.sub_carrier_spacing_common_name == "scs15or60")
             out.scs_khz = fr2 ? 60 : 15;
@@ -121,7 +117,7 @@ CellScs mib_scs(const std::string& payload, Decline* why) {
         else
             return out;                  // unrecognised enum: omitted, never guessed
         out.valid = true;
-        out.pci = static_cast<int32_t>(rec.pci());
+        out.pci = static_cast<int32_t>(rec.pci);
         out.arfcn = arfcn;
     } catch (const std::exception&) {
         return CellScs();

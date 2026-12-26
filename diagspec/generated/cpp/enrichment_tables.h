@@ -87,12 +87,13 @@ namespace nr_rrc {
 inline const std::map<int, std::map<int, std::string>>& channel_names_by_version() {
     static const std::map<int, std::map<int, std::string>> kTable = {
         {7, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}}},
-        {9, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}}},
+        {9, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}, {25, "RADIO-BEARER-CONFIG"}}},
         {12, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}, {25, "RADIO-BEARER-CONFIG"}}},
-        {14, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}}},
-        {17, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}}},
-        {23, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "MCCH"}, {6, "PCCH"}, {7, "UL-CCCH"}, {8, "UL-CCCH1"}, {9, "UL-DCCH"}}},
-        {26, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "MCCH"}, {6, "PCCH"}, {7, "UL-CCCH"}, {8, "UL-CCCH1"}, {9, "UL-DCCH"}, {11, "RRC-RECONF"}, {12, "RRC-RECONF-COMPLETE"}}},
+        {14, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}, {28, "RADIO-BEARER-CONFIG"}}},
+        {17, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "PCCH"}, {6, "UL-CCCH"}, {7, "UL-CCCH1"}, {8, "UL-DCCH"}, {9, "RRC-RECONF"}, {10, "RRC-RECONF-COMPLETE"}, {29, "RADIO-BEARER-CONFIG"}}},
+        {19, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {5, "PCCH"}}},
+        {23, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "MCCH"}, {6, "PCCH"}, {7, "UL-CCCH"}, {8, "UL-CCCH1"}, {9, "UL-DCCH"}, {11, "RRC-RECONF"}, {36, "RADIO-BEARER-CONFIG"}}},
+        {26, {{1, "BCCH-BCH"}, {2, "BCCH-DL-SCH"}, {3, "DL-CCCH"}, {4, "DL-DCCH"}, {5, "MCCH"}, {6, "PCCH"}, {7, "UL-CCCH"}, {8, "UL-CCCH1"}, {9, "UL-DCCH"}, {11, "RRC-RECONF"}, {12, "RRC-RECONF-COMPLETE"}, {36, "RADIO-BEARER-CONFIG"}}},
     };
     return kTable;
 }

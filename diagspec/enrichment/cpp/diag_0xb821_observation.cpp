@@ -4,8 +4,6 @@
 
 #include <exception>
 
-#include "kaitai/kaitaistream.h"
-#include "diag_0xb821.h"
 #include "diag_0xb821_enrich.h"
 #include "nr5g_rrc_meas_report.h"
 
@@ -24,16 +22,15 @@ const int32_t kMaxNrPci = 1007;   // TS 38.211 7.4.2.1
 std::vector<CellObservation> observations(const std::string& payload, Decline* why) {
     std::vector<CellObservation> out;
     note(why, Decline::kNone);
-    if (diag_0xb821_enrich::record_refused(payload)) {
+    diag_0xb821_enrich::Record rec;
+    if (!diag_0xb821_enrich::parse_record(payload, &rec)) {
         note(why, Decline::kRefused);    // the 0xB821 parse refuses it
         return out;
     }
     try {
-        kaitai::kstream ks(payload);
-        diag_0xb821_t rec(&ks);
-        if (diag_0xb821_enrich::channel_name(rec.version(), rec.pdu_id()) != kUlDcch)
+        if (diag_0xb821_enrich::channel_name(rec.version, rec.pdu_id) != kUlDcch)
             return out;
-        const std::string& pdu = rec.msg_data();
+        const std::string& pdu = rec.msg_data;
         if (pdu.empty())
             return out;
         const std::vector<uint8_t> msg(pdu.begin(), pdu.end());
@@ -43,13 +40,13 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
 
         // A camped-cell PCI outside the spec range is a decode that walked off
         // its stride: drop the row rather than emit a fabricated tower.
-        const int32_t pci = static_cast<int32_t>(rec.pci());
+        const int32_t pci = static_cast<int32_t>(rec.pci);
         if (pci < 0 || pci > kMaxNrPci)
             return out;
 
         CellObservation o;
         o.pci = pci;
-        o.arfcn = static_cast<int32_t>(rec.arfcn());
+        o.arfcn = static_cast<int32_t>(rec.arfcn);
         o.has_rsrp = mr.has_serving_rsrp;
         o.rsrp = mr.serving_rsrp;
         o.has_rsrq = mr.has_serving_rsrq;

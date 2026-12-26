@@ -25,13 +25,21 @@ namespace diag_0xb821_enrich {
 // declines the record on empty).
 std::string channel_name(uint32_t version, uint8_t pdu_id);
 
-// True when the 0xB821 parse refuses this payload, i.e. when the
-// native census must count the record DROPPED, not decoded. Exactly the
-// parser's three declines: shorter than the u32 version, a version outside
-// its header-size table (v7 included) or shorter than that header, or shorter
-// than header_size + the declared msg_length (truncated RRC PDU). Every 0xB821
-// leg reports the same refusal, because they all front the same parser.
-bool record_refused(const std::string& payload);
+// The header fields the 0xB821 legs read, whichever layout the version has.
+struct Record {
+    uint32_t version = 0;
+    uint16_t pci = 0;
+    uint32_t arfcn = 0;
+    uint8_t pdu_id = 0;      // the per-version channel discriminator
+    std::string msg_data;    // the raw ASN.1 PER RRC PDU
+};
+
+// Parse a payload into `out`. False when the record is refused, i.e. when the
+// native census must count it DROPPED, not decoded: a version with no known
+// layout (v7 included), or a record shorter than its header plus the declared
+// msg_length (truncated RRC PDU). Every 0xB821 leg reports the same refusal,
+// because they all front the same parser. Never throws.
+bool parse_record(const std::string& payload, Record* out);
 
 }  // namespace diag_0xb821_enrich
 

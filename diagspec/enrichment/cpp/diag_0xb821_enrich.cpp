@@ -9,9 +9,14 @@
 // wraps the RAW msg_data PDU and lets Wireshark's nr-rrc.<channel> dissector
 // decode it, so channel_name() below is the only enrichment on that path.
 #include <cstdint>
+#include <exception>
 #include <string>
+#include <utility>
 
 #include "diag_0xb821_enrich.h"
+
+#include "kaitai/kaitaistream.h"
+#include "diag_0xb821.h"
 
 // The NR RRC pdu_id->name maps are generated
 // into diagspec::nr_rrc from shared_data/enrichment_tables.yaml, with drift
@@ -33,27 +38,48 @@ std::string channel_name(uint32_t version, uint8_t pdu_id) {
     return it->second;
 }
 
-bool record_refused(const std::string& payload) {
-    // Per-version header size and msg_length offset.
-    struct Hdr { uint32_t version; size_t header_size; size_t msg_len_off; };
-    static const Hdr kHdrs[] = {
-        {9, 24, 22}, {12, 23, 21}, {14, 23, 21}, {17, 31, 29}, {23, 35, 29}, {26, 35, 29},
-    };
-    auto byte = [&payload](size_t i) {
-        return static_cast<uint32_t>(static_cast<unsigned char>(payload[i]));
-    };
-    if (payload.size() < 4)
+namespace {
+
+// Every version's type names these fields alike.
+template <class Body>
+bool flatten(kaitai::kstruct* raw_body, Record* out) {
+    Body* body = dynamic_cast<Body*>(raw_body);
+    if (body == nullptr)
+        return false;
+    out->pci = body->pci();
+    out->arfcn = body->arfcn();
+    out->pdu_id = body->pdu_id();
+    out->msg_data = body->msg_data();
+    return true;
+}
+
+}  // namespace
+
+bool parse_record(const std::string& payload, Record* out) {
+    try {
+        kaitai::kstream ks(payload);
+        diag_0xb821_t rec(&ks);
+        Record r;
+        r.version = rec.version();
+        bool known = false;
+        switch (rec.version()) {
+            case 9:  known = flatten<diag_0xb821_t::v9_t>(rec.body(), &r); break;
+            case 12: known = flatten<diag_0xb821_t::v12_t>(rec.body(), &r); break;
+            case 14: known = flatten<diag_0xb821_t::v14_t>(rec.body(), &r); break;
+            case 17: known = flatten<diag_0xb821_t::v17_t>(rec.body(), &r); break;
+            case 19: known = flatten<diag_0xb821_t::v19_t>(rec.body(), &r); break;
+            case 23: known = flatten<diag_0xb821_t::v23_t>(rec.body(), &r); break;
+            case 26: known = flatten<diag_0xb821_t::v26_t>(rec.body(), &r); break;
+            default: break;                       // unknown_version
+        }
+        if (!known)
+            return false;
+        if (out != nullptr)
+            *out = std::move(r);
         return true;
-    const uint32_t version = byte(0) | (byte(1) << 8) | (byte(2) << 16) | (byte(3) << 24);
-    for (const Hdr& h : kHdrs) {
-        if (h.version != version)
-            continue;
-        if (payload.size() < h.header_size)
-            return true;
-        const size_t msg_length = byte(h.msg_len_off) | (byte(h.msg_len_off + 1) << 8);
-        return payload.size() < h.header_size + msg_length;
+    } catch (const std::exception&) {
+        return false;                             // EOF: a truncated record
     }
-    return true;                         // unsupported version (v7 included)
 }
 
 }  // namespace diag_0xb821_enrich

@@ -6,8 +6,6 @@
 #include <exception>
 #include <string>
 
-#include "kaitai/kaitaistream.h"
-#include "diag_0xb821.h"
 #include "diag_0xb821_enrich.h"
 #include "exported_pdu.h"
 
@@ -27,22 +25,21 @@ bool diag_0xb821_to_exported_pdu(const uint8_t* payload, std::size_t len,
     // map still names its pdu_ids, so without this gate a v7 BCCH-BCH or
     // RRC-reconfiguration-complete record would be framed here and nowhere in
     // any other output. Same refusal the observation and identity legs use.
-    if (diag_0xb821_enrich::record_refused(blob)) {
+    diag_0xb821_enrich::Record rec;
+    if (!diag_0xb821_enrich::parse_record(blob, &rec)) {
       return false;
     }
-    kaitai::kstream ks(blob);
-    diag_0xb821_t rec(&ks);
 
     // channel_name is resolved off the per-version pdu_id by the enrichment leg;
     // the nr-rrc.<channel> dissector selection keys on the NAME. An
     // unmapped (version, pdu_id) yields "" and the encoder declines.
     const std::string chan =
-        diag_0xb821_enrich::channel_name(rec.version(), rec.pdu_id());
+        diag_0xb821_enrich::channel_name(rec.version, rec.pdu_id);
 
-    // msg_data() is the raw ASN.1 PER RRC PDU (Kaitai returns it as a
+    // msg_data is the raw ASN.1 PER RRC PDU (Kaitai returns it as a
     // std::string of bytes under KS_STR_ENCODING_NONE); an empty PDU makes the
     // encoder decline.
-    const std::string& pdu = rec.msg_data();
+    const std::string& pdu = rec.msg_data;
     std::vector<uint8_t> msg(pdu.begin(), pdu.end());
 
     exported_pdu::ExportedPduFrame frame;
