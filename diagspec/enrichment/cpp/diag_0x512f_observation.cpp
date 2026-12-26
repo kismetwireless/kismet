@@ -94,12 +94,14 @@ std::vector<CellObservation> observations(const std::string& payload,
     try {
         kaitai::kstream ks(payload);
         diag_0x512f_t rec(&ks);
-        if (rec.l3()->_is_null_body()) {   // unreachable past the gates above
+        // The parser routes by the same gates: an l3_block on BCCH, holding an
+        // si3 body only when all 16 fixed octets are there.
+        auto* l3 = dynamic_cast<diag_0x512f_t::l3_block_t*>(rec.l3());
+        auto* si3 = l3 ? dynamic_cast<diag_0x512f_t::si3_t*>(l3->body()) : nullptr;
+        if (si3 == nullptr) {   // unreachable past the gates above
             note(why, Decline::kNotSi3);
             return out;
         }
-        diag_0x512f_t::si3_t* si3 =
-            static_cast<diag_0x512f_t::si3_t*>(rec.l3()->body());
         CellObservation o;
         o.mcc = digit(si3->mcc_digit1()) + digit(si3->mcc_digit2()) +
                 digit(si3->mcc_digit3());
