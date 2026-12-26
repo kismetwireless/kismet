@@ -88,6 +88,17 @@ static inline void note(Decline* why, Decline d) {
         *why = d;
 }
 
+// Every response layout names its EARFCN and its cells alike.
+template <typename Body>
+static void add_cells(Body& body, std::vector<CellObservation>* out) {
+    for (const auto& cell : *body.cells()) {
+        CellObservation obs;
+        obs.pci = cell->pci();
+        obs.earfcn = body.earfcn();
+        out->push_back(obs);
+    }
+}
+
 std::vector<CellObservation> observations(const std::string& payload,
                                           Decline* why) {
     std::vector<CellObservation> out;
@@ -114,32 +125,40 @@ std::vector<CellObservation> observations(const std::string& payload,
         kaitai::kstream ks(payload);
         diag_0xb195_t rec(&ks);
 
-        // Guard: no id=31 response subpacket -> record refused -> zero
-        // observations. Reading resp() when the picked subpacket is a request
-        // body would static_cast across incompatible types (the generated resp()
-        // does an unchecked cast).
-        diag_0xb195_t::subpacket_t* sp = rec.subpackets()->at(rec.resp_idx()).get();
-        if (sp->sp_id() != kResponseSpId) {
+        auto* v01 = dynamic_cast<diag_0xb195_t::v01_t*>(rec.body());
+        if (v01 == nullptr) {   // unreachable past the version gate above
+            note(why, Decline::kOuterVersion);
+            return out;
+        }
+
+        // The first id=31 subpacket is the response. One too small for its own
+        // header before it means the walk is lost, and the record is refused.
+        kaitai::kstruct* resp = nullptr;
+        for (const auto& sp : *v01->subpackets()) {
+            if (sp->sp_size() < 4) {
+                note(why, Decline::kThrew);
+                return out;
+            }
+            if (sp->sp_id() == kResponseSpId) {
+                resp = sp->body();
+                break;
+            }
+        }
+        // Guard: no response subpacket -> record refused -> zero observations.
+        if (resp == nullptr) {
             note(why, Decline::kNotResponseSubpacket);
             return out;
         }
 
-        diag_0xb195_t::response_body_t* body = rec.resp();
-        int32_t earfcn = body->earfcn();
-
-        std::vector<std::unique_ptr<diag_0xb195_t::response_cell_t>>* cells =
-            body->cells();
-        if (cells == nullptr) {
+        // One body type per response layout.
+        if (auto* r1 = dynamic_cast<diag_0xb195_t::response_hdr4_packed_t*>(resp)) {
+            add_cells(*r1, &out);
+        } else if (auto* r4 = dynamic_cast<diag_0xb195_t::response_hdr4_t*>(resp)) {
+            add_cells(*r4, &out);
+        } else if (auto* r8 = dynamic_cast<diag_0xb195_t::response_hdr8_t*>(resp)) {
+            add_cells(*r8, &out);
+        } else {
             note(why, Decline::kNullCells);
-            return out;
-        }
-
-        out.reserve(cells->size());
-        for (const auto& cell : *cells) {
-            CellObservation obs;
-            obs.pci = cell->pci();
-            obs.earfcn = earfcn;
-            out.push_back(obs);
         }
     } catch (const std::exception&) {
         note(why, Decline::kThrew);
