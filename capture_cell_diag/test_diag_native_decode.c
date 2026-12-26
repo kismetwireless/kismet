@@ -2386,6 +2386,10 @@ static bool check_gsmtap_frame(void) {
         { 0xB0E1, "010905002700000000055201c1",
           "020412004000000000000000010000002700000000055201c1" },
         { 0xB0E2, "010905000744", NULL },
+        /* An ESM PDU, and the same behind a wrapper version with no known
+         * layout, which is declined */
+        { 0xB0E3, "010905000201d9", "020412004000000000000000000000000201d9" },
+        { 0xB0E3, "020905000201d9", NULL },
     };
     for (size_t i = 0; i < sizeof(nas) / sizeof(nas[0]); i++) {
         uint8_t in[64], w[64];
