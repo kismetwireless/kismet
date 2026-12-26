@@ -429,19 +429,6 @@ bool external_route_verb_ok(std::string_view verb) {
     return verb == "GET" || verb == "POST" || verb == "PUT" || verb == "DELETE";
 }
 
-std::string external_route_pattern(std::string_view path) {
-    std::string out;
-    out.reserve(path.size() + 8);
-
-    for (const auto c : path) {
-        if (c == '.')
-            out += '\\';
-        out += c;
-    }
-
-    return out;
-}
-
 uint64_t next_external_route_owner() {
     static std::atomic<uint64_t> next_owner{1};
     return next_owner.fetch_add(1, std::memory_order_relaxed);

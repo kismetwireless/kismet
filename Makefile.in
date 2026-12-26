@@ -407,6 +407,15 @@ TEST_HTTPD_DECODE_FUZZ = test/httpd_decode/decode_fuzz
 TEST_HTTPD_DECODE_FUZZ_O = \
 	test/httpd_decode/decode_fuzz.cc.o kis_net_httpd_decode.cc.o
 
+# Web route matching against the regex it replaced, over every registered route, and the
+# seeded run of its differential fuzz harness; built on request
+TEST_HTTPD_ROUTE = test/httpd_route/route_test
+TEST_HTTPD_ROUTE_O = \
+	test/httpd_route/route_test.cc.o kis_net_httpd_route.cc.o
+TEST_HTTPD_ROUTE_FUZZ = test/httpd_route/route_fuzz
+TEST_HTTPD_ROUTE_FUZZ_O = \
+	test/httpd_route/route_fuzz.cc.o kis_net_httpd_route.cc.o
+
 # Whether each http endpoint constructor takes the endpoint mutex; built on request
 TEST_HTTPD_ENDPOINT = test/httpd_endpoint/endpoint_init_test
 TEST_HTTPD_ENDPOINT_O = \
@@ -486,7 +495,7 @@ TEST_ALERT_CONFIG_API_O = \
 # The external protocol command policy and plugin route/header checks; built on request
 TEST_EXTERNAL_POLICY = test/external_policy/policy_test
 TEST_EXTERNAL_POLICY_O = \
-	test/external_policy/policy_test.cc.o kis_external_policy.cc.o
+	test/external_policy/policy_test.cc.o kis_external_policy.cc.o kis_net_httpd_route.cc.o
 
 # A capture tool's v3 ERROR: its text, and what a datasource keeps and logs of it; built on request
 TEST_EXTERNAL_ERROR_TEXT = test/external_error/error_text_test
@@ -738,7 +747,7 @@ TEST_DATASOURCE_PROBED_O = \
 	test/datasource_probed/probed_test.cc.o \
 	entrytracker.cc.o globalregistry.cc.o trackedelement.cc.o trackedcomponent.cc.o \
 	censor.cc.o eventbus.cc.o json_adapter.cc.o kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o \
-	kis_net_httpd_decode.cc.o \
+	kis_net_httpd_decode.cc.o kis_net_httpd_route.cc.o \
 	kis_net_beast_httpd_auth.cc.o kis_net_beast_httpd_connection.cc.o \
 	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
 	util.cc.o alertracker.cc.o alert_config.cc.o configfile.cc.o config_definition.cc.o json_adapter_v2.cc.o \
@@ -942,7 +951,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	datasource_sniffle_ble.cc.o \
 	datasource_lorapipe.cc.o \
 	datasource_wired.cc.o \
-	kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o kis_net_httpd_decode.cc.o \
+	kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o kis_net_httpd_decode.cc.o kis_net_httpd_route.cc.o \
 	kis_httpd_registry.cc.o kis_httpd_ssl.cc.o \
 	kis_net_beast_httpd_auth.cc.o kis_net_beast_httpd_connection.cc.o \
 	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
@@ -1140,6 +1149,12 @@ $(TEST_HTTPD_DECODE):	$(TEST_HTTPD_DECODE_O)
 
 $(TEST_HTTPD_DECODE_FUZZ):	$(TEST_HTTPD_DECODE_FUZZ_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_DECODE_FUZZ) $(TEST_HTTPD_DECODE_FUZZ_O) $(CXXLIBS)
+
+$(TEST_HTTPD_ROUTE):	$(TEST_HTTPD_ROUTE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ROUTE) $(TEST_HTTPD_ROUTE_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_HTTPD_ROUTE_FUZZ):	$(TEST_HTTPD_ROUTE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ROUTE_FUZZ) $(TEST_HTTPD_ROUTE_FUZZ_O) $(CXXLIBS)
 
 $(TEST_HTTPD_ENDPOINT):	$(TEST_HTTPD_ENDPOINT_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ENDPOINT) $(TEST_HTTPD_ENDPOINT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -2116,6 +2131,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/crash_signals/*.o $(TEST_CRASH_SIGNALS)
 	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
 	@-rm -f test/httpd_decode/*.o $(TEST_HTTPD_DECODE) $(TEST_HTTPD_DECODE_FUZZ)
+	@-rm -f test/httpd_route/*.o $(TEST_HTTPD_ROUTE) $(TEST_HTTPD_ROUTE_FUZZ)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
 		$(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_INCLUDE)

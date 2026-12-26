@@ -938,7 +938,6 @@ std::string kis_net_beast_httpd::register_external_route(const std::string& path
     if (static_file_exists(path))
         return "path is a static file";
 
-    // Every route regex is built and matched under route_mutex, as std::regex's locale use races
     kis_lock_guard<kis_mutex> lk(route_mutex, "beast_httpd register_external_route");
 
     kis_net_beast_httpd_connection::uri_param_t params;
@@ -958,10 +957,10 @@ std::string kis_net_beast_httpd::register_external_route(const std::string& path
             return clash;
     }
 
-    // No peer-chosen regex: the pattern is the escaped literal path.  What a plugin's GET does
-    // isn't known, so it's treated as changing state
+    // The path has no ':', so the route is the literal path.  What a plugin's GET does isn't
+    // known, so it's treated as changing state
     external_route_vec.emplace_back(external_route{owner, path, verb,
-            std::make_shared<kis_net_beast_route>(external_route_pattern(path),
+            std::make_shared<kis_net_beast_route>(path,
                 std::list<boost::beast::http::verb>{boost::beast::http::string_to_verb(verb)},
                 true, std::list<std::string>{LOGON_ROLE}, handler, kis_net_route_effect::changes_state)});
     return {};
@@ -1050,10 +1049,12 @@ std::shared_ptr<kis_net_beast_route> kis_net_beast_httpd::find_endpoint(std::sha
 }
 
 std::shared_ptr<kis_net_beast_route> kis_net_beast_httpd::find_websocket_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+    const auto uri = static_cast<const std::string>(con->uri());
+
     kis_lock_guard<kis_mutex> lk(route_mutex, "beast_httpd find_websocket_endpoint");
 
     for (const auto& r : websocket_route_vec) {
-        if (r->match_url(static_cast<const std::string>(con->uri()), con->uri_params_, con->http_variables_))
+        if (r->match_url(uri, con->uri_params_, con->http_variables_))
             return r;
     }
 
@@ -1079,21 +1080,7 @@ kis_net_beast_route::kis_net_beast_route(const std::string& route,
     login_{login},
     roles_{roles},
     effect_{effect},
-    match_types{false} {
-
-    // Generate the keys list
-    for (auto i = std::sregex_token_iterator(route.begin(), route.end(), path_re);
-            i != std::sregex_token_iterator(); i++) {
-        match_keys.push_back(static_cast<std::string>(*i));
-    }
-
-    match_keys.push_back("GETVARS");
-
-    // Generate the extractor expressions
-    auto ext_str = std::regex_replace(route, path_re, path_capture_pattern);
-    // Match the RE + http variables
-    match_re = std::regex(fmt::format("^{}(\\?.*?)?$", ext_str));
-}
+    pattern_{kis_httpd_route::compile(route, false)} { }
 
 kis_net_beast_route::kis_net_beast_route(const std::string& route,
         const std::list<boost::beast::http::verb>& verbs,
@@ -1106,72 +1093,19 @@ kis_net_beast_route::kis_net_beast_route(const std::string& route,
     login_{login},
     roles_{roles},
     effect_{effect},
-    match_types{true} {
+    // An empty list takes any extension, resolved during serialization
+    pattern_{kis_httpd_route::compile(route, true, {extensions.begin(), extensions.end()})} { }
 
-    // Generate the keys list
-    for (auto i = std::sregex_token_iterator(route.begin(), route.end(), path_re);
-            i != std::sregex_token_iterator(); i++) {
-        match_keys.push_back(static_cast<std::string>(*i));
-    }
-
-    match_keys.push_back("FILETYPE");
-    match_keys.push_back("GETVARS");
-
-    // Generate the file type regex
-    auto ft_regex = std::string("\\.(");
-    if (extensions.size() == 0) {
-        // If passed an empty list we accept all types and resolve during serialization
-        ft_regex += "[A-Za-z0-9]+";
-    } else {
-        bool prepend_pipe = false;
-        for (const auto& i : extensions) {
-            if (prepend_pipe)
-                ft_regex += fmt::format("|{}", i);
-            else
-                ft_regex += fmt::format("{}", i);
-            prepend_pipe = true;
-        }
-    }
-    ft_regex += ")";
-
-    // Generate the extractor expressions
-    auto ext_str = std::regex_replace(route, path_re, path_capture_pattern);
-
-    // Match the RE + filetypes + http variables
-    match_re = std::regex(fmt::format("^{}{}(\\?.*?)?$", ext_str, ft_regex));
-}
-
-bool kis_net_beast_route::match_url(const std::string& url,
+bool kis_net_beast_route::match_url(std::string_view url,
         kis_net_beast_httpd_connection::uri_param_t& uri_params,
         kis_net_beast_httpd::http_var_map_t& uri_variables) {
 
-    auto match_values = std::smatch();
+    kis_httpd_route::match_result m;
 
-    if (!std::regex_match(url, match_values, match_re))
+    if (!kis_httpd_route::match(pattern_, url, m))
         return false;
 
-    if (match_values.size() != match_keys.size() + 1) {
-        // _MSG_ERROR("(DEBUG) HTTP req {} didn't match enough elements, {} wanted {}", url, match_values.size(), match_keys.size());
-        return false;
-    }
-
-    size_t key_num = 0;
-    bool first = true;
-    for (const auto& i : match_values) {
-        if (first) {
-            first = false;
-            continue;
-        }
-
-        if (key_num >= match_keys.size()) {
-            // _MSG_ERROR("(DEBUG) HTTP req {} matched more values than known keys in route, something is wrong key pos {}", url, key_num);
-            continue;
-        }
-
-        uri_params.emplace(std::make_pair(match_keys[key_num], static_cast<std::string>(i)));
-        key_num++;
-    }
-
+    kis_httpd_route::add_params(pattern_, m, uri_params);
     return true;
 }
 
