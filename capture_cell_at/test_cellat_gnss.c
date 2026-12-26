@@ -84,6 +84,7 @@ static void test_framing(void) {
         total += used;
     }
     CHECK(full && n.count == CELLAT_NMEA_BATCH_MAX, "batch fills at the limit");
+    CHECK(total == CELLAT_NMEA_BATCH_MAX * strlen(line), "a full batch consumes only its lines");
     rec = cellat_nmea_record(&n);
     CHECK(rec != NULL && strlen(rec) < sizeof(n.json), "a full batch fits its buffer");
 
