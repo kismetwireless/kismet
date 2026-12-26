@@ -356,10 +356,6 @@ std::string external_route_problem(std::string_view path);
 // GET, POST, PUT or DELETE
 bool external_route_verb_ok(std::string_view verb);
 
-// The route pattern the web server compiles for a checked literal path; '.' is the only
-// regex metacharacter the path charset allows
-std::string external_route_pattern(std::string_view path);
-
 // Who registered a plugin route: one per external interface, never reused
 uint64_t next_external_route_owner();
 

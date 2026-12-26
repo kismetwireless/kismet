@@ -65,6 +65,8 @@ test/crash_signals/altstack_test
 test/httpd_login_limit/login_limit_test
 test/httpd_decode/decode_test
 test/httpd_decode/decode_fuzz
+test/httpd_route/route_test
+test/httpd_route/route_fuzz
 test/httpd_endpoint/endpoint_init_test
 test/config_names/names_test
 test/config_names/config_test

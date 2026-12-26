@@ -27,7 +27,6 @@
 #include <future>
 #include <list>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -51,6 +50,7 @@
 #include "globalregistry.h"
 #include "kis_mutex.h"
 #include "kis_net_httpd_decode.h"
+#include "kis_net_httpd_route.h"
 #include "kis_net_login_limit.h"
 #include "json_adapter_v2.h"
 #include "trackedelement.h"
@@ -1064,7 +1064,8 @@ protected:
 
 // Routes map a templated URL path to a callback generator which creates the content.
 //
-// Routes are formatted of the type /path/:key/etc
+// Routes are formatted of the type /path/:key/etc, matched literally apart from the keys
+// (kis_httpd_route)
 //
 // Routes constructed with no role match any role.
 // Routes constructed with a role match "login" *or* that role.
@@ -1089,7 +1090,7 @@ public:
             kis_net_route_effect effect = kis_net_route_effect::read_only);
 
     // Does a URL match this route?  If so, populate uri params and uri variables
-    bool match_url(const std::string& url, kis_net_beast_httpd_connection::uri_param_t& uri_params,
+    bool match_url(std::string_view url, kis_net_beast_httpd_connection::uri_param_t& uri_params,
             kis_net_beast_httpd::http_var_map_t& uri_variables);
 
     // Is the verb compatible?
@@ -1126,14 +1127,7 @@ protected:
 
     const kis_net_route_effect effect_;
 
-    const std::string path_id_pattern = ":([^\\/]+)?";
-    const std::string path_capture_pattern = "(?:([^\\/]+?))";
-    const std::regex path_re = std::regex(path_id_pattern);
-
-    bool match_types;
-    std::vector<std::string> match_keys;
-
-    std::regex match_re;
+    kis_httpd_route::pattern pattern_;
 };
 
 struct auth_construction_error : public std::exception {

@@ -7,16 +7,16 @@
 #include "config.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <mutex>
-#include <regex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "kis_external_packet.h"
 #include "kis_external_policy.h"
+#include "kis_net_httpd_route.h"
 
 static int failures = 0;
 
@@ -29,6 +29,13 @@ static int failures = 0;
 
 static bool route_ok(const std::string& p) {
     return external_route_problem(p).empty();
+}
+
+// prefix and i, built without "a" + std::string, which gcc 12 -O3 warns about falsely
+static std::string numbered(const char *prefix, int i) {
+    std::string s = prefix;
+    s += std::to_string(i);
+    return s;
 }
 
 static bool header_ok(const std::string& n, const std::string& v) {
@@ -129,27 +136,23 @@ static void test_routes() {
     CHECK(!external_route_verb_ok("OPTIONS"));
     CHECK(!external_route_verb_ok("GET "));
 
-    CHECK(external_route_pattern("/proxytest/python.html") == "/proxytest/python\\.html");
-    CHECK(external_route_pattern("/a.b.c") == "/a\\.b\\.c");
-    CHECK(external_route_pattern("/a-b_c~d") == "/a-b_c~d");
+    // A checked path is its own route: it matches itself, with or without a query, and nothing else
+    const auto matches = [](const std::string& path, std::string_view url) {
+        kis_httpd_route::match_result m;
+        return kis_httpd_route::match(kis_httpd_route::compile(path, false), url, m);
+    };
 
-    // The pattern matches its own path, with or without a query, and nothing else
-    const auto re = std::regex("^" + external_route_pattern("/proxytest/python.html") + "(\\?.*?)?$");
-    CHECK(std::regex_match("/proxytest/python.html", re));
-    CHECK(std::regex_match("/proxytest/python.html?a=1", re));
-    CHECK(!std::regex_match("/proxytest/pythonXhtml", re));
-    CHECK(!std::regex_match("/proxytest/python.html/x", re));
-    CHECK(!std::regex_match("/index.html", re));
-    CHECK(!std::regex_match("/", re));
+    CHECK(matches("/proxytest/python.html", "/proxytest/python.html"));
+    CHECK(matches("/proxytest/python.html", "/proxytest/python.html?a=1"));
+    CHECK(!matches("/proxytest/python.html", "/proxytest/pythonXhtml"));
+    CHECK(!matches("/proxytest/python.html", "/proxytest/python.html/x"));
+    CHECK(!matches("/proxytest/python.html", "/index.html"));
+    CHECK(!matches("/proxytest/python.html", "/"));
 
-    // A long path compiles and matches quickly; no peer-chosen regex reaches std::regex
     const auto longpath = std::string("/") + std::string(kis_external_max_route_len - 1, 'a');
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto lre = std::regex("^" + external_route_pattern(longpath) + "(\\?.*?)?$");
-    CHECK(std::regex_match(longpath, lre));
-    CHECK(!std::regex_match(longpath + "b", lre));
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(ms < 1000);
+    CHECK(route_ok(longpath));
+    CHECK(matches(longpath, longpath));
+    CHECK(!matches(longpath, longpath + "b"));
 }
 
 static void test_route_clash() {
@@ -664,7 +667,7 @@ static void test_repeat_registry() {
         kis_repeat_log_registry r(4, 60, 60);
 
         for (int i = 0; i < 4; i++)
-            CHECK(r.due("k" + std::to_string(i), kind::error_line, busy, 100 + i) == std::optional<uint64_t>(0));
+            CHECK(r.due(numbered("k", i), kind::error_line, busy, 100 + i) == std::optional<uint64_t>(0));
         CHECK(r.size() == 4);
 
         // k1 holds a line back, so it isn't idle; k0, k2, k3 are idle by 170
@@ -676,8 +679,8 @@ static void test_repeat_registry() {
         // Full of entries holding lines back: the least recently used goes
         kis_repeat_log_registry f(3, 60, 60);
         for (int i = 0; i < 3; i++) {
-            CHECK(f.due("h" + std::to_string(i), kind::error_line, busy, 0) == std::optional<uint64_t>(0));
-            CHECK(!f.due("h" + std::to_string(i), kind::error_line, busy, 1 + i));
+            CHECK(f.due(numbered("h", i), kind::error_line, busy, 0) == std::optional<uint64_t>(0));
+            CHECK(!f.due(numbered("h", i), kind::error_line, busy, 1 + i));
         }
         CHECK(!f.due("h0", kind::error_line, busy, 10));
         CHECK(f.due("h3", kind::error_line, busy, 11) == std::optional<uint64_t>(0));
