@@ -33,10 +33,28 @@ bool version_names_channel(uint8_t version, const std::string& name);
 // Derived logic: sib_mask bit N (1..31) set <=> SIB N present. bit0 unused.
 std::vector<int> sibs_present(uint32_t sib_mask);
 
-// False when msg_data() can't be the record's PDU: a v6/v7 record (versions
-// whose header always carries the u32 SIB bitmap) that the parse laid out
-// without it. Pass the parse's version() and nonv20_has_mask().
-bool pdu_layout_trusted(uint8_t version, bool nonv20_has_mask);
+// The header fields the 0xB0C0 legs read, whichever layout the version has.
+struct Record {
+    uint8_t version = 0;
+    uint8_t rrc_release = 0;
+    uint8_t channel_type = 0;   // the per-version channel discriminator
+    uint16_t pci = 0;
+    uint32_t earfcn = 0;        // u32 on the wire from v9 on
+    uint16_t sfn = 0;           // 10-bit, masked on every version
+    uint8_t subfn = 0;
+    bool has_sib_mask = false;  // false on v1 and v2 only
+    uint32_t sib_mask = 0;
+    uint16_t msg_length = 0;
+    std::string msg_data;       // the raw ASN.1 PER RRC PDU (msg_length bytes)
+};
+
+// True for a v6/v7 record without the SIB bitmap those versions always carry,
+// so its PDU can't be placed.
+bool lacks_sib_mask(const std::string& payload);
+
+// Parse a payload into `out`. False for an unknown version, a truncated record,
+// or one that lacks_sib_mask(). Never throws.
+bool parse_record(const std::string& payload, Record* out);
 
 }  // namespace diag_0xb0c0_enrich
 

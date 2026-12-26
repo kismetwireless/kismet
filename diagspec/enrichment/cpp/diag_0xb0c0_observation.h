@@ -84,17 +84,16 @@ enum class Decline {
                       // one on a version whose table names BCCH-DL-SCH
     kUnknownChannel,  // unnamed channel_type on a version whose table doesn't name
                       // BCCH-DL-SCH, so it may be a SIB1
-    kSystemInfo,      // a BCCH-DL-SCH SystemInformation message (SIB2+), not a SIB1;
-                      // only on the sib_mask header layout
+    kSystemInfo,      // a BCCH-DL-SCH SystemInformation message (SIB2+), not a SIB1
     kEmptyPdu,        // msg_data() was empty (no SIB1 to decode)
     kNotSib1,         // decode_sib1_cell_access returned false (not a SIB1)
     kEmptyPlmn,       // a SIB1 decoded, with no PLMN in cellAccessRelatedInfo
     kThrew,           // the Kaitai / UPER walk threw; the catch answered
     kTruncated,       // header_size + msg_length > the payload (parse refused)
     kVersion,         // byte 0 outside the 0xB0C0 version allowlist (parse refused)
-    kNoSibMask,       // a v6/v7 header laid out without its SIB bitmap, so the PDU
-                      // can't be placed (pdu_layout_trusted); a completed parse,
-                      // not a refusal, and not gated: it may have been a SIB1
+    kNoSibMask,       // a v6/v7 header without its SIB bitmap, so the PDU can't
+                      // be placed (lacks_sib_mask). Not a refusal,
+                      // and not gated: it may have been a SIB1
 };
 
 // Stable lowercase name for a Decline, for drivers and diagnostics. Never null.

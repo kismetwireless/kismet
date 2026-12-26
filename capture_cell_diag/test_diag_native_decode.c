@@ -159,6 +159,18 @@ static const char *kHex_b0c0_ident_v6_synthetic =
 static const expect_t kExp_b0c0_ident_v6_synthetic[] = {
         {"LTE", 0xB0C0, 1, 100, false, false, 0.0, false, 0.0, true, "001", "01", 4660, 11259361},
 };
+/* The same SIB1 behind the version 1 header (MDM9600: 13 bytes, no SIB bitmap). */
+static const char *kHex_b0c0_ident_v1_synthetic =
+        "0109b100010064004501020f004040040312340abcde181800103000";
+static const expect_t kExp_b0c0_ident_v1_synthetic[] = {
+        {"LTE", 0xB0C0, 1, 100, false, false, 0.0, false, 0.0, true, "001", "01", 4660, 11259361},
+};
+/* The same SIB1 behind the version 13 header, whose channel 2 is BCCH-DL-SCH. */
+static const char *kHex_b0c0_ident_v13_synthetic =
+        "0d09b100010064000000450102020000000f004040040312340abcde181800103000";
+static const expect_t kExp_b0c0_ident_v13_synthetic[] = {
+        {"LTE", 0xB0C0, 1, 100, false, false, 0.0, false, 0.0, true, "001", "01", 4660, 11259361},
+};
 /* NR SIB1 identity -- 0xB821 v12, BCCH-DL-SCH (pdu_id 2), 23-byte header.
  * SYNTHETIC, built for this test: PLMN 001/01, TAC 0x1234, NCI 0xABCDE1,
  * PCI 7, NR-ARFCN 100; the PDU is a UPER BCCH-DL-SCH-Message carrying only
@@ -1663,23 +1675,20 @@ static bool check_b0c0_gated(void) {
         /* The v20 SIB1 with its PDU's first byte made a SystemInformation
          * (c1.systemInformation, bits 00): SIB2+, never an identity. */
         {"bcch_system_info",    NULL, 0,  0, false, true,  19, 0x00},
-        /* The same SIB1 under version 13, whose table has no BCCH-DL-SCH
+        /* The same SIB1 under version 14, whose table has no BCCH-DL-SCH
          * entry: it may be a SIB1 the leg can't decode, so the census must
          * keep seeing it. */
-        {"sib1_v13_unmapped",   NULL, 0,  0, false, false,  0, 0x0D},
+        {"sib1_v14_unmapped",   NULL, 0,  0, false, false,  0, 0x0E},
         /* Channel values the table doesn't name, on versions whose tables do
          * name BCCH-DL-SCH (v20 at 2, v27 at 3): v20 channel 1 (the MIB) and
          * channel 3, and v27 channel 1, can't be a SIB1. */
         {"mib_v20_chan1",       NULL, 0,  0, false, true,  12, 0x01},
         {"v20_chan3",           NULL, 0,  0, false, true,  12, 0x03},
         {"v27_chan1",           NULL, 0,  0, false, true,  14, 0x01},
-        /* The 53-byte v27 SIB1 cut to 19 and 20 bytes: too short for the
-         * sib_mask, so the mask's low half reads as msg_length 2 and the "PDU"
-         * is the mask's zero high half. Not a SystemInformation; ungated. */
-        {"v27_trunc_19",        NULL, 34, 0, false, false, -1, 0},
-        {"v27_trunc_20",        NULL, 33, 0, false, false, -1, 0},
-        /* Cut inside the non-v20 length field: the header overruns the
-         * record, so it is refused before msg_length is ever read. */
+        /* The 53-byte v27 SIB1 cut inside its 21-byte header: truncated, so
+         * refused, and never read as a shorter header. */
+        {"v27_trunc_19",        NULL, 34, 0, true,  false, -1, 0},
+        {"v27_trunc_20",        NULL, 33, 0, true,  false, -1, 0},
         {"v27_trunc_16",        NULL, 37, 0, true,  false, -1, 0},
     };
     const char *hex[] = {kHex_b0c0_v20_pcch, kHex_b0c0_v20_release,
@@ -2317,10 +2326,10 @@ static bool check_gsmtap_frame(void) {
             ok = false;
         }
     }
-    /* v6 and v7 always carry the SIB bitmap. A record the parse lays out
-     * without it is either cut short of the bitmap (the "PDU" is then the
-     * bitmap's high half) or one whose bitmap low half equals len - 13 (the
-     * header is then read 4 bytes short): both are declined, not framed. */
+    /* v6 and v7 always carry the SIB bitmap. A record cut short of it is
+     * declined, not framed. One whose bitmap low half equals len - 13 is whole
+     * by its own length field, so its 6-byte PDU is framed after the 16-byte
+     * GSMTAP header. */
     {
         uint8_t sib[64];
         size_t sl = unhex(kHex_b0c0_ident_v6_synthetic, sib, sizeof(sib));
@@ -2341,9 +2350,9 @@ static bool check_gsmtap_frame(void) {
         for (uint8_t ver = 0x06; ver <= 0x07; ver++) {
             rec[0] = ver;
             int m = diag_native_gsmtap_frame(0xB0C0, rec, sizeof(rec), frame, sizeof(frame));
-            if (m != 0) {
-                printf("FAIL gsmtap_frame: v%u bitmap low half == len - 13 framed (%d),"
-                       " want declined\n", (unsigned)ver, m);
+            if (m != 16 + 6 || memcmp(frame + 16, rec + 17, 6) != 0) {
+                printf("FAIL gsmtap_frame: v%u bitmap low half == len - 13: %d,"
+                       " want its 6-byte PDU framed\n", (unsigned)ver, m);
                 ok = false;
             }
         }
@@ -2877,9 +2886,9 @@ static bool check_b0c0_v6_short_header(void) {
             ok = false;
         }
 
-        /* A genuine DL-CCCH record whose bitmap low half equals len - 13: read
-         * at 13, its "PDU" starts with the bitmap's zero high half, which is
-         * DL-CCCH c1 0, a reestablishment, and would drop every measId. */
+        /* A genuine DL-CCCH record whose bitmap low half equals len - 13: its
+         * own length field says it is whole, so it is the RRCConnectionSetup it
+         * holds, which resets the measConfig. */
         diag_native_sib1_map_t *map = diag_native_sib1_map_new();
         if (map == NULL) {
             printf("  FAIL v%u short header: map allocation\n", ver);
@@ -2892,13 +2901,22 @@ static bool check_b0c0_v6_short_header(void) {
         n = b0c0_v6(ver, V6_DL_CCCH, 21 - 13, setup4, 4, 4, rec, sizeof(rec));
         diag_native_sib1_learn(map, 0xB0C0, rec, n);
         rows = diag_native_lte_meas_neighbours(map, 0xB0C0, mr, mr_len, got, 8);
+        if (rows != 0) {
+            printf("  FAIL v%u short header: bitmap == len - 13 setup kept the "
+                   "measConfig (%d row(s), want 0)\n", ver, rows);
+            ok = false;
+        }
+        /* The same setup behind a header without its bitmap is ignored */
+        diag_native_sib1_learn(map, 0xB0C0, rc, rc_len);
+        n = b0c0_v6_short(ver, V6_DL_CCCH, setup4, 4, rec, sizeof(rec));
+        diag_native_sib1_learn(map, 0xB0C0, rec, n);
+        rows = diag_native_lte_meas_neighbours(map, 0xB0C0, mr, mr_len, got, 8);
         if (rows != 1) {
-            printf("  FAIL v%u short header: bitmap == len - 13 record cleared the "
+            printf("  FAIL v%u short header: setup read at 13 cleared the "
                    "measConfig (%d row(s), want 1)\n", ver, rows);
             ok = false;
         }
-        /* The same record with another bitmap is a whole RRCConnectionSetup,
-         * which does reset the measConfig. */
+        /* The first record with another bitmap resets it too */
         n = b0c0_v6(ver, V6_DL_CCCH, 0x2, setup4, 4, 4, rec, sizeof(rec));
         diag_native_sib1_learn(map, 0xB0C0, rec, n);
         rows = diag_native_lte_meas_neighbours(map, 0xB0C0, mr, mr_len, got, 8);
@@ -2973,11 +2991,12 @@ static bool check_b0c0_v6_identity_layout(void) {
         cases[1].len = b0c0_v6_short(ver, V6_BCCH_DL_SCH, pdu, pl, bufs[1], sizeof(bufs[1]));
         cases[1].want_rows = 0;
         cases[1].want_gated = false;
-        /* A whole header whose bitmap low half equals len - 13 */
+        /* A whole header whose bitmap low half equals len - 13: its own length
+         * field says it is whole */
         cases[2].name = "bitmap == len - 13";
         cases[2].len = b0c0_v6(ver, V6_BCCH_DL_SCH, (uint32_t) (pl + 4), pdu, pl, pl,
                                bufs[2], sizeof(bufs[2]));
-        cases[2].want_rows = 0;
+        cases[2].want_rows = 1;
         cases[2].want_gated = false;
         /* The channel byte precedes the bitmap: paging stays gated */
         cases[3].name = "short header paging";
@@ -3034,6 +3053,12 @@ int main(void) {
     ok &= check("b0c0_ident_v6_synthetic", 0xB0C0, kHex_b0c0_ident_v6_synthetic,
                 kExp_b0c0_ident_v6_synthetic,
                 sizeof(kExp_b0c0_ident_v6_synthetic) / sizeof(kExp_b0c0_ident_v6_synthetic[0]));
+    ok &= check("b0c0_ident_v1_synthetic", 0xB0C0, kHex_b0c0_ident_v1_synthetic,
+                kExp_b0c0_ident_v1_synthetic,
+                sizeof(kExp_b0c0_ident_v1_synthetic) / sizeof(kExp_b0c0_ident_v1_synthetic[0]));
+    ok &= check("b0c0_ident_v13_synthetic", 0xB0C0, kHex_b0c0_ident_v13_synthetic,
+                kExp_b0c0_ident_v13_synthetic,
+                sizeof(kExp_b0c0_ident_v13_synthetic) / sizeof(kExp_b0c0_ident_v13_synthetic[0]));
     /* An NR SIB1 makes an identity row of its own, as an LTE SIB1 does: a mask
      * with no NR measurement code (a rayhunter recording, say) still yields the
      * NR cell. */

@@ -11,7 +11,6 @@
 #include <exception>
 
 #include "kaitai/kaitaistream.h"
-#include "diag_0xb0c0.h"
 #include "diag_0xb0c0_enrich.h"
 #include "diag_0xb0ec.h"
 #include "diag_0xb0ed.h"
@@ -64,26 +63,13 @@ void transition(State& state, Nas next, std::vector<Event>& out,
 }
 
 void rrc_record(State& state, const std::string& payload, std::vector<Event>& out) {
-    std::string chan;
-    std::string pdu;
-    int32_t pci;
-    int32_t earfcn;
-    try {
-        kaitai::kstream ks(payload);
-        diag_0xb0c0_t rec(&ks);
-        // Header first: past it the non-v20 msg_length is never read
-        const size_t hdr = static_cast<size_t>(rec.header_size());
-        if (hdr > payload.size() || hdr + rec.msg_length() > payload.size())
-            return;
-        if (!diag_0xb0c0_enrich::pdu_layout_trusted(rec.version(), rec.nonv20_has_mask()))
-            return;
-        chan = diag_0xb0c0_enrich::channel_name(rec.version(), rec.channel_type());
-        pdu = rec.msg_data();
-        pci = static_cast<int32_t>(rec.pci());
-        earfcn = static_cast<int32_t>(rec.earfcn());
-    } catch (const std::exception&) {
+    diag_0xb0c0_enrich::Record rec;
+    if (!diag_0xb0c0_enrich::parse_record(payload, &rec))
         return;
-    }
+    const std::string chan = diag_0xb0c0_enrich::channel_name(rec.version, rec.channel_type);
+    const std::string& pdu = rec.msg_data;
+    const int32_t pci = static_cast<int32_t>(rec.pci);
+    const int32_t earfcn = static_cast<int32_t>(rec.earfcn);
     if (pdu.empty())
         return;
     const std::vector<uint8_t> msg(pdu.begin(), pdu.end());
