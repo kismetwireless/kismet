@@ -259,7 +259,7 @@ void gps_tracker::trigger_deferred_startup() {
                     _MSG_INFO("GPS {} ({}) removed", gps->get_gps_name(), gpsuuid);
 
                     stream << "Removed GPS\n";
-                }));
+                }), kis_net_route_effect::changes_state);
 
     event_timer_id = 
         timetracker->register_timer(std::chrono::seconds(1), true, 

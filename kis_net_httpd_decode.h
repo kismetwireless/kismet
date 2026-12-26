@@ -22,13 +22,15 @@
 #include "config.h"
 
 #include <stddef.h>
+#include <stdint.h>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
-// Decoding of request URIs, query and form variables, cookies and content types, apart from
-// the web server so it can be tested alone.  Both maps are filled before the login is checked,
-// so each holds a bounded number of entries.
+// Decoding of request URIs, query and form variables, cookies, content types and the site a
+// request came from, apart from the web server so it can be tested alone.  Both maps are
+// filled before the login is checked, so each holds a bounded number of entries.
 namespace kis_httpd_decode {
     using var_map_t = std::unordered_map<std::string, std::string>;
 
@@ -54,6 +56,27 @@ namespace kis_httpd_decode {
 
     // Whether a Content-Type header is media_type, ignoring case, whitespace and parameters
     bool is_media_type(std::string_view content_type, std::string_view media_type);
+
+    // Where a browser says a request came from
+    enum class request_site : uint8_t {
+        // No Sec-Fetch-Site or Origin: not a browser, or a browser's own navigation
+        unknown,
+        same_origin,
+        // Another origin: another host, port or scheme, an opaque ("null") origin, or a
+        // header that doesn't parse
+        foreign,
+    };
+
+    // A request's site from its Sec-Fetch-Site and Origin headers (nullopt when absent), the
+    // scheme the server was reached with ("http" or "https") and its Host header.  Sec-Fetch-Site
+    // wins when present, since a reverse proxy may change the Host and scheme the server sees;
+    // same-site counts as foreign, since it includes other ports on the same host.
+    request_site classify_site(std::optional<std::string_view> sec_fetch_site,
+            std::optional<std::string_view> origin, std::string_view scheme, std::string_view host);
+
+    // Whether two serialized origins (scheme://host[:port]) are the same, ignoring case, default
+    // ports and one trailing slash; false when either doesn't parse
+    bool same_origin(std::string_view a, std::string_view b);
 }
 
 #endif

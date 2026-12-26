@@ -67,6 +67,11 @@ class kis_net_beast_auth;
 class kis_net_web_endpoint;
 class kis_net_web_websocket_endpoint;
 
+// A route whose handler changes server state is refused to a cross-site request with the
+// browser's cookie or basic auth for every method, GET included; other routes only for
+// methods other than GET, HEAD and OPTIONS
+enum class kis_net_route_effect : uint8_t { read_only, changes_state };
+
 class kis_net_beast_httpd : public lifetime_global, public deferred_startup,
     public std::enable_shared_from_this<kis_net_beast_httpd> {
 public:
@@ -126,16 +131,21 @@ public:
 
     // The majority of routing requires authentication.  Any route that operates outside of
     // authentication must *explicitly* register as unauthenticated.
+    // A route that takes GET and changes state passes kis_net_route_effect::changes_state
     void register_route(const std::string& route, const std::list<std::string>& verbs,
-            const std::string& role, std::shared_ptr<kis_net_web_endpoint> handler);
+            const std::string& role, std::shared_ptr<kis_net_web_endpoint> handler,
+            kis_net_route_effect effect = kis_net_route_effect::read_only);
     void register_route(const std::string& route, const std::list<std::string>& verbs,
-            const std::list<std::string>& roles, std::shared_ptr<kis_net_web_endpoint> handler);
+            const std::list<std::string>& roles, std::shared_ptr<kis_net_web_endpoint> handler,
+            kis_net_route_effect effect = kis_net_route_effect::read_only);
     void register_route(const std::string& route, const std::list<std::string>& verbs,
             const std::string& role, const std::list<std::string>& extensions,
-            std::shared_ptr<kis_net_web_endpoint> handler);
+            std::shared_ptr<kis_net_web_endpoint> handler,
+            kis_net_route_effect effect = kis_net_route_effect::read_only);
     void register_route(const std::string& route, const std::list<std::string>& verbs,
             const std::list<std::string>& role, const std::list<std::string>& extensions,
-            std::shared_ptr<kis_net_web_endpoint> handler);
+            std::shared_ptr<kis_net_web_endpoint> handler,
+            kis_net_route_effect effect = kis_net_route_effect::read_only);
     // Let a registered handler's routes take request bodies up to limit bytes, after their
     // login is checked; other routes keep the default
     void set_route_body_limit(const std::shared_ptr<kis_net_web_endpoint>& handler, size_t limit);
@@ -636,6 +646,11 @@ protected:
     // Set when a password came from a client address that's locked out
     std::chrono::seconds login_retry_after_{0};
 
+    // A browser attaches the cookie and cached basic auth to requests from any site; the
+    // others only a client that holds the credential can send
+    enum class login_source : uint8_t { none, cookie, uri_token, bearer, basic, uri_password };
+    login_source login_source_{login_source::none};
+
     kis_net_beast_httpd::http_var_map_t http_variables_;
     nlohmann::json json_;
     kis_net_beast_httpd::http_cookie_map_t cookies_;
@@ -659,6 +674,14 @@ protected:
     // Login from the cookie, token, basic auth, or URI credentials in the request headers;
     // false, with no login checked, when the Cookie header has too many cookies
     [[nodiscard]] bool check_login(const boost::beast::http::request<boost::beast::http::string_body>& hdr);
+
+    // Whether to refuse a request a page on another site could have made with the browser's
+    // cookie or basic auth: any method but GET, HEAD and OPTIONS (any method at all for a
+    // route that changes state), and websockets, from another site (or the same host on
+    // another port), unless the login came from a token or password in the request itself or
+    // the site is httpd.cors.allowed_origin.  Logs the refusal.  Needs check_login first.
+    [[nodiscard]] bool refuse_cross_site(const boost::beast::http::request<boost::beast::http::string_body>& hdr,
+            kis_net_route_effect effect);
 
     // CORS headers, also on errors, so a client on another origin can read a 401
     template<class Response>
@@ -704,10 +727,11 @@ protected:
         // Defer adding mime type until the first block
         // Defer adding disposition until the first block
 
-        // Append the session headers
+        // Append the session headers; Strict keeps browsers from sending it with requests
+        // other sites make
         if (auth_token_.length()) {
             r.set(boost::beast::http::field::set_cookie,
-                    fmt::format("{}={}; Path=/; HttpOnly", httpd->auth_cookie(), auth_token_));
+                    fmt::format("{}={}; Path=/; HttpOnly; SameSite=Strict", httpd->auth_cookie(), auth_token_));
         }
 
         // Turn off caching
@@ -1056,11 +1080,13 @@ class kis_net_beast_route {
 public:
     kis_net_beast_route(const std::string& route, const std::list<boost::beast::http::verb>& verbs,
             bool login, const std::list<std::string>& roles,
-            std::shared_ptr<kis_net_web_endpoint> handler);
+            std::shared_ptr<kis_net_web_endpoint> handler,
+            kis_net_route_effect effect = kis_net_route_effect::read_only);
     kis_net_beast_route(const std::string& route, const std::list<boost::beast::http::verb>& verbs,
             bool login, const std::list<std::string>& roles,
             const std::list<std::string>& extensions,
-            std::shared_ptr<kis_net_web_endpoint> handler);
+            std::shared_ptr<kis_net_web_endpoint> handler,
+            kis_net_route_effect effect = kis_net_route_effect::read_only);
 
     // Does a URL match this route?  If so, populate uri params and uri variables
     bool match_url(const std::string& url, kis_net_beast_httpd_connection::uri_param_t& uri_params,
@@ -1083,6 +1109,8 @@ public:
     void set_body_limit(size_t limit) { body_limit_ = limit; }
     size_t body_limit() const { return body_limit_; }
 
+    kis_net_route_effect effect() const { return effect_; }
+
 protected:
     std::shared_ptr<kis_net_web_endpoint> handler;
 
@@ -1095,6 +1123,8 @@ protected:
     std::list<std::string> roles_;
 
     std::atomic<size_t> body_limit_{0};
+
+    const kis_net_route_effect effect_;
 
     const std::string path_id_pattern = ":([^\\/]+)?";
     const std::string path_capture_pattern = "(?:([^\\/]+?))";

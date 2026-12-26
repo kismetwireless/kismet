@@ -840,16 +840,18 @@ std::string kis_net_beast_httpd::resolve_mime_type(const boost::beast::string_vi
 }
 
 void kis_net_beast_httpd::register_route(const std::string& route, const std::list<std::string>& verbs,
-        const std::string& role, std::shared_ptr<kis_net_web_endpoint> handler) {
+        const std::string& role, std::shared_ptr<kis_net_web_endpoint> handler,
+        kis_net_route_effect effect) {
 
     if (role.length() == 0)
         throw std::runtime_error("can not register auth http route with no role");
 
-    return register_route(route, verbs, std::list<std::string>{role}, handler);
+    return register_route(route, verbs, std::list<std::string>{role}, handler, effect);
 }
 
 void kis_net_beast_httpd::register_route(const std::string& route, const std::list<std::string>& verbs,
-        const std::list<std::string>& roles, std::shared_ptr<kis_net_web_endpoint> handler) {
+        const std::list<std::string>& roles, std::shared_ptr<kis_net_web_endpoint> handler,
+        kis_net_route_effect effect) {
 
     if (roles.size() == 0)
         throw std::runtime_error("can not register auth http route with no role");
@@ -860,22 +862,24 @@ void kis_net_beast_httpd::register_route(const std::string& route, const std::li
     for (const auto& v : verbs)
         b_verbs.emplace_back(boost::beast::http::string_to_verb(v));
 
-    route_vec.emplace_back(std::make_shared<kis_net_beast_route>(route, b_verbs, true, roles, handler));
+    route_vec.emplace_back(std::make_shared<kis_net_beast_route>(route, b_verbs, true, roles, handler, effect));
 }
 
 void kis_net_beast_httpd::register_route(const std::string& route,
         const std::list<std::string>& verbs, const std::string& role,
-        const std::list<std::string>& extensions, std::shared_ptr<kis_net_web_endpoint> handler) {
+        const std::list<std::string>& extensions, std::shared_ptr<kis_net_web_endpoint> handler,
+        kis_net_route_effect effect) {
 
     if (role.length() == 0)
         throw std::runtime_error("can not register auth http route with no role");
 
-    return register_route(route, verbs, std::list<std::string>{role}, extensions, handler);
+    return register_route(route, verbs, std::list<std::string>{role}, extensions, handler, effect);
 }
 
 void kis_net_beast_httpd::register_route(const std::string& route,
         const std::list<std::string>& verbs, const std::list<std::string>& roles,
-        const std::list<std::string>& extensions, std::shared_ptr<kis_net_web_endpoint> handler) {
+        const std::list<std::string>& extensions, std::shared_ptr<kis_net_web_endpoint> handler,
+        kis_net_route_effect effect) {
 
     if (roles.size() == 0)
         throw std::runtime_error("can not register auth http route with no role");
@@ -886,7 +890,8 @@ void kis_net_beast_httpd::register_route(const std::string& route,
     for (const auto& v : verbs)
         b_verbs.emplace_back(boost::beast::http::string_to_verb(v));
 
-    route_vec.emplace_back(std::make_shared<kis_net_beast_route>(route, b_verbs, true, roles, extensions, handler));
+    route_vec.emplace_back(std::make_shared<kis_net_beast_route>(route, b_verbs, true, roles, extensions, handler,
+                effect));
 }
 
 void kis_net_beast_httpd::set_route_body_limit(const std::shared_ptr<kis_net_web_endpoint>& handler,
@@ -953,11 +958,12 @@ std::string kis_net_beast_httpd::register_external_route(const std::string& path
             return clash;
     }
 
-    // No peer-chosen regex: the pattern is the escaped literal path
+    // No peer-chosen regex: the pattern is the escaped literal path.  What a plugin's GET does
+    // isn't known, so it's treated as changing state
     external_route_vec.emplace_back(external_route{owner, path, verb,
             std::make_shared<kis_net_beast_route>(external_route_pattern(path),
                 std::list<boost::beast::http::verb>{boost::beast::http::string_to_verb(verb)},
-                true, std::list<std::string>{LOGON_ROLE}, handler)});
+                true, std::list<std::string>{LOGON_ROLE}, handler, kis_net_route_effect::changes_state)});
     return {};
 }
 
@@ -1065,12 +1071,14 @@ void kis_net_beast_httpd::strip_uri_prefix(boost::beast::string_view& uri_view) 
 
 kis_net_beast_route::kis_net_beast_route(const std::string& route,
         const std::list<boost::beast::http::verb>& verbs,
-        bool login, const std::list<std::string>& roles, std::shared_ptr<kis_net_web_endpoint> handler) :
+        bool login, const std::list<std::string>& roles, std::shared_ptr<kis_net_web_endpoint> handler,
+        kis_net_route_effect effect) :
     handler{handler},
     route_{route},
     verbs_{verbs},
     login_{login},
     roles_{roles},
+    effect_{effect},
     match_types{false} {
 
     // Generate the keys list
@@ -1090,12 +1098,14 @@ kis_net_beast_route::kis_net_beast_route(const std::string& route,
 kis_net_beast_route::kis_net_beast_route(const std::string& route,
         const std::list<boost::beast::http::verb>& verbs,
         bool login, const std::list<std::string>& roles,
-        const std::list<std::string>& extensions, std::shared_ptr<kis_net_web_endpoint> handler) :
+        const std::list<std::string>& extensions, std::shared_ptr<kis_net_web_endpoint> handler,
+        kis_net_route_effect effect) :
     handler{handler},
     route_{route},
     verbs_{verbs},
     login_{login},
     roles_{roles},
+    effect_{effect},
     match_types{true} {
 
     // Generate the keys list

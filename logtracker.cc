@@ -230,7 +230,7 @@ void log_tracker::trigger_deferred_startup() {
                     logfile->close_log();
 
                     stream << "OK\n";
-                }));
+                }), kis_net_route_effect::changes_state);
 
     httpd->register_route("/logging/by-uuid/:uuid/rotate", {"POST"}, httpd->LOGON_ROLE, {"cmd"},
             std::make_shared<kis_net_web_function_endpoint>(
@@ -307,7 +307,7 @@ void log_tracker::trigger_deferred_startup() {
                         throw std::runtime_error("unable to open log");
 
                     return logf;
-                }, tracker_mutex));
+                }, tracker_mutex), kis_net_route_effect::changes_state);
 
     // Reports enabled=false unless logging is on and logging.disk_alert is set
     disk_monitor = std::make_shared<log_disk_monitor>();

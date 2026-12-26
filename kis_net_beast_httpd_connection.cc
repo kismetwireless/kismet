@@ -178,6 +178,10 @@ void kis_net_beast_httpd::release_websocket(const std::string& addr) {
 // Request bodies on routes without their own limit
 constexpr size_t default_body_limit = 100000;
 
+constexpr std::string_view cross_site_refused_title = "403 Cross-site request refused";
+constexpr std::string_view cross_site_refused_text =
+    "Kismet does not accept requests that change its state from a page on another site.";
+
 static std::string beast_peer_addr(const boost::asio::ip::tcp::socket& socket) {
     boost::system::error_code ec;
     auto ep = socket.remote_endpoint(ec);
@@ -548,6 +552,8 @@ namespace {
             ;
         }
     }
+
+    endpoint_error_limiter cross_site_refused_limit;
 }
 
 kis_net_beast_httpd_connection::kis_net_beast_httpd_connection(boost::beast::tcp_stream& socket,
@@ -688,26 +694,34 @@ bool kis_net_beast_httpd_connection::check_login(
         auto auth_cookie_k = cookies_.find(httpd->auth_cookie());
         if (auth_cookie_k == cookies_.end())
             auth_cookie_k = cookies_.find(httpd->AUTH_COOKIE);
-        if (auth_cookie_k != cookies_.end())
+        if (auth_cookie_k != cookies_.end()) {
             auth_token_ = auth_cookie_k->second;
+            login_source_ = login_source::cookie;
+        }
     }
 
     // Websockets can't set headers, so a client on another origin passes its token in the
     // URI; it wins over a cookie, which may be another server's on the same host
     auto uri_cookie_k = http_variables_.find(httpd->AUTH_COOKIE);
-    if (uri_cookie_k != http_variables_.end())
+    if (uri_cookie_k != http_variables_.end()) {
         auth_token_ = uri_cookie_k->second;
+        login_source_ = login_source::uri_token;
+    }
 
     // An API token given as a bearer token, by clients that can't rely on the cookie
     auto bearer_h = hdr.find(boost::beast::http::field::authorization);
-    if (bearer_h != hdr.end() && bearer_h->value().starts_with("Bearer "))
+    if (bearer_h != hdr.end() && bearer_h->value().starts_with("Bearer ")) {
         auth_token_ = static_cast<std::string>(bearer_h->value().substr(7));
+        login_source_ = login_source::bearer;
+    }
 
     auto auth_t = httpd->check_auth_token(auth_token_);
     if (auth_t != nullptr) {
         login_valid_ = true;
         login_role_ = auth_t->role();
     } else {
+        login_source_ = login_source::none;
+
         // _MSG_INFO("(DEBUG) {} {} had auth {} but isn't valid", verb_, uri_, auth_token_);
 
         // Never echo an unvalidated client token back in Set-Cookie
@@ -737,6 +751,7 @@ bool kis_net_beast_httpd_connection::check_login(
 
                         if (login_valid_) {
                             login_role_ = kis_net_beast_httpd::LOGON_ROLE;
+                            login_source_ = login_source::basic;
 
                             // If we have a valid pw login and no, or an invalid, auth token, create one
                             // auth_token_ = httpd->create_or_find_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
@@ -755,6 +770,9 @@ bool kis_net_beast_httpd_connection::check_login(
 
                 if (login_valid_) {
                     login_role_ = kis_net_beast_httpd::LOGON_ROLE;
+
+                    // An empty password only matches before first-run setup, so any site can send it
+                    login_source_ = uri_pass_k->second.empty() ? login_source::none : login_source::uri_password;
 
                     // auth_token_ = httpd->create_or_find_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
                     auth_token_ = httpd->create_jwt_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
@@ -783,6 +801,70 @@ bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status
     write_string_response(res);
 
     return do_close();
+}
+
+bool kis_net_beast_httpd_connection::refuse_cross_site(
+        const boost::beast::http::request<boost::beast::http::string_body>& hdr,
+        kis_net_route_effect effect) {
+    using boost::beast::http::verb;
+
+    const auto method = hdr.method();
+    const bool safe_method = method == verb::get || method == verb::head || method == verb::options;
+
+    if (safe_method && effect == kis_net_route_effect::read_only && !boost::beast::websocket::is_upgrade(hdr))
+        return false;
+
+    // Another site can't send a token or password it doesn't have; the UI on another server
+    // and remote capture use these
+    if (login_valid_ && (login_source_ == login_source::bearer || login_source_ == login_source::uri_token ||
+                login_source_ == login_source::uri_password))
+        return false;
+
+    auto header = [&hdr](auto field) -> std::optional<std::string_view> {
+        auto h = hdr.find(field);
+        if (h == hdr.end())
+            return std::nullopt;
+        return std::string_view(h->value().data(), h->value().size());
+    };
+
+    const auto origin = header(boost::beast::http::field::origin);
+    const auto host = header(boost::beast::http::field::host);
+    const auto site = kis_httpd_decode::classify_site(header("Sec-Fetch-Site"), origin,
+            tls_ != nullptr ? "https" : "http", host.value_or(std::string_view{}));
+
+    if (site != kis_httpd_decode::request_site::foreign)
+        return false;
+
+    if (origin.has_value() && httpd->allow_cors() && !httpd->allowed_cors_referrer().empty() &&
+            kis_httpd_decode::same_origin(*origin, httpd->allowed_cors_referrer()))
+        return false;
+
+    unsigned int suppressed = 0;
+
+    if (cross_site_refused_limit.admit(suppressed)) {
+        constexpr size_t max_log_origin = 128;
+        constexpr size_t max_log_uri = 128;
+        constexpr size_t max_log_method = 16;
+        const auto origin_v = origin.value_or("(none)");
+        const auto method_v = hdr.method_string();
+        auto origin_p = munge_to_printable(origin_v.data(), std::min(origin_v.size(), max_log_origin));
+        auto uri_p = munge_to_printable(uri_.data(), std::min(uri_.size(), max_log_uri));
+        auto method_p = munge_to_printable(method_v.data(), std::min(method_v.size(), max_log_method));
+
+        if (origin_p.size() > max_log_origin)
+            origin_p.resize(max_log_origin);
+        if (uri_p.size() > max_log_uri)
+            uri_p.resize(max_log_uri);
+        if (method_p.size() > max_log_method)
+            method_p.resize(max_log_method);
+
+        _MSG_INFO("(HTTP) Refused a {} request for {} from another site (origin {}) from {}; if this "
+                "is a proxy or another UI, see httpd.cors.allowed_origin ({} more since the last report)",
+                method_p, uri_p, origin_p,
+                beast_peer_addr(stream_.socket()), suppressed);
+    }
+
+    return true;
 }
 
 bool kis_net_beast_httpd_connection::start(bool first_request) {
@@ -877,9 +959,20 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
             return close_with_error(boost::beast::http::status::bad_request, hdr.version(),
                     "400 Too many cookies", "The request has too many cookies.");
 
+        // Before the body is read or any route runs, first-run setup included; GET to a route
+        // that changes state is checked once the route is known
+        if (refuse_cross_site(hdr, kis_net_route_effect::read_only))
+            return close_with_error(boost::beast::http::status::forbidden, hdr.version(),
+                    cross_site_refused_title, cross_site_refused_text);
+
         // Only a route's own logins get its larger body limit
         if (!boost::beast::websocket::is_upgrade(hdr)) {
             route = httpd->find_endpoint(shared_from_this());
+
+            if (route != nullptr && route->effect() == kis_net_route_effect::changes_state &&
+                    route->match_verb(verb_) && refuse_cross_site(hdr, route->effect()))
+                return close_with_error(boost::beast::http::status::forbidden, hdr.version(),
+                        cross_site_refused_title, cross_site_refused_text);
 
             if (route != nullptr && route->body_limit() > 0 && route->match_verb(verb_) &&
                     route->match_role(login_valid_, login_role_))
