@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kaitai/kaitaistream.h"
@@ -140,6 +141,38 @@ const VersionGeom* lookup_version(uint16_t version) {
     return nullptr;
 }
 
+// The fields this file reads, which every version's types name alike. The beam
+// words stay owned by the parse.
+struct Cell {
+    uint16_t pci;
+    int32_t rsrp_raw;
+    int32_t rsrq_raw;
+    const std::vector<int32_t>* beam_words;
+};
+
+struct Carrier {
+    uint32_t nr_arfcn;
+    uint16_t serving_pci;
+    uint32_t flags;
+    std::vector<Cell> cells;
+};
+
+// False when the record is not this version's type.
+template <typename Body>
+bool collect(kaitai::kstruct* raw_body, std::vector<Carrier>* out) {
+    auto* body = dynamic_cast<Body*>(raw_body);
+    if (body == nullptr)
+        return false;
+    for (const auto& cc : *body->carriers()) {
+        Carrier c{cc->nr_arfcn(), cc->serving_pci(), cc->flags(), {}};
+        for (const auto& cell : *cc->cells())
+            c.cells.push_back(Cell{cell->pci(), cell->rsrp_raw(), cell->rsrq_raw(),
+                                   cell->beam_words()});
+        out->push_back(std::move(c));
+    }
+    return true;
+}
+
 uint16_t read_u16le(const std::string& s, size_t off) {
     return static_cast<uint16_t>(static_cast<unsigned char>(s[off]) |
                                  (static_cast<unsigned char>(s[off + 1]) << 8));
@@ -202,29 +235,26 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
     // 13,433-record validation recorded ZERO CC-boundary breaks, so this path is
     // unexercised in practice; catching keeps a malformed live record from throwing
     // into the capture helper. The per-CELL truncation case — the one that DOES
-    // occur (F3-dual-mask captures) — is handled inside the .ksy by a fits-clamp
-    // that mirrors the parser's `pos + cell_size > len(data)` break exactly, so a
-    // truncated final cell yields fewer cells here too, not an exception.
+    // occur (F3-dual-mask captures) — was refused by the walk above.
     try {
         kaitai::kstream ks(payload);
         diag_0xb97f_t rec(&ks);
 
-        std::vector<std::unique_ptr<diag_0xb97f_t::cc_block_t>>* carriers =
-            rec.carriers();
-        if (carriers == nullptr)
+        std::vector<Carrier> carriers;
+        if (!(collect<diag_0xb97f_t::v07_t>(rec.body(), &carriers) ||
+              collect<diag_0xb97f_t::v09_t>(rec.body(), &carriers) ||
+              collect<diag_0xb97f_t::v0a_t>(rec.body(), &carriers) ||
+              collect<diag_0xb97f_t::v00_t>(rec.body(), &carriers))) {
+            note(why, Decline::kRefused);
             return out;
+        }
 
-        for (const auto& cc : *carriers) {
-            const int32_t earfcn = static_cast<int32_t>(cc->nr_arfcn());
-            const uint16_t serving_pci = cc->serving_pci();
-            const unsigned ssb_nibble = (cc->flags() >> ssb_shift) & 0xFu;
+        for (const Carrier& cc : carriers) {
+            const int32_t earfcn = static_cast<int32_t>(cc.nr_arfcn);
+            const uint16_t serving_pci = cc.serving_pci;
+            const unsigned ssb_nibble = (cc.flags >> ssb_shift) & 0xFu;
 
-            std::vector<std::unique_ptr<diag_0xb97f_t::nr_cell_t>>* cells =
-                cc->cells();
-            if (cells == nullptr)
-                continue;
-
-            for (const auto& cell : *cells) {
+            for (const Cell& cell : cc.cells) {
                 // Spec invariant: NR PCI is 0..1007 (38.211 §7.4.2.1 — 3 SSS
                 // sequences x 336 PSS groups). A value outside that range is not a
                 // cell, it is a decode that walked off its stride, so emitting it
@@ -249,29 +279,29 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
                 // purpose: it counts a dropped row as decoded-but-not-emitted,
                 // so a stride bug firing is still visible. stderr is not part of
                 // the observation contract the equivalence compare covers.
-                const uint16_t raw_pci = cell->pci();
+                const uint16_t raw_pci = cell.pci;
                 if (raw_pci > 1007)
                     continue;
 
                 CellObservation obs;
-                obs.pci = static_cast<int32_t>(cell->pci());
+                obs.pci = static_cast<int32_t>(cell.pci);
                 obs.earfcn = earfcn;
                 // PCI-matched, never positional; a no-serving CC has no serving cell.
                 obs.is_serving =
-                    (serving_pci != kNoServing && cell->pci() == serving_pci);
+                    (serving_pci != kNoServing && cell.pci == serving_pci);
 
-                const double rsrp = cell->rsrp_raw() / kRsrpScale;
+                const double rsrp = cell.rsrp_raw / kRsrpScale;
                 obs.has_rsrp = (kRsrpLo < rsrp && rsrp <= kRsrpHi);
                 obs.rsrp = obs.has_rsrp ? rsrp : 0.0;
 
-                const double rsrq = cell->rsrq_raw() / kRsrqScale;
+                const double rsrq = cell.rsrq_raw / kRsrqScale;
                 obs.has_rsrq = (kRsrqLo <= rsrq && rsrq <= kRsrqHi);
                 obs.rsrq = obs.has_rsrq ? rsrq : 0.0;
 
                 // The first beam block (the decode reads exactly one). The
                 // run always holds it -- 11 words on a 60-B cell, 21 on a 100-B
                 // one -- but a short run skips the beam rather than reading past.
-                const std::vector<int32_t>* words = cell->beam_words();
+                const std::vector<int32_t>* words = cell.beam_words;
                 const size_t need = beam_84b ? kBeamRsrqB + 1 : kBeamRsrpB + 1;
                 if (words != nullptr && words->size() >= need) {
                     const std::vector<int32_t>& w = *words;
