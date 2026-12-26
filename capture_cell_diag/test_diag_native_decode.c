@@ -2777,6 +2777,10 @@ static bool check_security_events(void) {
     ok &= sec_expect("nas eea2", sec_feed(st, 0xB0EC, rec, n), 0, NULL);
     n = emm_record(nas_smc_eea0, 4, rec);
     ok &= sec_expect("nas short smc", sec_feed(st, 0xB0EC, rec, n), 0, NULL);
+    /* A wrapper version with no known layout */
+    n = emm_record(nas_smc_eea0, sizeof(nas_smc_eea0), rec);
+    rec[0] = 0x02;
+    ok &= sec_expect("nas unknown wrapper", sec_feed(st, 0xB0EC, rec, n), 0, NULL);
     /* An uplink SMC is not one the network sent */
     n = emm_record(nas_smc_eea0, sizeof(nas_smc_eea0), rec);
     ok &= sec_expect("nas uplink smc", sec_feed(st, 0xB0ED, rec, n), 0, NULL);
