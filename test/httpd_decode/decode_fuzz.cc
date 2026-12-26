@@ -5,7 +5,9 @@
  *    reference) whenever the reference has no more names than the limit;
  *  - past the limit they return false with exactly limit names, each one the reference has;
  *  - is_media_type agrees with a plain lowercase compare of the trimmed type;
- *  - collapse_slashes gives what the regex it replaced did.
+ *  - collapse_slashes gives what the regex it replaced did;
+ *  - classify_site, with the input split into Origin and Host, agrees with same_origin, which
+ *    is symmetric.
  *
  * Built without KIS_UNIT_FUZZ it runs seeded random inputs instead, for the normal, asan
  * and ubsan flavors.
@@ -113,6 +115,40 @@ bool ref_media_type(std::string_view ct, std::string_view mt) {
     return t == mt;
 }
 
+// The input split at its first newline into an Origin and a Host header
+void check_site(std::string_view in) {
+    using kis_httpd_decode::request_site;
+    using kis_httpd_decode::classify_site;
+    using kis_httpd_decode::same_origin;
+
+    const auto nl = in.find('\n');
+    const auto origin = in.substr(0, nl);
+    const auto host = nl == std::string_view::npos ? std::string_view("127.0.0.1:2501") : in.substr(nl + 1);
+
+    if (classify_site(std::nullopt, std::nullopt, "http", host) != request_site::unknown)
+        fail("site with no headers", in);
+
+    if (classify_site(origin, origin, "http", host) == request_site::unknown)
+        fail("site with Sec-Fetch-Site", in);
+
+    // An origin matches a Host exactly when it is the same origin as scheme://Host; a Host
+    // ending in a slash would be trimmed by same_origin, so it is left out
+    for (auto scheme : {"http", "https"}) {
+        const auto site = classify_site(std::nullopt, origin, scheme, host);
+        if (site == request_site::unknown)
+            fail("site with an Origin", in);
+
+        if (!host.empty() && host.back() != '/' && (origin.empty() || origin.back() != '/')) {
+            const auto own = std::string(scheme) + "://" + std::string(host);
+            if ((site == request_site::same_origin) != same_origin(origin, own))
+                fail("site against same_origin", in);
+        }
+    }
+
+    if (same_origin(origin, host) != same_origin(host, origin))
+        fail("same_origin symmetry", in);
+}
+
 void run(const uint8_t *data, size_t size) {
     if (size < 1)
         return;
@@ -141,6 +177,8 @@ void run(const uint8_t *data, size_t size) {
     static const std::regex slashes_re("/+/");
     if (kis_httpd_decode::collapse_slashes(in) != std::regex_replace(std::string(in), slashes_re, "/"))
         fail("collapse slashes", in);
+
+    check_site(in);
 }
 
 }
@@ -157,16 +195,19 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> buf;
 
     static const uint8_t pool[] = {'a', 'b', 'A', '0', '1', 'f', 'F', 'g', '%', '+', '&', '=',
-        ';', ' ', '\t', '/', 0x00, 0x7f, 0x80, 0xff};
+        ';', ' ', '\t', '/', ':', '[', ']', '.', '\n', 0x00, 0x7f, 0x80, 0xff};
     static const char *types[] = {"application/json", "application/x-www-form-urlencoded",
-        " Application/JSON ;charset=UTF-8", "application/x-www-form-urlencoded;charset=UTF-8"};
+        " Application/JSON ;charset=UTF-8", "application/x-www-form-urlencoded;charset=UTF-8",
+        "http://127.0.0.1:2501", "HTTPS://a.example\na.example:443", "http://[::1]:80\n[::1]",
+        "null", "http://a:80\na"};
+    constexpr size_t n_types = sizeof(types) / sizeof(types[0]);
 
     for (unsigned i = 0; i < runs; i++) {
         buf.clear();
         buf.push_back(static_cast<uint8_t>(rng()));
 
-        if (rng() % 8 == 0) {
-            const std::string t = types[rng() % 4];
+        if (rng() % 4 == 0) {
+            const std::string t = types[rng() % n_types];
             buf.insert(buf.end(), t.begin(), t.end());
         }
 

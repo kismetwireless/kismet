@@ -44,6 +44,163 @@ namespace {
     constexpr bool is_ows(char c) {
         return c == ' ' || c == '\t';
     }
+
+    // ASCII only, whatever the locale
+    constexpr char ascii_lower(char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+
+    constexpr bool is_alpha(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    constexpr bool is_digit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    constexpr bool is_hex(char c) {
+        return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+
+    // Registered names and IPv4 addresses; IPv6 literals are bracketed
+    constexpr bool is_host_char(char c) {
+        return is_alpha(c) || is_digit(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '%';
+    }
+
+    constexpr bool is_scheme_char(char c) {
+        return is_alpha(c) || is_digit(c) || c == '+' || c == '-' || c == '.';
+    }
+
+    std::string lower(std::string_view s) {
+        std::string ret(s);
+
+        for (auto& c : ret)
+            c = ascii_lower(c);
+
+        return ret;
+    }
+
+    bool iequals(std::string_view a, std::string_view b) {
+        if (a.length() != b.length())
+            return false;
+
+        for (size_t i = 0; i < a.length(); i++) {
+            if (ascii_lower(a[i]) != ascii_lower(b[i]))
+                return false;
+        }
+
+        return true;
+    }
+
+    constexpr uint32_t default_port(std::string_view scheme) {
+        if (scheme == "http" || scheme == "ws")
+            return 80;
+        if (scheme == "https" || scheme == "wss")
+            return 443;
+        return 0;
+    }
+
+    struct host_port {
+        std::string host;
+        uint32_t port = 0;
+    };
+
+    // host[:port] as in a Host header or an origin, the host lowercased and the port filled in
+    // from default_port; nullopt for anything else, such as a path, user info or an empty port
+    std::optional<host_port> parse_authority(std::string_view auth, uint32_t default_port) {
+        constexpr size_t max_port_digits = 5;
+        constexpr uint32_t max_port = 65535;
+
+        std::string_view host;
+        std::string_view port;
+        bool has_port = false;
+
+        if (!auth.empty() && auth.front() == '[') {
+            auto close = auth.find(']');
+            if (close == std::string_view::npos || close < 2)
+                return std::nullopt;
+
+            for (auto c : auth.substr(1, close - 1)) {
+                if (!is_hex(c) && c != ':' && c != '.')
+                    return std::nullopt;
+            }
+
+            host = auth.substr(0, close + 1);
+            auto rest = auth.substr(close + 1);
+
+            if (!rest.empty()) {
+                if (rest.front() != ':')
+                    return std::nullopt;
+                port = rest.substr(1);
+                has_port = true;
+            }
+        } else {
+            auto colon = auth.find(':');
+            host = auth.substr(0, colon);
+
+            if (colon != std::string_view::npos) {
+                port = auth.substr(colon + 1);
+                has_port = true;
+            }
+
+            if (host.empty())
+                return std::nullopt;
+
+            for (auto c : host) {
+                if (!is_host_char(c))
+                    return std::nullopt;
+            }
+        }
+
+        uint32_t port_n = default_port;
+
+        if (has_port) {
+            if (port.empty() || port.length() > max_port_digits)
+                return std::nullopt;
+
+            port_n = 0;
+            for (auto c : port) {
+                if (!is_digit(c))
+                    return std::nullopt;
+                port_n = port_n * 10 + static_cast<uint32_t>(c - '0');
+            }
+
+            if (port_n == 0 || port_n > max_port)
+                return std::nullopt;
+        }
+
+        return host_port{lower(host), port_n};
+    }
+
+    struct origin_parts {
+        std::string scheme;
+        host_port authority;
+    };
+
+    // scheme://host[:port], as browsers send it; "null" and anything with a path don't parse
+    std::optional<origin_parts> parse_origin(std::string_view origin) {
+        auto sep = origin.find("://");
+        if (sep == std::string_view::npos || sep == 0 || !is_alpha(origin.front()))
+            return std::nullopt;
+
+        auto scheme = origin.substr(0, sep);
+        for (auto c : scheme) {
+            if (!is_scheme_char(c))
+                return std::nullopt;
+        }
+
+        auto scheme_l = lower(scheme);
+        auto authority = parse_authority(origin.substr(sep + 3), default_port(scheme_l));
+        if (!authority.has_value())
+            return std::nullopt;
+
+        return origin_parts{std::move(scheme_l), std::move(*authority)};
+    }
+
+    bool same_parts(const origin_parts& a, const origin_parts& b) {
+        return a.scheme == b.scheme && a.authority.host == b.authority.host &&
+            a.authority.port == b.authority.port;
+    }
 }
 
 std::string kis_httpd_decode::uri(std::string_view in, bool query) {
@@ -172,4 +329,43 @@ bool kis_httpd_decode::is_media_type(std::string_view content_type, std::string_
     }
 
     return true;
+}
+
+kis_httpd_decode::request_site kis_httpd_decode::classify_site(std::optional<std::string_view> sec_fetch_site,
+        std::optional<std::string_view> origin, std::string_view scheme, std::string_view host) {
+    // Browsers send it on every request; any value but these two is another site
+    if (sec_fetch_site.has_value()) {
+        if (iequals(*sec_fetch_site, "same-origin") || iequals(*sec_fetch_site, "none"))
+            return request_site::same_origin;
+        return request_site::foreign;
+    }
+
+    if (!origin.has_value())
+        return request_site::unknown;
+
+    auto o = parse_origin(*origin);
+    if (!o.has_value())
+        return request_site::foreign;
+
+    auto own_scheme = lower(scheme);
+    auto own_authority = parse_authority(host, default_port(own_scheme));
+    if (!own_authority.has_value())
+        return request_site::foreign;
+
+    if (same_parts(*o, origin_parts{std::move(own_scheme), std::move(*own_authority)}))
+        return request_site::same_origin;
+
+    return request_site::foreign;
+}
+
+bool kis_httpd_decode::same_origin(std::string_view a, std::string_view b) {
+    if (!a.empty() && a.back() == '/')
+        a.remove_suffix(1);
+    if (!b.empty() && b.back() == '/')
+        b.remove_suffix(1);
+
+    auto pa = parse_origin(a);
+    auto pb = parse_origin(b);
+
+    return pa.has_value() && pb.has_value() && same_parts(*pa, *pb);
 }

@@ -725,7 +725,7 @@ void datasource_tracker::trigger_deferred_startup() {
                         iv->push_back(li);
 
                     return iv;
-                }));
+                }), kis_net_route_effect::changes_state);
 
     httpd->register_route("/datasource/by-uuid/:uuid/source", {"GET", "POST"}, httpd->RO_ROLE, {},
             std::make_shared<kis_net_web_tracked_endpoint>(
@@ -940,7 +940,7 @@ void datasource_tracker::trigger_deferred_startup() {
                         con->set_status(500);
                         return std::make_shared<tracker_element_map>();
                     }
-                }));
+                }), kis_net_route_effect::changes_state);
 
     httpd->register_route("/datasource/by-uuid/:uuid/close_source", {"GET", "POST"}, httpd->LOGON_ROLE, {"cmd"},
             std::make_shared<kis_net_web_tracked_endpoint>(
@@ -958,7 +958,7 @@ void datasource_tracker::trigger_deferred_startup() {
                     _MSG_INFO("Closing source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
                     ds->stop_source();
                     return(ds);
-                }));
+                }), kis_net_route_effect::changes_state);
 
     httpd->register_route("/datasource/by-uuid/:uuid/disable_source", {"GET", "POST"}, httpd->LOGON_ROLE, {"cmd"},
             std::make_shared<kis_net_web_tracked_endpoint>(
@@ -976,7 +976,7 @@ void datasource_tracker::trigger_deferred_startup() {
                     _MSG_INFO("Disabling source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
                     ds->disable_source();
                     return(ds);
-                }));
+                }), kis_net_route_effect::changes_state);
 
     httpd->register_route("/datasource/by-uuid/:uuid/open_source", {"GET", "POST"}, httpd->LOGON_ROLE, {"cmd"},
             std::make_shared<kis_net_web_tracked_endpoint>(
@@ -1025,7 +1025,7 @@ void datasource_tracker::trigger_deferred_startup() {
                         con->set_status(500);
                         return std::make_shared<tracker_element_map>();
                     }
-                }));
+                }), kis_net_route_effect::changes_state);
 
     /* Override source-definition options, to take effect on the NEXT open.
      *
@@ -1225,7 +1225,7 @@ void datasource_tracker::trigger_deferred_startup() {
                     } else {
                         throw std::runtime_error("Source already paused");
                     }
-                }));
+                }), kis_net_route_effect::changes_state);
 
     httpd->register_route("/datasource/by-uuid/:uuid/resume_source", {"GET", "POST"}, httpd->LOGON_ROLE, {"cmd"},
             std::make_shared<kis_net_web_tracked_endpoint>(
@@ -1247,7 +1247,7 @@ void datasource_tracker::trigger_deferred_startup() {
                     } else {
                         throw std::runtime_error("Source already running");
                     }
-                }));
+                }), kis_net_route_effect::changes_state);
 
 
     httpd->register_route("/pcap/all_packets", {"GET"}, httpd->RO_ROLE, {"pcapng"},

@@ -69,7 +69,7 @@ stream_tracker::stream_tracker() :
                     ir->get_agent()->stop_stream("stream closed from web");
 
                     stream << "OK";
-                }));
+                }), kis_net_route_effect::changes_state);
 }
 
 stream_tracker::~stream_tracker() {

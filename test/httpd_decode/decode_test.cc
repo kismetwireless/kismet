@@ -251,7 +251,97 @@ static void test_media_type() {
     CHECK(!is_media_type("application/json\r\n", json));
 }
 
+static void test_classify_site() {
+    constexpr auto same = request_site::same_origin;
+    constexpr auto foreign = request_site::foreign;
+    constexpr auto unknown = request_site::unknown;
+    constexpr auto none = std::nullopt;
+    constexpr auto host = "127.0.0.1:2501";
+
+    // Not a browser
+    CHECK(classify_site(none, none, "http", host) == unknown);
+    CHECK(classify_site(none, none, "http", "") == unknown);
+
+    // Sec-Fetch-Site wins, whatever Origin and Host say
+    CHECK(classify_site("same-origin", none, "http", host) == same);
+    CHECK(classify_site("none", none, "http", host) == same);
+    CHECK(classify_site("Same-Origin", none, "http", host) == same);
+    CHECK(classify_site("same-origin", "https://proxy.example", "http", "10.0.0.1:2501") == same);
+    CHECK(classify_site("cross-site", none, "http", host) == foreign);
+    CHECK(classify_site("cross-site", "http://127.0.0.1:2501", "http", host) == foreign);
+    CHECK(classify_site("same-site", "http://127.0.0.1:80", "http", host) == foreign);
+    CHECK(classify_site("", "http://127.0.0.1:2501", "http", host) == foreign);
+    CHECK(classify_site("same-origin ", none, "http", host) == foreign);
+    CHECK(classify_site("bogus", none, "http", host) == foreign);
+
+    // Origin against scheme://Host
+    CHECK(classify_site(none, "http://127.0.0.1:2501", "http", host) == same);
+    CHECK(classify_site(none, "HTTP://127.0.0.1:2501", "HTTP", host) == same);
+    CHECK(classify_site(none, "http://Kismet.Example:2501", "http", "kismet.example:2501") == same);
+    CHECK(classify_site(none, "http://kismet.example", "http", "kismet.example") == same);
+    CHECK(classify_site(none, "http://kismet.example", "http", "kismet.example:80") == same);
+    CHECK(classify_site(none, "http://kismet.example:80", "http", "kismet.example") == same);
+    CHECK(classify_site(none, "https://kismet.example", "https", "kismet.example") == same);
+    CHECK(classify_site(none, "https://kismet.example", "https", "kismet.example:443") == same);
+    CHECK(classify_site(none, "http://[::1]:2501", "http", "[::1]:2501") == same);
+    CHECK(classify_site(none, "http://[FE80::1]", "http", "[fe80::1]:80") == same);
+
+    CHECK(classify_site(none, "http://evil.example", "http", host) == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:2502", "http", host) == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1", "http", host) == foreign);
+    CHECK(classify_site(none, "https://127.0.0.1:2501", "http", host) == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:2501", "https", host) == foreign);
+    CHECK(classify_site(none, "https://kismet.example", "http", "kismet.example") == foreign);
+    CHECK(classify_site(none, "http://kismet.example", "https", "kismet.example") == foreign);
+    CHECK(classify_site(none, "http://[::1]:2501", "http", "[::2]:2501") == foreign);
+
+    // Opaque and malformed origins, and Hosts that don't parse
+    CHECK(classify_site(none, "null", "http", host) == foreign);
+    CHECK(classify_site(none, "", "http", host) == foreign);
+    CHECK(classify_site(none, "127.0.0.1:2501", "http", host) == foreign);
+    CHECK(classify_site(none, "http://", "http", host) == foreign);
+    CHECK(classify_site(none, "://127.0.0.1:2501", "http", host) == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:2501/", "http", host) == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:2501/x", "http", host) == foreign);
+    CHECK(classify_site(none, "http://user@127.0.0.1:2501", "http", host) == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:", "http", "127.0.0.1:") == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:0", "http", "127.0.0.1:0") == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:65536", "http", "127.0.0.1:65536") == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:002501", "http", "127.0.0.1:002501") == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:2501", "http", "") == foreign);
+    CHECK(classify_site(none, "http://127.0.0.1:2501", "http", "127.0.0.1:2501 ") == foreign);
+    CHECK(classify_site(none, "http://a b", "http", "a b") == foreign);
+    CHECK(classify_site(none, "http://[]", "http", "[]") == foreign);
+    CHECK(classify_site(none, "http://[::1", "http", "[::1") == foreign);
+    CHECK(classify_site(none, "http://[::1]x", "http", "[::1]x") == foreign);
+    CHECK(classify_site(none, "http://[g::1]", "http", "[g::1]") == foreign);
+    CHECK(classify_site(none, "http://a:1:2", "http", "a:1:2") == foreign);
+    CHECK(classify_site(none, std::string_view("http://a\0", 9), "http", "a") == foreign);
+    CHECK(classify_site(none, "http://a\r\nX: y", "http", "a") == foreign);
+    CHECK(classify_site(none, "1http://a", "http", "a") == foreign);
+    CHECK(classify_site(none, "ht/tp://a", "http", "a") == foreign);
+}
+
+static void test_same_origin() {
+    CHECK(same_origin("http://ui.example:8080", "http://ui.example:8080"));
+    CHECK(same_origin("http://ui.example:8080", "http://ui.example:8080/"));
+    CHECK(same_origin("http://ui.example:8080/", "HTTP://UI.example:8080"));
+    CHECK(same_origin("https://ui.example", "https://ui.example:443"));
+    CHECK(same_origin("http://[::1]:80", "http://[::1]"));
+
+    CHECK(!same_origin("http://ui.example:8080", "http://ui.example:8081"));
+    CHECK(!same_origin("http://ui.example", "https://ui.example"));
+    CHECK(!same_origin("http://ui.example", "http://ui.example.evil"));
+    CHECK(!same_origin("http://ui.example//", "http://ui.example"));
+    CHECK(!same_origin("http://ui.example/x", "http://ui.example/x"));
+    CHECK(!same_origin("null", "null"));
+    CHECK(!same_origin("", ""));
+    CHECK(!same_origin("ui.example", "ui.example"));
+}
+
 int main() {
+    test_classify_site();
+    test_same_origin();
     test_uri();
     test_variables();
     test_variable_limit();
