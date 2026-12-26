@@ -421,6 +421,39 @@ static const char *kHex_b193_v60_synthetic =
 static const expect_t kExp_b193_v60_synthetic[] = {
         {"LTE", 0xB193, 1, 100, true, true, -119.12, true, -15.94, false, "", "", 0, 0},
 };
+/* v2 MDM9600 -- the serving cell inline, on scales of its own
+ * 72 B, built by hand: PCI 1, EARFCN 100, RSRP raw 648, RSRQ raw 284. */
+static const char *kHex_b193_v2_synthetic =
+        "0101e7c11902440064000100000000000000000000000000880200001c0100008e000000000000000000000000000000"
+        "000000000000000000000000000000000000000000000000";
+static const expect_t kExp_b193_v2_synthetic[] = {
+        {"LTE", 0xB193, 1, 100, true, true, -100.5, true, -12.25, false, "", "", 0, 0},
+};
+/* v66 SDX72 -- v60 with a 144 byte cell
+ * 160 B: the v60 record above with the cell shortened and the version and size
+ * changed, so the same expected row. */
+static const char *kHex_b193_v66_synthetic =
+        "0101e7c119429c006400000009000000030000000001ffff01800000ad2400000044070000a26b05adb80e00aee33c00"
+        "ce0300006009960000e01400cee33c0031c4100ee1000000e184130e3c6a0d00000000003c02000006000e0000000000"
+        "390039000000000000000000494200002d9300000000000000000000a621070000000000000000000000000000000000"
+        "00000000388443000000000000000000";
+static const expect_t kExp_b193_v66_synthetic[] = {
+        {"LTE", 0xB193, 1, 100, true, true, -119.12, true, -15.94, false, "", "", 0, 0},
+};
+/* v66, two cells: 304 B = 16 + 2 x 144. PCI 1 and 2; a multi-cell record
+ * carries identity only. The second cell is found only with the right cell size. */
+static const char *kHex_b193_v66_2cell_synthetic =
+        "0101e7c119422c01640000000a000000030000000001ffff01800000ad2400000044070000a26b05adb80e00aee33c00"
+        "ce0300006009960000e01400cee33c0031c4100ee1000000e184130e3c6a0d00000000003c02000006000e0000000000"
+        "390039000000000000000000494200002d9300000000000000000000a621070000000000000000000000000000000000"
+        "00000000388443000000000000000000030000000001ffff02000000ad2400000044070000a26b05adb80e00aee33c00"
+        "ce0300006009960000e01400cee33c0031c4100ee1000000e184130e3c6a0d00000000003c02000006000e0000000000"
+        "390039000000000000000000494200002d9300000000000000000000a621070000000000000000000000000000000000"
+        "00000000388443000000000000000000";
+static const expect_t kExp_b193_v66_2cell_synthetic[] = {
+        {"LTE", 0xB193, 1, 100, true, false, 0, false, 0, false, "", "", 0, 0},
+        {"LTE", 0xB193, 2, 100, false, false, 0, false, 0, false, "", "", 0, 0},
+};
 /* v40 SDX24, TWO cells -- the fixed 4 x 132 B slots, cell[1] in slot 1
  * 544 B. Synthetic identity (PCIs 1 and 2, EARFCN 100) over a real
  * record's bytes. Multi-cell rows carry identity only, no signal. A stride
@@ -3065,6 +3098,15 @@ int main(void) {
     ok &= check("b193_v57_2cell_synthetic", 0xB193, kHex_b193_v57_2cell_synthetic,
                 kExp_b193_v57_2cell_synthetic,
                 sizeof(kExp_b193_v57_2cell_synthetic) / sizeof(kExp_b193_v57_2cell_synthetic[0]));
+    ok &= check("b193_v2_synthetic", 0xB193, kHex_b193_v2_synthetic,
+                kExp_b193_v2_synthetic,
+                sizeof(kExp_b193_v2_synthetic) / sizeof(kExp_b193_v2_synthetic[0]));
+    ok &= check("b193_v66_synthetic", 0xB193, kHex_b193_v66_synthetic,
+                kExp_b193_v66_synthetic,
+                sizeof(kExp_b193_v66_synthetic) / sizeof(kExp_b193_v66_synthetic[0]));
+    ok &= check("b193_v66_2cell_synthetic", 0xB193, kHex_b193_v66_2cell_synthetic,
+                kExp_b193_v66_2cell_synthetic,
+                sizeof(kExp_b193_v66_2cell_synthetic) / sizeof(kExp_b193_v66_2cell_synthetic[0]));
     ok &= check("b193_v60_synthetic", 0xB193, kHex_b193_v60_synthetic,
                 kExp_b193_v60_synthetic,
                 sizeof(kExp_b193_v60_synthetic) / sizeof(kExp_b193_v60_synthetic[0]));

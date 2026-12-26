@@ -48,6 +48,7 @@ const size_t kMinPayload = 14;
 const size_t kSubpacketHeaderOffset = 4;   // id, version, size(u16)
 const size_t kSubpacketDataOffset = 8;
 
+const uint8_t kV2 = 2;
 const uint8_t kV3 = 3;
 const uint8_t kV6 = 6;
 const uint8_t kV18 = 18;
@@ -66,6 +67,7 @@ const uint8_t kV59 = 59;
 // count is bits0..2 — read raw, the derived stride would be 148 / 9 = 16. The
 // mask is the .ksy's (`cell_count`), not restated here.
 const uint8_t kV60 = 60;
+const uint8_t kV66 = 66;   // SDX72; v60 with a 144 byte cell and the same masked count
 
 // v59-family bitpacked field words, and the in-cell PCI offsets.
 const size_t kV59PciOff = 8;
@@ -172,7 +174,8 @@ const double kRsrqLo = -34.0, kRsrqHi = 2.5;
 const uint16_t kMaxPci = 503;        // 3GPP: PCI is 0..503
 
 bool is_v59_family(uint8_t v) {
-    return v == kV50 || v == kV56 || v == kV57 || v == kV59 || v == kV60;
+    return v == kV50 || v == kV56 || v == kV57 || v == kV59 || v == kV60 ||
+           v == kV66;
 }
 
 // v3 and v6 share the small-header layout (the .ksy's is_v3_family).
@@ -181,7 +184,7 @@ bool is_v3_family(uint8_t v) {
 }
 
 bool is_decoded_version(uint8_t v) {
-    return is_v3_family(v) || v == kV18 || v == kV22 || v == kV35 || v == kV36 ||
+    return v == kV2 || is_v3_family(v) || v == kV18 || v == kV22 || v == kV35 || v == kV36 ||
            v == kV40 || v == kV41 || v == kV48 || is_v59_family(v);
 }
 
@@ -337,10 +340,33 @@ bool read_layout(kaitai::kstruct* body, Layout* out) {
     } else if (auto* b = dynamic_cast<T::v60_t*>(body)) {
         // v60's count is the low three bits of num_cells
         set_cells(b, b->cell_count(), kCarrierHeader, b->_raw_cells(), out);
+    } else if (auto* b = dynamic_cast<T::v66_t*>(body)) {
+        set_cells(b, b->cell_count(), kCarrierHeader, b->_raw_cells(), out);
     } else {
         return false;
     }
     return true;
+}
+
+// v2 (MDM9600): RSRP is bits 0..10 at raw/16 - 141, RSRQ bits 0..8 at
+// raw/16 - 30 and RSSI bits 0..7 at raw/2 - 141. A raw 0 is unpopulated, and an
+// implausible value drops only that value, never the identity.
+Entry entry_v2(const diag_0xb193_t::serving_v2_t& b) {
+    const uint32_t rsrp_raw = b.rsrp_word() & 0x7FFu;
+    const uint32_t rsrq_raw = b.rsrq_word() & 0x1FFu;
+    const uint32_t rssi_raw = b.rssi_word() & 0xFFu;
+    Entry e;
+    e.pci = b.pci();
+    e.earfcn = b.earfcn();
+    e.has_serving_flag = false;
+    e.serving_flag = 0;
+    e.rsrp = round2(rsrp_raw / 16.0 - 141.0);
+    e.has_rsrp = rsrp_raw && kRsrpLo <= e.rsrp && e.rsrp <= kRsrpHi;
+    e.rsrq = round2(rsrq_raw / 16.0 - 30.0);
+    e.has_rsrq = rsrq_raw && kRsrqLo <= e.rsrq && e.rsrq <= kRsrqHi;
+    e.rssi = rssi_raw / 2.0 - 141.0;
+    e.has_rssi = rssi_raw && kRssiLo <= e.rssi && e.rssi <= kRssiHi;
+    return e;
 }
 
 }  // namespace
@@ -407,8 +433,18 @@ std::vector<CellObservation> observations(const std::string& payload, Decline* w
         kaitai::kstream ks(payload);
         diag_0xb193_t rec(&ks);
         auto* v01 = dynamic_cast<diag_0xb193_t::v01_t*>(rec.body());
+        if (v01 == nullptr)
+            { note(why, Decline::kRefused); return out; }
+
+        // ---- v2: the serving cell is inline, on scales of its own -----------
+        if (auto* v2 = dynamic_cast<diag_0xb193_t::serving_v2_t*>(v01->body())) {
+            if (v2->pci() <= kMaxPci)
+                entries.push_back(entry_v2(*v2));
+            return to_observations(entries);
+        }
+
         Layout layout;
-        if (v01 == nullptr || !read_layout(v01->body(), &layout))
+        if (!read_layout(v01->body(), &layout))
             { note(why, Decline::kRefused); return out; }
 
         const int32_t earfcn = layout.earfcn;
