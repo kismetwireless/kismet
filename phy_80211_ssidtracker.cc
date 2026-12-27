@@ -447,7 +447,7 @@ std::shared_ptr<tracker_element> phy_80211_ssid_tracker::detail_endpoint_handler
     auto k = ssid_map.find(h);
 
     if (k == ssid_map.end())
-        throw std::runtime_error("unknown ssid");
+        throw kis_net_web_not_found_error("unknown ssid");
 
     return k->second;
 }

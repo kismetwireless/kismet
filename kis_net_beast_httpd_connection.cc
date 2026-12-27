@@ -410,35 +410,78 @@ namespace {
         bool client = false;
     };
 
-    // A request an endpoint refused (kis_net_web_request_error) is a 400 with its text.
-    // A malformed request is the client's error, 400; any other json error (such as 316,
-    // invalid UTF-8 on dump) is a server fault, 500.  Neither sends the exception text.
-    // Other exceptions are a 500 with their text, as before.  Returns the detail of a json
-    // error for the log, written once the caller holds no lock.
+    // At most max_len bytes of text with control bytes and invalid UTF-8 escaped; neither cut
+    // splits a UTF-8 sequence
+    std::string capped_printable(std::string_view text, size_t max_len) {
+        auto n = std::min(text.size(), max_len);
+        while (n > 0 && n < text.size() && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
+            n--;
+
+        auto r = munge_to_printable(text.data(), n);
+
+        if (r.size() > max_len) {
+            r.resize(max_len);
+
+            while (!r.empty() && (static_cast<unsigned char>(r.back()) & 0x80)) {
+                const bool lead = (static_cast<unsigned char>(r.back()) & 0xC0) == 0xC0;
+                r.pop_back();
+                if (lead)
+                    break;
+            }
+        }
+
+        return r;
+    }
+
+    // The status and text/plain type of an error reply, unless the response has already begun
+    void set_error_reply(kis_net_beast_httpd_connection& con, unsigned int status) {
+        try {
+            con.set_status(status);
+            con.set_mime_type("text/plain");
+        } catch (const std::exception&) {
+            ;
+        }
+    }
+
+    // A request an endpoint refused (kis_net_web_request_error) is a 400 with its text, and
+    // one naming something that doesn't exist (kis_net_web_not_found_error) a 404 with its
+    // text; neither text echoes the request.  A value that didn't parse (string_parse_error,
+    // from string_to_n on a path, query or form value) is a 400.  A malformed json request is
+    // the client's error, 400; any other json error (such as 316, invalid UTF-8 on dump) is a
+    // server fault, 500.  Neither sends the exception text.  Other exceptions are a 500 with
+    // the start of their text, printable only.  Returns the detail of a json error for the
+    // log, written once the caller holds no lock.
     endpoint_error write_endpoint_error(kis_net_beast_httpd_connection& con, std::ostream& os,
             const std::exception& e) {
-        if (dynamic_cast<const kis_net_web_request_error *>(&e) != nullptr) {
-            try {
-                con.set_status(400);
-            } catch (const std::exception&) {
-                ;
-            }
+        // Room for a datasource's open error, which the UI shows, not a reflected request
+        constexpr size_t max_error_text = 512;
 
+        if (dynamic_cast<const kis_net_web_request_error *>(&e) != nullptr) {
+            set_error_reply(con, 400);
             os << "ERROR: " << e.what() << "\n";
+            return {};
+        }
+
+        if (dynamic_cast<const kis_net_web_not_found_error *>(&e) != nullptr) {
+            set_error_reply(con, 404);
+            os << "ERROR: " << e.what() << "\n";
+            return {};
+        }
+
+        if (dynamic_cast<const string_parse_error *>(&e) != nullptr) {
+            set_error_reply(con, 400);
+            os << "ERROR: Invalid value in request\n";
             return {};
         }
 
         const auto je = dynamic_cast<const nlohmann::json::exception *>(&e);
         const bool bad_request = je != nullptr && json_request_error(je->id);
 
-        try {
-            con.set_status(bad_request ? 400 : 500);
-        } catch (const std::exception&) {
-            ;
-        }
+        set_error_reply(con, bad_request ? 400 : 500);
 
         if (je == nullptr) {
-            os << "ERROR: " << e.what() << "\n";
+            // Only the start of it: the text of an exception from deeper code can carry input
+            os << "ERROR: " << capped_printable(e.what(), max_error_text) << "\n";
             return {};
         }
 
@@ -450,15 +493,10 @@ namespace {
         constexpr size_t max_log_uri = 128;
         constexpr size_t max_log_what = 256;
         const auto uri = con.uri();
-        const auto what = std::string_view(e.what());
-        auto what_p = munge_to_printable(what.data(), std::min(what.size(), max_log_what));
-
-        if (what_p.size() > max_log_what)
-            what_p.resize(max_log_what);
 
         return {fmt::format("{} {}: {}", bad_request ? 400 : 500,
-                munge_to_printable(uri.data(), std::min(uri.size(), max_log_uri)), what_p),
-                bad_request};
+                munge_to_printable(uri.data(), std::min(uri.size(), max_log_uri)),
+                capped_printable(e.what(), max_log_what)), bad_request};
     }
 
     // At most one log line per interval per bucket, so a client can't flood the log; client
@@ -1309,6 +1347,7 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
         } catch (...) {
             try {
                 set_status(500);
+                set_mime_type("text/plain");
             } catch (...) {
                 ;
             }

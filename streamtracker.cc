@@ -47,7 +47,7 @@ stream_tracker::stream_tracker() :
                     auto s_k = tracked_stream_map->find(id);
 
                     if (s_k == tracked_stream_map->end())
-                        throw std::runtime_error("invalid key");
+                        throw kis_net_web_not_found_error("no such stream");
 
                     return s_k->second;
                 }, mutex));
@@ -61,7 +61,7 @@ stream_tracker::stream_tracker() :
                     auto s_k = tracked_stream_map->find(id);
 
                     if (s_k == tracked_stream_map->end())
-                        throw std::runtime_error("invalid key");
+                        throw kis_net_web_not_found_error("no such stream");
 
                     auto ir = 
                         std::static_pointer_cast<streaming_info_record>(s_k->second);

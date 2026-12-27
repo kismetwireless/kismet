@@ -1,0 +1,233 @@
+#!/bin/bash
+# Sends malformed, overlong, valid-but-unknown and valid path parameters to every web route
+# that takes one (test/httpd_route/routes.inc) and checks the reply: a malformed value is a
+# 4xx, never a 500; the body never contains the value, an exception's text or a C++ type
+# name; and the Content-Type matches the body (text/plain for an error message).
+#
+# Usage: test/httpd_param_errors/run.sh [kismet build dir]
+# SURVEY=1 also prints one line per request: route, value, status, Content-Type, body size.
+# Needs python3, curl and ss; uses port $HTTPD_PARAM_TEST_PORT (2741 by default) on
+# 127.0.0.1, and no remote capture port or log files.
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+K=$(cd "${1:-$HERE/../..}" && pwd) || exit 1
+PORT=${HTTPD_PARAM_TEST_PORT:-2741}
+URL=http://127.0.0.1:$PORT
+AUTH=paramtest:paramtest
+ROUTES=$K/test/httpd_route/routes.inc
+BSSID=02:00:00:00:4e:01
+
+for b in kismet kismet_cap_pcapfile; do
+    [ -x "$K/$b" ] || { echo "FAIL $K/$b not built"; exit 1; }
+done
+[ -f "$ROUTES" ] || { echo "FAIL no $ROUTES"; exit 1; }
+
+if ss -ltn 2>/dev/null | grep -q "[:.]$PORT " || curl -s -o /dev/null -m 2 "$URL/"; then
+    echo "FAIL: port $PORT is already in use; set HTTPD_PARAM_TEST_PORT to a free port"
+    exit 1
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/param-test.XXXXXX") || { echo "FAIL: mktemp"; exit 1; }
+if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT; fi
+
+# One beacon from a locally administered BSSID, so there is a device with a valid key
+python3 -I - "$WORK/beacon.pcap" "$BSSID" <<'EOF' || { echo "FAIL: no pcap"; exit 1; }
+import struct, sys
+mac = bytes(int(x, 16) for x in sys.argv[2].split(":"))
+frame = (b"\x80\x00\x00\x00" + b"\xff" * 6 + mac + mac + b"\x00\x00" + b"\x00" * 8 + b"\x64\x00\x01\x04" +
+         b"\x00\x05param" + b"\x01\x04\x82\x84\x8b\x96" + b"\x03\x01\x06")
+with open(sys.argv[1], "wb") as f:
+    f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 105))
+    for i in range(3):
+        f.write(struct.pack("<IIII", 1700000000 + i, 0, len(frame), len(frame)) + frame)
+EOF
+
+mkdir -p "$WORK/home"
+printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nkismet.helpers.path=%s\n" \
+    "$PORT" "$K" > "$WORK/override.conf"
+
+(cd "$K" && KISMET_LOCK_ORDER_ABORT=1 exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/home" \
+    --confdir "$K/conf" --datadir "$K" --no-ncurses --override "$WORK/override.conf" \
+    -c "$WORK/beacon.pcap:type=pcapfile,realtime=false" > "$WORK/kismet.log" 2>&1 < /dev/null) &
+pid=$!
+
+stop() {
+    [ -n "$pid" ] || return
+    kill $pid 2>/dev/null
+    for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
+    kill -0 $pid 2>/dev/null && { kill -KILL $pid; echo "FAIL: Kismet did not stop"; fail=1; }
+    wait $pid 2>/dev/null
+    pid=
+}
+
+up=0
+for i in $(seq 1 60); do
+    kill -0 $pid 2>/dev/null || break
+    curl -s -o /dev/null "$URL/session/check_setup_ok" && { up=1; break; }
+    sleep 0.5
+done
+if [ $up = 0 ]; then
+    echo "FAIL: Kismet did not start:"; tail -5 "$WORK/kismet.log"; stop; exit 1
+fi
+
+fail=0
+curl -s -o /dev/null -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data 'username=paramtest&password=paramtest' "$URL/session/set_password"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -u $AUTH "$URL/session/check_login")" = 200 ] || {
+    echo "FAIL: could not set the login"; stop; exit 1; }
+
+key=
+for i in $(seq 1 40); do
+    curl -s -u $AUTH -o "$WORK/devices.json" "$URL/devices/last-time/0/devices.json"
+    key=$(python3 -I - "$WORK/devices.json" "$BSSID" <<'EOF'
+import json, sys
+for d in json.load(open(sys.argv[1])):
+    if d.get("kismet.device.base.macaddr", "").lower() == sys.argv[2]:
+        print(d["kismet.device.base.key"])
+EOF
+)
+    [ -n "$key" ] && break
+    sleep 0.5
+done
+[ -n "$key" ] || { echo "FAIL: no device for $BSSID"; stop; exit 1; }
+
+# Same phy, another MAC: well-formed, but no such device
+unknown_key=${key%_*}_0000FFFFFFFFFFFF
+[ "$unknown_key" != "$key" ] || unknown_key=${key%_*}_0000EEEEEEEEEEEE
+
+long=$(printf 'Q%.0s' $(seq 1 4000))
+
+# req LABEL NEEDLE [curl args...] URL: fetch into $WORK/body and $WORK/hdr; sets st, ct
+req() {
+    local label=$1 needle=$2
+    shift 2
+    st=$(curl -s -m 5 -u $AUTH -D "$WORK/hdr" -o "$WORK/body" -w '%{http_code}' "$@")
+    ct=$(tr -d '\r' < "$WORK/hdr" | sed -n 's/^[Cc]ontent-[Tt]ype: *//p' | tail -1)
+    [ -n "$SURVEY" ] && printf "survey %s | %s | %s | %s | %s\n" "$label" "${needle:0:24}" "$st" "$ct" "$(stat -c %s "$WORK/body")"
+}
+
+# body_ok LABEL NEEDLE: the body doesn't echo the value or an exception, and Content-Type
+# matches it
+body_ok() {
+    local label=$1 needle=$2
+    # A route this configuration doesn't register; the page names the escaped path
+    if [ "$st" = 404 ] && [[ "$ct" == text/html* ]] && grep -qF 'Could not find <code>' "$WORK/body"; then
+        echo "skip $label: no such route here"; return
+    fi
+    if [ -n "$needle" ] && grep -qF -- "${needle:0:64}" "$WORK/body"; then
+        echo "FAIL $label: the reply echoes the value"; fail=1; return
+    fi
+    if grep -qE 'unable to parse|device_key|10device|St[0-9]|N[0-9][a-z_]+[0-9]' "$WORK/body"; then
+        echo "FAIL $label: the reply has exception text: $(head -c 120 "$WORK/body" | tr -cd '[:print:]')"; fail=1; return
+    fi
+    [ -s "$WORK/body" ] || return 0
+    if python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/body" 2>/dev/null; then
+        case "$ct" in application/json*) ;; *)
+            echo "FAIL $label: JSON body sent as '$ct'"; fail=1 ;;
+        esac
+    elif [ "$st" -ge 400 ]; then
+        case "$ct" in text/plain*) ;; text/html*) grep -q '^<html>' "$WORK/body" || {
+                echo "FAIL $label: text sent as '$ct'"; fail=1; } ;; *)
+            echo "FAIL $label: error text sent as '$ct': $(head -c 80 "$WORK/body" | tr -cd '[:print:]')"; fail=1 ;;
+        esac
+    fi
+}
+
+# expect LABEL WANT NEEDLE [curl args...] URL: WANT is a status or a class like 4xx
+expect() {
+    local label=$1 want=$2 needle=$3
+    shift 3
+    req "$label" "$needle" "$@"
+    case "$want" in
+        4xx) [[ "$st" =~ ^4[0-9][0-9]$ ]] ;;
+        *)   [ "$st" = "$want" ] ;;
+    esac
+    if [ $? != 0 ]; then
+        echo "FAIL $label: wanted $want, got $st: $(head -c 120 "$WORK/body" | tr -cd '[:print:]')"; fail=1
+    else
+        echo "ok   $label ($st)"
+    fi
+    body_ok "$label" "$needle"
+}
+
+expect "device by valid key" 200 "" "$URL/devices/by-key/$key/device.json"
+expect "device by unknown key" 404 "$unknown_key" "$URL/devices/by-key/$unknown_key/device.json"
+expect "device by short bad key" 400 "zzz" "$URL/devices/by-key/zzz/device.json"
+expect "device by 4000-byte key" 400 "$long" "$URL/devices/by-key/$long/device.json"
+expect "device by bad key, prettyjson" 400 "zzz" "$URL/devices/by-key/zzz/device.prettyjson"
+expect "set_name by bad key" 400 "zzz" -X POST --data-urlencode 'json={"username":"x"}' \
+    "$URL/devices/by-key/zzz/set_name.cmd"
+expect "set_name by unknown key" 404 "$unknown_key" -X POST --data-urlencode 'json={"username":"x"}' \
+    "$URL/devices/by-key/$unknown_key/set_name.cmd"
+expect "pcap by bad key" 400 "zzz" "$URL/devices/pcap/by-key/zzz/packets.pcapng"
+expect "devices by bad mac" 400 "kq7bad" "$URL/devices/by-mac/kq7bad/devices.json"
+expect "devices by valid mac" 200 "" "$URL/devices/by-mac/$BSSID/devices.json"
+expect "last-time bad timestamp" 400 "kq7bad" "$URL/devices/last-time/kq7bad/devices.json"
+expect "messages bad timestamp" 400 "kq7bad" "$URL/messagebus/last-time/kq7bad/messages.json"
+expect "stream by bad id" 400 "kq7bad" "$URL/streams/by-id/kq7bad/stream_info.json"
+expect "stream by unknown id" 404 "" "$URL/streams/by-id/987654/stream_info.json"
+expect "datasource by bad uuid" 400 "kq7bad" "$URL/datasource/by-uuid/kq7bad/source.json"
+expect "gps by bad uuid" 400 "kq7bad" "$URL/gps/by-uuid/kq7bad/location.json"
+expect "gps by unknown uuid" 404 "" "$URL/gps/by-uuid/5fe308bd-0000-0000-0000-00000000c0de/location.json"
+expect "ssid by bad hash" 400 "kq7bad" "$URL/phy/phy80211/ssids/by-hash/kq7bad/ssid.json"
+expect "ssid by unknown hash" 404 "" "$URL/phy/phy80211/ssids/by-hash/12345/ssid.json"
+expect "alert by bad id" 400 "kq7bad" "$URL/alerts/by-id/kq7bad/alert.json"
+expect "dot11 clients-of bad key" 400 "zzz" "$URL/phy/phy80211/clients-of/zzz/clients.json"
+expect "btle related bad key" 400 "zzz" "$URL/phy/btle/related-of/zzz/devices.json"
+expect "ethernet by bad ip" 400 "kq7bad" "$URL/phy/ethernet/by-ip/kq7bad/devices.json"
+expect "log class unknown" 404 "kq7bad" "$URL/logging/by-class/kq7bad/start.cmd"
+expect "alert mac type unknown" 4xx "kq7bad" "$URL/devices/alerts/mac/kq7bad/macs.json"
+expect "packet filter, unknown block" 400 "kq7bad" -X POST \
+    --data-urlencode 'json={"filter":{"02:00:00:00:4e:02":true}}' \
+    "$URL/filters/packet/dot11_content/IEEE802.11/kq7bad/set_filter.cmd"
+expect "packet filter, bad MAC" 400 "kq7mac" -X POST --data-urlencode 'json={"filter":{"kq7mac":true}}' \
+    "$URL/filters/packet/dot11_content/IEEE802.11/source/set_filter.cmd"
+expect "packet filter, valid" 200 "" -X POST --data-urlencode 'json={"filter":{"02:00:00:00:4e:02":false}}' \
+    "$URL/filters/packet/dot11_content/IEEE802.11/source/set_filter.cmd"
+expect "a query parameter that isn't a number" 400 "kq7bad" \
+    "$URL/devices/views/all/devices.json?page=kq7bad&length=10"
+
+# Every parameterized route, with a short and an overlong malformed value: never a 500,
+# never the value echoed
+while read -r kind route exts; do
+    # Overlong values come to 4000 bytes in all, inside the server's 8 KB header limit
+    nparam=$(grep -o ':[a-z]*' <<< "$route" | wc -l)
+    for v in kq7bad "${long:0:$((4000 / nparam))}"; do
+        path=$(sed -E "s#:[a-z]+#$v#g" <<< "$route")
+        body='json={}'
+        case "$route" in
+            */set_filter) body='json={"filter":{"02:00:00:00:4e:02":true}}' ;;
+            */remove_filter) body='json={"filter":["02:00:00:00:4e:02"]}' ;;
+        esac
+        label="sweep ${route} ${v:0:8}"
+        if [ "$kind" = websocket ]; then
+            req "$label" "$v" --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+                -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$URL$path.ws"
+        else
+            ext=${exts%%|*}
+            [ -n "$ext" ] || ext=json
+            # A command route may take GET only
+            if [ "$ext" = cmd ]; then
+                req "$label" "$v" -X POST --data-urlencode "$body" "$URL$path.$ext"
+                [ "$st" = 405 ] && req "$label" "$v" "$URL$path.$ext"
+            else
+                req "$label" "$v" "$URL$path.$ext"
+            fi
+        fi
+        # A websocket refused before the upgrade sends its error without an HTTP status line
+        # (a known gap), so only its body is checked
+        if [ "$st" = 500 ] || { [ "$st" = 000 ] && [ "$kind" != websocket ]; }; then
+            echo "FAIL $label: $st: $(head -c 120 "$WORK/body" | tr -cd '[:print:]')"; fail=1
+        fi
+        body_ok "$label" "$v"
+    done
+done < <(sed -nE 's/^ *\{route_kind::(route|websocket), "([^"]*:[a-z][^"]*)", (true|false), "([^"]*)"\}.*/\1 \2 \4/p' "$ROUTES")
+
+stop
+
+if grep -v "Remote side closed read pipe" "$WORK/kismet.log" | grep -E "FATAL|lock order|Uncaught"; then
+    echo "FAIL: errors in the server output"; fail=1
+fi
+
+[ $fail = 0 ] && echo "PASS" || echo "FAILED"
+exit $fail

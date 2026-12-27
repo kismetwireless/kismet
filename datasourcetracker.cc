@@ -500,7 +500,7 @@ void datasource_tracker::trigger_deferred_startup() {
             config_defaults->set_hop_rate(dv);
             _MSG("Setting default channel hop rate to " + optval, MSGFLAG_INFO);
         } catch (const std::exception& e) {
-            _MSG_FATAL("Could not parse kismet.channels.hop_speed= config: {}", e.what());
+            _MSG_FATAL("Could not parse kismet.channels.hop_speed={} config: {}", optval, e.what());
             Globalreg::globalreg->fatal_condition = 1;
             return;
         }

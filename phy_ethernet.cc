@@ -1786,11 +1786,11 @@ std::shared_ptr<tracker_element>
     // Path parameters arrive still URL-encoded (an IPv6 address as 2001%3Adb8%3A%3A1)
     auto raw = con->uri_params()[":ip"];
     if (raw.length() > 128)
-        throw std::runtime_error("invalid ip");
+        throw kis_net_web_request_error("invalid ip");
 
     kis_l3::ip_addr ip;
     if (!ethernet_parse_ip(kis_net_beast_httpd::decode_uri(raw, false), ip))
-        throw std::runtime_error("invalid ip");
+        throw kis_net_web_request_error("invalid ip");
 
     for (const auto& m : lookup_ip(ip)) {
         auto dev = devicetracker->fetch_device(device_key(fetch_phyname_hash(), m));

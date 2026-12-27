@@ -206,7 +206,13 @@ int fetch_opt_bool(const std::string& in_key, const std::map<std::string, std::s
 
 int string_to_opts(const std::string& in_line, const std::string& in_sep, std::vector<opt_pair> *in_vec);
 
-// Parse all of s, apart from surrounding whitespace, as a T or throw std::runtime_error.
+// A string_to_n value that isn't a valid T.  The text never includes the value, which may
+// come from a web request; the web server answers one thrown from an endpoint with a 400
+struct string_parse_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Parse all of s, apart from surrounding whitespace, as a T or throw string_parse_error.
 // Integers allow one leading '+' and, in base 16, a 0x prefix; '-' on an unsigned type,
 // trailing text and out-of-range values are errors.  Other types use their operator>>.
 template<typename T>
@@ -252,8 +258,7 @@ T string_to_n(std::string_view s, int base = 10) {
         }
     }
 
-    throw std::runtime_error(fmt::format("unable to parse string value '{}' as {}", s,
-                typeid(T).name()));
+    throw string_parse_error("invalid value");
 }
 
 template<typename T>

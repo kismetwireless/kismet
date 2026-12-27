@@ -355,7 +355,7 @@ kis_btle_phy::kis_btle_phy(int in_phyid) :
                         auto key = string_to_n<device_key>(con->uri_params()[":key"]);
 
                         if (key.get_error())
-                            throw std::runtime_error("invalid key");
+                            throw kis_net_web_request_error("invalid key");
 
                         if (this->*tracker == nullptr)
                             return ret;

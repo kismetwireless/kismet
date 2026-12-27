@@ -396,12 +396,12 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("nonexistent device key");
+                        throw kis_net_web_not_found_error("no such device");
 
                     return dev;
                 }));
@@ -413,7 +413,7 @@ device_tracker::device_tracker() :
                     auto mac = string_to_n<mac_addr>(mac_k->second);
 
                     if (mac.error())
-                        throw std::runtime_error("invalid device MAC");
+                        throw kis_net_web_request_error("invalid device MAC");
 
                     auto devvec = std::make_shared<tracker_element_vector>();
 
@@ -488,12 +488,12 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("no such device");
+                        throw kis_net_web_not_found_error("no such device");
 
                     std::string name = con->json()["username"];
 
@@ -511,12 +511,12 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("no such device");
+                        throw kis_net_web_not_found_error("no such device");
 
                     const auto& j = con->json();
 
@@ -571,12 +571,12 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("no such device");
+                        throw kis_net_web_not_found_error("no such device");
 
                     const auto& j = con->json();
                     if (!j.contains("tagname") || !j["tagname"].is_string())
@@ -606,7 +606,7 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto pcapng =
 						std::make_shared<pcapng_stream_packetchain<pcapng_devicetracker_accept_ftor, pcapng_stream_select_ftor>>(&con->response_stream(),
@@ -641,7 +641,7 @@ device_tracker::device_tracker() :
                     else if (type == "both")
                         type_set = 3;
                     else
-                        throw std::runtime_error("Unknown alert type, expected found, lost, or both");
+                        throw kis_net_web_request_error("Unknown alert type, expected found, lost, or both");
 
                     std::vector<mac_addr> mac_list;
 
@@ -695,7 +695,7 @@ device_tracker::device_tracker() :
                     else if (type == "both")
                         type_set = 3;
                     else
-                        throw std::runtime_error("Unknown alert type, expected found, lost, or both");
+                        throw kis_net_web_request_error("Unknown alert type, expected found, lost, or both");
 
                     std::vector<mac_addr> mac_list;
 
@@ -759,7 +759,7 @@ device_tracker::device_tracker() :
                     else if (type == "both")
                         type_set = 3;
                     else
-                        throw std::runtime_error("Unknown alert type, expected found, lost, or both");
+                        throw kis_net_web_request_error("Unknown alert type, expected found, lost, or both");
 
                     auto ret = std::make_shared<tracker_element_vector>();
 
