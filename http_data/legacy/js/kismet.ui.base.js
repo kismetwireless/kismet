@@ -1296,7 +1296,7 @@ kismet_ui_sidebar.AddSidebarItem({
     priority: 10000,
     listTitle: '<i class="fa fa-download"></i> Download Pcap-NG',
     clickCallback: function() {
-        location.href = "datasource/pcap/all_sources.pcapng";
+        location.href = local_uri_prefix + "pcap/all_packets.pcapng";
     },
 });
 */

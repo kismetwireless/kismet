@@ -24,6 +24,7 @@
 #include <future>
 
 #include <algorithm>
+#include <array>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -181,6 +182,9 @@ constexpr size_t default_body_limit = 100000;
 constexpr std::string_view cross_site_refused_title = "403 Cross-site request refused";
 constexpr std::string_view cross_site_refused_text =
     "Kismet does not accept requests that change its state from a page on another site.";
+
+constexpr std::string_view body_too_large_title = "413 Request too large";
+constexpr std::string_view body_too_large_text = "The request body is larger than this resource accepts.";
 
 static std::string beast_peer_addr(const boost::asio::ip::tcp::socket& socket) {
     boost::system::error_code ec;
@@ -830,7 +834,7 @@ bool kis_net_beast_httpd_connection::check_login(
 }
 
 bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status status,
-        unsigned int version, std::string_view title, std::string_view text) {
+        unsigned int version, std::string_view title, std::string_view text, bool drain) {
     boost::beast::http::response<boost::beast::http::string_body> res{status, version};
 
     res.set(boost::beast::http::field::server, "Kismet");
@@ -838,6 +842,86 @@ bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status
     res.set(boost::beast::http::field::connection, "close");
     res.body() = fmt::format("<html><head><title>{}</title></head><body><h1>{}</h1><br><p>{}</p>"
             "</body></html>\n", title, title, text);
+    res.prepare_payload();
+
+    append_cors_headers(res);
+
+    // Closed either way, so a write error changes nothing
+    write_string_response(res);
+
+    if (drain)
+        return close_and_drain();
+
+    return do_close();
+}
+
+bool kis_net_beast_httpd_connection::close_and_drain() {
+    // Bytes left unread at the close make the kernel send a reset, which can throw away the
+    // reply before a client still sending its request reads it
+    constexpr size_t max_drain_bytes = 4 * 1024 * 1024;
+    constexpr auto max_drain_time = std::chrono::seconds(1);
+
+    do_close();
+
+    std::array<char, 4096> scratch;
+    const auto deadline = std::chrono::steady_clock::now() + max_drain_time;
+    size_t drained = 0;
+
+    while (drained < max_drain_bytes) {
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::steady_clock::duration::zero())
+            break;
+
+        auto read_promise = std::make_shared<std::promise<std::pair<boost::beast::error_code, size_t>>>();
+        auto read_future = read_promise->get_future();
+
+        try {
+            // The stream's timer ends the read by the deadline, so the wait is bounded; the
+            // raw stream is read under TLS too, as nothing more is decrypted
+            boost::asio::post(stream_.get_executor(), [this, read_promise, left, &scratch]() {
+                try {
+                    stream_.expires_after(left);
+                    stream_.async_read_some(boost::asio::buffer(scratch),
+                            [read_promise](boost::beast::error_code ec, std::size_t n) {
+                                read_promise->set_value({ec, n});
+                            });
+                } catch (...) {
+                    read_promise->set_exception(std::current_exception());
+                }
+            });
+
+            const auto [ec, n] = read_future.get();
+            if (ec)
+                break;
+
+            drained += n;
+        } catch (const std::exception&) {
+            break;
+        }
+    }
+
+    return false;
+}
+
+bool kis_net_beast_httpd_connection::close_with_handler_error() {
+    // Room for the longest text write_endpoint_error writes
+    constexpr size_t max_reply_text = 1024;
+
+    std::string text;
+    char *data = nullptr;
+    size_t sz = 0;
+
+    while (text.size() < max_reply_text && (sz = response_stream_.get(&data)) > 0) {
+        text.append(data, std::min(sz, max_reply_text - text.size()));
+        response_stream_.consume(sz);
+    }
+
+    boost::beast::http::response<boost::beast::http::string_body> res{response.result(), request_.version()};
+
+    res.set(boost::beast::http::field::server, "Kismet");
+    res.set(boost::beast::http::field::content_type, "text/plain");
+    res.set(boost::beast::http::field::connection, "close");
+    res.body() = std::move(text);
     res.prepare_payload();
 
     append_cors_headers(res);
@@ -919,7 +1003,7 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
 
     // The stream and its timer must be accessed through the socket's strand.
     // The connection thread waits while the asynchronous read is in progress.
-    auto read_request = [this, first_request](bool header_only) -> bool {
+    auto read_request = [this, first_request](bool header_only) -> boost::beast::error_code {
         auto read_promise = std::make_shared<std::promise<boost::beast::error_code>>();
         auto read_future = read_promise->get_future();
 
@@ -944,16 +1028,23 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
                 }
             });
 
-            return !read_future.get();
+            return read_future.get();
         } catch (const std::exception&) {
             // Also handle failures to schedule or initiate the read.
-            return false;
+            return boost::asio::error::operation_aborted;
         }
     };
 
     // The headers come first, so a route can take a larger body once its login is checked
-    if (!read_request(true))
+    if (const auto ec = read_request(true); ec) {
+        // The version is beast's default 1.1 unless the start line was parsed
+        if (ec == boost::beast::http::error::header_limit)
+            return close_with_error(boost::beast::http::status::request_header_fields_too_large,
+                    parser_->get().version(), "431 Request headers too large",
+                    "The request headers are larger than the server accepts.", true);
+
         return do_close();
+    }
 
     const auto& hdr = parser_->get();
 
@@ -1052,28 +1143,17 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
     parser_->body_limit(body_limit);
 
     auto content_len = parser_->content_length();
-    if (content_len.has_value() && *content_len > body_limit) {
-        boost::beast::http::response<boost::beast::http::string_body>
-            res{boost::beast::http::status::payload_too_large, hdr.version()};
+    if (content_len.has_value() && *content_len > body_limit)
+        return close_with_error(boost::beast::http::status::payload_too_large, hdr.version(),
+                body_too_large_title, body_too_large_text, true);
 
-        res.set(boost::beast::http::field::server, "Kismet");
-        res.set(boost::beast::http::field::content_type, "text/html");
-        res.set(boost::beast::http::field::connection, "close");
-        res.body() = std::string("<html><head><title>413 Request too large</title></head><body>"
-                "<h1>413 Request too large</h1><br><p>The request body is larger than this "
-                "resource accepts.</p></body></html>\n");
-        res.prepare_payload();
-
-        append_cors_headers(res);
-
-        boost::system::error_code error;
-        error = write_string_response(res);
+    if (const auto ec = read_request(false); ec) {
+        if (ec == boost::beast::http::error::body_limit)
+            return close_with_error(boost::beast::http::status::payload_too_large, hdr.version(),
+                    body_too_large_title, body_too_large_text, true);
 
         return do_close();
     }
-
-    if (!read_request(false))
-        return do_close();
 
     // hdr is gone after this
     request_ = boost::beast::http::request<boost::beast::http::string_body>(parser_->release());
@@ -1186,6 +1266,10 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
         boost::beast::get_lowest_layer(stream_).expires_never();
 
         route->invoke(shared_from_this());
+
+        // The handler threw before it took the stream; write_endpoint_error set the status
+        if (!stream_released_ && response.result_int() >= 400)
+            return close_with_handler_error();
 
         return do_close();
     }
