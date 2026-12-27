@@ -53,10 +53,9 @@ packet_filter::packet_filter(const std::string& in_id, const std::string& in_des
 
     httpd->register_route(url, {"GET", "POST"}, httpd->RO_ROLE, {},
             std::make_shared<kis_net_web_tracked_endpoint>(
-                [this, url](std::shared_ptr<kis_net_beast_httpd_connection> con) {
-                    kis_lock_guard<kis_mutex> lk(mutex, url);
+                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
                     return self_endp_handler();
-                }));
+                }, mutex));
 
     auto posturl = fmt::format("{}/set_default", base_uri);
 

@@ -242,6 +242,96 @@ void source_histories(entry_tracker& tracker) {
     check(actual == reference.str(), "live series, layout changes and capacity fallback match uncached output");
 }
 
+// Filter maps are ordered maps, a different container from the hashed mac map, and every
+// type dispatch (serializers, path walks, counts, summaries) must treat them as themselves
+void mac_filters(entry_tracker& tracker) {
+    auto value_id = tracker.register_field("test.macfilter.value", std::make_shared<tracker_element_uint8>(), "");
+    auto map_id = tracker.register_field("test.macfilter.map", std::make_shared<tracker_element_macfilter_map>(), "");
+    auto hashed_id = tracker.register_field("test.macmap.map", std::make_shared<tracker_element_mac_map>(), "");
+
+    auto filters = std::make_shared<tracker_element_macfilter_map>(map_id);
+    auto hashed = std::make_shared<tracker_element_mac_map>(hashed_id);
+    check(filters->get_type() == tracker_type::tracker_macfilter_map, "filter map type");
+    check(hashed->get_type() == tracker_type::tracker_mac_map, "hashed mac map type");
+    check(filters->get_type_as_string() == "mapfilter[macaddr, x]", "filter map type name");
+
+    // Enough entries that the tree has interior nodes, inserted out of order
+    for (unsigned int i = 0; i < 8; ++i) {
+        auto v = std::make_shared<tracker_element_uint8>(value_id);
+        v->set(i % 2);
+        filters->insert(mac_addr(fmt::format("02:00:00:00:00:{:02X}", 8 - i)), v);
+        hashed->insert(mac_addr(fmt::format("02:00:00:00:00:{:02X}", 8 - i)), v);
+    }
+    filters->insert(mac_addr("06:00:00:00:00:00/FF:FF:FF:00:00:00"), std::make_shared<tracker_element_uint8>(value_id, 1));
+
+    const std::string body = R"({"02:00:00:00:00:01": 1,"02:00:00:00:00:02": 0,"02:00:00:00:00:03": 1,)"
+        R"("02:00:00:00:00:04": 0,"02:00:00:00:00:05": 1,"02:00:00:00:00:06": 0,"02:00:00:00:00:07": 1,)"
+        R"("02:00:00:00:00:08": 0,"06:00:00:00:00:00": 1})";
+    check(encode(filters) == body, "filter map json");
+
+    auto by_phy = std::make_shared<tracker_element_string_map>();
+    by_phy->insert("IEEE802.11", filters);
+    auto phy_json = std::string(R"({"IEEE802.11": )") + body + "}";
+    check(encode(by_phy) == phy_json, "filter map in a phy map");
+
+    std::ostringstream iterative, ek, pretty;
+    it_json_adapter::serializer().serialize(by_phy, iterative);
+    ek_json_adapter::serializer().serialize(by_phy, ek);
+    pretty_json_adapter::serializer().serialize(by_phy, pretty);
+    check(iterative.str() == phy_json + "\n", "filter map iterative json");
+    check(ek.str() == phy_json + "\n", "filter map ELK json");
+    // Pretty output only adds line breaks and indents; no key or value here has a space
+    auto squash = [](std::string s) {
+        s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == '\r' || c == '\n' || c == ' '; }), s.end());
+        return s;
+    };
+    check(squash(pretty.str()) == squash(phy_json), "filter map pretty json");
+
+    filters->set_as_key_vector(true);
+    check(encode(filters) == R"(["02:00:00:00:00:01","02:00:00:00:00:02","02:00:00:00:00:03","02:00:00:00:00:04",)"
+            R"("02:00:00:00:00:05","02:00:00:00:00:06","02:00:00:00:00:07","02:00:00:00:00:08","06:00:00:00:00:00"])",
+            "filter map key vector");
+    filters->set_as_key_vector(false);
+    filters->set_as_vector(true);
+    check(encode(filters) == "[1,0,1,0,1,0,1,0,1]", "filter map value vector");
+    filters->set_as_vector(false);
+
+    check(tracker_path_walk::is_container(filters.get()), "filter map is a container");
+    unsigned int walked = 0;
+    auto count_values = [&](const shared_tracker_element& e) {
+        if (e != nullptr && e->get_id() == value_id)
+            ++walked;
+        return false;
+    };
+    tracker_path_walk::each(filters.get(), count_values);
+    check(walked == 9, "path walk over a filter map");
+    walked = 0;
+    tracker_path_walk::each(hashed.get(), count_values);
+    check(walked == 8, "path walk over a mac map");
+
+    auto records_id = tracker.register_field("test.macfilter.records", std::make_shared<tracker_element_macfilter_map>(), "");
+    auto records = std::make_shared<tracker_element_macfilter_map>(records_id);
+    for (unsigned int i = 1; i <= 3; ++i) {
+        auto r = std::make_shared<tracker_element_map>();
+        r->insert(std::make_shared<tracker_element_uint8>(value_id, i));
+        records->insert(mac_addr(fmt::format("02:00:00:00:01:{:02X}", i)), r);
+    }
+    auto holder = std::make_shared<tracker_element_map>();
+    holder->insert(filters);
+    holder->insert(records);
+    auto values = get_tracker_element_multi_path(std::vector<int>{records_id, value_id}, holder);
+    check(values.size() == 3, "multi path through a filter map");
+
+    auto count = std::make_shared<tracker_element_summary>("test.macfilter.map");
+    count->as_count = true;
+    auto counted = std::static_pointer_cast<tracker_element_mapvec>(summarize_tracker_element(holder, {count}, nullptr));
+    check(counted->size() == 1 && get_tracker_value<uint32_t>(*counted->begin()) == 9, "filter map count");
+
+    auto summarized = summarize_tracker_element(shared_tracker_element(filters), {}, nullptr);
+    check(summarized != nullptr && summarized->get_type() == tracker_type::tracker_macfilter_map &&
+            std::static_pointer_cast<tracker_element_macfilter_map>(summarized)->size() == 9, "filter map summary");
+}
+
 void output() {
     auto values = std::make_shared<tracker_element_vector_double>();
     std::ostringstream padded;
@@ -321,6 +411,7 @@ int main() {
     registration(*tracker);
     seenby(*tracker);
     source_histories(*tracker);
+    mac_filters(*tracker);
     output();
     registry.shutdown_deferred();
     registry.delete_lifetime_globals();
