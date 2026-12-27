@@ -34,7 +34,7 @@
 
 #include "globalregistry.h"
 
-#include "base64.h"
+#include "kis_net_httpd_read_error.h"
 #include "messagebus.h"
 #include "util.h"
 
@@ -187,6 +187,16 @@ constexpr std::string_view cross_site_password_text =
 
 constexpr std::string_view body_too_large_title = "413 Request too large";
 constexpr std::string_view body_too_large_text = "The request body is larger than this resource accepts.";
+
+constexpr std::string_view header_too_large_title = "431 Request headers too large";
+constexpr std::string_view header_too_large_text = "The request headers are larger than the server accepts.";
+
+// Fixed text: never any of the request
+constexpr std::string_view bad_request_title = "400 Bad request";
+constexpr std::string_view bad_request_text = "The server could not read the request.";
+
+constexpr std::string_view login_required_title = "401 Permission denied";
+constexpr std::string_view login_required_text = "This resource requires a login or session token.";
 
 static std::string beast_peer_addr(const boost::asio::ip::tcp::socket& socket) {
     boost::system::error_code ec;
@@ -778,60 +788,53 @@ bool kis_net_beast_httpd_connection::check_login(
         // Never echo an unvalidated client token back in Set-Cookie
         auth_token_.clear();
 
-        // Extract the basic auth
+        // A Basic user:password wins over URI credentials; any other Authorization (a stale
+        // Bearer token, another scheme) is as if there were none
+        std::optional<kis_httpd_decode::basic_credentials> basic;
         auto auth_h = hdr.find(boost::beast::http::field::authorization);
-        if (auth_h != hdr.end()) {
-            auto sp = auth_h->value().find_first_of(" ");
+        if (auth_h != hdr.end())
+            basic = kis_httpd_decode::basic_auth(std::string_view(auth_h->value().data(), auth_h->value().size()));
 
-            if (sp != boost::beast::string_view::npos) {
-                auto auth_type = auth_h->value().substr(0, sp);
-                if (auth_type == "Basic") {
-                    auto auth_data =
-                        base64::decode(static_cast<std::string>(auth_h->value().substr(sp + 1,
-                                        auth_h->value().length())));
+        if (basic.has_value()) {
+            password_kind_ = kis_net_beast_httpd::password_kind::basic;
 
-                    auto cp = auth_data.find_first_of(":");
+            // Refused before it's counted, so another site can't use up the lockout
+            if (check_password_site(hdr, *password_kind_) == password_site::refused) {
+                cross_site_password_ = true;
+                return true;
+            }
 
-                    if (cp != std::string::npos) {
-                        auto user = auth_data.substr(0, cp);
-                        auto pass = auth_data.substr(cp + 1, auth_data.length());
+            // Basic auth *always* grants us the login role and overrides a session check
+            login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()),
+                    *password_kind_, basic->user, basic->password, login_retry_after_) ==
+                kis_net_beast_httpd::password_login::valid;
 
-                        password_kind_ = kis_net_beast_httpd::password_kind::basic;
+            if (login_valid_) {
+                login_role_ = kis_net_beast_httpd::LOGON_ROLE;
+                login_source_ = login_source::basic;
 
-                        // Refused before it's counted, so another site can't use up the lockout
-                        if (refuse_cross_site_password(hdr, *password_kind_)) {
-                            cross_site_password_ = true;
-                            return true;
-                        }
-
-                        // Basic auth *always* grants us the login role and overrides a session check
-                        login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()),
-                                *password_kind_, user, pass, login_retry_after_) ==
-                            kis_net_beast_httpd::password_login::valid;
-
-                        if (login_valid_) {
-                            login_role_ = kis_net_beast_httpd::LOGON_ROLE;
-                            login_source_ = login_source::basic;
-
-                            // If we have a valid pw login and no, or an invalid, auth token, create one
-                            // auth_token_ = httpd->create_or_find_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
-                            auth_token_ = httpd->create_jwt_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
-                        }
-                    }
-                }
+                // If we have a valid pw login and no, or an invalid, auth token, create one
+                // auth_token_ = httpd->create_or_find_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
+                auth_token_ = httpd->create_jwt_auth("web logon", httpd->LOGON_ROLE, time(0) + (60*60*24));
             }
         } else {
             auto uri_user_k = http_variables_.find("user");
             auto uri_pass_k = http_variables_.find("password");
 
             if (uri_user_k != http_variables_.end() && uri_pass_k != http_variables_.end()) {
-                password_kind_ = kis_net_beast_httpd::password_kind::uri;
+                // Remote capture helpers log in on a websocket; its own lockout keeps a page's
+                // <img> URI passwords from locking them out
+                password_kind_ = boost::beast::websocket::is_upgrade(hdr) ?
+                    kis_net_beast_httpd::password_kind::websocket : kis_net_beast_httpd::password_kind::uri;
 
                 // An empty password too: once a login is set it's a counted failure
-                if (refuse_cross_site_password(hdr, *password_kind_)) {
+                const auto site = check_password_site(hdr, *password_kind_);
+                if (site == password_site::refused) {
                     cross_site_password_ = true;
                     return true;
                 }
+
+                tls_helper_password_ = site == password_site::tls_helper;
 
                 login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()),
                         *password_kind_, uri_user_k->second, uri_pass_k->second, login_retry_after_) ==
@@ -871,6 +874,27 @@ bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status
 
     if (drain)
         return close_and_drain();
+
+    return do_close();
+}
+
+bool kis_net_beast_httpd_connection::close_after_read_error(const boost::beast::error_code& ec) {
+    // The version is beast's default 1.1 unless the start line was parsed
+    const auto version = parser_->get().version();
+
+    switch (read_error_reply_for(ec)) {
+        case read_error_reply::bad_request:
+            return close_with_error(boost::beast::http::status::bad_request, version,
+                    bad_request_title, bad_request_text, true);
+        case read_error_reply::header_too_large:
+            return close_with_error(boost::beast::http::status::request_header_fields_too_large, version,
+                    header_too_large_title, header_too_large_text, true);
+        case read_error_reply::body_too_large:
+            return close_with_error(boost::beast::http::status::payload_too_large, version,
+                    body_too_large_title, body_too_large_text, true);
+        case read_error_reply::close:
+            break;
+    }
 
     return do_close();
 }
@@ -979,24 +1003,24 @@ bool kis_net_beast_httpd_connection::foreign_site(
     return true;
 }
 
-bool kis_net_beast_httpd_connection::refuse_cross_site_password(
+kis_net_beast_httpd_connection::password_site kis_net_beast_httpd_connection::check_password_site(
         const boost::beast::http::request<boost::beast::http::string_body>& hdr,
         kis_net_beast_httpd::password_kind kind) const {
     if (!foreign_site(hdr))
-        return false;
+        return password_site::checked;
 
     // libwebsockets 4.3 helpers send an http:// Origin over TLS too, and no Sec-Fetch-Site;
     // basic auth has no such client
-    if (tls_ != nullptr && kind == kis_net_beast_httpd::password_kind::uri &&
-            boost::beast::websocket::is_upgrade(hdr) && !request_header(hdr, "Sec-Fetch-Site").has_value()) {
+    if (tls_ != nullptr && kind == kis_net_beast_httpd::password_kind::websocket &&
+            !request_header(hdr, "Sec-Fetch-Site").has_value()) {
         const auto origin = request_header(hdr, boost::beast::http::field::origin);
         const auto host = request_header(hdr, boost::beast::http::field::host);
 
         if (origin.has_value() && host.has_value() && kis_httpd_decode::helper_websocket_origin(*origin, *host))
-            return false;
+            return password_site::tls_helper;
     }
 
-    return true;
+    return password_site::refused;
 }
 
 bool kis_net_beast_httpd_connection::refuse_cross_site(
@@ -1012,7 +1036,7 @@ bool kis_net_beast_httpd_connection::refuse_cross_site(
 
     // Another site can't send a token it doesn't have; the UI on another server uses these.
     // A URI password from another site was refused before it was checked, so a valid one here
-    // is a remote capture helper's (refuse_cross_site_password)
+    // is a remote capture helper's (check_password_site)
     if (login_valid_ && (login_source_ == login_source::bearer || login_source_ == login_source::uri_token ||
                 login_source_ == login_source::uri_password))
         return false;
@@ -1090,15 +1114,8 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
     };
 
     // The headers come first, so a route can take a larger body once its login is checked
-    if (const auto ec = read_request(true); ec) {
-        // The version is beast's default 1.1 unless the start line was parsed
-        if (ec == boost::beast::http::error::header_limit)
-            return close_with_error(boost::beast::http::status::request_header_fields_too_large,
-                    parser_->get().version(), "431 Request headers too large",
-                    "The request headers are larger than the server accepts.", true);
-
-        return do_close();
-    }
+    if (const auto ec = read_request(true); ec)
+        return close_after_read_error(ec);
 
     const auto& hdr = parser_->get();
 
@@ -1187,6 +1204,12 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
             return do_close();
         }
 
+        // A remote capture helper over TLS let through check_password_site with a wrong
+        // password; the cross-site refusal below would call it a 403
+        if (tls_helper_password_ && !login_valid_)
+            return close_with_error(boost::beast::http::status::unauthorized, hdr.version(),
+                    login_required_title, login_required_text);
+
         // Before the body is read or any route runs, first-run setup included; GET to a route
         // that changes state is checked once the route is known
         if (refuse_cross_site(hdr, kis_net_route_effect::read_only))
@@ -1222,13 +1245,8 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
         return close_with_error(boost::beast::http::status::payload_too_large, hdr.version(),
                 body_too_large_title, body_too_large_text, true);
 
-    if (const auto ec = read_request(false); ec) {
-        if (ec == boost::beast::http::error::body_limit)
-            return close_with_error(boost::beast::http::status::payload_too_large, hdr.version(),
-                    body_too_large_title, body_too_large_text, true);
-
-        return do_close();
-    }
+    if (const auto ec = read_request(false); ec)
+        return close_after_read_error(ec);
 
     // hdr is gone after this
     request_ = boost::beast::http::request<boost::beast::http::string_body>(parser_->release());

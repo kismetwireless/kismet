@@ -3,8 +3,10 @@
 # checks that state-changing requests from another site are refused unless they carry their
 # own token, while same-origin pages, curl and token clients keep working, and that the
 # session cookie is SameSite=Strict.  Also that passwords from another site are refused
-# before they're counted toward a lockout, that URI and basic auth passwords have separate
-# lockouts, and that remote capture helpers' websocket logins still work.
+# before they're counted toward a lockout, that URI, websocket URI and basic auth passwords
+# have separate lockouts, that a URI password is checked whenever no Basic user:password came
+# with it, and that remote capture helpers' websocket logins still work, with a 401 for a
+# wrong password over TLS.
 #
 # Usage: test/httpd_origin/run.sh [kismet build dir]
 # Needs curl; uses ports $HTTPD_ORIGIN_TEST_PORT (2731 by default) and
@@ -99,8 +101,14 @@ ws() {
     local o=$1 s=$2; shift 2
     local h=()
     mapfile -t h < <(site "$o" "$s")
-    curl -s -o /dev/null -w '%{http_code}' -m 2 --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    curl -s -o "$WORK/body" -w '%{http_code}' -m 2 --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
         -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "${h[@]}" "$@"
+}
+
+# wsburst N ORIGIN SEC_FETCH_SITE [curl args...] URL: N websocket upgrades, counted as burst does
+wsburst() {
+    local n=$1; shift
+    for i in $(seq 1 "$n"); do ws "$@"; echo; done | sort | uniq -c | awk '{ printf "%s%sx%s", s, $2, $1; s = "," }'
 }
 
 # getc ORIGIN SEC_FETCH_SITE [curl args...] PATH: a GET, as a browser sends it
@@ -530,6 +538,68 @@ if start basic-lockout httpd.username=origintest httpd.password=origintest; then
     stop
 fi
 
+# An Authorization header without a Basic user:password doesn't hide a URI password: it is
+# checked and counted as if the header weren't there.  A Basic user:password wins over it.
+GOOD="user=origintest&password=origintest"
+if start other-creds httpd.username=origintest httpd.password=origintest; then
+    expect "stale Bearer token and the right URI password" 200 \
+        "$(code -H 'Authorization: Bearer stale' "$STATUS?$GOOD")"
+    expect "unknown scheme and the right URI password" 200 \
+        "$(code -H 'Authorization: Foo bar' "$STATUS?$GOOD")"
+    expect "Basic with no colon and the right URI password" 200 \
+        "$(code -H 'Authorization: Basic Zm9v' "$STATUS?$GOOD")"
+    expect "lowercase basic scheme and the right URI password" 200 \
+        "$(code -H 'Authorization: basic b3JpZ2ludGVzdDpvcmlnaW50ZXN0' "$STATUS?$GOOD")"
+    expect "wrong Basic user:password wins over the right URI password" 401 \
+        "$(code -u "$XU:$XP" "$STATUS?$GOOD")"
+    curl -s -o /dev/null -c "$WORK/jar7" -u $AUTH "$URL/session/check_login"
+    token=$(awk '$6 ~ /^KISMET/ { print $7 }' "$WORK/jar7" | head -1)
+    [ -n "$token" ] || { echo "FAIL $name: no session token"; fail=1; }
+    expect "10 valid Bearer tokens with wrong URI passwords" 200x10 \
+        "$(burst 10 - - -H "Authorization: Bearer $token" "$STATUS?user=$XU&password=$XP")"
+    expect "URI login not locked out by them" 200 "$(code "$STATUS?$GOOD")"
+    expect "10 stale Bearer tokens with wrong URI passwords" 401x10 \
+        "$(burst 10 - - -H 'Authorization: Bearer stale' "$STATUS?user=$XU&password=$XP")"
+    expect "URI login locked out by them" 429 "$(code "$STATUS?$GOOD")"
+    expect "stale Bearer and the right URI password, locked out" 429 \
+        "$(code -H 'Authorization: Bearer stale' "$STATUS?$GOOD")"
+    expect "basic login not locked out" 200 "$(login_code $AUTH)"
+    expect "cross-site stale Bearer and a URI password, state-changing route" 403 \
+        "$(getc $EVIL cross-site -H 'Authorization: Bearer stale' "$CLOSE?user=$XU&password=$XP")"
+    expect "LOGINLOCKOUT names the URI kind" 1 "$(alerts 'Refusing URI')"
+    stop
+fi
+
+# URI passwords on websockets, as remote capture helpers send them, have their own lockout:
+# a page's <img> URI passwords can't lock out the helpers, and the reverse
+WS=$URL/eventbus/events.ws
+if start ws-lockout httpd.username=origintest httpd.password=origintest; then
+    expect "10 wrong URI passwords with no Origin" 401x10 "$(burst 10 - - "$STATUS?user=$XU&password=$XP")"
+    expect "URI login locked out" 429 "$(code "$STATUS?$GOOD")"
+    expect "helper websocket URI login not locked out" 101 "$(ws $SELF - "$WS?$GOOD")"
+    expect "same-origin browser websocket URI login not locked out" 101 "$(ws $SELF same-origin "$WS?$GOOD")"
+    expect "no websocket lockout" 0 "$(alerts 'Refusing websocket')"
+    stop
+fi
+
+if start ws-lockout-2 httpd.username=origintest httpd.password=origintest; then
+    expect "10 wrong helper websocket URI passwords" 401x10 "$(wsburst 10 $SELF - "$WS?user=$XU&password=$XP")"
+    expect "helper websocket URI login locked out" 429 "$(ws $SELF - "$WS?$GOOD")"
+    expect "429 names the websocket kind" 1 "$(grep -c 'wrong websocket URI' "$WORK/body")"
+    expect "cross-site websocket from the locked out address, refused unchecked" 403 \
+        "$(ws $EVIL - "$WS?$GOOD")"
+    expect "URI login not locked out" 200 "$(code "$STATUS?$GOOD")"
+    expect "basic login not locked out" 200 "$(login_code $AUTH)"
+    expect "websocket with a session cookie not locked out" 101 \
+        "$(curl -s -o /dev/null -c "$WORK/jar8" -u $AUTH "$URL/session/check_login"; ws $SELF same-origin -b "$WORK/jar8" "$WS")"
+    expect "LOGINLOCKOUT names the websocket kind" 1 "$(alerts 'Refusing websocket URI (?user=&password=) web login')"
+    expect "no URI lockout" 0 "$(alerts 'Refusing URI')"
+    sleep 1
+    expect "lockout log line names the websocket kind" 1 \
+        "$(loglines '^ERROR: Refusing websocket URI (?user=&password=) web login passwords from')"
+    stop
+fi
+
 # Many refusals: one line per address a minute, 10 a minute in all, and the server keeps up
 if start xsite-flood httpd.username=origintest httpd.password=origintest; then
     t0=$(date +%s)
@@ -591,6 +661,19 @@ if start tls httpd.username=origintest httpd.password=origintest httpd.ssl.enabl
     expect "TLS GET, http Origin, URI password, ignored" 401 \
         "$(getc http://127.0.0.1 - -k -H 'Host: 127.0.0.1' "$SURL/system/status.json?user=origintest&password=origintest")"
     expect "TLS GET, same origin, URI password" 200 \
+        "$(getc $SURL same-origin -k "$SURL/system/status.json?user=origintest&password=origintest")"
+    # A helper with the wrong password hears that, not a cross-site refusal; it counts toward
+    # the websocket lockout, which it then sees
+    expect "TLS helper websocket, wrong URI password" 401 \
+        "$(ws http://127.0.0.1 - -k -H 'Host: 127.0.0.1' "$SURL/eventbus/events.ws?user=origintest&password=wrong")"
+    expect "401 is the login text" 1 "$(grep -c '<h1>401 Permission denied</h1>' "$WORK/body")"
+    expect "TLS helper-shaped websocket with Sec-Fetch-Site, wrong password" 403 \
+        "$(ws http://127.0.0.1 cross-site -k -H 'Host: 127.0.0.1' "$SURL/eventbus/events.ws?user=origintest&password=wrong")"
+    expect "9 more wrong TLS helper passwords" 401x9 \
+        "$(wsburst 9 http://127.0.0.1 - -k -H 'Host: 127.0.0.1' "$SURL/eventbus/events.ws?user=origintest&password=wrong")"
+    expect "TLS helper locked out" 429 \
+        "$(ws http://127.0.0.1 - -k -H 'Host: 127.0.0.1' "$SURL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "TLS same-origin URI password not locked out" 200 \
         "$(getc $SURL same-origin -k "$SURL/system/status.json?user=origintest&password=origintest")"
     stop
 fi

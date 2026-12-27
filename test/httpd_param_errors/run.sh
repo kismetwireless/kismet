@@ -7,8 +7,10 @@
 # state (409), and the class and packet filter routes against a bad MAC, a wrong-shape body, a
 # list with one bad entry and a bad phy name (400).  Refusals before a route runs send a status
 # too: a websocket handler's error, oversized headers (431, also in a burst) and a body over the
-# limit (413, also for 2 MB bodies sent whole, chunked or with a Content-Length).  The by-bssid
-# and legacy UI pcapng download URLs answer.
+# limit (413, also for 2 MB bodies sent whole, chunked or with a Content-Length), and requests
+# the HTTP parser can't read (a fixed-text 400 that never echoes the request, also in a burst
+# and as the second request on a connection; a request cut off or stalled mid-headers gets no
+# reply).  The by-bssid and legacy UI pcapng download URLs answer.
 #
 # Usage: test/httpd_param_errors/run.sh [kismet build dir]
 # SURVEY=1 also prints one line per request: route, value, status, Content-Type, body size.
@@ -390,6 +392,141 @@ else
     echo "FAIL burst of oversized headers: $n_431 of $n_burst got 431: $(sort "$WORK"/burst.* | uniq -c | tr -s ' \n' ' ')"; fail=1
 fi
 expect "after the burst" 200 "" "$URL/system/status.json"
+
+# Requests the HTTP parser can't read: each gets the fixed 400, with none of the request in
+# it; a burst of them too; a request cut off or stalled mid-headers is closed with no reply
+python3 -I - "$PORT" "$AUTH" <<'EOF' || fail=1
+import base64, re, socket, sys, threading, time
+
+port = int(sys.argv[1])
+auth = "Basic " + base64.b64encode(sys.argv[2].encode()).decode()
+MARK = b"kq7mark"
+BODY = (b"<html><head><title>400 Bad request</title></head><body><h1>400 Bad request</h1><br>"
+        b"<p>The server could not read the request.</p></body></html>\n")
+fails = 0
+
+def report(ok, label, detail=""):
+    global fails
+    if ok:
+        print("ok   malformed: %s" % label)
+    else:
+        print("FAIL malformed: %s: %s" % (label, detail))
+        fails += 1
+
+def exchange(data, timeout=5, shut=False, wait=0):
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    got = b""
+    try:
+        s.sendall(data)
+        if shut:
+            s.shutdown(socket.SHUT_WR)
+        if wait:
+            time.sleep(wait)
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            got += d
+    except (socket.timeout, ConnectionResetError):
+        pass
+    finally:
+        s.close()
+    return got
+
+def parse(reply):
+    head, sep, body = reply.partition(b"\r\n\r\n")
+    if not sep:
+        return None
+    lines = head.split(b"\r\n")
+    hdrs = {}
+    for l in lines[1:]:
+        k, _, v = l.partition(b":")
+        hdrs[k.strip().lower()] = v.strip()
+    return lines[0], hdrs, body
+
+def check_400(label, req, version=b"HTTP/1.1"):
+    reply = exchange(req)
+    p = parse(reply)
+    if p is None:
+        report(False, label, "no reply (%d bytes)" % len(reply))
+        return
+    status, hdrs, body = p
+    problems = []
+    if status != version + b" 400 Bad Request":
+        problems.append("status %r" % status[:64])
+    if hdrs.get(b"connection", b"").lower() != b"close":
+        problems.append("no Connection: close")
+    if not hdrs.get(b"content-type", b"").startswith(b"text/html"):
+        problems.append("Content-Type %r" % hdrs.get(b"content-type", b"")[:64])
+    if hdrs.get(b"content-length") != str(len(BODY)).encode():
+        problems.append("Content-Length %r" % hdrs.get(b"content-length"))
+    if body != BODY:
+        problems.append("body %r" % body[:80])
+    if MARK in reply:
+        problems.append("the reply echoes the request")
+    try:
+        reply.decode("ascii", "strict")
+    except UnicodeDecodeError:
+        problems.append("non-ASCII reply")
+    report(not problems, label, "; ".join(problems))
+
+H = b"Host: 127.0.0.1\r\nX-Mark: " + MARK + b"\r\n"
+cases = [
+    ("bad method", b"G\x01T /" + MARK + b" HTTP/1.1\r\n" + H + b"\r\n"),
+    ("bad target", b"GET /" + MARK + b"\x01 HTTP/1.1\r\n" + H + b"\r\n"),
+    ("bad version", b"GET /" + MARK + b" HTTP/9\r\n" + H + b"\r\n"),
+    ("bad field name", b"GET / HTTP/1.1\r\n" + H + b"Bad@" + MARK + b"\x01: v\r\n\r\n"),
+    ("control char in a field value", b"GET / HTTP/1.1\r\n" + H + b"X-Val: " + MARK + b"\x01\r\n\r\n"),
+    ("bare LF line endings", b"GET /" + MARK + b" HTTP/1.1\nHost: 127.0.0.1\n\n"),
+    ("bad Content-Length", b"POST /system/status.json HTTP/1.1\r\n" + H + b"Content-Length: " + MARK + b"\r\n\r\n"),
+    ("two different Content-Lengths", b"POST /system/status.json HTTP/1.1\r\n" + H +
+        b"Content-Length: 1\r\nContent-Length: 2\r\n\r\nxx"),
+    ("bad Transfer-Encoding", b"POST /system/status.json HTTP/1.1\r\n" + H +
+        b"Transfer-Encoding: chunked, " + MARK + b"\r\n\r\n"),
+    ("bad chunk size", b"POST /system/status.json HTTP/1.1\r\n" + H +
+        b"Transfer-Encoding: chunked\r\n\r\n" + MARK + b"\r\n"),
+    ("bad chunk with a login", b"POST /devices/last-time/0/devices.json HTTP/1.1\r\n" + H +
+        b"Authorization: " + auth.encode() + b"\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\nzz" + MARK + b"\r\n"),
+]
+for label, req in cases:
+    check_400(label, req)
+
+check_400("HTTP/1.0 request with a bad field value", b"GET / HTTP/1.0\r\nX-Val: " + MARK + b"\x01\r\n\r\n",
+          version=b"HTTP/1.0")
+
+# A good request, then a malformed one on the same connection
+reply = exchange(b"GET /session/check_setup_ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                 b"G\x01T /" + MARK + b" HTTP/1.1\r\n" + H + b"\r\n")
+codes = re.findall(rb"(?:^|\r\n)HTTP/1\.1 (\d{3}) ", reply)
+report(codes == [b"200", b"400"] and reply.endswith(BODY) and MARK not in reply,
+       "keep-alive second request malformed", "codes %r" % codes)
+
+# A burst, all answered
+results = []
+def one(i):
+    r = exchange(cases[i % len(cases)][1], timeout=10)
+    p = parse(r)
+    results.append(p is not None and p[0] == b"HTTP/1.1 400 Bad Request" and p[2] == BODY)
+threads = [threading.Thread(target=one, args=(i,)) for i in range(40)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+report(results.count(True) == 40, "burst of 40 malformed requests", "%d of 40 answered 400" % results.count(True))
+
+# Cut off mid-headers, then closed: partial_message, no reply
+r = exchange(b"GET /" + MARK + b" HTTP/1.1\r\nHo", shut=True)
+report(r == b"", "request cut off, then closed", "%d bytes: %r" % (len(r), r[:64]))
+
+# Stalled mid-headers past the 10 s first-request timeout: no reply
+t0 = time.monotonic()
+r = exchange(b"GET /" + MARK + b" HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Sta", timeout=20)
+dt = time.monotonic() - t0
+report(r == b"" and 8 <= dt < 19, "headers stalled past the timeout", "%d bytes after %.1f s: %r" % (len(r), dt, r[:64]))
+
+sys.exit(1 if fails else 0)
+EOF
+expect "after the malformed requests" 200 "" "$URL/system/status.json"
 
 # Every parameterized route, with a short and an overlong malformed value: never a 500,
 # never the value echoed

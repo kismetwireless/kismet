@@ -21,12 +21,14 @@
 
 #include "config.h"
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <map>
 #include <optional>
 #include <set>
 #include <stddef.h>
+#include <stdint.h>
 #include <string>
 #include <utility>
 
@@ -141,6 +143,40 @@ protected:
 
     // Makes room for one more address
     void evict(clock::time_point now);
+};
+
+// Where a web login password came from; each kind is counted and locked out apart.  websocket
+// is a URI password on a websocket upgrade, as remote capture helpers send.
+enum class login_password_kind : uint8_t { basic, uri, websocket };
+
+// One login_failure_limit per login_password_kind, all with the same settings.
+//
+// Not thread safe; the owner holds a lock around every call.
+class login_failure_limits {
+public:
+    // websocket must stay the last kind
+    static constexpr size_t kinds = static_cast<size_t>(login_password_kind::websocket) + 1;
+
+    login_failure_limits() = default;
+
+    login_failure_limits(const login_failure_limits&) = delete;
+    login_failure_limits& operator=(const login_failure_limits&) = delete;
+
+    void configure(const login_failure_limit::settings& s) {
+        for (auto& l : limits_)
+            l.configure(s);
+    }
+
+    login_failure_limit& operator[](login_password_kind kind) {
+        return limits_[static_cast<size_t>(kind)];
+    }
+
+    const login_failure_limit& operator[](login_password_kind kind) const {
+        return limits_[static_cast<size_t>(kind)];
+    }
+
+protected:
+    std::array<login_failure_limit, kinds> limits_;
 };
 
 // Rate limits the log line for web login passwords refused unchecked because another site

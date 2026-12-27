@@ -98,9 +98,16 @@ bool kis_net_beast_httpd::compare_admin_login(const std::string& username, const
 }
 
 std::string_view kis_net_beast_httpd::password_kind_text(password_kind kind) {
-    if (kind == password_kind::basic)
-        return "Basic auth";
-    return "URI (?user=&password=)";
+    switch (kind) {
+        case password_kind::basic:
+            return "Basic auth";
+        case password_kind::uri:
+            return "URI (?user=&password=)";
+        case password_kind::websocket:
+            return "websocket URI (?user=&password=)";
+    }
+
+    return "unknown";
 }
 
 kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(const std::string& addr,
@@ -121,7 +128,7 @@ kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(co
         // setup in between can't be guessed outside the limit
         kis_lock_guard<kis_mutex> alk(admin_login_mutex, "httpd check_password_login admin");
 
-        auto& limit = login_limit(kind);
+        auto& limit = login_limits_[kind];
 
         // With no login set there's nothing to guess, and first-run setup stays open (ACCESS-006)
         if (admin_password.empty() || !limit.enabled())

@@ -7,7 +7,9 @@
  *  - is_media_type agrees with a plain lowercase compare of the trimmed type;
  *  - collapse_slashes gives what the regex it replaced did;
  *  - classify_site, with the input split into Origin and Host, agrees with same_origin, which
- *    is symmetric.
+ *    is symmetric;
+ *  - basic_auth, on the input and on "Basic " and the input, gives what check_login's inline
+ *    parse did, never a user with a colon, and no more bytes than the base64 text carries.
  *
  * Built without KIS_UNIT_FUZZ it runs seeded random inputs instead, for the normal, asan
  * and ubsan flavors.
@@ -19,12 +21,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <random>
 #include <regex>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "base64.h"
 #include "kis_net_httpd_decode.h"
 
 namespace {
@@ -159,6 +163,37 @@ void check_site(std::string_view in) {
     }
 }
 
+// The Basic auth parse as check_login did it inline before basic_auth
+std::optional<kis_httpd_decode::basic_credentials> ref_basic_auth(std::string_view v) {
+    auto sp = v.find_first_of(" ");
+    if (sp == std::string_view::npos || v.substr(0, sp) != "Basic")
+        return std::nullopt;
+
+    auto auth_data = base64::decode(static_cast<std::string>(v.substr(sp + 1, v.length())));
+    auto cp = auth_data.find_first_of(":");
+    if (cp == std::string::npos)
+        return std::nullopt;
+
+    return kis_httpd_decode::basic_credentials{auth_data.substr(0, cp), auth_data.substr(cp + 1, auth_data.length())};
+}
+
+void check_basic_auth(std::string_view in) {
+    const auto got = kis_httpd_decode::basic_auth(in);
+    const auto ref = ref_basic_auth(in);
+
+    if (got.has_value() != ref.has_value())
+        fail("basic auth found", in);
+    if (!got.has_value())
+        return;
+    if (got->user != ref->user || got->password != ref->password)
+        fail("basic auth against the inline parse", in);
+    if (!in.starts_with("Basic ") || got->user.find(':') != std::string::npos)
+        fail("basic auth shape", in);
+    // Never more than the base64 text carries
+    if (got->user.size() + got->password.size() + 1 > (in.size() - 6) * 3 / 4 + 1)
+        fail("basic auth length", in);
+}
+
 void run(const uint8_t *data, size_t size) {
     if (size < 1)
         return;
@@ -189,6 +224,10 @@ void run(const uint8_t *data, size_t size) {
         fail("collapse slashes", in);
 
     check_site(in);
+
+    // As sent, and as a Basic value, so most inputs reach the decode
+    check_basic_auth(in);
+    check_basic_auth("Basic " + std::string(in));
 }
 
 }
@@ -209,7 +248,7 @@ int main(int argc, char **argv) {
     static const char *types[] = {"application/json", "application/x-www-form-urlencoded",
         " Application/JSON ;charset=UTF-8", "application/x-www-form-urlencoded;charset=UTF-8",
         "http://127.0.0.1:2501", "HTTPS://a.example\na.example:443", "http://[::1]:80\n[::1]",
-        "null", "http://a:80\na"};
+        "null", "http://a:80\na", "Basic dTpw", "Basic Zm9v", "Basic OnA=", "Bearer x", "Basic "};
     constexpr size_t n_types = sizeof(types) / sizeof(types[0]);
 
     for (unsigned i = 0; i < runs; i++) {

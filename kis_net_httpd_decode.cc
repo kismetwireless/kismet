@@ -21,6 +21,7 @@
 #include <cctype>
 #include <utility>
 
+#include "base64.h"
 #include "kis_net_httpd_decode.h"
 
 namespace {
@@ -309,6 +310,21 @@ std::string kis_httpd_decode::collapse_slashes(std::string_view path) {
     }
 
     return ret;
+}
+
+std::optional<kis_httpd_decode::basic_credentials> kis_httpd_decode::basic_auth(std::string_view authorization) {
+    const auto sp = authorization.find(' ');
+
+    if (sp == std::string_view::npos || authorization.substr(0, sp) != "Basic")
+        return std::nullopt;
+
+    const auto decoded = base64::decode(authorization.substr(sp + 1));
+
+    const auto cp = decoded.find(':');
+    if (cp == std::string::npos)
+        return std::nullopt;
+
+    return basic_credentials{decoded.substr(0, cp), decoded.substr(cp + 1)};
 }
 
 bool kis_httpd_decode::is_media_type(std::string_view content_type, std::string_view media_type) {

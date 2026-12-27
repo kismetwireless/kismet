@@ -198,8 +198,9 @@ public:
 
     // Where a web login password came from.  Each kind has its own per-address lockout: on
     // plain HTTP a page's <img> or navigation sends a URI password with no Origin or
-    // Sec-Fetch-Site, so it can't be told from curl, and must not lock out the UI's Basic login.
-    enum class password_kind : uint8_t { basic, uri };
+    // Sec-Fetch-Site, so it can't be told from curl, and must not lock out the UI's Basic login
+    // or the remote capture helpers' websocket logins.
+    using password_kind = login_password_kind;
     static std::string_view password_kind_text(password_kind kind);
 
     // A web login password from a client address, with failures limited per address and kind
@@ -415,11 +416,7 @@ protected:
     // admin_login_mutex; held across the check so parallel guesses from one address can't
     // all slip in before its lockout starts.  Never held across I/O, logging or alerts.
     kis_mutex login_limit_mutex;
-    login_failure_limit basic_login_limit_;
-    login_failure_limit uri_login_limit_;
-    login_failure_limit& login_limit(password_kind kind) {
-        return kind == password_kind::basic ? basic_login_limit_ : uri_login_limit_;
-    }
+    login_failure_limits login_limits_;
     // Lockouts logged in the current minute, and those over the cap not logged
     static constexpr unsigned int login_lockout_logs_per_min = 10;
     std::chrono::steady_clock::time_point login_lockout_log_minute_{};
@@ -675,6 +672,9 @@ protected:
     std::optional<kis_net_beast_httpd::password_kind> password_kind_;
     // Set when the password was left unchecked because another site sent it
     bool cross_site_password_{false};
+    // Set when a remote capture helper's websocket over TLS was let through for its password
+    // to be checked (check_password_site)
+    bool tls_helper_password_{false};
 
     // A browser attaches the cookie and cached basic auth to requests from any site; the
     // others only a client that holds the credential can send
@@ -709,6 +709,10 @@ protected:
     // a refused request gets the reply instead of a reset; returns false
     bool close_and_drain();
 
+    // After a failed request read: a 400, 431 or 413 for the client's own mistakes, sent as
+    // close_with_error with drain, else a quiet close (read_error_reply_for)
+    bool close_after_read_error(const boost::beast::error_code& ec);
+
     // A websocket handler that refused the request before taking the stream: its status and
     // error text as a plain HTTP reply, then the close; returns do_close()
     bool close_with_handler_error();
@@ -722,11 +726,13 @@ protected:
     // port), and that site isn't httpd.cors.allowed_origin
     [[nodiscard]] bool foreign_site(const boost::beast::http::request<boost::beast::http::string_body>& hdr) const;
 
-    // Whether a password of kind is left unchecked because another site sent it: any
-    // foreign_site request but a remote capture helper's websocket over TLS with a URI
-    // password (helper_websocket_origin, and no Sec-Fetch-Site).  start() then refuses the
-    // request, or for a read-only GET or HEAD goes on without a login.
-    [[nodiscard]] bool refuse_cross_site_password(
+    // Whether a password of kind is checked: refused (left unchecked because another site
+    // sent it) for any foreign_site request but a remote capture helper's websocket over TLS
+    // with a URI password (helper_websocket_origin, and no Sec-Fetch-Site), which is
+    // tls_helper.  For refused, start() then refuses the request, or for a read-only GET or
+    // HEAD goes on without a login; for tls_helper a wrong password gets a 401.
+    enum class password_site : uint8_t { checked, refused, tls_helper };
+    [[nodiscard]] password_site check_password_site(
             const boost::beast::http::request<boost::beast::http::string_body>& hdr,
             kis_net_beast_httpd::password_kind kind) const;
 

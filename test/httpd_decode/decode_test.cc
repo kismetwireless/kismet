@@ -1,13 +1,14 @@
 /* Tests for the web server's request decoding: percent decoding, query and form variables,
  * cookies, the limits on how many of each a request may carry, collapsing slashes in the
- * path (against the regex it replaced), Content-Type matching, request sites and the remote
- * capture helper's websocket Origin.
+ * path (against the regex it replaced), Content-Type matching, request sites, the remote
+ * capture helper's websocket Origin and Basic Authorization values.
  *
  *   make test/httpd_decode/decode_test && test/httpd_decode/decode_test
  */
 
 #include "config.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <random>
 #include <regex>
@@ -387,7 +388,63 @@ static void test_helper_websocket_origin() {
     CHECK(!helper_websocket_origin("http://h\r\nX: y", "h\r\nX: y"));
 }
 
+static bool basic_is(std::string_view authorization, std::string_view user, std::string_view password) {
+    const auto b = basic_auth(authorization);
+    return b.has_value() && b->user == user && b->password == password;
+}
+
+static void test_basic_auth() {
+    CHECK(basic_is("Basic dTpw", "u", "p"));
+    CHECK(basic_is("Basic b3JpZ2ludGVzdDpvcmlnaW50ZXN0", "origintest", "origintest"));
+    CHECK(basic_is("Basic OnA=", "", "p"));
+    CHECK(basic_is("Basic dTo=", "u", ""));
+    CHECK(basic_is("Basic Og==", "", ""));
+    // Split at the first colon
+    CHECK(basic_is("Basic dTpwOnE=", "u", "p:q"));
+    CHECK(basic_is("Basic dQB4OnAAcQ==", std::string_view("u\0x", 3), std::string_view("p\0q", 3)));
+    CHECK(basic_is("Basic //46AQ==", "\xff\xfe", "\x01"));
+    // Decoding stops at the first character outside the alphabet, as it did inline
+    CHECK(basic_is("Basic dTpw garbage", "u", "p"));
+    CHECK(basic_is("Basic dTpw\r\n", "u", "p"));
+
+    // No colon, nothing decoded, or not Basic: nullopt, so the URI password is checked
+    CHECK(!basic_auth("Basic Zm9v").has_value());
+    CHECK(!basic_auth("Basic ").has_value());
+    CHECK(!basic_auth("Basic").has_value());
+    CHECK(!basic_auth("BasicdTpw").has_value());
+    CHECK(!basic_auth("Basic !!!!").has_value());
+    CHECK(!basic_auth("Basic  dTpw").has_value());
+    CHECK(!basic_auth("basic dTpw").has_value());
+    CHECK(!basic_auth("BASIC dTpw").has_value());
+    CHECK(!basic_auth(" Basic dTpw").has_value());
+    CHECK(!basic_auth("Basic\tdTpw").has_value());
+    CHECK(!basic_auth("Bearer dTpw").has_value());
+    CHECK(!basic_auth("Bearer x").has_value());
+    CHECK(!basic_auth("Foo bar").has_value());
+    CHECK(!basic_auth("").has_value());
+    CHECK(!basic_auth(" ").has_value());
+    CHECK(!basic_auth(std::string_view("Basic\0dTpw", 10)).has_value());
+
+    // The 8 KB header limit bounds it in the server; a long value still decodes whole
+    const std::string user(3000, 'a');
+    const std::string pass(2999, 'b');
+    std::string raw = user + ":" + pass;
+    static constexpr char alpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string enc;
+    for (size_t i = 0; i + 2 < raw.size(); i += 3) {
+        const uint32_t v = (static_cast<uint8_t>(raw[i]) << 16) | (static_cast<uint8_t>(raw[i + 1]) << 8) |
+            static_cast<uint8_t>(raw[i + 2]);
+        enc += alpha[(v >> 18) & 0x3f];
+        enc += alpha[(v >> 12) & 0x3f];
+        enc += alpha[(v >> 6) & 0x3f];
+        enc += alpha[v & 0x3f];
+    }
+    CHECK(raw.size() % 3 == 0);
+    CHECK(basic_is("Basic " + enc, user, pass));
+}
+
 int main() {
+    test_basic_auth();
     test_classify_site();
     test_same_origin();
     test_helper_websocket_origin();
