@@ -1,7 +1,8 @@
 /* The class and packet MAC filter request checks: a set or remove body of the wrong shape, a
  * bad MAC or a value that isn't a JSON boolean is a kis_net_web_request_error (a 400) whose
  * text never carries the input, and every entry is checked before the caller applies any; phy
- * and block names are checked the same way.
+ * and block names are checked the same way.  A lone '*' is the phy-wide entry, which address
+ * entries override and which overrides the default; set_default takes only its known words.
  *
  *   tools/unit.sh <tree> test/mac_filter_request/request_test.cc macaddr.cc --set util
  */
@@ -163,6 +164,117 @@ void phy_names() {
     }
 }
 
+void phy_wide() {
+    // A lone '*' is the phy-wide entry, in a set and a remove
+    const auto set = mac_filter_set_entries(body({{"*", true}, {"02:00:00:00:4e:01", false}}));
+    check(set.size() == 2 && mac_filter_is_phy_wide(set[0].first) && set[0].second &&
+            !mac_filter_is_phy_wide(set[1].first), "set: '*' is phy-wide");
+    const auto rm = mac_filter_remove_entries(body(nlohmann::json::array({"*"})));
+    check(rm.size() == 1 && mac_filter_is_phy_wide(rm[0]), "remove: '*' is phy-wide");
+
+    // Anything else with a '*' follows the mask rules
+    for (const auto& bad : {std::string{"**"}, std::string{" *"}, std::string{"* "}, std::string{"*:"},
+            std::string{"*/"}, std::string{"*FF"}, std::string{"*\x00", 2}, std::string{"\xe2\x88\x97"}}) {
+        auto j = body(nlohmann::json::object());
+        j["filter"][bad] = true;
+        expect_error([&j] { mac_filter_set_entries(j); }, mac_filter_invalid_mac_error,
+                "set: bad '*' key '" + bad + "'");
+        expect_error([&bad] { mac_filter_remove_entries(body(nlohmann::json::array({bad}))); },
+                mac_filter_invalid_mac_error, "remove: bad '*' key '" + bad + "'");
+    }
+
+    // No parsed address, masked or not, is phy-wide
+    for (const auto *m : {"02:00:00:00:4e:01", "02:00:00:00:00:00/FE:00:00:00:00:00", "00:00:00:00:00:00",
+            "02:00:00:00:00:00*FF:00:00:00:00:00"})
+        check(!mac_filter_is_phy_wide(mac_filter_parse_mac(m)), std::string("not phy-wide: ") + m);
+    check(!mac_filter_is_phy_wide(mac_addr{"02:00:00:00:00:00/00:00:00:00:00:00"}), "error mask not phy-wide");
+
+    // The config form: '*' alone, anything else as mac_addr reads it
+    check(mac_filter_is_phy_wide(mac_filter_config_mac("*")) && !mac_filter_config_mac("*").error(), "config '*'");
+    for (const auto& bad : {std::string{"**"}, std::string{" *"}, std::string{"* "}, std::string{"*:"},
+            std::string{"*FF"}, std::string{"*/"}, std::string{"*\x00", 2}, std::string{"\xe2\x88\x97"},
+            std::string{"02:00:00:00:00:00**FF:FF:FF"}, std::string{"02:00:00:00:00:00/FF:FF*FF"},
+            std::string{"0g:00:00:00:00:00"}, std::string{""}})
+        check(mac_filter_config_mac(bad).error(), "config bad form '" + bad + "'");
+    const auto cs = mac_filter_config_mac("02:00:00:00:00:00*FF:FF:FF:00:00:00");
+    check(!cs.error() && cs.maskbits == 24 && !mac_filter_is_phy_wide(cs), "config '*' mask MAC");
+    const auto cm = mac_filter_config_mac("02:00:00:00:00:00/FF:FF:FF:00:00:00");
+    check(!cm.error() && cm.maskbits == 24 && !mac_filter_is_phy_wide(cm), "config masked MAC");
+}
+
+void entries() {
+    const mac_addr a{"02:00:00:00:4e:01"};
+    const mac_addr b{"02:00:00:00:4e:02"};
+    const auto masked = mac_filter_parse_mac("06:00:00:00:00:00/FF:FF:FF:00:00:00");
+    const mac_addr in_mask{"06:00:00:00:00:07"};
+    const auto wide = mac_filter_phy_wide_mac();
+
+    mac_filter_entries e;
+    check(!e.verdict(a, false) && e.verdict(a, true), "entries: empty takes the default");
+
+    // '*' block with one address passed: only that address passes, whatever the default
+    e.set({{wide, true}, {a, false}});
+    check(e.macs.size() == 1 && e.phy_wide == true, "entries: '*' kept apart from the addresses");
+    for (const bool dfl : {false, true}) {
+        check(!e.verdict(a, dfl), "entries: exact entry wins over '*'");
+        check(e.verdict(b, dfl), "entries: '*' over the default");
+    }
+
+    // Masked entries win over '*' too
+    e.set({{masked, false}});
+    check(!e.verdict(in_mask, true), "entries: masked entry wins over '*'");
+    check(e.verdict(b, false), "entries: '*' still applies outside the mask");
+
+    // '*' pass with a block default; changing it in place
+    e.set({{wide, false}});
+    check(!e.verdict(b, true) && e.phy_wide == false, "entries: '*' pass over a block default");
+
+    // Removing '*' falls back to the default, and leaves the addresses
+    e.remove({wide});
+    check(!e.phy_wide && e.verdict(b, true) && !e.verdict(b, false) && !e.verdict(a, true),
+            "entries: removed '*' falls back to the default");
+    e.remove({wide});
+    check(!e.phy_wide && e.macs.size() == 2, "entries: removing '*' twice");
+
+    // Merging a cache: entries already present win, '*' included
+    mac_filter_entries cached;
+    cached.set({{wide, true}, {a, true}, {b, true}});
+    mac_filter_entries known;
+    known.set({{wide, false}, {a, false}});
+    known.merge(cached);
+    check(known.phy_wide == false && !known.verdict(a, true) && known.verdict(b, false), "entries: merge keeps known");
+    mac_filter_entries fresh;
+    fresh.merge(cached);
+    check(fresh.phy_wide == true && fresh.macs.size() == 2, "entries: merge into empty");
+}
+
+void defaults() {
+    for (const auto *w : {"1", "true", "t", "reject", "deny", "filter", "block", "BLOCK", "True", "Deny"})
+        check(mac_filter_default_from(w) == true, std::string("default blocks: ") + w);
+
+    for (const auto *w : {"0", "false", "f", "pass", "allow", "accept", "PASS", "Allow"})
+        check(mac_filter_default_from(w) == false, std::string("default passes: ") + w);
+
+    for (const auto& bad : {std::string{""}, std::string{"kq7bogus"}, std::string{"blok"}, std::string{"block "},
+            std::string{" pass"}, std::string{"pass\n"}, std::string{"block\x00", 6}, std::string{"2"},
+            std::string{"yes"}, std::string{"no"}, std::string{"passes"}, std::string(4000, 'b'),
+            std::string{"\xc3\x9f"}}) {
+        check(!mac_filter_default_from(bad).has_value(), "default refused: '" + bad.substr(0, 12) + "'");
+        expect_error([&bad] { mac_filter_parse_default(nlohmann::json{{"default", bad}}); },
+                mac_filter_unknown_default_error, "set_default refused", "kq7");
+    }
+
+    // Missing or not a string
+    for (const auto& j : {nlohmann::json(), nlohmann::json::object(), nlohmann::json{{"default", true}},
+            nlohmann::json{{"default", 1}}, nlohmann::json{{"default", nullptr}}, nlohmann::json{{"dflt", "pass"}},
+            nlohmann::json::array({"block"}), nlohmann::json("block")}) {
+        expect_error([&j] { mac_filter_parse_default(j); }, "'default' must be a string", "set_default " + j.dump());
+    }
+
+    check(mac_filter_parse_default(nlohmann::json{{"default", "block"}}), "set_default block");
+    check(!mac_filter_parse_default(nlohmann::json{{"default", "pass"}}), "set_default pass");
+}
+
 void blocks() {
     check(mac_filter_block_from("source") == mac_filter_block::source, "block source");
     check(mac_filter_block_from("destination") == mac_filter_block::destination, "block destination");
@@ -178,6 +290,12 @@ void blocks() {
     }
 
     check(mac_filter_blocks.size() == 5, "five blocks");
+
+    for (size_t i = 0; i < mac_filter_blocks.size(); i++) {
+        const auto b = mac_filter_blocks[i];
+        check(mac_filter_block_index(b) == i, "block index");
+        check(mac_filter_block_from(mac_filter_block_name(b)) == b, std::string("block name ") + mac_filter_block_name(b));
+    }
 }
 
 }
@@ -188,6 +306,9 @@ int main() {
     remove_entries();
     phy_names();
     blocks();
+    phy_wide();
+    entries();
+    defaults();
 
     if (failures != 0) {
         fprintf(stderr, "mac_filter request_test: %d failures\n", failures);

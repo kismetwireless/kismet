@@ -21,8 +21,11 @@
 
 #include "config.h"
 
+#include <array>
 #include <compare>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <tuple>
 #include <sys/time.h>
@@ -87,29 +90,29 @@ public:
         generate_time_uuid(in_node);
     }
 
+    // Exactly 8-4-4-4-12 hex digits; anything else, trailing bytes included, is an error with
+    // every field zero
     void from_string(const std::string& in) {
-        error = 0;
         time_low = 0;
         time_mid = 0;
         time_hi = 0;
         clock_seq = 0;
         node = 0;
-        hash = 0;
+        error = 1;
 
-        uint8_t node_f[6];
+        if (const auto f = parse_fields(in)) {
+            time_low = static_cast<uint32_t>((*f)[0]);
+            time_mid = static_cast<uint16_t>((*f)[1]);
+            time_hi = static_cast<uint16_t>((*f)[2]);
+            clock_seq = static_cast<uint16_t>((*f)[3]);
 
-        if (sscanf(in.c_str(), "%08x-%04hx-%04hx-%04hx-%02hhx%02hhx%02hhx%02hhx%02hhx%02hhx",
-                    &time_low, &time_mid, &time_hi, &clock_seq,
-                    &node_f[0], &node_f[1], &node_f[2], &node_f[3], &node_f[4], &node_f[5]) != 10)
-            error = 1;
+            // The first node byte is the low byte of node
+            for (unsigned int i = 0; i < 6; i++)
+                node |= (((*f)[4] >> (8 * (5 - i))) & 0xFF) << (8 * i);
 
-        node =
-            ((uint64_t) node_f[5] << 40) |
-            ((uint64_t) node_f[4] << 32) |
-            ((uint64_t) node_f[3] << 24) |
-            ((uint64_t) node_f[2] << 16) |
-            ((uint64_t) node_f[1] << 8) |
-            ((uint64_t) node_f[0]);
+            error = 0;
+        }
+
         hash = gen_hash();
     }
 
@@ -243,6 +246,45 @@ protected:
         return std::hash<std::string>{}(as_string());
     }
 
+    static constexpr int hex_value(char c) {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    }
+
+    // The five hex fields of an 8-4-4-4-12 UUID, or nullopt
+    static constexpr std::optional<std::array<uint64_t, 5>> parse_fields(std::string_view in) {
+        constexpr size_t text_len = 36;
+
+        if (in.size() != text_len)
+            return std::nullopt;
+
+        std::array<uint64_t, 5> fields{};
+        size_t field = 0;
+
+        for (size_t i = 0; i < text_len; i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (in[i] != '-')
+                    return std::nullopt;
+                field++;
+                continue;
+            }
+
+            const auto v = hex_value(in[i]);
+
+            if (v < 0)
+                return std::nullopt;
+
+            fields[field] = (fields[field] << 4) | static_cast<uint64_t>(v);
+        }
+
+        return fields;
+    }
+
     void get_random_bytes(void *buf, int nbytes) {
         int i, r;
         unsigned char *cp = (unsigned char *) buf;
@@ -278,22 +320,22 @@ protected:
             uint16_t *in_clock_seq) {
         static int adjustment = 0;
         static struct timeval last = {0, 0};
-        static uint16_t	clock_seq;
+        static uint16_t	last_clock_seq;
         struct timeval tv;
         unsigned long long clock_reg;
 
 try_again:
         gettimeofday(&tv, 0);
         if ((last.tv_sec == 0) && (last.tv_usec == 0)) {
-            get_random_bytes(&clock_seq, sizeof(clock_seq));
-            clock_seq &= 0x3FFF;
+            get_random_bytes(&last_clock_seq, sizeof(last_clock_seq));
+            last_clock_seq &= 0x3FFF;
             last = tv;
             last.tv_sec--;
         }
         if ((tv.tv_sec < last.tv_sec) ||
                 ((tv.tv_sec == last.tv_sec) &&
                  (tv.tv_usec < last.tv_usec))) {
-            clock_seq = (clock_seq+1) & 0x3FFF;
+            last_clock_seq = (last_clock_seq+1) & 0x3FFF;
             adjustment = 0;
             last = tv;
         } else if ((tv.tv_sec == last.tv_sec) &&
@@ -312,7 +354,7 @@ try_again:
 
         *in_clock_high = clock_reg >> 32;
         *in_clock_low = (uint32_t) clock_reg;
-        *in_clock_seq = clock_seq;
+        *in_clock_seq = last_clock_seq;
         return 0;
     }
 

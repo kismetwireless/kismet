@@ -1,14 +1,20 @@
 # Sets and removes class and packet filter MACs through the REST API and reads every filter
 # back after each change, in each serializer, checking that the server stays up and that the
-# output strict-parses to exactly the entries set.  A set or remove with one bad entry must be
-# a 400 that changes nothing.  Then sets, removes, toggles the packet filter defaults and reads
-# from several threads at once while a pcapfile source replays data frames through the
-# filters.  Run by run.sh; synthetic, locally administered MACs only.
+# output strict-parses to exactly the entries set, the phy-wide '*' entries (from the config
+# and over REST) included.  A set or remove with one bad entry, and a set_default with an
+# unknown value, must be a 400 that changes nothing.  Then sets, removes, toggles the packet
+# filter defaults and reads from several threads at once while a pcapfile source replays data
+# frames, counting the packets the source received.  Last, a second pcapfile replay through a
+# kismetdb packet filter that blocks the phy with '*' and passes one address must log only that
+# address.  Run by run.sh; synthetic, locally administered MACs only.
 #
-# Usage: python3 -I check.py URL USER PASSWORD PCAP
+# Usage: python3 -I check.py URL USER PASSWORD PCAP STARPCAP LOGDIR
 
 import base64
+import glob
 import json
+import os
+import sqlite3
 import sys
 import threading
 import time
@@ -16,13 +22,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-URL, USER, PASSWORD, PCAP = sys.argv[1:5]
+URL, USER, PASSWORD, PCAP, STAR_PCAP, LOGDIR = sys.argv[1:7]
 AUTH = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
 PHYS = ["IEEE802.11", "testphy"]
 BLOCKS = ["source", "destination", "network", "other", "any"]
 SERIALIZERS = ["json", "prettyjson", "ekjson", "itjson", "tjson"]
 MASKED = ("06:00:00:00:00:00/FF:FF:FF:00:00:00", "06:00:00:00:00:00")
 MASKED_STAR = ("0A:00:00:00:00:00*FF:FF:00:00:00:00", "0A:00:00:00:00:00")
+WIDE = "*"
+# The '*' lines run.sh puts in the config: (filter id, phy, block, value)
+CONFIG_WIDE = [("kismetdb_devices", "cfgphy", None, 0), ("kismetdb_packets", "cfgphy", "any", 1),
+               ("dot11_content", "IEEE802.11", "any", 0)]
+# The second replay (run.sh): stations 02:00:00:5B:01:00..07, STAR_FRAMES frames in all
+STAR_PASSED = "02:00:00:5B:01:03"
+STAR_FRAMES = 400
 
 failures = 0
 
@@ -68,8 +81,13 @@ def strict_ordered(body):
 class target:
     def __init__(self, kind, fid, blocks):
         self.kind, self.fid, self.blocks = kind, fid, blocks
-        # model[(phy, block)][mac] = value
+        # model[(phy, block)][mac] = value; the phy-wide entries as wide[(phy, block)] = value
         self.model = {}
+        self.wide = {}
+        for f, phy, block, v in CONFIG_WIDE:
+            if f == fid:
+                self.model.setdefault((phy, block), {})
+                self.wide[(phy, block)] = v
 
     def base(self, phy, block):
         if self.kind == "class":
@@ -82,9 +100,12 @@ class target:
         if status != 200:
             fail(f"{self.fid} set {phy}/{block}: {status} {body[:80]!r}")
             return False
-        # An empty set creates nothing
+        # An empty set creates nothing; a '*' alone creates the phy's address map
         if entries:
-            self.model.setdefault((phy, block), {}).update({shown: v for _, (shown, v) in entries.items()})
+            self.model.setdefault((phy, block), {}).update({shown: v for _, (shown, v) in entries.items()
+                                                            if shown != WIDE})
+            if WIDE in entries:
+                self.wide[(phy, block)] = int(entries[WIDE][1])
         return True
 
     def remove(self, phy, block, macs):
@@ -93,7 +114,10 @@ class target:
             fail(f"{self.fid} remove {phy}/{block}: {status} {body[:80]!r}")
             return False
         for m in macs:
-            self.model.get((phy, block), {}).pop(m, None)
+            if m == WIDE:
+                self.wide.pop((phy, block), None)
+            else:
+                self.model.get((phy, block), {}).pop(m, None)
         return True
 
     def refused(self, label, phy, block, cmd, flt):
@@ -118,6 +142,22 @@ class target:
             for phy, blocks in by_phy.items():
                 for b in BLOCKS:
                     out[(phy, b)] = blocks[f("kismet.packetfilter.macaddr." + b)]
+        return out
+
+    def wide_maps(self, doc, sep):
+        # The phy-wide entries in a read-back, keyed as self.wide
+        def f(name):
+            return name.replace(".", sep)
+        if self.kind == "class":
+            return {(phy, None): v for phy, v in doc[f("kismet.classfilter.macaddr.phy_wide")].items()}
+        out = {}
+        for phy, blocks in doc[f("kismet.packetfilter.macaddr.phy_wide")].items():
+            if not blocks:
+                raise ValueError(f"empty phy-wide block map for {phy}")
+            for b, v in blocks.items():
+                if b not in BLOCKS:
+                    raise ValueError(f"unknown phy-wide block {b}")
+                out[(phy, b)] = v
         return out
 
     def expected(self):
@@ -146,11 +186,14 @@ class target:
             sep = "_" if ser in ("ekjson", "tjson") else "."
             try:
                 got = self.maps(doc, sep)
-            except (KeyError, AttributeError, TypeError) as e:
+                got_wide = self.wide_maps(doc, sep)
+            except (KeyError, AttributeError, TypeError, ValueError) as e:
                 fail(f"{label} {self.fid}.{ser}: layout: {e!r}")
                 continue
             if got != self.expected():
                 fail(f"{label} {self.fid}.{ser}: entries differ: got {got} want {self.expected()}")
+            if got_wide != self.wide:
+                fail(f"{label} {self.fid}.{ser}: phy-wide entries differ: got {got_wide} want {self.wide}")
             for keys in mac_key_lists(ordered):
                 if keys != sorted(keys):
                     fail(f"{label} {self.fid}.{ser}: filter keys out of order: {keys}")
@@ -213,17 +256,124 @@ def mixed(targets):
         t.check("after mixed lists")
 
 
-def packet_default(fid):
-    status, body = request(f"/filters/packet/{fid}/filter.json")
+def phy_wide(targets):
+    # '*' over REST: set, changed, alongside an address, on a registered phy and on one that
+    # isn't, removed (twice); other '*' forms are refused
+    for t in targets:
+        block = t.blocks[-1]
+        t.set("testphy", block, {WIDE: (WIDE, True)})
+        t.check("phy-wide set")
+        t.set("testphy", block, {WIDE: (WIDE, False), "02:00:00:00:4f:01": ("02:00:00:00:4F:01", True)})
+        t.check("phy-wide changed, with an address")
+        for bad in ("**", "*FF", " *", "* "):
+            t.refused(f"phy-wide bad '{bad}'", "testphy", block, "set_filter", {WIDE: True, bad: True})
+        t.refused("phy-wide remove bad", "testphy", block, "remove_filter", [WIDE, "**"])
+        t.set("IEEE802.11", block, {WIDE: (WIDE, True)})
+        t.check("phy-wide on a registered phy")
+        t.remove("IEEE802.11", block, [WIDE])
+        t.remove("IEEE802.11", block, [WIDE])
+        t.check("phy-wide removed", ["json", "ekjson"])
+
+
+def filter_default(t):
+    status, body = request(f"/filters/{t.kind}/{t.fid}/filter.json")
     if status != 200:
         return None
-    return strict(body).get("kismet.packetfilter.default")
+    return strict(body).get(f"kismet.{t.kind}filter.default")
 
 
-def add_source():
-    # pcapfile doesn't loop, so the source is added now and replays for longer than the phase
+def set_default(t, value):
+    return request(f"/filters/{t.kind}/{t.fid}/set_default.cmd", {"json": json.dumps({"default": value})})
+
+
+def defaults_refused(targets):
+    # An unknown or non-string default is a 400 that changes nothing; known words still work
+    for t in targets:
+        for start, want in (("block", 1), ("pass", 0)):
+            s, _ = set_default(t, start)
+            if s != 200 or filter_default(t) != want:
+                fail(f"{t.fid}: set_default {start}")
+            for bad in ("kq7bogus", "", "blocked", 5, None, True):
+                s, body = set_default(t, bad)
+                if s != 400:
+                    fail(f"{t.fid}: set_default {bad!r} answered {s}, wanted 400")
+                elif b"kq7" in body:
+                    fail(f"{t.fid}: set_default reply echoes the request")
+                if filter_default(t) != want:
+                    fail(f"{t.fid}: set_default {bad!r} changed the default")
+        for word, want in (("Deny", 1), ("allow", 0), ("1", 1), ("PASS", 0)):
+            s, _ = set_default(t, word)
+            if s != 200 or filter_default(t) != want:
+                fail(f"{t.fid}: set_default {word}")
+
+
+def kismetdb_star_counts():
+    # Logged packets per source among the second replay's stations; None while there's no log
+    logs = glob.glob(os.path.join(LOGDIR, "*.kismet"))
+    if len(logs) != 1:
+        return None
+    path = "file:" + urllib.parse.quote(logs[0]) + "?mode=ro"
+    try:
+        db = sqlite3.connect(path, uri=True, timeout=5)
+        try:
+            rows = db.execute("SELECT sourcemac, count(*) FROM packets WHERE sourcemac LIKE '02:00:00:5B:01:%' "
+                              "GROUP BY sourcemac").fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error as e:
+        print(f"kismetdb read: {e}")
+        return None
+    return {m.upper(): n for m, n in rows}
+
+
+def star_replay(targets):
+    # '*' blocks the phy's sources in the kismetdb packet filter and one station is passed:
+    # the log gets that station's packets and no other's
+    t = next(t for t in targets if t.fid == "kismetdb_packets")
+    # Replayed even when the set fails, so the log shows what got through
+    if t.set("IEEE802.11", "source", {WIDE: (WIDE, True), STAR_PASSED: (STAR_PASSED, False)}):
+        t.check("star replay set", ["json"])
+
+    uuid = add_source(STAR_PCAP, "false", "filterstar")
+    if uuid is None:
+        return
+    last, steady = None, 0
+    for _ in range(120):
+        n = source_packets(uuid)
+        steady = steady + 1 if n is not None and n == last else 0
+        last = n
+        if n == STAR_FRAMES or (n and steady >= 8):
+            break
+        time.sleep(0.25)
+    if not last:
+        fail("the star replay source received no packets")
+        return
+
+    # The log commits every second
+    counts, steady = None, 0
+    for _ in range(60):
+        time.sleep(1)
+        now = kismetdb_star_counts()
+        steady = steady + 1 if now is not None and now == counts else 0
+        counts = now
+        if counts and steady >= 3:
+            break
+    if counts is None:
+        fail("no kismetdb log to read")
+        return
+    others = {m: n for m, n in counts.items() if m != STAR_PASSED}
+    print(f"star replay: the source received {last} packets; logged {counts.get(STAR_PASSED, 0)} from the "
+          f"passed station, {sum(others.values())} from the others")
+    if not counts.get(STAR_PASSED):
+        fail("star replay: nothing logged from the passed station")
+    if others:
+        fail(f"star replay: logged packets from blocked stations: {others}")
+
+
+def add_source(pcap=PCAP, realtime="true", name="filterflow"):
+    # pcapfile doesn't loop, so the flow source is added now and replays for longer than the phase
     status, body = request("/datasource/add_source.cmd",
-                           {"json": json.dumps({"definition": f"{PCAP}:type=pcapfile,realtime=true,name=filterflow"})},
+                           {"json": json.dumps({"definition": f"{pcap}:type=pcapfile,realtime={realtime},name={name}"})},
                            timeout=60)
     if status != 200:
         fail(f"add_source: {status} {body[:120]!r}")
@@ -307,18 +457,21 @@ def concurrent(targets, secs=4.0):
         fail(f"concurrent {e}")
 
     if uuid is not None and before:
+        # The packets the source received; the filters' verdicts aren't checked here
         after = source_packets(uuid)
         if after is None or after <= before:
-            fail(f"no packets through the filters during the concurrent phase ({before} -> {after})")
+            fail(f"the source received no packets during the concurrent phase ({before} -> {after})")
         else:
-            print(f"concurrent: {after - before} packets, {toggles[0]} default toggles")
+            print(f"concurrent: the source received {after - before} packets, {toggles[0]} default toggles")
     if toggles[0] == 0:
         fail("the default never toggled")
 
-    for fid in packet_fids:
-        s, _ = request(f"/filters/packet/{fid}/set_default.cmd", {"json": json.dumps({"default": "pass"})})
-        if s != 200 or packet_default(fid) != 0:
-            fail(f"{fid}: default not restored")
+    for t in targets:
+        if t.kind != "packet":
+            continue
+        s, _ = set_default(t, "pass")
+        if s != 200 or filter_default(t) != 0:
+            fail(f"{t.fid}: default not restored")
     for t in targets:
         t.check("after concurrent", ["json"])
 
@@ -335,7 +488,10 @@ def main():
     ]
     sequence(targets)
     mixed(targets)
+    phy_wide(targets)
+    defaults_refused(targets)
     concurrent(targets)
+    star_replay(targets)
     print(f"checks done, {failures} failures")
     return 1 if failures else 0
 

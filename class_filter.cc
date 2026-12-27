@@ -18,6 +18,8 @@
 
 #include "config.h"
 
+#include <limits>
+
 #include "fmt.h"
 #include "class_filter.h"
 #include "util.h"
@@ -70,7 +72,7 @@ class_filter::class_filter(const std::string& in_id, const std::string& in_descr
 void class_filter::default_set_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    set_filter_default(filterstring_to_bool(con->json()["default"]));
+    set_filter_default(mac_filter_parse_default(con->json()));
     stream << "Default filter: " << get_filter_default() << "\n";
 }
 
@@ -79,33 +81,6 @@ void class_filter::build_self_content(std::shared_ptr<tracker_element_map> conte
     content->insert(filter_description);
     content->insert(filter_type);
     content->insert(filter_default);
-}
-
-bool class_filter::filterstring_to_bool(const std::string& str) {
-    auto cstr = str_lower(str);
-
-    if (cstr == "1")
-        return true;
-
-    if (cstr == "true")
-        return true;
-
-    if (cstr == "t")
-        return true;
-
-    if (cstr == "reject")
-        return true;
-
-    if (cstr == "deny")
-        return true;
-
-    if (cstr == "filter")
-        return true;
-
-    if (cstr == "block")
-        return true;
-
-    return false;
 }
 
 class_filter_mac_addr::class_filter_mac_addr(const std::string& in_id, const std::string& in_description) :
@@ -155,16 +130,16 @@ void class_filter_mac_addr::remove_filter(mac_addr in_mac, const std::string& in
     remove_filters({in_mac}, in_phy);
 }
 
-std::map<mac_addr, bool> *class_filter_mac_addr::known_map(int in_phy_id, const std::string& in_phy_name,
+mac_filter_entries *class_filter_mac_addr::known_map(int in_phy_id, const std::string& in_phy_name,
         bool in_create) {
     auto known = phy_mac_filter_map.find(in_phy_id);
     auto unknown = unknown_phy_mac_filter_map.find(in_phy_name);
 
     if (unknown != unknown_phy_mac_filter_map.end()) {
         if (known == phy_mac_filter_map.end())
-            known = phy_mac_filter_map.emplace(in_phy_id, std::map<mac_addr, bool>{}).first;
+            known = phy_mac_filter_map.emplace(in_phy_id, mac_filter_entries{}).first;
 
-        known->second.insert(unknown->second.begin(), unknown->second.end());
+        known->second.merge(unknown->second);
         unknown_phy_mac_filter_map.erase(unknown);
     }
 
@@ -172,7 +147,7 @@ std::map<mac_addr, bool> *class_filter_mac_addr::known_map(int in_phy_id, const 
         if (!in_create)
             return nullptr;
 
-        known = phy_mac_filter_map.emplace(in_phy_id, std::map<mac_addr, bool>{}).first;
+        known = phy_mac_filter_map.emplace(in_phy_id, mac_filter_entries{}).first;
     }
 
     return &known->second;
@@ -198,6 +173,20 @@ void class_filter_mac_addr::set_filters(const std::vector<std::pair<mac_addr, bo
     }
 
     for (const auto& [m, v] : in_entries) {
+        if (mac_filter_is_phy_wide(m)) {
+            auto tracked_wide_key = filter_phy_wide->find(in_phy);
+
+            if (tracked_wide_key == filter_phy_wide->end()) {
+                auto tracked_value = std::make_shared<tracker_element_uint8>(filter_sub_value_id);
+                tracked_value->set(v);
+                filter_phy_wide->insert(in_phy, tracked_value);
+            } else {
+                tracker_element::safe_cast_as<tracker_element_uint8>(tracked_wide_key->second)->set(v);
+            }
+
+            continue;
+        }
+
         auto tracked_mac_key = tracked_mac_map->find(m);
 
         if (tracked_mac_key == tracked_mac_map->end()) {
@@ -213,18 +202,11 @@ void class_filter_mac_addr::set_filters(const std::vector<std::pair<mac_addr, bo
 
     // Cached by name until the phy registers
     if (phy == nullptr) {
-        auto& cached = unknown_phy_mac_filter_map[in_phy];
-
-        for (const auto& [m, v] : in_entries)
-            cached[m] = v;
-
+        unknown_phy_mac_filter_map[in_phy].set(in_entries);
         return;
     }
 
-    auto& target = *known_map(phy->fetch_phy_id(), in_phy, true);
-
-    for (const auto& [m, v] : in_entries)
-        target[m] = v;
+    known_map(phy->fetch_phy_id(), in_phy, true)->set(in_entries);
 }
 
 void class_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs, const std::string& in_phy) {
@@ -239,11 +221,25 @@ void class_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs,
         auto tracked_mac_map = tracker_element::safe_cast_as<tracker_element_macfilter_map>(tracked_phy_key->second);
 
         for (const auto& m : in_macs) {
+            if (mac_filter_is_phy_wide(m))
+                continue;
+
             auto tracked_mac_key = tracked_mac_map->find(m);
 
             if (tracked_mac_key != tracked_mac_map->end())
                 tracked_mac_map->erase(tracked_mac_key);
         }
+    }
+
+    for (const auto& m : in_macs) {
+        if (!mac_filter_is_phy_wide(m))
+            continue;
+
+        // The map's erase by key doesn't check for a missing key
+        auto tracked_wide_key = filter_phy_wide->find(in_phy);
+
+        if (tracked_wide_key != filter_phy_wide->end())
+            filter_phy_wide->erase(tracked_wide_key);
     }
 
     // Remove it from the known and unknown internal tables
@@ -252,22 +248,16 @@ void class_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs,
     if (phy == nullptr) {
         auto unknown_phy = unknown_phy_mac_filter_map.find(in_phy);
 
-        if (unknown_phy == unknown_phy_mac_filter_map.end())
-            return;
-
-        for (const auto& m : in_macs)
-            unknown_phy->second.erase(m);
+        if (unknown_phy != unknown_phy_mac_filter_map.end())
+            unknown_phy->second.remove(in_macs);
 
         return;
     }
 
     auto known = known_map(phy->fetch_phy_id(), in_phy, false);
 
-    if (known == nullptr)
-        return;
-
-    for (const auto& m : in_macs)
-        known->erase(m);
+    if (known != nullptr)
+        known->remove(in_macs);
 }
 
 void class_filter_mac_addr::update_phy_map(std::shared_ptr<eventbus_event> evt) {
@@ -328,17 +318,16 @@ bool class_filter_mac_addr::filter(mac_addr mac, unsigned int phy) {
     // maps are small and only an admin changes them
     kis_lock_guard<kis_mutex> lk(mutex, "class_filter_mac_addr filter");
 
-    auto pi = phy_mac_filter_map.find(phy);
+    // Phy ids are ints; one out of that range has no entries
+    if (phy > static_cast<unsigned int>(std::numeric_limits<int>::max()))
+        return get_filter_default();
+
+    auto pi = phy_mac_filter_map.find(static_cast<int>(phy));
 
     if (pi == phy_mac_filter_map.end())
         return get_filter_default();
 
-    auto si = pi->second.find(mac);
-
-    if (si == pi->second.end())
-        return get_filter_default();
-
-    return si->second;
+    return pi->second.verdict(mac, get_filter_default());
 }
 
 std::shared_ptr<tracker_element_map> class_filter_mac_addr::self_endp_handler() {
@@ -351,6 +340,7 @@ void class_filter_mac_addr::build_self_content(std::shared_ptr<tracker_element_m
     class_filter::build_self_content(content);
 
     content->insert(filter_phy_block);
+    content->insert(filter_phy_wide);
 }
 
 

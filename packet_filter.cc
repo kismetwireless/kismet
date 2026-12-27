@@ -78,7 +78,7 @@ void packet_filter::set_filter_default(bool in_default) {
 void packet_filter::default_set_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    set_filter_default(filterstring_to_bool(con->json()["default"]));
+    set_filter_default(mac_filter_parse_default(con->json()));
     stream << "Default filter: " << get_filter_default() << "\n";
 }
 
@@ -87,33 +87,6 @@ void packet_filter::build_self_content(std::shared_ptr<tracker_element_map> cont
     content->insert(filter_description);
     content->insert(filter_type);
     content->insert(filter_default);
-}
-
-bool packet_filter::filterstring_to_bool(const std::string& str) {
-    auto cstr = str_lower(str);
-
-    if (cstr == "1")
-        return true;
-
-    if (cstr == "true")
-        return true;
-
-    if (cstr == "t")
-        return true;
-
-    if (cstr == "reject")
-        return true;
-
-    if (cstr == "deny")
-        return true;
-
-    if (cstr == "filter")
-        return true;
-
-    if (cstr == "block")
-        return true;
-
-    return false;
 }
 
 packet_filter_mac_addr::packet_filter_mac_addr(const std::string& in_id, const std::string& in_description) :
@@ -159,7 +132,7 @@ packet_filter_mac_addr::~packet_filter_mac_addr() {
         eventbus->remove_listener(eb_id);
 }
 
-auto packet_filter_mac_addr::group_block(mac_filter_block in_block) -> std::map<mac_addr, bool> phy_filter_group::* {
+auto packet_filter_mac_addr::group_block(mac_filter_block in_block) -> mac_filter_entries phy_filter_group::* {
     switch (in_block) {
         case mac_filter_block::source:
             return &phy_filter_group::filter_source;
@@ -215,6 +188,48 @@ std::shared_ptr<tracker_element_macfilter_map> packet_filter_mac_addr::tracked_b
     return tracked_phy_map->get_sub_as<tracker_element_macfilter_map>(block_field_id(in_block));
 }
 
+void packet_filter_mac_addr::set_tracked_phy_wide(const std::string& in_phy, mac_filter_block in_block,
+        bool in_value) {
+    std::shared_ptr<tracker_element_string_map> blocks;
+
+    auto phy_key = filter_phy_wide->find(in_phy);
+
+    if (phy_key == filter_phy_wide->end()) {
+        blocks = std::make_shared<tracker_element_string_map>(filter_phy_wide_blocks_id);
+        filter_phy_wide->insert(in_phy, blocks);
+    } else {
+        blocks = tracker_element::safe_cast_as<tracker_element_string_map>(phy_key->second);
+    }
+
+    const std::string name{mac_filter_block_name(in_block)};
+    auto block_key = blocks->find(name);
+
+    if (block_key == blocks->end()) {
+        auto value = std::make_shared<tracker_element_uint8>(filter_sub_value_id);
+        value->set(in_value);
+        blocks->insert(name, value);
+    } else {
+        tracker_element::safe_cast_as<tracker_element_uint8>(block_key->second)->set(in_value);
+    }
+}
+
+void packet_filter_mac_addr::remove_tracked_phy_wide(const std::string& in_phy, mac_filter_block in_block) {
+    // The maps' erase by key doesn't check for a missing key
+    auto phy_key = filter_phy_wide->find(in_phy);
+
+    if (phy_key == filter_phy_wide->end())
+        return;
+
+    auto blocks = tracker_element::safe_cast_as<tracker_element_string_map>(phy_key->second);
+    auto block_key = blocks->find(mac_filter_block_name(in_block));
+
+    if (block_key != blocks->end())
+        blocks->erase(block_key);
+
+    if (blocks->empty())
+        filter_phy_wide->erase(phy_key);
+}
+
 packet_filter_mac_addr::phy_filter_group *packet_filter_mac_addr::known_group(int in_phy_id,
         const std::string& in_phy_name, bool in_create) {
     auto group = phy_mac_filter_map.find(in_phy_id);
@@ -224,10 +239,8 @@ packet_filter_mac_addr::phy_filter_group *packet_filter_mac_addr::known_group(in
         if (group == phy_mac_filter_map.end())
             group = phy_mac_filter_map.emplace(in_phy_id, phy_filter_group{}).first;
 
-        for (const auto b : mac_filter_blocks) {
-            const auto& cached = unknown->second.*group_block(b);
-            (group->second.*group_block(b)).insert(cached.begin(), cached.end());
-        }
+        for (const auto b : mac_filter_blocks)
+            (group->second.*group_block(b)).merge(unknown->second.*group_block(b));
 
         unknown_phy_mac_filter_map.erase(unknown);
     }
@@ -288,17 +301,23 @@ void packet_filter_mac_addr::set_filters(const std::vector<std::pair<mac_addr, b
     // The tracked version is built even for phys that aren't registered yet
     auto tracked = tracked_block(in_phy, in_block, true);
 
-    if (tracked != nullptr) {
-        for (const auto& [m, v] : in_entries) {
-            auto tracked_mac_key = tracked->find(m);
+    for (const auto& [m, v] : in_entries) {
+        if (mac_filter_is_phy_wide(m)) {
+            set_tracked_phy_wide(in_phy, in_block, v);
+            continue;
+        }
 
-            if (tracked_mac_key == tracked->end()) {
-                auto tracked_value = std::make_shared<tracker_element_uint8>(filter_sub_value_id);
-                tracked_value->set(v);
-                tracked->insert(m, tracked_value);
-            } else {
-                tracker_element::safe_cast_as<tracker_element_uint8>(tracked_mac_key->second)->set(v);
-            }
+        if (tracked == nullptr)
+            continue;
+
+        auto tracked_mac_key = tracked->find(m);
+
+        if (tracked_mac_key == tracked->end()) {
+            auto tracked_value = std::make_shared<tracker_element_uint8>(filter_sub_value_id);
+            tracked_value->set(v);
+            tracked->insert(m, tracked_value);
+        } else {
+            tracker_element::safe_cast_as<tracker_element_uint8>(tracked_mac_key->second)->set(v);
         }
     }
 
@@ -307,20 +326,13 @@ void packet_filter_mac_addr::set_filters(const std::vector<std::pair<mac_addr, b
 
     // Cached by name until the phy registers
     if (phy == nullptr) {
-        auto& cached = unknown_phy_mac_filter_map[in_phy].*block;
-
-        for (const auto& [m, v] : in_entries)
-            cached[m] = v;
-
+        (unknown_phy_mac_filter_map[in_phy].*block).set(in_entries);
         return;
     }
 
     std::unique_lock<std::shared_mutex> tlk(phy_mac_filter_mutex);
 
-    auto& target = known_group(phy->fetch_phy_id(), in_phy, true)->*block;
-
-    for (const auto& [m, v] : in_entries)
-        target[m] = v;
+    (known_group(phy->fetch_phy_id(), in_phy, true)->*block).set(in_entries);
 }
 
 void packet_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs, const std::string& in_phy,
@@ -332,13 +344,19 @@ void packet_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs
 
     auto tracked = tracked_block(in_phy, in_block, false);
 
-    if (tracked != nullptr) {
-        for (const auto& m : in_macs) {
-            auto tracked_mac_key = tracked->find(m);
-
-            if (tracked_mac_key != tracked->end())
-                tracked->erase(tracked_mac_key);
+    for (const auto& m : in_macs) {
+        if (mac_filter_is_phy_wide(m)) {
+            remove_tracked_phy_wide(in_phy, in_block);
+            continue;
         }
+
+        if (tracked == nullptr)
+            continue;
+
+        auto tracked_mac_key = tracked->find(m);
+
+        if (tracked_mac_key != tracked->end())
+            tracked->erase(tracked_mac_key);
     }
 
     const auto block = group_block(in_block);
@@ -347,10 +365,8 @@ void packet_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs
     if (phy == nullptr) {
         auto unknown = unknown_phy_mac_filter_map.find(in_phy);
 
-        if (unknown != unknown_phy_mac_filter_map.end()) {
-            for (const auto& m : in_macs)
-                (unknown->second.*block).erase(m);
-        }
+        if (unknown != unknown_phy_mac_filter_map.end())
+            (unknown->second.*block).remove(in_macs);
 
         return;
     }
@@ -359,11 +375,8 @@ void packet_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs
 
     auto group = known_group(phy->fetch_phy_id(), in_phy, false);
 
-    if (group == nullptr)
-        return;
-
-    for (const auto& m : in_macs)
-        (group->*block).erase(m);
+    if (group != nullptr)
+        (group->*block).remove(in_macs);
 }
 
 void packet_filter_mac_addr::edit_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
@@ -409,42 +422,31 @@ bool packet_filter_mac_addr::filter_packet(const kis_packet* packet) {
     if (phy_filter_group == phy_mac_filter_map.end())
         return get_filter_default();
 
-    auto si = phy_filter_group->second.filter_source.find(packet->common_info.source);
-    if (si != phy_filter_group->second.filter_source.end()) {
-        return si->second;
+    const auto& group = phy_filter_group->second;
+    const auto& ci = packet->common_info;
+
+    if (const auto v = group.filter_source.address_match(ci.source))
+        return *v;
+
+    if (const auto v = group.filter_dest.address_match(ci.dest))
+        return *v;
+
+    if (const auto v = group.filter_network.address_match(ci.network))
+        return *v;
+
+    if (const auto v = group.filter_other.address_match(ci.transmitter))
+        return *v;
+
+    for (const auto& a : {ci.source, ci.dest, ci.network, ci.transmitter}) {
+        if (const auto v = group.filter_any.address_match(a))
+            return *v;
     }
 
-    auto di = phy_filter_group->second.filter_dest.find(packet->common_info.dest);
-    if (di != phy_filter_group->second.filter_dest.end()) {
-        return di->second;
+    // No address entry matched: the phy-wide entries, in block order
+    for (const auto b : mac_filter_blocks) {
+        if (const auto& w = (group.*group_block(b)).phy_wide)
+            return *w;
     }
-
-    auto ni = phy_filter_group->second.filter_network.find(packet->common_info.network);
-    if (ni != phy_filter_group->second.filter_network.end()) {
-        return ni->second;
-    }
-
-    auto oi = phy_filter_group->second.filter_other.find(packet->common_info.transmitter);
-    if (oi != phy_filter_group->second.filter_other.end()) {
-        return oi->second;
-    }
-
-    auto ai = phy_filter_group->second.filter_any.find(packet->common_info.source);
-
-    if (ai == phy_filter_group->second.filter_any.end())
-        ai = phy_filter_group->second.filter_any.find(packet->common_info.dest);
-
-    if (ai == phy_filter_group->second.filter_any.end())
-        ai = phy_filter_group->second.filter_any.find(packet->common_info.network);
-
-    if (ai == phy_filter_group->second.filter_any.end())
-        ai = phy_filter_group->second.filter_any.find(packet->common_info.transmitter);
-
-    if (ai == phy_filter_group->second.filter_any.end())
-        ai = phy_filter_group->second.filter_any.find(packet->common_info.dest);
-
-    if (ai != phy_filter_group->second.filter_any.end())
-        return ai->second;
 
     return get_filter_default();
 }
@@ -459,5 +461,6 @@ void packet_filter_mac_addr::build_self_content(std::shared_ptr<tracker_element_
     packet_filter::build_self_content(content);
 
     content->insert(filter_phy_blocks);
+    content->insert(filter_phy_wide);
 }
 

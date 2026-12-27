@@ -1,11 +1,15 @@
 #!/bin/bash
-# Sets and removes MACs in the class and packet filters (kismetdb_devices, kismetdb_packets,
-# dot11_content) and reads each filter back after every change, as json, prettyjson, ekjson,
-# itjson and tjson; checks that a list with one bad entry changes nothing; then does the same
-# from several clients at once while the packet filter defaults toggle and a pcapfile source
-# replays data frames through the filters (check.py).  Fails if a read-back doesn't
-# strict-parse to the entries set, if Kismet stops or logs a fatal error, or, on a TSan
-# build, if ThreadSanitizer reports anything in the class or packet filter code.
+# Sets and removes MACs and phy-wide '*' entries in the class and packet filters
+# (kismetdb_devices, kismetdb_packets, dot11_content) and reads each filter back after every
+# change, as json, prettyjson, ekjson, itjson and tjson; checks that a list with one bad entry
+# or an unknown set_default changes nothing; then does the same from several clients at once
+# while the packet filter defaults toggle and a pcapfile source replays data frames; last,
+# replays a second pcap through a kismetdb packet filter that blocks the phy with '*' and
+# passes one station, and reads the log (check.py).  Fails if a read-back doesn't strict-parse
+# to the entries set, if a config '*' line is refused or another '*' form (BAD_CONFIG) isn't,
+# if the log has packets from a blocked
+# station, if Kismet stops or logs a fatal error, or, on a TSan build, if ThreadSanitizer
+# reports anything in the class or packet filter code.
 #
 # Usage: test/filter_readback/run.sh [kismet build dir]
 # Needs python3, curl and ss, and kismet_cap_pcapfile built; uses port
@@ -47,11 +51,39 @@ with open(sys.argv[1], "wb") as f:
         f.write(struct.pack("<IIII", 1700000000 + i // 1000, (i % 1000) * 1000, len(frame), len(frame)) + frame)
 EOF
 
+# The '*' replay: 400 frames from 8 stations of another range, to another BSSID
+python3 -I - "$WORK/star.pcap" <<'EOF' || { echo "FAIL: no star pcap"; exit 1; }
+import struct, sys
+bssid = bytes([0x02, 0, 0, 0x5b, 0, 1])
+dst = bytes([0x02, 0, 0, 0x5b, 2, 1])
+with open(sys.argv[1], "wb") as f:
+    f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 105))
+    for i in range(400):
+        sta = bytes([0x02, 0, 0, 0x5b, 1, i % 8])
+        payload = struct.pack("<I", i) + bytes((i * 3 + k) & 0xff for k in range(28))
+        frame = (b"\x08\x01\x00\x00" + bssid + sta + dst + struct.pack("<H", (i % 4096) << 4) +
+                 b"\xaa\xaa\x03\x00\x00\x00\x88\xb5" + payload)
+        f.write(struct.pack("<IIII", 1700001000 + i // 1000, (i % 1000) * 1000, len(frame), len(frame)) + frame)
+EOF
+
 mkdir -p "$WORK/home" "$WORK/logs"
 printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nkismet.helpers.path=%s\n" \
     "$PORT" "$K" > "$WORK/override.conf"
 printf "logging.enabled=true\nlogging.types=kismet\nlogging.prefix=%s\nlogging.title=filtertest\n" \
     "$WORK/logs" >> "$WORK/override.conf"
+printf "logging.kismetdb.commit_interval=1\n" >> "$WORK/override.conf"
+# Phy-wide '*' lines, which check.py reads back (CONFIG_WIDE)
+printf "logging.kismetdb.device_filter=cfgphy,*,pass\nlogging.kismetdb.packet_filter=cfgphy,any,*,block\n" \
+    >> "$WORK/override.conf"
+printf "dot11.content_filter.rule=any,*,pass\n" >> "$WORK/override.conf"
+# Other '*' forms, each refused with an error and no entry (check.py reads back no cfgbadphy)
+BAD_CONFIG=("logging.kismetdb.device_filter=cfgbadphy,*FF,block"
+    "logging.kismetdb.device_filter=cfgbadphy,**,block"
+    "logging.kismetdb.packet_filter=cfgbadphy,any,*FF,block"
+    "logging.kismetdb.packet_filter=cfgbadphy,any,02:00:00:00:00:00/FF:FF*FF,block"
+    "dot11.content_filter.rule=any,*FF,block"
+    "dot11.content_filter.rule=source,* ,block")
+printf "%s\n" "${BAD_CONFIG[@]}" >> "$WORK/override.conf"
 
 # Ignored by builds without TSan
 export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}halt_on_error=0:log_path=$WORK/tsan"
@@ -73,7 +105,22 @@ if [ $up = 0 ]; then
 fi
 
 fail=0
-python3 -I "$HERE/check.py" "$URL" filtertest filtertest "$WORK/flow.pcap" || fail=1
+python3 -I "$HERE/check.py" "$URL" filtertest filtertest "$WORK/flow.pcap" "$WORK/star.pcap" "$WORK/logs" || fail=1
+
+skipped=$(grep -E "Skipping invalid (logging\.kismetdb\.(device|packet)_filter|dot11\.content_filter\.rule)" \
+    "$WORK/kismet.log")
+for b in "${BAD_CONFIG[@]}"; do
+    if ! printf '%s\n' "$skipped" | grep -qF "Skipping invalid ${b%%=*} option '${b#*=}'"; then
+        echo "FAIL: config line not refused: $b"
+        fail=1
+    fi
+done
+nskipped=$(printf '%s\n' "$skipped" | grep -c .)
+if [ "$nskipped" != ${#BAD_CONFIG[@]} ]; then
+    echo "FAIL: $nskipped config filter lines refused, wanted the ${#BAD_CONFIG[@]} bad ones:"
+    printf '%s\n' "$skipped" | head -10
+    fail=1
+fi
 
 if kill -0 $pid 2>/dev/null; then
     kill $pid
