@@ -40,8 +40,9 @@ static login_failure_limit::settings small_settings() {
     return s;
 }
 
-// Fails addr until it's locked out; returns the lockout length, or 0 if none started
-static std::chrono::seconds lock(login_failure_limit& l, const std::string& addr, clk::time_point now) {
+// Fails addr until it's locked out; returns the lockout length, or 0 if none started.  Not
+// named lock: libc++ finds std::lock for these arguments by ADL
+static std::chrono::seconds lock_out(login_failure_limit& l, const std::string& addr, clk::time_point now) {
     for (unsigned int i = 0; i < l.config().max_failures; i++) {
         auto r = l.failed(addr, now);
         if (r.has_value()) {
@@ -96,9 +97,9 @@ static void test_count_and_window() {
 
     // Other addresses, IPv4 and IPv6 loopback among them, are separate
     CHECK(l.locked_for("192.0.2.2", t + 13s) == 0s);
-    CHECK(lock(l, "127.0.0.1", t) == 4s);
+    CHECK(lock_out(l, "127.0.0.1", t) == 4s);
     CHECK(l.locked_for("::1", t) == 0s);
-    CHECK(lock(l, "::1", t) == 4s);
+    CHECK(lock_out(l, "::1", t) == 4s);
 }
 
 static void test_doubling_and_cap() {
@@ -107,7 +108,7 @@ static void test_doubling_and_cap() {
 
     std::chrono::seconds expect[] = {4s, 8s, 16s, 20s, 20s, 20s};
     for (auto e : expect) {
-        auto len = lock(l, "198.51.100.7", t);
+        auto len = lock_out(l, "198.51.100.7", t);
         CHECK(len == e);
         CHECK(l.locked_for("198.51.100.7", t) == e);
         // Locked until the end, then the next failures count again
@@ -118,7 +119,7 @@ static void test_doubling_and_cap() {
 
     // Many lockouts never overflow the length
     for (int i = 0; i < 200; i++) {
-        auto len = lock(l, "198.51.100.7", t);
+        auto len = lock_out(l, "198.51.100.7", t);
         CHECK(len == 20s);
         t += len;
     }
@@ -128,15 +129,15 @@ static void test_doubling_and_cap() {
     CHECK(!l.failed("198.51.100.7", t).has_value());
     l.succeeded("198.51.100.7", t);
     CHECK(l.size() == 1);
-    CHECK(lock(l, "198.51.100.7", t) == 20s);
+    CHECK(lock_out(l, "198.51.100.7", t) == 20s);
     t += 20s;
 
     // Polling with the right password doesn't reset it either; only the history expiring does
     for (int i = 0; i < 19; i++)
         l.succeeded("198.51.100.7", t + std::chrono::seconds{i});
-    CHECK(lock(l, "198.51.100.7", t + 19s) == 20s);
+    CHECK(lock_out(l, "198.51.100.7", t + 19s) == 20s);
     t += 19s + 20s;
-    CHECK(lock(l, "198.51.100.7", t + 20s) == 4s);
+    CHECK(lock_out(l, "198.51.100.7", t + 20s) == 4s);
 
     // With no lockout yet, success forgets the address
     login_failure_limit m(small_settings());
@@ -144,7 +145,7 @@ static void test_doubling_and_cap() {
     CHECK(!m.failed("198.51.100.8", t).has_value());
     m.succeeded("198.51.100.8", t);
     CHECK(m.size() == 0);
-    CHECK(lock(m, "198.51.100.8", t) == 4s);
+    CHECK(lock_out(m, "198.51.100.8", t) == 4s);
     m.succeeded("198.51.100.9", t);
     CHECK(m.size() == 1);
 }
@@ -153,12 +154,12 @@ static void test_history_expiry() {
     login_failure_limit l(small_settings());
     auto t = clk::time_point{} + 1000s;
 
-    CHECK(lock(l, "203.0.113.5", t) == 4s);
+    CHECK(lock_out(l, "203.0.113.5", t) == 4s);
     t += 4s;
     // The history lasts max_lockout after the lockout ends
-    CHECK(lock(l, "203.0.113.5", t + 19s) == 8s);
+    CHECK(lock_out(l, "203.0.113.5", t + 19s) == 8s);
     t += 19s + 8s;
-    CHECK(lock(l, "203.0.113.5", t + 20s) == 4s);
+    CHECK(lock_out(l, "203.0.113.5", t + 20s) == 4s);
 
     // Failures without a lockout expire with their window
     login_failure_limit m(small_settings());
@@ -172,11 +173,11 @@ static void test_history_expiry() {
     // Logging in correctly every 5s, well inside each window, doesn't keep the history alive
     login_failure_limit p(small_settings());
     t = clk::time_point{} + 1000s;
-    CHECK(lock(p, "203.0.113.7", t) == 4s);
+    CHECK(lock_out(p, "203.0.113.7", t) == 4s);
     t += 4s;
     for (int i = 0; i <= 60; i += 5)
         p.succeeded("203.0.113.7", t + std::chrono::seconds{i});
-    CHECK(lock(p, "203.0.113.7", t + 60s) == 4s);
+    CHECK(lock_out(p, "203.0.113.7", t + 60s) == 4s);
 }
 
 static void test_disabled() {
@@ -244,21 +245,21 @@ static void test_eviction() {
     // Expired records go first
     {
         login_failure_limit l(s);
-        CHECK(lock(l, addr_n(0), t) == 4s);
+        CHECK(lock_out(l, addr_n(0), t) == 4s);
         l.failed(addr_n(1), t);
         l.failed(addr_n(2), t);
         l.failed(addr_n(3), t);
         // 1-3 expire with their window; 0 keeps its lockout history
         l.failed(addr_n(4), t + 11s);
         CHECK(l.size() == 2);
-        CHECK(lock(l, addr_n(0), t + 11s) == 8s);
+        CHECK(lock_out(l, addr_n(0), t + 11s) == 8s);
     }
 
     // Unlocked addresses with no lockout are evicted before locked ones, oldest first
     {
         login_failure_limit l(s);
-        CHECK(lock(l, addr_n(0), t) == 4s);
-        CHECK(lock(l, addr_n(1), t) == 4s);
+        CHECK(lock_out(l, addr_n(0), t) == 4s);
+        CHECK(lock_out(l, addr_n(1), t) == 4s);
         l.failed(addr_n(2), t + 2s);
         l.failed(addr_n(3), t + 1s);
         l.failed(addr_n(4), t + 3s);
@@ -280,26 +281,26 @@ static void test_eviction() {
     // Addresses whose lockout ended go before those still locked out
     {
         login_failure_limit l(s);
-        CHECK(lock(l, addr_n(0), t) == 4s);
-        CHECK(lock(l, addr_n(1), t + 5s) == 4s);
-        CHECK(lock(l, addr_n(2), t + 5s) == 4s);
-        CHECK(lock(l, addr_n(3), t + 6s) == 4s);
+        CHECK(lock_out(l, addr_n(0), t) == 4s);
+        CHECK(lock_out(l, addr_n(1), t + 5s) == 4s);
+        CHECK(lock_out(l, addr_n(2), t + 5s) == 4s);
+        CHECK(lock_out(l, addr_n(3), t + 6s) == 4s);
         // 0's lockout ended at t + 4
         l.failed(addr_n(4), t + 6s);
         CHECK(l.size() == 4);
         CHECK(l.locked_for(addr_n(1), t + 6s) == 3s);
         CHECK(l.locked_for(addr_n(2), t + 6s) == 3s);
         CHECK(l.locked_for(addr_n(3), t + 6s) == 4s);
-        CHECK(lock(l, addr_n(0), t + 6s) == 4s);
+        CHECK(lock_out(l, addr_n(0), t + 6s) == 4s);
     }
 
     // With every record locked out, the one ending soonest goes
     {
         login_failure_limit l(s);
-        CHECK(lock(l, addr_n(0), t + 1s) == 4s);
-        CHECK(lock(l, addr_n(1), t) == 4s);
-        CHECK(lock(l, addr_n(2), t + 2s) == 4s);
-        CHECK(lock(l, addr_n(3), t + 3s) == 4s);
+        CHECK(lock_out(l, addr_n(0), t + 1s) == 4s);
+        CHECK(lock_out(l, addr_n(1), t) == 4s);
+        CHECK(lock_out(l, addr_n(2), t + 2s) == 4s);
+        CHECK(lock_out(l, addr_n(3), t + 3s) == 4s);
         l.failed(addr_n(4), t + 3s);
         CHECK(l.size() == 4);
         CHECK(l.locked_for(addr_n(1), t + 3s) == 0s);
@@ -582,7 +583,7 @@ static void test_kinds_apart() {
         ls.configure(small_settings());
 
         auto t = clk::time_point{} + 1000s;
-        CHECK(lock(ls[locked], "192.0.2.7", t) == 4s);
+        CHECK(lock_out(ls[locked], "192.0.2.7", t) == 4s);
 
         for (const auto other : all_kinds) {
             if (other == locked) {
