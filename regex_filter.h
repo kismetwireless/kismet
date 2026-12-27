@@ -19,8 +19,9 @@
 #ifndef __REGEX_FILTER_H__
 #define __REGEX_FILTER_H__
 
-// Regexes from REST filter requests, compiled and matched under the shared limits in
-// regex_limits.h.  Errors are regex_error with fixed text that never repeats the pattern.
+// Regexes from REST filter requests and config rules, compiled and matched under the shared
+// limits in regex_limits.h.  Errors are regex_error with fixed text that never repeats the
+// pattern.
 
 #include "config.h"
 
@@ -28,6 +29,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -137,69 +139,66 @@ private:
 #endif
 };
 
-// Request and per-device time budgets.  tick() once per device (or SSID group): it reads the
-// clock on the first call and every 16th after, and throws once the request deadline has
-// passed.  end_match() after every match call that didn't match: the device's first call
-// starts its clock (the first match is bounded by the limits) and every 4th after checks it.
-// It throws once the deadline has passed, and returns false once the device's later matches
-// have taken more than max_device_match_time of both wall and thread CPU time (time the
+// One device's match time budget.  start() for each device, end_match() after every match
+// call that didn't match: the device's first call starts its clock (the first match is
+// bounded by the limits) and every 4th after checks it.  It returns false once the device's
+// later matches have taken more than the ceiling of both wall and thread CPU time (time the
 // thread spends descheduled, under a CPU quota or on a busy host, isn't charged to the
-// device); the caller then treats the device as not matching.
-class deadline_ticker {
+// device); the caller then treats the device as not matching.  Never throws, since the
+// device rules JIT calls it from native frames.
+class device_budget {
 public:
     using clock = std::chrono::steady_clock;
 
-    explicit deadline_ticker(clock::time_point in_deadline = clock::time_point::max()) :
-        deadline{in_deadline} { }
+    explicit device_budget(std::chrono::nanoseconds in_ceiling = max_device_match_time) noexcept :
+        ceiling{in_ceiling} { }
 
-    void tick() {
+    void start() noexcept {
         device_calls = 0;
         cpu_base_set = false;
-
-        if ((count++ & tick_mask) == 0) {
-            const auto now = clock::now();
-            if (now > deadline)
-                throw regex_error(error_text::too_slow);
-            set_cpu_ref(now);
-        }
     }
 
-    [[nodiscard]] bool end_match() {
-        const auto n = device_calls++;
+    // Whether the next end_match() reads the clock
+    bool due() const noexcept {
+        return device_calls == 0 || (device_calls & device_check_mask) == 0;
+    }
 
-        if (n != 0 && (n & device_check_mask) != 0)
+    [[nodiscard]] bool end_match() noexcept {
+        if (!due()) {
+            device_calls++;
             return true;
+        }
 
-        const auto now = clock::now();
+        return end_match(clock::now());
+    }
 
-        if (now > deadline)
-            throw regex_error(error_text::too_slow);
+    // end_match() with the clock read by the caller, when due()
+    [[nodiscard]] bool end_match(clock::time_point now) noexcept {
+        const auto n = device_calls++;
 
         if (n == 0) {
             device_start = now;
             if (now - cpu_ref_wall > cpu_ref_max_age)
                 set_cpu_ref(now);
-        } else if (now - device_start > max_device_match_time && device_cpu_over(now)) {
+        } else if (now - device_start > ceiling && device_cpu_over(now)) {
             return false;
         }
 
         return true;
     }
 
+    // Reads the thread's CPU clock as of a steady clock reading taken just before
+    void set_cpu_ref(clock::time_point now) noexcept;
+
 private:
-    static constexpr uint32_t tick_mask = 15;
     static constexpr uint32_t device_check_mask = 3;
     static constexpr std::chrono::milliseconds cpu_ref_max_age{5};
 
-    // Reads the thread's CPU clock as of a steady clock reading taken just before
-    void set_cpu_ref(clock::time_point now);
+    // Whether the device's matches have used more than the ceiling of thread CPU
+    bool device_cpu_over(clock::time_point now) noexcept;
 
-    // Whether the device's matches have used more than max_device_match_time of thread CPU
-    bool device_cpu_over(clock::time_point now);
-
-    clock::time_point deadline;
+    std::chrono::nanoseconds ceiling;
     clock::time_point device_start{};
-    uint32_t count = 0;
     uint32_t device_calls = 0;
 
     // The last thread CPU reading and the steady time just before it; cpu_base is an upper
@@ -211,12 +210,61 @@ private:
     bool cpu_base_set = false;
 };
 
+// Request and per-device time budgets.  tick() once per device (or SSID group): it reads the
+// clock on the first call and every 16th after, and throws once the request deadline has
+// passed.  end_match() as device_budget's, and it throws once the deadline has passed.
+class deadline_ticker {
+public:
+    using clock = std::chrono::steady_clock;
+
+    explicit deadline_ticker(clock::time_point in_deadline = clock::time_point::max()) :
+        deadline{in_deadline} { }
+
+    void tick() {
+        budget.start();
+
+        if ((count++ & tick_mask) == 0) {
+            const auto now = clock::now();
+            if (now > deadline)
+                throw regex_error(error_text::too_slow);
+            budget.set_cpu_ref(now);
+        }
+    }
+
+    [[nodiscard]] bool end_match() {
+        if (!budget.due())
+            return budget.end_match();
+
+        const auto now = clock::now();
+
+        if (now > deadline)
+            throw regex_error(error_text::too_slow);
+
+        return budget.end_match(now);
+    }
+
+private:
+    static constexpr uint32_t tick_mask = 15;
+
+    clock::time_point deadline;
+    uint32_t count = 0;
+    device_budget budget;
+};
+
 // Entries that filters skipped because matching them hit a limit, for one log line at most
-// every skip_log_interval.  add() returns the number to log (every skip since the last line)
-// or 0.  Shared by request threads; the counts need no ordering, so they're relaxed.
+// every skip_log_interval.  note() counts skips; take() returns the number to log (every skip
+// since the last line) or 0, and add() is both.  Shared by request and packet threads; the
+// counts need no ordering, so they're relaxed.
 class skip_log {
 public:
     using clock = std::chrono::steady_clock;
+
+    void note(size_t n) noexcept {
+        if (n != 0)
+            pending.fetch_add(n, std::memory_order_relaxed);
+    }
+
+    size_t take(clock::time_point now = clock::now()) noexcept;
 
     size_t add(size_t n, clock::time_point now = clock::now());
 
@@ -230,6 +278,19 @@ private:
 // The process-wide logs for device and SSID group filters
 skip_log& device_skip_log();
 skip_log& ssid_skip_log();
+
+// The pattern of a config rule (alerts.apspoof.rule, alerts.ssidcanary.rule), compiled as
+// bounded_regex compiles it; throws regex_error the same way.  Empty in a build without PCRE,
+// where those rules load and never match.
+std::optional<bounded_regex> config_regex(std::string_view pattern);
+
+// Whether config_regex() takes the pattern
+bool pattern_valid(std::string_view pattern);
+
+// Packet text (an SSID) against a config pattern, with a match scratch kept per thread.  True
+// only on a match; a limit hit, or no memory for the scratch, is noted in skips and reads as
+// no match.
+bool match_packet_text(const bounded_regex& re, std::string_view subject, skip_log& skips) noexcept;
 
 }
 

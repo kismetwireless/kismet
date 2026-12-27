@@ -119,7 +119,7 @@ alert_rate_set resolve_alert_rates(const std::vector<config_definition>& in_defs
 // the group alerts.<x>.rule.<name>.ssid / .validmacs
 struct alert_ssid_rule {
     std::string name;
-    // A PCRE regex found anywhere in the SSID; it compiles (regex_valid)
+    // A PCRE regex found anywhere in the SSID; it compiles under the regex limits (kis_regex::pattern_valid)
     std::string ssid;
     // The MACs allowed to advertise it (apspoof); masks allowed; empty for a canary
     std::vector<mac_addr> validmacs;

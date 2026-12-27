@@ -1472,6 +1472,8 @@ bool device_rules::sort_devices(const std::string& sort, std::shared_ptr<tracker
         env.root = nullptr;
     }
 
+    note_over(ctx);
+
     auto order = table.order(first);
 
     auto sorted = std::make_shared<tracker_element_vector>();
@@ -1621,6 +1623,7 @@ void device_rules::filter_devices(const devicerules::ruleset& rs,
 
     for (const auto& d : *devices) {
         if ((++n & 63) == 0 && std::chrono::steady_clock::now() > deadline) {
+            note_over(ctx);
             devicerules::parse_error pe("the filter took longer than " +
                     std::to_string(max_query_time.count()) + " seconds", 0, 0);
             pe.origin = "filter";
@@ -1644,6 +1647,8 @@ void device_rules::filter_devices(const devicerules::ruleset& rs,
         env.reset();
         env.root = nullptr;
     }
+
+    note_over(ctx);
 
     if (table != nullptr) {
         auto order = table->order(first);
@@ -2070,6 +2075,7 @@ void device_rules::eval_device(active_set& as, devicerules::eval_ctx& ctx,
     as.rs->eval_all(ctx, want, out.data());
     env->reset();
     env->root = nullptr;
+    note_over(ctx);
 
     // Baseline filters act on the baseline tag, never on the device's rule state
     if (as.any_baseline) {
@@ -2483,6 +2489,10 @@ void device_rules::apply_baseline(active_set& as, std::vector<baseline_hit>& hit
 
 void device_rules::timer_pass() {
     drain_alerts();
+
+    if (const auto n = rule_skips.take(); n != 0)
+        _MSG_ERROR("device rules: {} device evaluations took over {} ms in regex tests; their rules with "
+                "a regex test were treated as not matching", n, kis_regex::max_device_match_time.count());
 
     // Timers don't overlap, so the pass state is only used here.  The queue is drained even
     // without rules so it can't hold devices that are gone.
@@ -3177,6 +3187,8 @@ void device_rules::test_endpoint(std::shared_ptr<kis_net_beast_httpd_connection>
             as->rs->eval_all(ctx, nullptr, out.data());
             env.reset();
         }
+
+        note_over(ctx);
 
         nlohmann::json res;
         res["ok"] = true;

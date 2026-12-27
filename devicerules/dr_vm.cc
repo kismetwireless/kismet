@@ -224,7 +224,8 @@ void ruleset::step(eval_ctx& ctx, const insn *pc) const {
 }
 
 bool ruleset::eval_vm(eval_ctx& ctx, size_t r) const {
-    return run_vm(ctx, compiled[r]).i != 0;
+    const bool hit = run_vm(ctx, compiled[r]).i != 0;
+    return hit && !ctx.skips(compiled[r]);
 }
 
 const value& ruleset::run_vm(eval_ctx& ctx, const compiled_rule& cr) const {
@@ -260,25 +261,39 @@ const value& ruleset::run_vm(eval_ctx& ctx, const compiled_rule& cr) const {
     }
 }
 
+// A device over its regex time matches no rule with a regex test, including one that matched
+// before its time ran out or matches through a 'not' of a test it skipped; rules without one
+// match as usual
 void ruleset::eval_all(eval_ctx& ctx, const uint8_t *want, uint8_t *out) const {
     if (jit_all != nullptr) {
         jit_all(&ctx, want, out);
-        return;
+    } else {
+        for (size_t r = 0; r < compiled.size(); r++)
+            out[r] = (want == nullptr || want[r]) ? eval_vm(ctx, r) : 0;
     }
 
-    for (size_t r = 0; r < compiled.size(); r++)
-        out[r] = (want == nullptr || want[r]) ? eval_vm(ctx, r) : 0;
+    if (ctx.over) {
+        for (size_t r = 0; r < compiled.size(); r++)
+            if (ctx.skips(compiled[r]))
+                out[r] = 0;
+    }
 }
 
 size_t ruleset::first_match(eval_ctx& ctx, const uint8_t *want) const {
-    if (jit_first != nullptr)
-        return (size_t) jit_first(&ctx, want);
+    size_t r = 0;
 
-    for (size_t r = 0; r < compiled.size(); r++)
-        if ((want == nullptr || want[r]) && eval_vm(ctx, r))
+    if (jit_first != nullptr) {
+        r = (size_t) jit_first(&ctx, want);
+        if (r >= compiled.size() || !ctx.skips(compiled[r]))
             return r;
+        // A regex rule the JIT matched once over; the rest run without regex time
+        r++;
+    }
 
-    return compiled.size();
+    while (r < compiled.size() && !((want == nullptr || want[r]) && eval_vm(ctx, r)))
+        r++;
+
+    return r;
 }
 
 }

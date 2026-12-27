@@ -54,62 +54,13 @@ void dot11_tracked_ssid_alert::register_fields() {
 }
 
 void dot11_tracked_ssid_alert::set_regex(std::string s) {
-#if defined(HAVE_LIBPCRE1)
-    kis_lock_guard<kis_mutex> lk(ssid_mutex);
-
-    const char *compile_error, *study_error;
-    int erroroffset;
-    std::ostringstream errordesc;
-
-    if (ssid_re)
-        pcre_free(ssid_re);
-    if (ssid_study)
-        pcre_free_study(ssid_study);
-
-    ssid_regex->set(s);
-
-    ssid_re = pcre_compile(s.c_str(), 0, &compile_error, &erroroffset, NULL);
-
-    if (ssid_re == NULL) {
-        errordesc << "Could not parse PCRE: " << compile_error <<
-            "at character " << erroroffset;
-        throw std::runtime_error(errordesc.str());
-    }
-
-    ssid_study = pcre_study(ssid_re, 0, &study_error);
-
-    if (study_error != NULL) {
-        errordesc << "Could not parse PCRE, optimization failure: " << study_error;
-        throw std::runtime_error(errordesc.str());
-    }
-
-#elif defined(HAVE_LIBPCRE2)
+    // Compiled before anything changes, so a bad regex keeps the old one
+    auto re = kis_regex::config_regex(s);
 
     kis_lock_guard<kis_mutex> lk(ssid_mutex);
 
-    PCRE2_SIZE erroroffset;
-    int errornumber;
-
-    if (ssid_match_data)
-        pcre2_match_data_free(ssid_match_data);
-    if (ssid_re)
-        pcre2_code_free(ssid_re);
-
+    ssid_re = std::move(re);
     ssid_regex->set(s);
-
-    ssid_re = pcre2_compile((PCRE2_SPTR8) s.c_str(),
-       PCRE2_ZERO_TERMINATED, 0, &errornumber, &erroroffset, NULL);
-
-    if (ssid_re == nullptr) {
-        PCRE2_UCHAR buffer[256];
-        pcre2_get_error_message(errornumber, buffer, sizeof(buffer));
-        const auto e = fmt::format("Could not parse PCRE regex: {} at {}",
-                (int) erroroffset, (char *) buffer);
-        throw std::runtime_error(e);
-    }
-
-	ssid_match_data = pcre2_match_data_create_from_pattern(ssid_re, NULL);
-#endif
 }
 
 void dot11_tracked_ssid_alert::set_allowed_macs(std::vector<mac_addr> mvec) {
@@ -124,39 +75,19 @@ void dot11_tracked_ssid_alert::set_allowed_macs(std::vector<mac_addr> mvec) {
     }
 }
 
-bool dot11_tracked_ssid_alert::compare_ssid(const std::string& ssid, mac_addr mac) {
+bool dot11_tracked_ssid_alert::compare_ssid(const std::string& ssid, mac_addr mac,
+        kis_regex::skip_log& skips) {
     kis_lock_guard<kis_mutex> lk(ssid_mutex);
 
-#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
+    if (!ssid_re || !kis_regex::match_packet_text(*ssid_re, ssid, skips))
+        return false;
 
-    int rc;
-#if defined(HAVE_LIBPCRE1)
-    int ovector[128];
-
-    rc = pcre_exec(ssid_re, ssid_study, ssid.c_str(), ssid.length(), 0, 0, ovector, 128);
-#elif defined(HAVE_LIBPCRE2)
-    rc = pcre2_match(ssid_re, (PCRE2_SPTR8) ssid.c_str(), ssid.length(),
-            0, 0, ssid_match_data, NULL);
-#endif
-
-    if (rc > 0) {
-        bool valid = false;
-
-        for (const auto& m : *allowed_macs_vec) {
-            if (get_tracker_value<mac_addr>(m) == mac) {
-                valid = true;
-                break;
-            }
-        }
-
-        if (!valid)
-            return true;
+    for (const auto& m : *allowed_macs_vec) {
+        if (get_tracker_value<mac_addr>(m) == mac)
+            return false;
     }
 
-#endif
-
-    return false;
-
+    return true;
 }
 
 void dot11_tracked_nonce::register_fields() {

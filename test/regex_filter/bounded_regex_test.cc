@@ -1,9 +1,11 @@
 /* Tests for the REST regex filter limits (regex_filter.h): pattern, pair and field caps,
  * the group nesting bound, limit hits on catastrophic and heap-heavy patterns, the request
- * deadline, and equivalence with an unlimited match on ordinary patterns.  Builds against
- * PCRE2 or PCRE1, whichever config.h names.
+ * deadline and the per-device budget, config patterns matched on packet text from many threads,
+ * the shipped uav.match patterns, and equivalence with an unlimited match on ordinary patterns.
+ * Builds against PCRE2 or PCRE1, whichever config.h names.
  *
- *   make test/regex_filter/bounded_regex_test && test/regex_filter/bounded_regex_test
+ *   make test/regex_filter/bounded_regex_test && test/regex_filter/bounded_regex_test [confdir]
+ *   tools/unit.sh <tree> test/regex_filter/bounded_regex_test.cc regex_filter.cc -- <tree>/conf
  */
 
 #include "config.h"
@@ -17,6 +19,7 @@
 
 #include <time.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -580,7 +583,167 @@ static void test_skip_log() {
     CHECK(log.add(1, t0 + skip_log_interval) == 7);
     CHECK(log.add(0, t0 + 3 * skip_log_interval) == 0);
     CHECK(log.add(5, t0 + 3 * skip_log_interval) == 5);
+
+    /* Counted on packet threads, taken by a timer */
+    skip_log timed;
+    CHECK(timed.take(t0) == 0);
+    timed.note(0);
+    CHECK(timed.take(t0) == 0);
+    timed.note(2);
+    timed.note(3);
+    CHECK(timed.take(t0) == 5);
+    CHECK(timed.take(t0) == 0);
+    timed.note(1);
+    CHECK(timed.take(t0 + std::chrono::seconds{10}) == 0);
+    timed.note(1);
+    CHECK(timed.take(t0 + skip_log_interval - std::chrono::seconds{1}) == 0);
+    CHECK(timed.take(t0 + skip_log_interval) == 2);
+    /* A quiet interval doesn't hold back the next skip */
+    timed.note(4);
+    CHECK(timed.take(t0 + 5 * skip_log_interval) == 4);
 }
+
+/* The per-device budget on its own, as device rules use it */
+static void test_device_budget() {
+    /* A zero ceiling is over at the first clock check after the first call */
+    device_budget zero{std::chrono::nanoseconds{0}};
+    zero.start();
+    CHECK(zero.due());
+    CHECK(zero.end_match());
+    burn_cpu(std::chrono::milliseconds{1});
+    CHECK(!zero.due());
+    int over = -1;
+    for (int i = 0; i < 16 && over < 0; i++)
+        if (!zero.end_match())
+            over = i;
+    CHECK(over == 3);
+
+    /* A new device starts over */
+    zero.start();
+    CHECK(zero.end_match());
+
+    /* The default ceiling isn't reached by a cheap device */
+    device_budget cheap;
+    cheap.start();
+    bool cheap_over = false;
+    for (int i = 0; i < 1000; i++)
+        cheap_over |= !cheap.end_match();
+    CHECK(!cheap_over);
+
+    /* Over it once the device has used the ceiling of CPU */
+    device_budget busy;
+    busy.start();
+    CHECK(busy.end_match());
+    burn_cpu(max_device_match_time + std::chrono::milliseconds{5});
+    bool busy_over = false;
+    for (int i = 0; i < 4; i++)
+        busy_over |= !busy.end_match();
+    CHECK(busy_over);
+}
+
+#if defined(HAVE_LIBPCRE2) || defined(HAVE_LIBPCRE1)
+/* Config patterns on packet text: a limit hit reads as no match and is noted; a match or a miss
+ * isn't noted, and the thread's scratch works again after a limit hit */
+static void test_packet_text() {
+    const std::string hostile = std::string(30, 'a') + "!";
+    const bounded_regex costly{"^(a|aa)+$"};
+    const bounded_regex plain{"^Corp"};
+    skip_log skips;
+    const auto t0 = skip_log::clock::now();
+
+    CHECK(!match_packet_text(costly, hostile, skips));
+    CHECK(skips.take(t0) == 1);
+    CHECK(match_packet_text(costly, "aaaa", skips));
+    CHECK(match_packet_text(plain, "Corp WiFi", skips));
+    CHECK(!match_packet_text(plain, "Guest", skips));
+    CHECK(!match_packet_text(plain, "", skips));
+    CHECK(!match_packet_text(plain, std::string_view{}, skips));
+    CHECK(!match_packet_text(costly, hostile, skips));
+    CHECK(!match_packet_text(costly, hostile, skips));
+    CHECK(match_packet_text(plain, "Corp", skips));
+    CHECK(skips.take(t0 + skip_log_interval) == 2);
+
+    /* More groups than the match data holds still match */
+    std::string groups, subject;
+    for (int i = 0; i < 60; i++) {
+        groups += "(a)";
+        subject += "a";
+    }
+    const bounded_regex many{groups};
+    CHECK(match_packet_text(many, subject, skips));
+    CHECK(!match_packet_text(many, subject.substr(1), skips));
+
+    /* One set of patterns matched from 8 threads at once, as packet threads do, with limit hits
+     * between ordinary matches */
+    constexpr unsigned int n_threads = 8;
+    constexpr unsigned int rounds = 300;
+    skip_log shared;
+    std::atomic<unsigned int> bad{0};
+    std::vector<std::thread> threads;
+
+    for (unsigned int t = 0; t < n_threads; t++) {
+        threads.emplace_back([&, t]() {
+            for (unsigned int r = 0; r < rounds; r++) {
+                if (!match_packet_text(plain, "Corp " + std::to_string(r + t), shared))
+                    bad++;
+                if (match_packet_text(plain, "Guest", shared))
+                    bad++;
+                if (!match_packet_text(costly, "aa", shared))
+                    bad++;
+                if ((r & 15) == 0 && match_packet_text(costly, hostile, shared))
+                    bad++;
+            }
+        });
+    }
+
+    for (auto& t : threads)
+        t.join();
+
+    CHECK(bad == 0);
+    CHECK(shared.take(t0) == n_threads * ((rounds + 15) / 16));
+}
+
+/* A config file's uav.match ssid patterns */
+static std::vector<std::string> uav_patterns(const std::string& path) {
+    std::vector<std::string> r;
+    FILE *f = fopen(path.c_str(), "r");
+    if (f == nullptr)
+        return r;
+
+    char line[4096];
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        const std::string_view l{line};
+        if (l.substr(0, 10) != "uav.match=")
+            continue;
+        const auto s = l.find("ssid=\"");
+        if (s == std::string_view::npos)
+            continue;
+        const auto e = l.find('"', s + 6);
+        if (e != std::string_view::npos)
+            r.emplace_back(l.substr(s + 6, e - s - 6));
+    }
+
+    fclose(f);
+    return r;
+}
+
+/* Every shipped uav.match ssid compiles under the limits and matches a name it's written for */
+static void test_shipped_patterns(const std::string& confdir) {
+    const auto uav = uav_patterns(confdir + "/kismet_uav.conf");
+    printf("shipped uav.match ssid patterns: %zu\n", uav.size());
+    CHECK(uav.size() >= 30);
+    for (const auto& p : uav) {
+        if (!pattern_valid(p))
+            fprintf(stderr, "shipped uav.match ssid doesn't compile: %s\n", p.c_str());
+        CHECK(pattern_valid(p));
+    }
+
+    skip_log skips;
+    const bounded_regex tello{"^TELLO.*"};
+    CHECK(match_packet_text(tello, "TELLO-0A0B0C", skips));
+    CHECK(skips.take() == 0);
+}
+#endif
 
 static std::string pairs_error(const nlohmann::json& j) {
     try {
@@ -640,8 +803,18 @@ static void test_texts() {
     }
 }
 
-int main() {
+int main(int argc, char *argv[]) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+
+    std::string confdir;
+    if (argc > 1) {
+        confdir = argv[1];
+    } else {
+        const std::string f{__FILE__};
+        const auto slash = f.rfind('/');
+        confdir = (slash == std::string::npos ? std::string{"."} : f.substr(0, slash)) + "/../../conf";
+    }
+    (void) confdir;
 
 #if defined(HAVE_LIBPCRE2) || defined(HAVE_LIBPCRE1)
 #if defined(HAVE_LIBPCRE2)
@@ -660,12 +833,17 @@ int main() {
     test_match_semantics();
     test_equivalence();
     test_device_ceiling();
+    test_packet_text();
+    test_shipped_patterns(confdir);
 #else
     printf("bounded_regex_test: no PCRE\n");
     CHECK(compile_error("a") == error_text::no_pcre);
+    /* Config rules load and never match */
+    CHECK(pattern_valid("(") && !config_regex("a").has_value());
 #endif
     test_ticker();
     test_skip_log();
+    test_device_budget();
     test_pairs();
     test_texts();
 

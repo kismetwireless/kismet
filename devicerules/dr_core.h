@@ -37,6 +37,7 @@
 #include <string_view>
 #include <vector>
 
+#include "regex_filter.h"
 #include "regex_limits.h"
 #include "unordered_dense.h"
 
@@ -353,6 +354,8 @@ struct compiled_rule {
     size_t entry;
     size_t len;
     uint16_t nregs;
+    // Has a regex test, which a device over its regex time doesn't match
+    bool regex = false;
 };
 
 // One 'by' of a sort; a null expr is 'by rule', the index of the first matching rule
@@ -494,6 +497,29 @@ struct eval_ctx {
             e->reset();
             e->now = in_now;
         }
+        budget.start();
+        over = false;
+    }
+
+    // The device's regex time; once over it the device's regex tests stop and no rule or sort
+    // key with a regex test matches it, while the others still do.  over_count counts such
+    // devices until the caller takes it.  Members after
+    // the ones the JIT reads, which it locates on a live instance.
+    kis_regex::device_budget budget;
+    bool over = false;
+    uint32_t over_count = 0;
+
+    // After each regex test that didn't match
+    void regex_missed() noexcept {
+        if (!over && !budget.end_match()) {
+            over = true;
+            over_count++;
+        }
+    }
+
+    // Code with a regex test doesn't count for a device over its regex time
+    bool skips(const compiled_rule& cr) const noexcept {
+        return over && cr.regex;
     }
 };
 

@@ -37,6 +37,7 @@ test/device_rules/baseline_test
 test/device_rules/text_test
 test/device_rules/sort_test
 test/device_rules/number_text_test
+test/device_rules/ceiling_test
 test/device_search/search_fields_test
 test/device_periodic/periodic_test
 test/linuxwifi_channels/freq_to_chan_test
@@ -52,7 +53,6 @@ test/datasource_probe_free/probe_free_test
 test/httpd_login_conf/login_conf_test
 test/environment/env_test
 test/util_utf8/utf8_test
-test/util_regex/compiled_regex_test
 test/regex_filter/bounded_regex_test
 test/dhcp_name/name_test
 test/dhcp_name/name_fuzz

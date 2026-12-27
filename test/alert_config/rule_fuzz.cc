@@ -32,6 +32,7 @@
 #include "alert_config.h"
 #include "config_definition.h"
 #include "config_names.h"
+#include "regex_filter.h"
 #include "rule_oracle.h"
 #include "util.h"
 
@@ -77,7 +78,7 @@ std::vector<rule_oracle::rule> canary_all(const std::vector<std::string>& in_lin
 
     for (const auto& l : in_lines) {
         for (auto& x : rule_oracle::read_canary({l})) {
-            if (regex_valid(x.ssid))
+            if (kis_regex::pattern_valid(x.ssid))
                 r.push_back(std::move(x));
         }
     }
@@ -198,7 +199,7 @@ void run_resolve(const std::string& in) {
             if (!names.insert(ascii_lower(r.name)).second)
                 fail("a name twice", in);
 
-            if (r.ssid.empty() || !regex_valid(r.ssid))
+            if (r.ssid.empty() || !kis_regex::pattern_valid(r.ssid))
                 fail("an ssid that doesn't compile", in);
 
             if (root == spoof && r.validmacs.empty())

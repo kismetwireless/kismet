@@ -4,7 +4,7 @@
  * missing or bad value is left out and replaces nothing, a canary regex that doesn't compile is
  * left out at load, a group line that can't be read is fatal, and no message holds a value.
  *
- *   tools/unit.sh <tree> test/alert_config/rule_test.cc alert_config.cc config_definition.cc util.cc
+ *   tools/unit.sh <tree> test/alert_config/rule_test.cc alert_config.cc config_definition.cc util.cc regex_filter.cc
  *   make test/alert_config/rule_test && test/alert_config/rule_test [kismet_alerts.conf]
  */
 
@@ -23,6 +23,7 @@
 #include "alert_config.h"
 #include "config_definition.h"
 #include "config_names.h"
+#include "regex_filter.h"
 #include "rule_oracle.h"
 #include "util.h"
 
@@ -48,6 +49,9 @@ using vec = std::vector<std::string>;
 static constexpr size_t line_len = 8192;
 static const std::string spoof{"alerts.apspoof.rule"};
 static const std::string canary{"alerts.ssidcanary.rule"};
+
+static const std::string bad_regex_text{
+    "the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups nested 32 deep)"};
 
 // In every value of the message tests; no rule name, label, option name or file holds a '@'
 static const std::string marker{"v@lue"};
@@ -333,7 +337,7 @@ static void test_old_vs_new(const vec& in_spoof, const vec& in_canary) {
         // The canary reader never checked a regex; now one that doesn't compile is left out
         const auto n = resolve(canary, one_line(canary, c));
         auto old = rule_oracle::read_canary(c);
-        std::erase_if(old, [](const rule_oracle::rule& r) { return !regex_valid(r.ssid); });
+        std::erase_if(old, [](const rule_oracle::rule& r) { return !kis_regex::pattern_valid(r.ssid); });
         CHECK_IN(same_as_oracle(n.set.rules, old), c[0]);
     }
 
@@ -349,7 +353,7 @@ static void test_old_vs_new(const vec& in_spoof, const vec& in_canary) {
         CHECK_IN(rule_oracle::read_canary({b}).size() == 1, b);
         const auto n = resolve(canary, one_line(canary, {b}));
         CHECK_IN(n.set.rules.empty(), b);
-        CHECK_IN(contains(n.messages, ": the ssid isn't a valid regular expression (t.conf:1)"), b);
+        CHECK_IN(contains(n.messages, ": the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups nested 32 deep) (t.conf:1)"), b);
     }
 
     // Seeded random rules from the characters the grammar uses, each with its own name
@@ -376,7 +380,7 @@ static void test_old_vs_new(const vec& in_spoof, const vec& in_canary) {
         CHECK_IN(same_as_oracle(a.set.rules, rule_oracle::read_apspoof({l})), l);
 
         auto old = rule_oracle::read_canary({l});
-        std::erase_if(old, [](const rule_oracle::rule& r) { return !regex_valid(r.ssid); });
+        std::erase_if(old, [](const rule_oracle::rule& r) { return !kis_regex::pattern_valid(r.ssid); });
         CHECK_IN(same_as_oracle(resolve(canary, one_line(canary, {l})).set.rules, old), l);
     }
 }
@@ -566,12 +570,12 @@ static void test_left_out() {
         {{"alerts.apspoof.rule.foo1.ssid=grp"}, "Ignoring alerts.apspoof.rule foo1: no validmacs (t.conf:2)"},
         {{"alerts.apspoof.rule.foo1.validmacs=02:00:00:00:00:01"}, "Ignoring alerts.apspoof.rule foo1: no ssid (t.conf:2)"},
         {{"alerts.apspoof.rule.foo1.ssid=(", "alerts.apspoof.rule.foo1.validmacs=02:00:00:00:00:01"},
-            "Ignoring alerts.apspoof.rule foo1: the ssid isn't a valid regular expression (t.conf:2)"},
+            "Ignoring alerts.apspoof.rule foo1: the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups nested 32 deep) (t.conf:2)"},
         {{"alerts.apspoof.rule.foo1.ssid=a", "alerts.apspoof.rule.foo1.validmacs=02:00:00:00:00:01,nope"},
             "Ignoring alerts.apspoof.rule foo1: validmacs holds a bad MAC address (t.conf:2)"},
         {{"alerts.apspoof.rule.foo1"}, "Ignoring alerts.apspoof.rule foo1: no ssid (t.conf:2)"},
         {{"alerts.apspoof.rule=Foo1:ssid=(,validmacs=02:00:00:00:00:01"},
-            "Ignoring alerts.apspoof.rule Foo1: the ssid isn't a valid regular expression (t.conf:2)"},
+            "Ignoring alerts.apspoof.rule Foo1: the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups nested 32 deep) (t.conf:2)"},
         {{"alerts.apspoof.rule=Foo1 ssid=x"}, "Ignoring alerts.apspoof.rule 1 rule: no ':' after the rule name (t.conf:2)"},
     };
 
@@ -588,7 +592,7 @@ static void test_left_out() {
     {
         const auto r = resolve(canary, {"alerts.ssidcanary.rule=C1:ssid=one", "alerts.ssidcanary.rule.c1.ssid=(x"});
         CHECK(r.set.rules.size() == 1 && r.set.rules[0].ssid == "one");
-        CHECK_IN(r.messages == "Ignoring alerts.ssidcanary.rule c1: the ssid isn't a valid regular expression (t.conf:2)\n",
+        CHECK_IN(r.messages == "Ignoring alerts.ssidcanary.rule c1: the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups nested 32 deep) (t.conf:2)\n",
                 r.messages);
 
         // validmacs isn't a canary option: one-line ignores it, a group can't set it
@@ -646,8 +650,8 @@ static void test_repeated_options() {
     const std::string foo = "alerts.apspoof.rule=corp:ssid=one,validmacs=02:00:00:00:00:01";
     const std::string mac = "alerts.apspoof.rule.corp.validmacs=02:00:00:00:00:01";
     const std::vector<std::pair<vec, std::string>> spoof_cases{
-        {{"alerts.apspoof.rule.corp.ssid=ok", "alerts.apspoof.rule.corp.ssid=(" + marker, mac}, "the ssid isn't a valid regular expression"},
-        {{"alerts.apspoof.rule.corp.ssid=(" + marker, "alerts.apspoof.rule.corp.ssid=ok", mac}, "the ssid isn't a valid regular expression"},
+        {{"alerts.apspoof.rule.corp.ssid=ok", "alerts.apspoof.rule.corp.ssid=(" + marker, mac}, bad_regex_text},
+        {{"alerts.apspoof.rule.corp.ssid=(" + marker, "alerts.apspoof.rule.corp.ssid=ok", mac}, bad_regex_text},
         {{"alerts.apspoof.rule.corp.ssid=ok", "alerts.apspoof.rule.corp.validmacs=" + marker, mac}, "validmacs holds a bad MAC address"},
         {{"alerts.apspoof.rule.corp.ssid=ok", mac, "alerts.apspoof.rule.corp.validmacs=02:00:00:00:00:01,zz"},
             "validmacs holds a bad MAC address"},
@@ -666,7 +670,7 @@ static void test_repeated_options() {
             vec{"alerts.ssidcanary.rule.g.ssid=(bad", "alerts.ssidcanary.rule.g.ssid=ok"}}) {
         const auto r = resolve(canary, l);
         CHECK_IN(r.set.rules.empty(), l[0]);
-        CHECK_IN(r.messages == "Ignoring alerts.ssidcanary.rule g: the ssid isn't a valid regular expression (t.conf:1)\n",
+        CHECK_IN(r.messages == "Ignoring alerts.ssidcanary.rule g: the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups nested 32 deep) (t.conf:1)\n",
                 r.messages);
     }
 
@@ -720,7 +724,7 @@ static void test_messages() {
     CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule Ok1: no ssid (t.conf:2)"));
     CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule Ok2, and 1 more: no validmacs (t.conf:3, t.conf:6)"));
     CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule Ok3: validmacs holds a bad MAC address (t.conf:4)"));
-    CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule Ok4, g: the ssid isn't a valid regular expression (t.conf:5, t.conf:9)"));
+    CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule Ok4, g: the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups nested 32 deep) (t.conf:5, t.conf:9)"));
     CHECK(contains(r.messages, "Ignoring alerts.apspoof.rule 1 rule: no ':' after the rule name (t.conf:1)"));
     CHECK(contains(r.messages, "Duplicate alerts.apspoof.rule for dup, using the last one of each (t.conf:7, t.conf:8)"));
 
@@ -748,6 +752,31 @@ static void test_messages() {
     CHECK(contains(m.messages, "N9, and 9990 more: no ssid ("));
     CHECK(contains(m.messages, "and 9990 more)"));
     CHECK(contains(m.messages, "Duplicate alerts.apspoof.rule for D, using the last one of each ("));
+}
+
+// A pattern over the regex limits is left out at load, for both roots; one at them is kept
+static void test_regex_limits() {
+    const auto nested = [](size_t depth) {
+        return std::string(depth, '(') + "a" + std::string(depth, ')');
+    };
+
+    const std::vector<std::pair<std::string, bool>> cases{
+        {nested(kis_regex::max_nesting), true},
+        {nested(kis_regex::max_nesting + 1), false},
+        {std::string(kis_regex::max_pattern_len, 'a'), true},
+        {std::string(kis_regex::max_pattern_len + 1, 'a'), false},
+    };
+
+    for (const auto& [p, kept] : cases) {
+        for (const auto& root : {spoof, canary}) {
+            const auto r = resolve(root, one_line(root, {"L1:ssid=" + p + ",validmacs=02:00:00:00:00:01"}));
+            CHECK_IN(r.set.rules.size() == (kept ? 1u : 0u), root + " " + std::to_string(p.size()));
+            CHECK_IN(kept || contains(r.messages, ": the ssid isn't a valid regular expression within the "
+                        "regex limits (4096 bytes, groups nested 32 deep) (t.conf:1)"), root);
+            if (kept && !r.set.rules.empty())
+                CHECK_IN(r.set.rules[0].ssid == p, root);
+        }
+    }
 }
 
 static std::string default_conf() {
@@ -782,6 +811,7 @@ int main(int argc, char *argv[]) {
     test_left_out();
     test_repeated_options();
     test_messages();
+    test_regex_limits();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

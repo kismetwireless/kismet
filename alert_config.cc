@@ -26,6 +26,7 @@
 
 #include "alert_config.h"
 #include "config_definition.h"
+#include "regex_filter.h"
 #include "util.h"
 
 bool alert_name_valid(std::string_view in_name) {
@@ -211,6 +212,8 @@ std::optional<rate_candidate> group_candidate(const config_definition& in_def, r
 // Why an SSID rule is left out, in the order the one-line readers checked
 enum class rule_problem : uint8_t { none, no_options, no_ssid, no_validmacs, bad_mac, bad_regex, count };
 
+static_assert(kis_regex::max_pattern_len == 4096 && kis_regex::max_nesting == 32, "update the bad_regex text");
+
 constexpr std::string_view rule_problem_text(rule_problem in_problem) {
     switch (in_problem) {
         case rule_problem::no_options:
@@ -222,7 +225,8 @@ constexpr std::string_view rule_problem_text(rule_problem in_problem) {
         case rule_problem::bad_mac:
             return "validmacs holds a bad MAC address";
         case rule_problem::bad_regex:
-            return "the ssid isn't a valid regular expression";
+            return "the ssid isn't a valid regular expression within the regex limits "
+                "(4096 bytes, groups nested 32 deep)";
         default:
             return "";
     }
@@ -291,7 +295,7 @@ rule_problem check_ssid_rule(const config_definition& in_def, bool in_need_macs,
     }
 
     for (const auto& s : ssids) {
-        if (!regex_valid(s))
+        if (!kis_regex::pattern_valid(s))
             return rule_problem::bad_regex;
     }
 

@@ -29,19 +29,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#ifdef HAVE_LIBPCRE1
-#include <pcre.h>
-#endif
-
-#ifdef HAVE_LIBPCRE2
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
-#endif
 
 #include "devicetracker_component.h"
 #include "dot11_rate_history.h"
@@ -51,6 +43,7 @@
 #include "phy_80211_channel.h"
 #include "entrytracker.h"
 #include "globalregistry.h"
+#include "regex_filter.h"
 #include "trackedcomponent.h"
 
 #include "dot11_parsers/dot11_ie.h"
@@ -206,70 +199,26 @@ class dot11_tracked_ssid_alert : public tracker_component {
 public:
     dot11_tracked_ssid_alert() :
         tracker_component() {
-#if defined(HAVE_LIBPCRE1)
-        ssid_re = NULL;
-        ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-        ssid_re = NULL;
-        ssid_match_data = NULL;
-#endif
-
         register_fields();
         reserve_fields(NULL);
     };
 
     dot11_tracked_ssid_alert(int in_id) :
         tracker_component(in_id) {
-
-#if defined(HAVE_LIBPCRE1)
-            ssid_re = NULL;
-            ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-            ssid_re = NULL;
-            ssid_match_data = NULL;
-#endif
-
             register_fields();
             reserve_fields(NULL);
         }
 
     dot11_tracked_ssid_alert(int in_id, std::shared_ptr<tracker_element_map> e) :
         tracker_component(in_id) {
-#if defined(HAVE_LIBPCRE1)
-        ssid_re = NULL;
-        ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-        ssid_re = NULL;
-        ssid_match_data = NULL;
-#endif
-
         register_fields();
         reserve_fields(e);
     }
 
-    virtual ~dot11_tracked_ssid_alert() {
-#if defined(HAVE_LIBPCRE1)
-        if (ssid_re != NULL)
-            pcre_free(ssid_re);
-        if (ssid_study != NULL)
-            pcre_free_study(ssid_study);
-#elif defined(HAVE_LIBPCRE2)
-        if (ssid_match_data != NULL)
-            pcre2_match_data_free(ssid_match_data);
-        if (ssid_re != NULL)
-            pcre2_code_free(ssid_re);
-#endif
-    }
+    virtual ~dot11_tracked_ssid_alert() { }
 
     dot11_tracked_ssid_alert(const dot11_tracked_ssid_alert *p) :
         tracker_component{p} {
-#if defined(HAVE_LIBPCRE1)
-            ssid_re = NULL;
-            ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-            ssid_re = NULL;
-            ssid_match_data = NULL;
-#endif
             __ImportField(ssid_group_name, p);
             __ImportField(ssid_regex, p);
             __ImportField(allowed_macs_vec, p);
@@ -291,7 +240,8 @@ public:
 
     __Proxy(group_name, std::string, std::string, std::string, ssid_group_name);
 
-    // Control the regex.  MAY THROW std::runtime_error if the regex is invalid
+    // Control the regex, compiled under the regex limits.  Throws kis_regex::regex_error (a
+    // std::runtime_error) if the regex is invalid or over the limits, keeping the old one.
     __ProxyGet(regex, std::string, std::string, ssid_regex);
     void set_regex(std::string s);
 
@@ -299,7 +249,9 @@ public:
 
     void set_allowed_macs(std::vector<mac_addr> mvec);
 
-    bool compare_ssid(const std::string& ssid, mac_addr mac);
+    // Whether a device not allowed to advertise the ssid does; a match that hits the regex
+    // limits is noted in skips and doesn't count
+    bool compare_ssid(const std::string& ssid, mac_addr mac, kis_regex::skip_log& skips);
 
 protected:
     kis_mutex ssid_mutex;
@@ -311,13 +263,7 @@ protected:
     std::shared_ptr<tracker_element_vector> allowed_macs_vec;
     uint16_t allowed_mac_id;
 
-#if defined(HAVE_LIBPCRE1)
-    pcre *ssid_re;
-    pcre_extra *ssid_study;
-#elif defined(HAVE_LIBPCRE2)
-    pcre2_code *ssid_re;
-    pcre2_match_data *ssid_match_data;
-#endif
+    std::optional<kis_regex::bounded_regex> ssid_re;
 };
 
 class dot11_11d_tracked_range_info : public tracker_component {
