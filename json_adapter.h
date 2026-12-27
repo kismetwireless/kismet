@@ -311,42 +311,52 @@ void pack_element(std::ostream &stream, serialization_cache& cache, shared_track
 
                 break;
             case tracker_type::tracker_mac_map:
-                as_vector = static_cast<tracker_element_mac_map *>(e.get())->as_vector();
-                as_key_vector = static_cast<tracker_element_mac_map *>(e.get())->as_key_vector();
+            case tracker_type::tracker_macfilter_map: {
+                // The hashed and the ordered (filter) mac maps are different containers
+                auto pack_mac_map = [&](auto *m) {
+                    as_vector = m->as_vector();
+                    as_key_vector = m->as_key_vector();
 
-                if (as_vector || as_key_vector)
-                    stream << ppendl << indent << "[" << ppendl;
-                else
-                    stream << ppendl << indent << "{" << ppendl;
+                    if (as_vector || as_key_vector)
+                        stream << ppendl << indent << "[" << ppendl;
+                    else
+                        stream << ppendl << indent << "{" << ppendl;
 
-                prepend_comma = false;
-                for (auto i : *static_cast<tracker_element_mac_map *>(e.get())) {
-                    if (i.second == nullptr && !as_key_vector)
-                        continue;
+                    prepend_comma = false;
+                    for (auto i : *m) {
+                        if (i.second == nullptr && !as_key_vector)
+                            continue;
 
-                    if (prepend_comma)
-                        stream << "," << ppendl;
-                    prepend_comma = true;
+                        if (prepend_comma)
+                            stream << "," << ppendl;
+                        prepend_comma = true;
 
-                    if (!as_vector) {
-                        // Mac keys are strings and we push only the mac not the mask */
-                        stream << indent << "\"" << i.first << "\"";
+                        if (!as_vector) {
+                            // Mac keys are strings and we push only the mac not the mask */
+                            stream << indent << "\"" << i.first << "\"";
 
-                        if (!as_key_vector)
-                            stream << ": ";
+                            if (!as_key_vector)
+                                stream << ": ";
+                        }
+
+                        if (!as_key_vector) {
+                            pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
+                        }
                     }
 
-                    if (!as_key_vector) {
-                        pack_element(stream, cache, i.second, sub_map, prettyprint, depth + 1, name_permuter);
-                    }
-                }
+                    if (as_vector || as_key_vector)
+                        stream << ppendl << indent << "]";
+                    else
+                        stream << ppendl << indent << "}";
+                };
 
-                if (as_vector || as_key_vector)
-                    stream << ppendl << indent << "]";
+                if (e->get_type() == tracker_type::tracker_mac_map)
+                    pack_mac_map(static_cast<tracker_element_mac_map *>(e.get()));
                 else
-                    stream << ppendl << indent << "}";
+                    pack_mac_map(static_cast<tracker_element_macfilter_map *>(e.get()));
 
                 break;
+            }
             case tracker_type::tracker_uuid_map:
                 as_vector = static_cast<tracker_element_uuid_map *>(e.get())->as_vector();
                 as_key_vector = static_cast<tracker_element_uuid_map *>(e.get())->as_key_vector();

@@ -522,14 +522,10 @@ private:
                 return each_value(static_cast<tracker_element_device_key_map *>(c), fn);
             case tracker_type::tracker_uuid_map:
                 return each_value(static_cast<tracker_element_uuid_map *>(c), fn);
-            case tracker_type::tracker_mac_map: {
-                // Filter maps share the type tag with a different container
-                if (auto m = dynamic_cast<tracker_element_mac_map *>(c))
-                    return each_value(m, fn);
-                if (auto m = dynamic_cast<tracker_element_macfilter_map *>(c))
-                    return each_value(m, fn);
-                return false;
-            }
+            case tracker_type::tracker_mac_map:
+                return each_value(static_cast<tracker_element_mac_map *>(c), fn);
+            case tracker_type::tracker_macfilter_map:
+                return each_value(static_cast<tracker_element_macfilter_map *>(c), fn);
             default:
                 return false;
         }
@@ -545,6 +541,7 @@ private:
             case tracker_type::tracker_key_map:
             case tracker_type::tracker_uuid_map:
             case tracker_type::tracker_mac_map:
+            case tracker_type::tracker_macfilter_map:
                 return true;
             default:
                 return false;
@@ -766,6 +763,7 @@ public:
             case tracker_type::tracker_key_map:
             case tracker_type::tracker_uuid_map:
             case tracker_type::tracker_mac_map:
+            case tracker_type::tracker_macfilter_map:
                 t = ftype::container;
                 break;
             case tracker_type::tracker_vector_string:

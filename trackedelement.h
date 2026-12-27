@@ -1939,7 +1939,7 @@ using tracker_element_macfilter_map =
     std::shared_ptr<tracker_element>,
     tracker_element_key_adapter_as_string<mac_addr>,
     tracker_element_value_adapter_self_json,
-    tracker_type::tracker_mac_map>;
+    tracker_type::tracker_macfilter_map>;
 
 // string::element
 using tracker_element_string_map =
@@ -2541,12 +2541,9 @@ namespace tracker_path_walk {
             case tracker_type::tracker_uuid_map:
                 return each_value<tracker_element_uuid_map>(c, fn);
             case tracker_type::tracker_mac_map:
-                // Filter maps share the type tag with a different container
-                if (dynamic_cast<tracker_element_mac_map *>(c) != nullptr)
-                    return each_value<tracker_element_mac_map>(c, fn);
-                if (dynamic_cast<tracker_element_macfilter_map *>(c) != nullptr)
-                    return each_value<tracker_element_macfilter_map>(c, fn);
-                return false;
+                return each_value<tracker_element_mac_map>(c, fn);
+            case tracker_type::tracker_macfilter_map:
+                return each_value<tracker_element_macfilter_map>(c, fn);
             default:
                 return false;
         }
@@ -2562,6 +2559,7 @@ namespace tracker_path_walk {
             case tracker_type::tracker_key_map:
             case tracker_type::tracker_uuid_map:
             case tracker_type::tracker_mac_map:
+            case tracker_type::tracker_macfilter_map:
                 return true;
             default:
                 return false;
