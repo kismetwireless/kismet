@@ -217,3 +217,57 @@ void login_failure_limit::evict(clock::time_point now) {
         erase(victim);
     }
 }
+
+void login_refusal_log::set_max_addrs(size_t max_addrs) {
+    max_addrs_ = std::max(max_addrs, size_t{1});
+
+    while (addrs_.size() > max_addrs_ && !by_logged_.empty())
+        erase(addrs_.find(*by_logged_.begin()->second));
+}
+
+void login_refusal_log::erase(addr_map::iterator i) {
+    if (i == addrs_.end())
+        return;
+
+    by_logged_.erase(index_entry{i->second, &i->first});
+    addrs_.erase(i);
+}
+
+bool login_refusal_log::admit(const std::string& key, clock::time_point now, unsigned int& unlogged) {
+    unlogged = 0;
+
+    if (now - interval_start_ >= interval || now < interval_start_) {
+        interval_start_ = now;
+        lines_ = 0;
+    }
+
+    auto i = addrs_.find(key);
+    const bool due = i == addrs_.end() || now - i->second >= interval || now < i->second;
+
+    // A key held back by the overall cap isn't recorded, so it logs once there's room
+    if (!due || lines_ >= max_lines_per_interval) {
+        if (unlogged_ < std::numeric_limits<unsigned int>::max())
+            unlogged_++;
+        return false;
+    }
+
+    if (i != addrs_.end()) {
+        by_logged_.erase(index_entry{i->second, &i->first});
+        i->second = now;
+    } else {
+        // Oldest first: anything logged an interval ago is due again anyway, then whatever
+        // it takes to fit
+        while (!by_logged_.empty() && (addrs_.size() >= max_addrs_ ||
+                    now - by_logged_.begin()->first >= interval))
+            erase(addrs_.find(*by_logged_.begin()->second));
+
+        i = addrs_.emplace(key, now).first;
+    }
+
+    by_logged_.emplace(i->second, &i->first);
+
+    lines_++;
+    unlogged = std::exchange(unlogged_, 0);
+
+    return true;
+}

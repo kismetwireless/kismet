@@ -143,4 +143,58 @@ protected:
     void evict(clock::time_point now);
 };
 
+// Rate limits the log line for web login passwords refused unchecked because another site
+// sent them: one line per address key (login_failure_limit::addr_key) per interval, and at
+// most max_lines_per_interval lines in all, so rotating addresses can't flood the log.
+// Holds at most max_addrs keys, dropping the longest-logged ones first.
+//
+// Not thread safe; the owner holds a lock around every call.
+class login_refusal_log {
+public:
+    using clock = std::chrono::steady_clock;
+
+    static constexpr std::chrono::seconds interval{60};
+    static constexpr unsigned int max_lines_per_interval = 10;
+
+    login_refusal_log() = default;
+
+    login_refusal_log(const login_refusal_log&) = delete;
+    login_refusal_log& operator=(const login_refusal_log&) = delete;
+
+    // At least 1
+    void set_max_addrs(size_t max_addrs);
+
+    // Whether to log a refusal from key now; when it is, unlogged is the number of refusals
+    // not logged since the last line
+    bool admit(const std::string& key, clock::time_point now, unsigned int& unlogged);
+
+    size_t size() const { return addrs_.size(); }
+
+protected:
+    // Key to when its last line was logged
+    using addr_map = std::map<std::string, clock::time_point, std::less<>>;
+
+    // Map nodes don't move, so the key pointer stays valid until its entry is erased
+    using index_entry = std::pair<clock::time_point, const std::string *>;
+    struct index_less {
+        bool operator()(const index_entry& a, const index_entry& b) const {
+            if (a.first != b.first)
+                return a.first < b.first;
+            return *a.second < *b.second;
+        }
+    };
+
+    size_t max_addrs_ = login_failure_limit::default_max_addrs;
+
+    // Ordered for the same reason as login_failure_limit
+    addr_map addrs_;
+    std::set<index_entry, index_less> by_logged_;
+
+    clock::time_point interval_start_{};
+    unsigned int lines_ = 0;
+    unsigned int unlogged_ = 0;
+
+    void erase(addr_map::iterator i);
+};
+
 #endif

@@ -1,6 +1,7 @@
 /* Tests for the per-address limit on failed web login passwords: the failure count and
  * window, lockout doubling and its cap, success clearing an address, record expiry, the
- * disabled limit, and the bounded table's eviction order.
+ * disabled limit, and the bounded table's eviction order.  Also the rate limit on the log line
+ * for cross-site passwords: per key, the overall cap, the saturating count and its bounded table.
  *
  *   make test/httpd_login_limit/login_limit_test && test/httpd_login_limit/login_limit_test
  */
@@ -9,6 +10,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 #include "kis_net_login_limit.h"
@@ -403,7 +405,173 @@ static void test_random_consistency() {
     CHECK(l.consistent());
 }
 
+// The refusal log's table and its index agree, and it can be probed by key
+struct refusal_probe : public login_refusal_log {
+    bool has(const std::string& key) const {
+        return addrs_.count(key) == 1;
+    }
+
+    bool consistent() const {
+        if (by_logged_.size() != addrs_.size())
+            return false;
+        for (const auto& [k, t] : addrs_) {
+            if (by_logged_.count(index_entry{t, &k}) != 1)
+                return false;
+        }
+        return true;
+    }
+
+    void set_unlogged(unsigned int n) { unlogged_ = n; }
+};
+
+static void test_refusal_per_key() {
+    refusal_probe l;
+    auto t = clk::time_point{} + 1000s;
+    unsigned int unlogged = 99;
+
+    CHECK(l.admit("192.0.2.1", t, unlogged));
+    CHECK(unlogged == 0);
+
+    // Held back within the interval, and counted
+    CHECK(!l.admit("192.0.2.1", t + 1s, unlogged));
+    CHECK(unlogged == 0);
+    CHECK(!l.admit("192.0.2.1", t + 59s, unlogged));
+
+    // Another key is independent
+    CHECK(l.admit("192.0.2.2", t + 59s, unlogged));
+    CHECK(unlogged == 2);
+
+    CHECK(!l.admit("192.0.2.1", t + 59s + 999ms, unlogged));
+    CHECK(l.admit("192.0.2.1", t + 60s, unlogged));
+    CHECK(unlogged == 1);
+    CHECK(l.size() == 2);
+    CHECK(l.consistent());
+
+    // One IPv6 /64 is one key
+    auto k1 = login_failure_limit::addr_key("2001:db8:1:2::5");
+    auto k2 = login_failure_limit::addr_key("2001:db8:1:2:ffff::9");
+    CHECK(l.admit(k1, t + 61s, unlogged));
+    CHECK(!l.admit(k2, t + 62s, unlogged));
+    CHECK(l.size() == 3);
+}
+
+static void test_refusal_overall_cap() {
+    refusal_probe l;
+    auto t = clk::time_point{} + 1000s;
+    unsigned int unlogged = 0;
+
+    for (int i = 0; i < 10; i++)
+        CHECK(l.admit(addr_n(i), t + std::chrono::seconds{i}, unlogged));
+
+    // The 11th new key in the interval is held by the overall cap, and not recorded as logged
+    CHECK(!l.admit(addr_n(10), t + 10s, unlogged));
+    CHECK(!l.has(addr_n(10)));
+    CHECK(!l.admit(addr_n(11), t + 30s, unlogged));
+    CHECK(l.size() == 10);
+
+    // Once the interval rolls over, the held key logs, with the held refusals counted
+    CHECK(l.admit(addr_n(10), t + 60s, unlogged));
+    CHECK(unlogged == 2);
+    CHECK(l.has(addr_n(10)));
+    CHECK(l.consistent());
+}
+
+static void test_refusal_unlogged_saturates() {
+    refusal_probe l;
+    auto t = clk::time_point{} + 1000s;
+    unsigned int unlogged = 0;
+
+    CHECK(l.admit("192.0.2.1", t, unlogged));
+    l.set_unlogged(std::numeric_limits<unsigned int>::max() - 1);
+    CHECK(!l.admit("192.0.2.1", t + 1s, unlogged));
+    CHECK(!l.admit("192.0.2.1", t + 2s, unlogged));
+    CHECK(!l.admit("192.0.2.1", t + 3s, unlogged));
+    CHECK(l.admit("192.0.2.1", t + 61s, unlogged));
+    CHECK(unlogged == std::numeric_limits<unsigned int>::max());
+
+    CHECK(!l.admit("192.0.2.1", t + 62s, unlogged));
+    CHECK(l.admit("192.0.2.2", t + 62s, unlogged));
+    CHECK(unlogged == 1);
+}
+
+static void test_refusal_bounded() {
+    refusal_probe l;
+    l.set_max_addrs(8);
+    auto t = clk::time_point{} + 1000s;
+    unsigned int unlogged = 0;
+    unsigned int logged = 0;
+
+    // 10000 keys over 10000 s: at most 10 lines a minute, never more than 8 keys held
+    for (int i = 0; i < 10000; i++) {
+        if (l.admit(addr_n(i), t + std::chrono::seconds{i}, unlogged))
+            logged++;
+        if (l.size() > 8) {
+            CHECK(false);
+            break;
+        }
+    }
+    CHECK(l.consistent());
+    CHECK(logged <= (10000 / 60 + 1) * 10);
+
+    // With the table full of recent keys, the oldest goes first
+    refusal_probe f;
+    f.set_max_addrs(4);
+    for (int i = 0; i < 4; i++)
+        CHECK(f.admit(addr_n(i), t + std::chrono::seconds{i}, unlogged));
+    CHECK(f.admit(addr_n(4), t + 5s, unlogged));
+    CHECK(f.size() == 4);
+    CHECK(!f.has(addr_n(0)) && f.has(addr_n(1)) && f.has(addr_n(4)));
+    CHECK(f.consistent());
+
+    // Keys logged an interval ago are dropped before any recent one
+    CHECK(f.admit(addr_n(5), t + 62s, unlogged));
+    CHECK(f.size() <= 4);
+    CHECK(!f.has(addr_n(1)) && f.has(addr_n(5)));
+    CHECK(f.consistent());
+
+    // Shrinking drops the oldest; 0 is taken as 1
+    f.set_max_addrs(0);
+    CHECK(f.size() == 1);
+    CHECK(f.has(addr_n(5)));
+    CHECK(f.consistent());
+}
+
+// Random keys and time steps keep the index consistent, the table bounded and the line cap
+static void test_refusal_random() {
+    refusal_probe l;
+    l.set_max_addrs(16);
+    auto t = clk::time_point{} + 1000s;
+    unsigned int seed = 54321;
+    auto next = [&seed]() {
+        seed = seed * 1103515245 + 12345;
+        return (seed >> 16) & 0x7fff;
+    };
+    unsigned int unlogged = 0;
+    auto interval_start = t;
+    unsigned int lines = 0;
+
+    for (int i = 0; i < 200000; i++) {
+        t += std::chrono::milliseconds{next() % 400};
+        if (t - interval_start >= 60s) {
+            interval_start = t;
+            lines = 0;
+        }
+        if (l.admit(addr_n(static_cast<int>(next() % 40)), t, unlogged))
+            lines++;
+        if (l.size() > 16 || lines > 10 || (i % 1000 == 0 && !l.consistent())) {
+            CHECK(false);
+            break;
+        }
+    }
+    CHECK(l.consistent());
+}
+
 int main() {
+    test_refusal_per_key();
+    test_refusal_overall_cap();
+    test_refusal_unlogged_saturates();
+    test_refusal_bounded();
+    test_refusal_random();
     test_addr_key();
     test_sweep_throttle();
     test_random_consistency();

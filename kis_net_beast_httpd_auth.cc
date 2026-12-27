@@ -97,8 +97,15 @@ bool kis_net_beast_httpd::compare_admin_login(const std::string& username, const
     return user_ok & pass_ok;
 }
 
+std::string_view kis_net_beast_httpd::password_kind_text(password_kind kind) {
+    if (kind == password_kind::basic)
+        return "Basic auth";
+    return "URI (?user=&password=)";
+}
+
 kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(const std::string& addr,
-        const std::string& username, const std::string& password, std::chrono::seconds& retry_after) {
+        password_kind kind, const std::string& username, const std::string& password,
+        std::chrono::seconds& retry_after) {
     retry_after = std::chrono::seconds{0};
 
     // An IPv6 client is counted by its /64
@@ -114,22 +121,24 @@ kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(co
         // setup in between can't be guessed outside the limit
         kis_lock_guard<kis_mutex> alk(admin_login_mutex, "httpd check_password_login admin");
 
+        auto& limit = login_limit(kind);
+
         // With no login set there's nothing to guess, and first-run setup stays open (ACCESS-006)
-        if (admin_password.empty() || !login_limit_.enabled())
+        if (admin_password.empty() || !limit.enabled())
             return compare_admin_login(username, password) ? password_login::valid : password_login::invalid;
 
         const auto now = login_failure_limit::clock::now();
 
-        retry_after = login_limit_.locked_for(key, now);
+        retry_after = limit.locked_for(key, now);
         if (retry_after.count() > 0)
             return password_login::locked_out;
 
         if (compare_admin_login(username, password)) {
-            login_limit_.succeeded(key, now);
+            limit.succeeded(key, now);
             return password_login::valid;
         }
 
-        lockout = login_limit_.failed(key, now);
+        lockout = limit.failed(key, now);
 
         if (lockout.has_value()) {
             alert_ref = login_lockout_alert_ref_;
@@ -151,26 +160,54 @@ kis_net_beast_httpd::password_login kis_net_beast_httpd::check_password_login(co
 
     // Never the username or password tried
     if (lockout.has_value()) {
+        const auto kind_text = password_kind_text(kind);
+
         if (log_lockout) {
             if (unlogged > 0)
-                _MSG_ERROR("Refusing web login passwords from {} for {} seconds after {} wrong passwords "
-                        "(httpd.login.max_failures); {} more lockout(s) were not logged", censor::ip(key),
-                        lockout->length.count(), lockout->failures, unlogged);
+                _MSG_ERROR("Refusing {} web login passwords from {} for {} seconds after {} wrong passwords "
+                        "(httpd.login.max_failures); {} more lockout(s) were not logged", kind_text,
+                        censor::ip(key), lockout->length.count(), lockout->failures, unlogged);
             else
-                _MSG_ERROR("Refusing web login passwords from {} for {} seconds after {} wrong passwords "
-                        "(httpd.login.max_failures)", censor::ip(key), lockout->length.count(), lockout->failures);
+                _MSG_ERROR("Refusing {} web login passwords from {} for {} seconds after {} wrong passwords "
+                        "(httpd.login.max_failures)", kind_text, censor::ip(key), lockout->length.count(),
+                        lockout->failures);
         }
 
         auto alertracker = Globalreg::fetch_global_as<alert_tracker>();
         if (alertracker != nullptr && alert_ref >= 0)
             alertracker->raise_alert(alert_ref, nullptr, mac_addr{}, mac_addr{},
                     mac_addr{}, mac_addr{}, "",
-                    censor::format("Refusing web login passwords from {} for {} seconds after {} wrong "
-                        "passwords (httpd.login.max_failures)", censor::ip(key), lockout->length.count(),
-                        lockout->failures));
+                    censor::format("Refusing {} web login passwords from {} for {} seconds after {} wrong "
+                        "passwords (httpd.login.max_failures)", kind_text, censor::ip(key),
+                        lockout->length.count(), lockout->failures));
     }
 
     return password_login::invalid;
+}
+
+void kis_net_beast_httpd::log_cross_site_password(const std::string& addr, password_kind kind,
+        std::optional<std::string_view> origin) {
+    const auto key = login_failure_limit::addr_key(addr);
+    unsigned int unlogged = 0;
+    bool log = false;
+
+    {
+        kis_lock_guard<kis_mutex> lk(login_refusal_mutex, "httpd log_cross_site_password");
+        log = login_refusal_log_.admit(key, login_refusal_log::clock::now(), unlogged);
+    }
+
+    if (!log)
+        return;
+
+    constexpr size_t max_log_origin = 128;
+    const auto origin_v = origin.value_or("(none)");
+    auto origin_p = munge_to_printable(origin_v.data(), std::min(origin_v.size(), max_log_origin));
+    if (origin_p.size() > max_log_origin)
+        origin_p.resize(max_log_origin);
+
+    _MSG_INFO("(HTTP) Ignored a {} web login password sent from another site (origin {}) from {}; it was "
+            "not checked or counted toward httpd.login.max_failures ({} other cross-site passwords "
+            "not logged since the last line)", password_kind_text(kind), origin_p, censor::ip(key), unlogged);
 }
 
 std::string kis_net_beast_httpd::create_auth(const std::string& name, const std::string& role, time_t expiry) {
