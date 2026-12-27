@@ -272,7 +272,7 @@ range_tracker::range_tracker() :
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
                     auto u = string_to_n_dfl<uuid>(con->uri_params()[":uuid"], uuid());
                     if (u.error)
-                        throw std::runtime_error("invalid UUID");
+                        throw kis_net_web_request_error("invalid UUID");
                     auto r = kind_endpoint(con->uri_params()[":kind"], u.as_string());
                     if (r == nullptr) {
                         con->set_status(404);

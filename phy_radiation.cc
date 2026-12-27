@@ -383,12 +383,12 @@ kis_radiation_phy::kis_radiation_phy(int in_phyid) :
                     auto s_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                     if (s_uuid.error)
-                        throw std::runtime_error("invalid uuid");
+                        throw kis_net_web_request_error("invalid uuid");
 
                     auto gk = geiger_counters->find(s_uuid);
 
                     if (gk == geiger_counters->end())
-                        throw std::runtime_error("no such radiation sensor");
+                        throw kis_net_web_not_found_error("no such radiation sensor");
 
                     bool with_minutes = false;
                     auto mk = con->http_variables().find("minutes");
@@ -408,12 +408,12 @@ kis_radiation_phy::kis_radiation_phy(int in_phyid) :
                     auto s_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                     if (s_uuid.error)
-                        throw std::runtime_error("invalid uuid");
+                        throw kis_net_web_request_error("invalid uuid");
 
                     auto gk = geiger_counters->find(s_uuid);
 
                     if (gk == geiger_counters->end())
-                        throw std::runtime_error("no such radiation sensor");
+                        throw kis_net_web_not_found_error("no such radiation sensor");
 
                     time_t since = 0;
                     auto sk = con->http_variables().find("since");
@@ -423,7 +423,7 @@ kis_radiation_phy::kis_radiation_phy(int in_phyid) :
                             sv = string_to_n<int64_t>(sk->second);
                         } catch (const std::exception&) { }
                         if (sv < 0)
-                            throw std::runtime_error("invalid since");
+                            throw kis_net_web_request_error("invalid since");
                         since = (time_t) sv;
                     }
 

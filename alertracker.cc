@@ -1017,6 +1017,7 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
         }
     } catch (const std::exception& e) {
         con->set_status(400);
+        con->set_mime_type("text/plain");
         fmt::print(os, "Invalid request (pagination): {}\n", e.what());
         return;
     }

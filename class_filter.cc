@@ -275,8 +275,7 @@ void class_filter_mac_addr::edit_endp_handler(std::shared_ptr<kis_net_beast_http
             bool v = i.value();
 
             if (m.state.error) {
-                const auto e = fmt::format("Invalid MAC address: '{}'", con->escape_html(i.key()));
-                throw std::runtime_error(e);
+                throw std::runtime_error("invalid MAC address in filter");
             }
 
             auto phy_k = con->uri_params().find(":phyname");
@@ -311,8 +310,7 @@ void class_filter_mac_addr::remove_endp_handler(std::shared_ptr<kis_net_beast_ht
             mac_addr m(i.get<std::string>());
 
             if (m.state.error) {
-                const auto e = fmt::format("Invalid MAC address: '{}'", con->escape_html(i));
-                throw std::runtime_error(e);
+                throw std::runtime_error("invalid MAC address in filter");
             }
 
             auto phy_k = con->uri_params().find(":phyname");

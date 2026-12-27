@@ -679,6 +679,7 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             timestamp_min = raw_ts;
     } catch (const std::exception& e) {
         con->set_status(400);
+        con->set_mime_type("text/plain");
         os << "Invalid request: " << e.what() << "\n";
         return;
     }
@@ -856,6 +857,7 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
         }
     } catch (const std::exception& e) {
         con->set_status(400);
+        con->set_mime_type("text/plain");
         os << "Invalid request: " << e.what() << "\n";
         return;
     }

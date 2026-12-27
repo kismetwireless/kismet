@@ -25,6 +25,13 @@
 #include "packetchain.h"
 #include "devicetracker.h"
 
+namespace {
+    // Errors from API requests; neither repeats the request's value
+    constexpr const char *unknown_block_error =
+        "unknown filter block; expected source, destination, network, other or any";
+    constexpr const char *invalid_mac_error = "invalid MAC address in filter";
+}
+
 packet_filter::packet_filter(const std::string& in_id, const std::string& in_description,
         const std::string& in_type) :
     tracker_component() {
@@ -210,9 +217,7 @@ void packet_filter_mac_addr::set_filter(mac_addr in_mac, const std::string& in_p
     } else if (in_block == "any") {
         target_block_map_id = filter_any_id;
     } else {
-        const auto e = fmt::format("Unknown target block '{}' in filter",
-                kis_net_beast_httpd_connection::escape_html(in_block));
-        throw std::runtime_error(e);
+        throw kis_net_web_request_error(unknown_block_error);
     }
 
     if (tracked_phy_key == filter_phy_blocks->end()) {
@@ -306,9 +311,7 @@ void packet_filter_mac_addr::remove_filter(mac_addr in_mac, const std::string& i
     } else if (in_block == "any") {
         target_block_map_id = filter_any_id;
     } else {
-        const auto e = fmt::format("Unknown target block '{}' in filter",
-                kis_net_beast_httpd_connection::escape_html(in_block));
-        throw std::runtime_error(e);
+        throw kis_net_web_request_error(unknown_block_error);
     }
 
 	if (tracked_phy_key == filter_phy_blocks->end()) {
@@ -396,8 +399,7 @@ void packet_filter_mac_addr::edit_endp_handler(std::shared_ptr<kis_net_beast_htt
         bool v = i.value();
 
         if (m.state.error) {
-            const auto e = fmt::format("Invalid MAC address: '{}'", con->escape_html(i.key()));
-            throw std::runtime_error(e);
+            throw kis_net_web_request_error(invalid_mac_error);
         }
 
         set_filter(m, con->uri_params()[":phyname"], con->uri_params()[":block"], v);
@@ -422,8 +424,7 @@ void packet_filter_mac_addr::remove_endp_handler(std::shared_ptr<kis_net_beast_h
         mac_addr m{i.get<std::string>()};
 
         if (m.state.error) {
-            const auto e = fmt::format("Invalid MAC address: '{}'", con->escape_html(i));
-            throw std::runtime_error(e);
+            throw kis_net_web_request_error(invalid_mac_error);
         }
 
         remove_filter(m, con->uri_params()[":phyname"], con->uri_params()[":block"]);

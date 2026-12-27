@@ -758,7 +758,11 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
             continue;
         }
 
-        packet_mac_filter->set_filter(m, filter_toks[0], filter_toks[1], filter_opt);
+        try {
+            packet_mac_filter->set_filter(m, filter_toks[0], filter_toks[1], filter_opt);
+        } catch (const std::exception& e) {
+            _MSG_ERROR("Skipping invalid logging.kismetdb.packet_filter option '{}': {}", dfi, e.what());
+        }
     }
 
     if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.messages", true)) {

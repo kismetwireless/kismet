@@ -526,7 +526,7 @@ void kis_ais_phy::register_aivdm_websocket(const std::string& uri, bool by_uuid)
                     srcuuid = uuid(con->uri_params()[":uuid"]);
 
                     if (srcuuid.error)
-                        throw std::runtime_error("invalid UUID");
+                        throw kis_net_web_request_error("invalid UUID");
                 }
 
                 auto ws =

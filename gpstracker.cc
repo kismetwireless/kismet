@@ -163,12 +163,12 @@ void gps_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto gpsuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
                     if (gpsuuid.error)
-                        throw std::runtime_error("invalid UUID");
+                        throw kis_net_web_request_error("invalid UUID");
 
                     auto gps = find_gps(gpsuuid);
 
                     if (gps == nullptr)
-                        throw std::runtime_error("unknown GPS");
+                        throw kis_net_web_not_found_error("unknown GPS");
 
                     auto loctrip = std::make_shared<kis_tracked_location_full>();
                     auto ue = std::make_shared<tracker_element_uuid>(tracked_uuid_addition_id);
@@ -246,12 +246,12 @@ void gps_tracker::trigger_deferred_startup() {
 
                     auto gpsuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
                     if (gpsuuid.error)
-                        throw std::runtime_error("invalid UUID");
+                        throw kis_net_web_request_error("invalid UUID");
 
                     auto gps = find_gps(gpsuuid);
 
                     if (gps == nullptr)
-                        throw std::runtime_error("unknown GPS");
+                        throw kis_net_web_not_found_error("unknown GPS");
 
                     if (!remove_gps(gpsuuid))
                         throw std::runtime_error("could not remove specified GPS");

@@ -467,7 +467,7 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
                     uuid(con->uri_params()[":uuid"]);
 
                 if (srcuuid.error)
-                    throw std::runtime_error("invalid UUID");
+                    throw kis_net_web_request_error("invalid UUID");
 
                 auto ws = 
                     std::make_shared<kis_net_web_websocket_endpoint>(con,

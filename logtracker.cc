@@ -209,7 +209,7 @@ void log_tracker::trigger_deferred_startup() {
                     auto u = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                     if (u.error)
-                        throw std::runtime_error("invalid uuid");
+                        throw kis_net_web_request_error("invalid uuid");
 
                     kis_lock_guard<kis_mutex> lk(tracker_mutex, static_cast<std::string>(con->uri()));
 
@@ -224,7 +224,7 @@ void log_tracker::trigger_deferred_startup() {
                     }
 
                     if (logfile == nullptr)
-                        throw std::runtime_error("no such log");
+                        throw kis_net_web_not_found_error("no such log");
 
                     _MSG_INFO("Closing log file {} ({})", logfile->get_log_uuid(), logfile->get_log_path());
                     logfile->close_log();
@@ -240,7 +240,7 @@ void log_tracker::trigger_deferred_startup() {
                     auto u = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                     if (u.error)
-                        throw std::runtime_error("invalid uuid");
+                        throw kis_net_web_request_error("invalid uuid");
 
                     kis_lock_guard<kis_mutex> lk(tracker_mutex, static_cast<std::string>(con->uri()));
 
@@ -255,7 +255,7 @@ void log_tracker::trigger_deferred_startup() {
                     }
 
                     if (logfile == nullptr)
-                        throw std::runtime_error("no such log");
+                        throw kis_net_web_not_found_error("no such log");
 
                     // The new file starts on the log's own rotation path, shortly after
                     std::string err;
@@ -284,7 +284,7 @@ void log_tracker::trigger_deferred_startup() {
                     }
 
                     if (builder == nullptr)
-                        throw std::runtime_error("invalid logclass");
+                        throw kis_net_web_not_found_error("no such log class");
 
                     // An optional title names only this log; the session title is unchanged
                     auto title = get_log_title();

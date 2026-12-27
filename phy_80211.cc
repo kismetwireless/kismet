@@ -1348,7 +1348,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     auto key = string_to_n<device_key>(con->uri_params()[":key"]);
 
                     if (key.get_error())
-                        throw std::runtime_error("invalid key");
+                        throw kis_net_web_request_error("invalid key");
 
                     auto dev = devicetracker->fetch_device(key);
 
@@ -1427,7 +1427,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     auto key = string_to_n<device_key>(con->uri_params()[":key"]);
 
                     if (key.get_error())
-                        throw std::runtime_error("invalid key");
+                        throw kis_net_web_request_error("invalid key");
 
                     auto dev = devicetracker->fetch_device(key);
 
@@ -1487,20 +1487,20 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     auto device = string_to_n<mac_addr>(con->uri_params()[":device"]);
 
                     if (key.get_error())
-                        throw std::runtime_error("invalid key");
+                        throw kis_net_web_request_error("invalid key");
 
                     if (device.error())
-                        throw std::runtime_error("invalid device mac");
+                        throw kis_net_web_request_error("invalid device mac");
 
                     auto dev = devicetracker->fetch_device(key);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("unknown device");
+                        throw kis_net_web_not_found_error("unknown device");
 
                     auto dot11 = dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id);
 
                     if (dot11 == nullptr)
-                        throw std::runtime_error("not an 802.11 device");
+                        throw kis_net_web_not_found_error("not an 802.11 device");
 
                     con->set_target_file(fmt::format("{}-{}-handshake.pcap", dev->get_macaddr(), device));
 
@@ -1513,17 +1513,17 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     auto key = string_to_n<device_key>(con->uri_params()[":key"]);
 
                     if (key.get_error())
-                        throw std::runtime_error("invalid key");
+                        throw kis_net_web_request_error("invalid key");
 
                     auto dev = devicetracker->fetch_device(key);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("unknown device");
+                        throw kis_net_web_not_found_error("unknown device");
 
                     auto dot11 = dev->get_sub_as<dot11_tracked_device>(dot11_device_entry_id);
 
                     if (dot11 == nullptr)
-                        throw std::runtime_error("not an 802.11 device");
+                        throw kis_net_web_not_found_error("not an 802.11 device");
 
                     con->set_target_file(fmt::format("{}-pmkid.pcap", dev->get_macaddr()));
                     return generate_handshake_pcap(con, dev, dot11, mac_addr(), "pmkid");
@@ -1535,7 +1535,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
                     auto mac = string_to_n<mac_addr>(con->uri_params()[":mac"]);
 
                     if (mac.error())
-                        throw std::runtime_error("invalid mac");
+                        throw kis_net_web_request_error("invalid mac");
 
                     auto pcapng =
                     std::make_shared<pcapng_stream_packetchain<pcapng_phy80211_accept_ftor, pcapng_stream_select_ftor>>(&con->response_stream(),
