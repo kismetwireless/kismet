@@ -2394,7 +2394,7 @@ function send_channel_cmd(uuid, jscmd) {
     });
 }
 
-/* Show why an Activate / Close command failed, in the source's own pausediv.
+/* Show why an Activate / Close / Disable command failed, in the source's own pausediv.
  * why == null clears it.  The pausediv ids repeat for every source, so the
  * line is found by class inside this source's div. */
 function source_cmd_status(uuid, why) {
@@ -3155,6 +3155,7 @@ function update_datasource2(data) {
 
                     $.get(local_uri_prefix + '/datasource/by-uuid/' + uuid + '/disable_source.cmd')
                     .done(function(data) {
+                        source_cmd_status(uuid, null);
                         data = kismet.sanitizeObject(data);
 
                         for (var u in ds_state['datasources']) {
@@ -3165,6 +3166,9 @@ function update_datasource2(data) {
                                 break;
                             }
                         }
+                    })
+                    .fail(function(xhr) {
+                        source_cmd_failed(uuid, xhr);
                     })
                     .always(function() {
                         ds_state['remove_pending'].push(uuid);
@@ -3182,6 +3186,15 @@ function update_datasource2(data) {
                 .html('Source is currently closed and inactive.')
             );
         }
+
+        /* An old command error is stale once the source changes state on its own */
+        var run_state = (source['kismet.datasource.running'] ? 'r' : '-') +
+            (source['kismet.datasource.paused'] ? 'p' : '-');
+        var uuid_key = source['kismet.datasource.uuid'];
+        var last_state = ds_state['run_states'].get(uuid_key);
+        if (last_state !== undefined && last_state !== run_state)
+            source_cmd_status(uuid_key, null);
+        ds_state['run_states'].set(uuid_key, run_state);
 
         if (source['kismet.datasource.running']) {
             $('button#closecmd', sdiv).html("Close");
@@ -3599,6 +3612,7 @@ export const DataSources2 = () => {
     ds_state = {};
     ds_state['remove_pending'] = []
     ds_state['chantids'] = {}
+    ds_state['run_states'] = new Map();
 
     var content =
         $('<div class="k-ds-contentdiv">');
