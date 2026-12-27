@@ -369,3 +369,20 @@ bool kis_httpd_decode::same_origin(std::string_view a, std::string_view b) {
 
     return pa.has_value() && pb.has_value() && same_parts(*pa, *pb);
 }
+
+bool kis_httpd_decode::helper_websocket_origin(std::string_view origin, std::string_view host) {
+    constexpr std::string_view http_prefix = "http://";
+
+    // Any port, including the default one, means a browser or another client
+    constexpr uint32_t no_port = 0;
+    auto authority = parse_authority(host, no_port);
+    if (!authority.has_value() || authority->port != no_port)
+        return false;
+
+    if (!origin.starts_with(http_prefix))
+        return false;
+
+    origin.remove_prefix(http_prefix.size());
+
+    return origin == host;
+}

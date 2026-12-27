@@ -1,6 +1,7 @@
 /* Tests for the web server's request decoding: percent decoding, query and form variables,
  * cookies, the limits on how many of each a request may carry, collapsing slashes in the
- * path (against the regex it replaced), and Content-Type matching.
+ * path (against the regex it replaced), Content-Type matching, request sites and the remote
+ * capture helper's websocket Origin.
  *
  *   make test/httpd_decode/decode_test && test/httpd_decode/decode_test
  */
@@ -339,9 +340,57 @@ static void test_same_origin() {
     CHECK(!same_origin("ui.example", "ui.example"));
 }
 
+static void test_helper_websocket_origin() {
+    // libwebsockets 4.3 over TLS: Host with no port, Origin http://
+    CHECK(helper_websocket_origin("http://127.0.0.1", "127.0.0.1"));
+    // https:// (5.x on TLS) is already the same origin, so it isn't an exception
+    CHECK(!helper_websocket_origin("https://127.0.0.1", "127.0.0.1"));
+    CHECK(classify_site(std::nullopt, "https://127.0.0.1", "https", "127.0.0.1") == request_site::same_origin);
+    CHECK(helper_websocket_origin("http://sensor.example", "sensor.example"));
+    CHECK(helper_websocket_origin("http://[::1]", "[::1]"));
+    CHECK(helper_websocket_origin("http://[2001:db8::1]", "[2001:db8::1]"));
+
+    // The TLS mismatch it exists for: classify_site calls it foreign on an https server
+    CHECK(classify_site(std::nullopt, "http://127.0.0.1", "https", "127.0.0.1") == request_site::foreign);
+    CHECK(classify_site(std::nullopt, "http://127.0.0.1", "http", "127.0.0.1") == request_site::same_origin);
+
+    // Any port in the Host, even the default one, is a browser or another client
+    CHECK(!helper_websocket_origin("http://h", "h:2630"));
+    CHECK(!helper_websocket_origin("http://h:2630", "h:2630"));
+    CHECK(!helper_websocket_origin("http://h", "h:80"));
+    CHECK(!helper_websocket_origin("https://h", "h:443"));
+    CHECK(!helper_websocket_origin("http://[::1]", "[::1]:2501"));
+
+    // Exactly the Host text: no other host, case, port, path, slash or user info
+    CHECK(!helper_websocket_origin("http://other", "h"));
+    CHECK(!helper_websocket_origin("http://H", "h"));
+    CHECK(!helper_websocket_origin("HTTP://h", "h"));
+    CHECK(!helper_websocket_origin("http://h:80", "h"));
+    CHECK(!helper_websocket_origin("http://h/", "h"));
+    CHECK(!helper_websocket_origin("http://h/x", "h"));
+    CHECK(!helper_websocket_origin("http://user@h", "h"));
+    CHECK(!helper_websocket_origin("http://h.evil", "h"));
+    CHECK(!helper_websocket_origin("ws://h", "h"));
+    CHECK(!helper_websocket_origin("ftp://h", "h"));
+    CHECK(!helper_websocket_origin("h", "h"));
+    CHECK(!helper_websocket_origin("null", "null"));
+    CHECK(!helper_websocket_origin("http://", ""));
+    CHECK(!helper_websocket_origin("", ""));
+
+    // Hosts that don't parse, unbracketed IPv6 (lws 4.3 with a bare IPv6 address) among them
+    CHECK(!helper_websocket_origin("http://::1", "::1"));
+    CHECK(!helper_websocket_origin("http://2001:db8::1", "2001:db8::1"));
+    CHECK(!helper_websocket_origin("http://a b", "a b"));
+    CHECK(!helper_websocket_origin("http://h:", "h:"));
+    CHECK(!helper_websocket_origin("http://[]", "[]"));
+    CHECK(!helper_websocket_origin(std::string_view("http://h\0", 9), std::string_view("h\0", 2)));
+    CHECK(!helper_websocket_origin("http://h\r\nX: y", "h\r\nX: y"));
+}
+
 int main() {
     test_classify_site();
     test_same_origin();
+    test_helper_websocket_origin();
     test_uri();
     test_variables();
     test_variable_limit();

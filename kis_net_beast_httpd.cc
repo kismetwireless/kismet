@@ -103,6 +103,7 @@ kis_net_beast_httpd::kis_net_beast_httpd(boost::asio::ip::tcp::endpoint& endpoin
     auth_mutex.set_name("kis_net_beast_httpd auth");
     conn_mutex.set_name("kis_net_beast_httpd connections");
     login_limit_mutex.set_name("kis_net_beast_httpd login limit");
+    login_refusal_mutex.set_name("kis_net_beast_httpd login refusal log");
     static_dir_mutex.set_name("kis_net_beast_httpd static dirs");
 
     // Reported by fetch_port() and fetch_using_ssl(), for the console
@@ -282,9 +283,15 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
                     "are refused for a while (httpd.login.max_failures).  Someone may be guessing "
                     "the Kismet password.");
 
-        kis_lock_guard<kis_mutex> lk(login_limit_mutex, "httpd login limit config");
-        login_limit_.configure(ls);
-        login_lockout_alert_ref_ = alert_ref;
+        {
+            kis_lock_guard<kis_mutex> lk(login_limit_mutex, "httpd login limit config");
+            basic_login_limit_.configure(ls);
+            uri_login_limit_.configure(ls);
+            login_lockout_alert_ref_ = alert_ref;
+        }
+
+        kis_lock_guard<kis_mutex> lk(login_refusal_mutex, "httpd login refusal log config");
+        login_refusal_log_.set_max_addrs(ls.max_addrs);
     }
 
     https_proxy_ = Globalreg::globalreg->kismet_config->fetch_opt_bool("httpd.https_proxy", false);

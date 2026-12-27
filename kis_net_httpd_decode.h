@@ -77,6 +77,12 @@ namespace kis_httpd_decode {
     // Whether two serialized origins (scheme://host[:port]) are the same, ignoring case, default
     // ports and one trailing slash; false when either doesn't parse
     bool same_origin(std::string_view a, std::string_view b);
+
+    // Whether a websocket handshake's Origin and Host are the ones a libwebsockets 4.3 remote
+    // capture helper sends over TLS: a Host with no port, and an Origin of exactly http:// and
+    // that Host, which classify_site calls foreign on a TLS server.  Over plain HTTP, or with
+    // https://, such a helper is already the same origin.
+    bool helper_websocket_origin(std::string_view origin, std::string_view host);
 }
 
 #endif

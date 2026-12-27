@@ -196,12 +196,23 @@ public:
     std::shared_ptr<kis_net_beast_auth> check_auth_token(const boost::beast::string_view& token);
     std::shared_ptr<kis_net_beast_auth> check_jwt_token(const boost::beast::string_view& token);
 
-    // A web login password from a client address, with failures limited per address
-    // (httpd.login.max_failures).  While the address is locked out the password isn't
-    // checked at all, and retry_after is set to the time left.
+    // Where a web login password came from.  Each kind has its own per-address lockout: on
+    // plain HTTP a page's <img> or navigation sends a URI password with no Origin or
+    // Sec-Fetch-Site, so it can't be told from curl, and must not lock out the UI's Basic login.
+    enum class password_kind : uint8_t { basic, uri };
+    static std::string_view password_kind_text(password_kind kind);
+
+    // A web login password from a client address, with failures limited per address and kind
+    // (httpd.login.max_failures).  While the address is locked out for that kind the password
+    // isn't checked at all, and retry_after is set to the time left.
     enum class password_login : uint8_t { valid, invalid, locked_out };
-    password_login check_password_login(const std::string& addr, const std::string& username,
-            const std::string& password, std::chrono::seconds& retry_after);
+    password_login check_password_login(const std::string& addr, password_kind kind,
+            const std::string& username, const std::string& password, std::chrono::seconds& retry_after);
+
+    // Logs, rate limited per address, a password left unchecked because another site sent it;
+    // origin is the Origin header, if any.  Never the username or password.
+    void log_cross_site_password(const std::string& addr, password_kind kind,
+            std::optional<std::string_view> origin);
 
     // Why a web login username or password can't be stored and read back unchanged, or
     // empty when it can
@@ -400,17 +411,25 @@ protected:
     std::string admin_username, admin_password;
     bool global_login_config;
 
-    // Failed passwords per client address.  Lock order: login_limit_mutex, then
+    // Failed passwords per client address and kind.  Lock order: login_limit_mutex, then
     // admin_login_mutex; held across the check so parallel guesses from one address can't
     // all slip in before its lockout starts.  Never held across I/O, logging or alerts.
     kis_mutex login_limit_mutex;
-    login_failure_limit login_limit_;
+    login_failure_limit basic_login_limit_;
+    login_failure_limit uri_login_limit_;
+    login_failure_limit& login_limit(password_kind kind) {
+        return kind == password_kind::basic ? basic_login_limit_ : uri_login_limit_;
+    }
     // Lockouts logged in the current minute, and those over the cap not logged
     static constexpr unsigned int login_lockout_logs_per_min = 10;
     std::chrono::steady_clock::time_point login_lockout_log_minute_{};
     unsigned int login_lockout_logged_{0};
     unsigned int login_lockout_unlogged_{0};
     int login_lockout_alert_ref_{-1};
+
+    // A leaf lock, never held with login_limit_mutex or admin_login_mutex
+    kis_mutex login_refusal_mutex;
+    login_refusal_log login_refusal_log_;
 
     // The admin login check; admin_login_mutex must be held
     bool compare_admin_login(const std::string& username, const std::string& password);
@@ -644,8 +663,12 @@ protected:
     // Login data
     bool login_valid_;
     std::string login_role_;
-    // Set when a password came from a client address that's locked out
+    // Set when a password came from a client address that's locked out for its kind
     std::chrono::seconds login_retry_after_{0};
+    // The kind of the password checked or refused, if the request had one
+    std::optional<kis_net_beast_httpd::password_kind> password_kind_;
+    // Set when the password was left unchecked because another site sent it
+    bool cross_site_password_{false};
 
     // A browser attaches the cookie and cached basic auth to requests from any site; the
     // others only a client that holds the credential can send
@@ -673,14 +696,27 @@ protected:
             std::string_view title, std::string_view text);
 
     // Login from the cookie, token, basic auth, or URI credentials in the request headers;
-    // false, with no login checked, when the Cookie header has too many cookies
+    // false, with no login checked, when the Cookie header has too many cookies.  A basic
+    // auth or URI password from another site isn't checked; cross_site_password_ is set instead.
     [[nodiscard]] bool check_login(const boost::beast::http::request<boost::beast::http::string_body>& hdr);
+
+    // Whether a browser says the request came from another site (or the same host on another
+    // port), and that site isn't httpd.cors.allowed_origin
+    [[nodiscard]] bool foreign_site(const boost::beast::http::request<boost::beast::http::string_body>& hdr) const;
+
+    // Whether a password of kind is left unchecked because another site sent it: any
+    // foreign_site request but a remote capture helper's websocket over TLS with a URI
+    // password (helper_websocket_origin, and no Sec-Fetch-Site).  start() then refuses the
+    // request, or for a read-only GET or HEAD goes on without a login.
+    [[nodiscard]] bool refuse_cross_site_password(
+            const boost::beast::http::request<boost::beast::http::string_body>& hdr,
+            kis_net_beast_httpd::password_kind kind) const;
 
     // Whether to refuse a request a page on another site could have made with the browser's
     // cookie or basic auth: any method but GET, HEAD and OPTIONS (any method at all for a
-    // route that changes state), and websockets, from another site (or the same host on
-    // another port), unless the login came from a token or password in the request itself or
-    // the site is httpd.cors.allowed_origin.  Logs the refusal.  Needs check_login first.
+    // route that changes state), and websockets, from foreign_site, unless the login came from
+    // a token in the request itself or a remote capture helper's URI password.  Logs the
+    // refusal.  Needs check_login first.
     [[nodiscard]] bool refuse_cross_site(const boost::beast::http::request<boost::beast::http::string_body>& hdr,
             kis_net_route_effect effect);
 

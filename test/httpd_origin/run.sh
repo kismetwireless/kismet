@@ -2,15 +2,19 @@
 # Drives a Kismet build's web server with requests a page on another site could make, and
 # checks that state-changing requests from another site are refused unless they carry their
 # own token, while same-origin pages, curl and token clients keep working, and that the
-# session cookie is SameSite=Strict.
+# session cookie is SameSite=Strict.  Also that passwords from another site are refused
+# before they're counted toward a lockout, that URI and basic auth passwords have separate
+# lockouts, and that remote capture helpers' websocket logins still work.
 #
 # Usage: test/httpd_origin/run.sh [kismet build dir]
-# Needs curl; uses port $HTTPD_ORIGIN_TEST_PORT (2731 by default) on 127.0.0.1, and no
-# remote capture port or log files.
+# Needs curl; uses ports $HTTPD_ORIGIN_TEST_PORT (2731 by default) and
+# $HTTPD_ORIGIN_TEST_SSL_PORT (the next one) on 127.0.0.1, binds 127.0.1.x and 127.0.2.x
+# as client addresses, and no remote capture port or log files.
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 K=$(cd "${1:-$HERE/../..}" && pwd)
 PORT=${HTTPD_ORIGIN_TEST_PORT:-2731}
+SPORT=${HTTPD_ORIGIN_TEST_SSL_PORT:-$((PORT + 1))}
 URL=http://127.0.0.1:$PORT
 SELF=http://127.0.0.1:$PORT
 GEN=$URL/auth/apikey/generate.cmd
@@ -22,6 +26,10 @@ if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT;
 
 if curl -s -o /dev/null -m 2 "$URL/"; then
     echo "FAIL: something already listens on port $PORT"
+    exit 1
+fi
+if curl -sk -o /dev/null -m 2 "https://127.0.0.1:$SPORT/"; then
+    echo "FAIL: something already listens on port $SPORT"
     exit 1
 fi
 
@@ -95,8 +103,40 @@ ws() {
         -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "${h[@]}" "$@"
 }
 
+# getc ORIGIN SEC_FETCH_SITE [curl args...] PATH: a GET, as a browser sends it
+getc() {
+    local o=$1 s=$2; shift 2
+    local h=()
+    mapfile -t h < <(site "$o" "$s")
+    code "${h[@]}" "$@"
+}
+
 login_code() {
     code -u "$1" "$URL/session/check_login"
+}
+
+# burst N ORIGIN SEC_FETCH_SITE [curl args...] URL: N GETs; prints how many answered each code
+burst() {
+    local n=$1; shift
+    for i in $(seq 1 "$n"); do getc "$@"; echo; done | sort | uniq -c | awk '{ printf "%s%sx%s", s, $2, $1; s = "," }'
+}
+
+# retry_after [curl args...]: the Retry-After of a request's reply, or none
+retry_after() {
+    curl -s -o /dev/null -D "$WORK/rahdr" -m 5 "$@"
+    tr -d '\r' < "$WORK/rahdr" | awk 'tolower($1) == "retry-after:" { print $2; f = 1 } END { if (!f) print "none" }'
+}
+
+# alerts PATTERN [curl login args]: how many raised alerts' text matches; basic auth by default
+alerts() {
+    local p=$1; shift
+    [ $# -eq 0 ] && set -- -u $AUTH
+    curl -s "$@" "$URL/alerts/all_alerts.json" | grep -o '"kismet.alert.text": *"[^"]*"' | grep -c "$p"
+}
+
+# loglines PATTERN: how many server log lines match
+loglines() {
+    grep -c "$1" "$WORK/$name/kismet.log"
 }
 
 # First run: no login yet
@@ -117,6 +157,8 @@ if start firstrun; then
     expect "first-run set_password from another site, empty basic auth" 403 \
         "$(form $EVIL cross-site -H 'Authorization: Basic Og==' --data 'username=evil&password=evilevil' "$URL/session/set_password")"
     expect "first-run setup open after empty basic auth" 500 "$(code "$URL/session/check_setup_ok")"
+    expect "first-run cross-site GET with an empty URI login, ignored" 401 \
+        "$(getc $EVIL cross-site "$URL/system/status.json?user=&password=")"
     expect "first-run set_password from another site" 403 \
         "$(form $EVIL cross-site --data 'username=evil&password=evilevil' "$URL/session/set_password")"
     expect "first-run set_password, foreign Origin only" 403 \
@@ -207,9 +249,15 @@ if start cookie; then
         "$(ws $EVIL cross-site "$URL/eventbus/events.ws?KISMET=$token")"
     expect "same-origin websocket with the cookie" 101 \
         "$(ws $SELF same-origin -b "$WORK/jar" "$URL/eventbus/events.ws")"
-    # libwebsockets remote capture sends Origin: http://<host>, without the port
+    # libwebsockets remote capture sends Host: <host> and Origin: http://<host>, neither with the port
     expect "remote-capture style websocket, URI login" 101 \
+        "$(ws http://127.0.0.1 - -H 'Host: 127.0.0.1' "$URL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "remote-capture style websocket, Sec-Fetch-Site cross-site, URI login" 403 \
+        "$(ws http://127.0.0.1 cross-site -H 'Host: 127.0.0.1' "$URL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "websocket, Origin without the port, Host with it, URI login" 403 \
         "$(ws http://127.0.0.1 - "$URL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "cross-site websocket, URI login" 403 \
+        "$(ws $EVIL - "$URL/eventbus/events.ws?user=origintest&password=origintest")"
     expect "websocket, Origin on another port, cookie" 403 \
         "$(ws http://127.0.0.1 - -b "$WORK/jar" "$URL/eventbus/events.ws")"
     expect "websocket, no Origin, cookie" 101 \
@@ -223,7 +271,7 @@ if start cookie; then
         form $EVIL cross-site -b "$WORK/jar" --data "$gen" "$GEN" > /dev/null
     done
     sleep 1
-    n=$(grep -c 'from another site' "$WORK/$name/kismet.log")
+    n=$(grep -c 'request for .* from another site' "$WORK/$name/kismet.log")
     if [ "$n" -ge 1 ] && [ "$n" -le 3 ]; then
         expect "refusals logged, rate limited" yes yes
     else
@@ -250,14 +298,6 @@ CLOSE=$URL/datasource/by-uuid/$NOSRC/close_source.cmd
 PAUSE=$URL/datasource/by-uuid/$NOSRC/pause_source.cmd
 HOP=$URL/datasource/by-uuid/$NOSRC/set_hop.cmd
 REMOVE=$URL/gps/by-uuid/$GPSU/remove_gps.cmd
-
-# getc ORIGIN SEC_FETCH_SITE [curl args...] PATH: a GET, as a browser sends it
-getc() {
-    local o=$1 s=$2; shift 2
-    local h=()
-    mapfile -t h < <(site "$o" "$s")
-    code "${h[@]}" "$@"
-}
 
 # reached GOT: the datasource handler ran (it found no such source) and was not refused
 reached() {
@@ -303,6 +343,10 @@ if start get-state httpd.username=origintest httpd.password=origintest \
         "$(getc $EVIL cross-site -b "$WORK/jar4" "$URL/system/status.json")"
     expect "cross-site GET read-only all_sources with the cookie still served" 200 \
         "$(getc $EVIL cross-site -b "$WORK/jar4" "$URL/datasource/all_sources.json")"
+    expect "cross-site GET read-only with the cookie and a wrong URI password still served" 200 \
+        "$(getc $EVIL cross-site -b "$WORK/jar4" "$URL/system/status.json?user=evil&password=evilevil")"
+    expect "cross-site GET read-only with a bearer token and a wrong URI password still served" 200 \
+        "$(getc $EVIL cross-site -H "Authorization: Bearer $token" "$URL/system/status.json?user=evil&password=evilevil")"
 
     expect "same-origin GET close_source with the cookie reaches the handler" yes \
         "$(reached "$(getc $SELF same-origin -b "$WORK/jar4" "$CLOSE")")"
@@ -316,8 +360,12 @@ if start get-state httpd.username=origintest httpd.password=origintest \
         "$(reached "$(getc $EVIL cross-site -H "Authorization: Bearer $token" "$CLOSE")")"
     expect "cross-site GET with a URI token reaches the handler" yes \
         "$(reached "$(getc $EVIL cross-site "$CLOSE?KISMET=$token")")"
-    expect "cross-site GET with a URI password reaches the handler" yes \
-        "$(reached "$(getc $EVIL cross-site "$CLOSE?user=origintest&password=origintest")")"
+    expect "cross-site GET with a URI password refused, unchecked" 403 \
+        "$(getc $EVIL cross-site "$CLOSE?user=origintest&password=origintest")"
+    expect "same-origin GET with a URI password reaches the handler" yes \
+        "$(reached "$(getc $SELF same-origin "$CLOSE?user=origintest&password=origintest")")"
+    expect "GET with a URI password, no Origin or Sec-Fetch-Site, reaches the handler" yes \
+        "$(reached "$(getc - - "$CLOSE?user=origintest&password=origintest")")"
 
     expect "same-origin GET remove_gps with the cookie" 200 \
         "$(getc $SELF same-origin -b "$WORK/jar4" "$REMOVE")"
@@ -352,6 +400,189 @@ if start cors-allowed httpd.username=origintest httpd.password=origintest httpd.
         "$(reached "$(getc $UI cross-site -b "$WORK/jar3" "$CLOSE")")"
     expect "cross-site GET close_source with the cookie from another origin" 403 \
         "$(getc $EVIL cross-site -b "$WORK/jar3" "$CLOSE")"
+    expect "cross-site GET with a URI password from the allowed origin reaches the handler" yes \
+        "$(reached "$(getc $UI cross-site "$CLOSE?user=origintest&password=origintest")")"
+    expect "cross-site GET with a URI password from another origin" 403 \
+        "$(getc $EVIL cross-site "$CLOSE?user=origintest&password=origintest")"
+    stop
+fi
+
+# Passwords from another site are refused before they're checked, so a page can't use up the
+# lockout of its visitor's address (httpd.login.max_failures)
+XU=xsiteuser7
+XP=xsitepass9
+STATUS=$URL/system/status.json
+XLOG='web login password sent from another site'
+
+if start xsite-lockout httpd.username=origintest httpd.password=origintest; then
+    # First, so the one rate limited log line is the one with hostile Origin text: invalid
+    # UTF-8 and over the length cap (the parser refuses control bytes in a header outright)
+    hostile=$(printf 'http://evil\300\200\377%0300d.example' 0)
+    # Read-only GETs go on without a login (401 here), anything else is refused
+    expect "cross-site URI password, hostile Origin" 401 \
+        "$(getc "$hostile" - "$STATUS?user=$XU&password=$XP")"
+    expect "20 cross-site URI passwords, read-only route" 401x20 \
+        "$(burst 20 $EVIL cross-site "$STATUS?user=$XU&password=$XP")"
+    expect "20 URI passwords, foreign Origin only, state-changing route" 403x20 \
+        "$(burst 20 $EVIL - "$CLOSE?user=$XU&password=$XP")"
+    expect "20 cross-site basic auth passwords, read-only route" 401x20 \
+        "$(burst 20 $EVIL cross-site -u "$XU:$XP" "$STATUS")"
+    expect "20 basic auth passwords, foreign Origin only, state-changing route" 403x20 \
+        "$(burst 20 $EVIL - -u "$XU:$XP" "$CLOSE")"
+    expect "20 cross-site empty URI passwords" 401x20 \
+        "$(burst 20 $EVIL cross-site "$STATUS?user=&password=")"
+    expect "20 same-site (another port) URI passwords" 401x20 \
+        "$(burst 20 http://127.0.0.1:9 same-site "$STATUS?user=$XU&password=$XP")"
+    # The route's own answer: status.json takes GET and POST only
+    expect "20 cross-site HEAD with URI passwords, read-only route" 405x20 \
+        "$(burst 20 $EVIL cross-site -I "$STATUS?user=$XU&password=$XP")"
+    expect "cross-site POST with a URI password, read-only route" 403 \
+        "$(form $EVIL cross-site --data 'json={}' "$STATUS?user=$XU&password=$XP")"
+    expect "cross-site PUT with basic auth, read-only route" 403 \
+        "$(getc $EVIL cross-site -X PUT -u "$XU:$XP" "$STATUS")"
+    expect "cross-site websocket, URI password" 403 \
+        "$(ws $EVIL cross-site "$URL/eventbus/events.ws?user=$XU&password=$XP")"
+    expect "cross-site websocket, basic auth" 403 \
+        "$(ws $EVIL - -u "$XU:$XP" "$URL/eventbus/events.ws")"
+    expect "cross-site URI password, right password, gives no login" 401 \
+        "$(getc $EVIL cross-site "$STATUS?user=origintest&password=origintest")"
+    expect "cross-site basic auth, right password, gives no login" 401 \
+        "$(getc $EVIL cross-site -u $AUTH "$STATUS")"
+
+    expect "same-origin basic login after the bursts" 200 \
+        "$(getc $SELF same-origin -u $AUTH "$URL/session/check_login")"
+    expect "same-origin URI login after the bursts" 200 \
+        "$(getc $SELF same-origin "$URL/session/check_login?user=origintest&password=origintest")"
+    expect "basic login with no Origin after the bursts" 200 "$(login_code $AUTH)"
+    expect "no LOGINLOCKOUT alert" 0 "$(alerts 'Refusing')"
+    sleep 1
+    expect "no lockout logged" 0 "$(loglines 'Refusing .* web login passwords from')"
+    expect "one refusal line for all the bursts" 1 "$(loglines "$XLOG")"
+    expect "refusal line has no username or password" 0 \
+        "$(grep "$XLOG" "$WORK/$name/kismet.log" | grep -c -e $XU -e $XP)"
+    expect "refusal line is the hostile Origin's" 1 "$(grep "$XLOG" "$WORK/$name/kismet.log" | grep -c 'origin http://evil')"
+    if grep "$XLOG" "$WORK/$name/kismet.log" | LC_ALL=C grep -q $'[\001-\010\016-\037\200-\377]'; then
+        expect "no raw control or invalid UTF-8 bytes in the refusal line" yes no
+    else
+        expect "no raw control or invalid UTF-8 bytes in the refusal line" yes yes
+    fi
+    if grep "$XLOG" "$WORK/$name/kismet.log" | grep -q '0\{120\}'; then
+        expect "Origin in the refusal line capped at 128" yes no
+    else
+        expect "Origin in the refusal line capped at 128" yes yes
+    fi
+    stop
+fi
+
+# A page's <img> or navigation on plain HTTP to a LAN address sends no Origin or
+# Sec-Fetch-Site, so its URI passwords count; they lock out only URI password logins
+if start uri-lockout httpd.username=origintest httpd.password=origintest httpd.login.lockout=10; then
+    expect "20 wrong URI passwords with no Origin or Sec-Fetch-Site" 401x10,429x10 \
+        "$(burst 20 - - "$STATUS?user=$XU&password=$XP")"
+    expect "basic login not locked out by URI password failures" 200 "$(login_code $AUTH)"
+    expect "same-origin basic login not locked out" 200 \
+        "$(getc $SELF same-origin -u $AUTH "$URL/session/check_login")"
+    expect "URI login locked out" 429 "$(code "$URL/session/check_login?user=origintest&password=origintest")"
+    expect "429 names the URI kind" 1 "$(grep -c 'wrong URI' "$WORK/body")"
+    expect "LOGINLOCKOUT names the URI kind" 1 "$(alerts 'Refusing URI')"
+    expect "no basic auth lockout" 0 "$(alerts 'Refusing Basic')"
+    expect "lockout log line names the URI kind" 1 "$(loglines '^ERROR: Refusing URI .* web login passwords from')"
+
+    # A cross-site password from a locked out address is ignored (or refused), never a 429,
+    # and its lockout isn't extended
+    ra=$(retry_after "$STATUS?user=$XU&password=$XP")
+    expect "cross-site URI passwords from the locked out address, read-only route" 401x20 \
+        "$(burst 20 $EVIL cross-site "$STATUS?user=$XU&password=$XP")"
+    expect "cross-site URI password from the locked out address, state-changing route" 403 \
+        "$(getc $EVIL cross-site "$CLOSE?user=$XU&password=$XP")"
+    expect "cross-site basic auth from the locked out address" 401 \
+        "$(getc $EVIL cross-site -u "$XU:$XP" "$STATUS")"
+    ra2=$(retry_after "$STATUS?user=$XU&password=$XP")
+    if [ "$ra" != none ] && [ "$ra2" != none ] && [ "$ra2" -le "$ra" ]; then
+        expect "lockout not extended" yes yes
+    else
+        expect "lockout not extended" yes "no (Retry-After $ra, then $ra2)"
+    fi
+    expect "one LOGINLOCKOUT alert" 1 "$(alerts 'Refusing')"
+    case $ra2 in ''|*[!0-9]*) ra2=10 ;; esac
+    sleep $((ra2 + 1))
+    expect "URI login after the lockout ends" 200 \
+        "$(code "$URL/session/check_login?user=origintest&password=origintest")"
+    stop
+fi
+
+# Same-site basic auth failures still lock out basic auth, and only that
+if start basic-lockout httpd.username=origintest httpd.password=origintest; then
+    curl -s -o /dev/null -c "$WORK/jar6" -u $AUTH "$URL/session/check_login"
+    expect "10 wrong same-origin basic auth passwords" 401x10 \
+        "$(burst 10 $SELF same-origin -u "$XU:$XP" "$STATUS")"
+    expect "same-origin basic login locked out" 429 \
+        "$(getc $SELF same-origin -u $AUTH "$URL/session/check_login")"
+    expect "429 names the basic auth kind" 1 "$(grep -c 'wrong Basic auth' "$WORK/body")"
+    expect "URI login not locked out by basic auth failures" 200 \
+        "$(code "$URL/session/check_login?user=origintest&password=origintest")"
+    expect "cross-site basic auth from the locked out address" 401 \
+        "$(getc $EVIL cross-site -u "$XU:$XP" "$STATUS")"
+    expect "cross-site basic auth from the locked out address, POST" 403 \
+        "$(form $EVIL cross-site -u "$XU:$XP" --data 'json={}' "$STATUS")"
+    expect "LOGINLOCKOUT names basic auth" 1 "$(alerts 'Refusing Basic auth' -b "$WORK/jar6")"
+    expect "lockout log line names basic auth" 1 "$(loglines '^ERROR: Refusing Basic auth web login passwords from')"
+    stop
+fi
+
+# Many refusals: one line per address a minute, 10 a minute in all, and the server keeps up
+if start xsite-flood httpd.username=origintest httpd.password=origintest; then
+    t0=$(date +%s)
+    got=$(for i in $(seq 0 299); do
+            getc $EVIL cross-site --interface "127.0.$((1 + i / 250)).$((i % 250 + 1))" \
+                "$STATUS?user=$XU&password=$XP"; echo
+        done | sort | uniq -c | awk '{ printf "%s%sx%s", s, $2, $1; s = "," }')
+    expect "300 cross-site passwords from 300 addresses" 401x300 "$got"
+    # One -o covers only the first URL, so the bodies are filtered out instead
+    got=$(curl -s -w 'CODE:%{http_code}\n' -m 120 -H "Origin: $EVIL" -H 'Sec-Fetch-Site: cross-site' \
+        "$STATUS?user=$XU&password=[1-5000]" | grep -o 'CODE:[0-9]*' | sed 's/^CODE://' | sort | uniq -c | \
+        awk '{ printf "%s%sx%s", s, $2, $1; s = "," }')
+    expect "5000 cross-site passwords from one address" 401x5000 "$got"
+    t1=$(date +%s)
+    sleep 1
+    n=$(loglines "$XLOG")
+    bound=$(( 10 * (1 + (t1 - t0) / 60) ))
+    if [ "$n" -ge 10 ] && [ "$n" -le "$bound" ]; then
+        expect "refusal lines capped" yes yes
+    else
+        expect "refusal lines capped" "10-$bound" "$n"
+    fi
+    if kill -0 $pid 2>/dev/null; then expect "server alive after the flood" yes yes
+    else expect "server alive after the flood" yes no; fi
+    expect "same-origin login after the flood" 200 \
+        "$(getc $SELF same-origin -u $AUTH "$URL/session/check_login")"
+    expect "no LOGINLOCKOUT alert after the flood" 0 "$(alerts 'Refusing')"
+    stop
+fi
+
+# Over TLS libwebsockets 4.3 still sends Origin: http://<host>, which isn't this origin; only a
+# helper-shaped websocket with a URI password is let through
+SURL=https://127.0.0.1:$SPORT
+if start tls httpd.username=origintest httpd.password=origintest httpd.ssl.enabled=true \
+        "httpd.ssl.port=$SPORT"; then
+    for i in $(seq 1 30); do
+        curl -sk -o /dev/null -m 2 "$SURL/session/check_setup_ok" && break
+        sleep 1
+    done
+    expect "TLS helper websocket, http Origin, URI login" 101 \
+        "$(ws http://127.0.0.1 - -k -H 'Host: 127.0.0.1' "$SURL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "TLS helper websocket, https Origin, URI login" 101 \
+        "$(ws https://127.0.0.1 - -k -H 'Host: 127.0.0.1' "$SURL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "TLS helper-shaped websocket with Sec-Fetch-Site" 403 \
+        "$(ws http://127.0.0.1 cross-site -k -H 'Host: 127.0.0.1' "$SURL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "TLS websocket, http Origin, Host with the port" 403 \
+        "$(ws http://127.0.0.1 - -k "$SURL/eventbus/events.ws?user=origintest&password=origintest")"
+    expect "TLS websocket, http Origin, basic auth" 403 \
+        "$(ws http://127.0.0.1 - -k -H 'Host: 127.0.0.1' -u $AUTH "$SURL/eventbus/events.ws")"
+    expect "TLS GET, http Origin, URI password, ignored" 401 \
+        "$(getc http://127.0.0.1 - -k -H 'Host: 127.0.0.1' "$SURL/system/status.json?user=origintest&password=origintest")"
+    expect "TLS GET, same origin, URI password" 200 \
+        "$(getc $SURL same-origin -k "$SURL/system/status.json?user=origintest&password=origintest")"
     stop
 fi
 

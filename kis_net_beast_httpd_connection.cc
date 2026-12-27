@@ -181,6 +181,8 @@ constexpr size_t default_body_limit = 100000;
 constexpr std::string_view cross_site_refused_title = "403 Cross-site request refused";
 constexpr std::string_view cross_site_refused_text =
     "Kismet does not accept requests that change its state from a page on another site.";
+constexpr std::string_view cross_site_password_text =
+    "Kismet does not accept login passwords from a page on another site.";
 
 static std::string beast_peer_addr(const boost::asio::ip::tcp::socket& socket) {
     boost::system::error_code ec;
@@ -790,9 +792,18 @@ bool kis_net_beast_httpd_connection::check_login(
                         auto user = auth_data.substr(0, cp);
                         auto pass = auth_data.substr(cp + 1, auth_data.length());
 
+                        password_kind_ = kis_net_beast_httpd::password_kind::basic;
+
+                        // Refused before it's counted, so another site can't use up the lockout
+                        if (refuse_cross_site_password(hdr, *password_kind_)) {
+                            cross_site_password_ = true;
+                            return true;
+                        }
+
                         // Basic auth *always* grants us the login role and overrides a session check
-                        login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()), user, pass,
-                                login_retry_after_) == kis_net_beast_httpd::password_login::valid;
+                        login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()),
+                                *password_kind_, user, pass, login_retry_after_) ==
+                            kis_net_beast_httpd::password_login::valid;
 
                         if (login_valid_) {
                             login_role_ = kis_net_beast_httpd::LOGON_ROLE;
@@ -810,8 +821,17 @@ bool kis_net_beast_httpd_connection::check_login(
             auto uri_pass_k = http_variables_.find("password");
 
             if (uri_user_k != http_variables_.end() && uri_pass_k != http_variables_.end()) {
-                login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()), uri_user_k->second,
-                        uri_pass_k->second, login_retry_after_) == kis_net_beast_httpd::password_login::valid;
+                password_kind_ = kis_net_beast_httpd::password_kind::uri;
+
+                // An empty password too: once a login is set it's a counted failure
+                if (refuse_cross_site_password(hdr, *password_kind_)) {
+                    cross_site_password_ = true;
+                    return true;
+                }
+
+                login_valid_ = httpd->check_password_login(beast_peer_addr(stream_.socket()),
+                        *password_kind_, uri_user_k->second, uri_pass_k->second, login_retry_after_) ==
+                    kis_net_beast_httpd::password_login::valid;
 
                 if (login_valid_) {
                     login_role_ = kis_net_beast_httpd::LOGON_ROLE;
@@ -848,6 +868,53 @@ bool kis_net_beast_httpd_connection::close_with_error(boost::beast::http::status
     return do_close();
 }
 
+namespace {
+    template<class Request, class Field>
+    std::optional<std::string_view> request_header(const Request& hdr, Field field) {
+        auto h = hdr.find(field);
+        if (h == hdr.end())
+            return std::nullopt;
+        return std::string_view(h->value().data(), h->value().size());
+    }
+}
+
+bool kis_net_beast_httpd_connection::foreign_site(
+        const boost::beast::http::request<boost::beast::http::string_body>& hdr) const {
+    const auto origin = request_header(hdr, boost::beast::http::field::origin);
+    const auto host = request_header(hdr, boost::beast::http::field::host);
+    const auto site = kis_httpd_decode::classify_site(request_header(hdr, "Sec-Fetch-Site"), origin,
+            tls_ != nullptr ? "https" : "http", host.value_or(std::string_view{}));
+
+    if (site != kis_httpd_decode::request_site::foreign)
+        return false;
+
+    if (origin.has_value() && httpd->allow_cors() && !httpd->allowed_cors_referrer().empty() &&
+            kis_httpd_decode::same_origin(*origin, httpd->allowed_cors_referrer()))
+        return false;
+
+    return true;
+}
+
+bool kis_net_beast_httpd_connection::refuse_cross_site_password(
+        const boost::beast::http::request<boost::beast::http::string_body>& hdr,
+        kis_net_beast_httpd::password_kind kind) const {
+    if (!foreign_site(hdr))
+        return false;
+
+    // libwebsockets 4.3 helpers send an http:// Origin over TLS too, and no Sec-Fetch-Site;
+    // basic auth has no such client
+    if (tls_ != nullptr && kind == kis_net_beast_httpd::password_kind::uri &&
+            boost::beast::websocket::is_upgrade(hdr) && !request_header(hdr, "Sec-Fetch-Site").has_value()) {
+        const auto origin = request_header(hdr, boost::beast::http::field::origin);
+        const auto host = request_header(hdr, boost::beast::http::field::host);
+
+        if (origin.has_value() && host.has_value() && kis_httpd_decode::helper_websocket_origin(*origin, *host))
+            return false;
+    }
+
+    return true;
+}
+
 bool kis_net_beast_httpd_connection::refuse_cross_site(
         const boost::beast::http::request<boost::beast::http::string_body>& hdr,
         kis_net_route_effect effect) {
@@ -859,30 +926,17 @@ bool kis_net_beast_httpd_connection::refuse_cross_site(
     if (safe_method && effect == kis_net_route_effect::read_only && !boost::beast::websocket::is_upgrade(hdr))
         return false;
 
-    // Another site can't send a token or password it doesn't have; the UI on another server
-    // and remote capture use these
+    // Another site can't send a token it doesn't have; the UI on another server uses these.
+    // A URI password from another site was refused before it was checked, so a valid one here
+    // is a remote capture helper's (refuse_cross_site_password)
     if (login_valid_ && (login_source_ == login_source::bearer || login_source_ == login_source::uri_token ||
                 login_source_ == login_source::uri_password))
         return false;
 
-    auto header = [&hdr](auto field) -> std::optional<std::string_view> {
-        auto h = hdr.find(field);
-        if (h == hdr.end())
-            return std::nullopt;
-        return std::string_view(h->value().data(), h->value().size());
-    };
-
-    const auto origin = header(boost::beast::http::field::origin);
-    const auto host = header(boost::beast::http::field::host);
-    const auto site = kis_httpd_decode::classify_site(header("Sec-Fetch-Site"), origin,
-            tls_ != nullptr ? "https" : "http", host.value_or(std::string_view{}));
-
-    if (site != kis_httpd_decode::request_site::foreign)
+    if (!foreign_site(hdr))
         return false;
 
-    if (origin.has_value() && httpd->allow_cors() && !httpd->allowed_cors_referrer().empty() &&
-            kis_httpd_decode::same_origin(*origin, httpd->allowed_cors_referrer()))
-        return false;
+    const auto origin = request_header(hdr, boost::beast::http::field::origin);
 
     unsigned int suppressed = 0;
 
@@ -1004,6 +1058,44 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
             return close_with_error(boost::beast::http::status::bad_request, hdr.version(),
                     "400 Too many cookies", "The request has too many cookies.");
 
+        // The password wasn't checked and gives no login; a read-only GET or HEAD goes on
+        // without it, anything else is refused before the body is read.  Websockets count as
+        // changing state.
+        if (cross_site_password_ && password_kind_.has_value()) {
+            httpd->log_cross_site_password(beast_peer_addr(stream_.socket()), *password_kind_,
+                    request_header(hdr, boost::beast::http::field::origin));
+
+            const auto method = hdr.method();
+            if ((method != boost::beast::http::verb::get && method != boost::beast::http::verb::head) ||
+                    boost::beast::websocket::is_upgrade(hdr))
+                return close_with_error(boost::beast::http::status::forbidden, hdr.version(),
+                        cross_site_refused_title, cross_site_password_text);
+        }
+
+        // A password from an address locked out for its kind wasn't checked; refuse it without
+        // reading the body, before the cross-site check so an allowed helper sees the lockout
+        if (login_retry_after_.count() > 0 && password_kind_.has_value()) {
+            boost::beast::http::response<boost::beast::http::string_body>
+                res{boost::beast::http::status::too_many_requests, hdr.version()};
+
+            res.set(boost::beast::http::field::server, "Kismet");
+            res.set(boost::beast::http::field::content_type, "text/html");
+            res.set(boost::beast::http::field::connection, "close");
+            res.set(boost::beast::http::field::retry_after, fmt::format("{}", login_retry_after_.count()));
+            res.body() = fmt::format("<html><head><title>429 Too many login failures</title></head><body>"
+                    "<h1>429 Too many login failures</h1><br><p>Too many wrong {} passwords came from this "
+                    "address; try again later.</p></body></html>\n",
+                    kis_net_beast_httpd::password_kind_text(*password_kind_));
+            res.prepare_payload();
+
+            append_cors_headers(res);
+
+            // Closed either way, so a write error changes nothing
+            write_string_response(res);
+
+            return do_close();
+        }
+
         // Before the body is read or any route runs, first-run setup included; GET to a route
         // that changes state is checked once the route is known
         if (refuse_cross_site(hdr, kis_net_route_effect::read_only))
@@ -1014,6 +1106,11 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
         if (!boost::beast::websocket::is_upgrade(hdr)) {
             route = httpd->find_endpoint(shared_from_this());
 
+            if (cross_site_password_ && route != nullptr && route->effect() == kis_net_route_effect::changes_state &&
+                    route->match_verb(verb_))
+                return close_with_error(boost::beast::http::status::forbidden, hdr.version(),
+                        cross_site_refused_title, cross_site_password_text);
+
             if (route != nullptr && route->effect() == kis_net_route_effect::changes_state &&
                     route->match_verb(verb_) && refuse_cross_site(hdr, route->effect()))
                 return close_with_error(boost::beast::http::status::forbidden, hdr.version(),
@@ -1023,28 +1120,6 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
                     route->match_role(login_valid_, login_role_))
                 body_limit = route->body_limit();
         }
-    }
-
-    // A password from a locked out address wasn't checked; refuse it without reading the body
-    if (login_retry_after_.count() > 0) {
-        boost::beast::http::response<boost::beast::http::string_body>
-            res{boost::beast::http::status::too_many_requests, hdr.version()};
-
-        res.set(boost::beast::http::field::server, "Kismet");
-        res.set(boost::beast::http::field::content_type, "text/html");
-        res.set(boost::beast::http::field::connection, "close");
-        res.set(boost::beast::http::field::retry_after, fmt::format("{}", login_retry_after_.count()));
-        res.body() = std::string("<html><head><title>429 Too many login failures</title></head><body>"
-                "<h1>429 Too many login failures</h1><br><p>Too many wrong passwords came from this "
-                "address; try again later.</p></body></html>\n");
-        res.prepare_payload();
-
-        append_cors_headers(res);
-
-        // Closed either way, so a write error changes nothing
-        write_string_response(res);
-
-        return do_close();
     }
 
     // A chunked body is checked against the limit as it's read, but a Content-Length only
@@ -1223,7 +1298,7 @@ bool kis_net_beast_httpd_connection::start(bool first_request) {
             if (ua_h != request_.end()) {
                 auto ua = httpd->decode_uri(ua_h->value(), true);
 
-                if (ua.find_first_of("Wget") == 0) {
+                if (ua.starts_with("Wget")) {
                     res.set(boost::beast::http::field::www_authenticate, "Basic realm=Kismet");
                 }
             }

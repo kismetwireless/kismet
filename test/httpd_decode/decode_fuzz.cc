@@ -147,6 +147,16 @@ void check_site(std::string_view in) {
 
     if (same_origin(origin, host) != same_origin(host, origin))
         fail("same_origin symmetry", in);
+
+    // A helper's Origin is http:// and the Host: the same origin over HTTP, foreign over TLS
+    if (kis_httpd_decode::helper_websocket_origin(origin, host)) {
+        if (!origin.starts_with("http://") || origin.substr(7) != host)
+            fail("helper origin isn't http://Host", in);
+        if (classify_site(std::nullopt, origin, "http", host) != request_site::same_origin)
+            fail("helper origin isn't the same origin over HTTP", in);
+        if (classify_site(std::nullopt, origin, "https", host) != request_site::foreign)
+            fail("helper origin isn't foreign over TLS", in);
+    }
 }
 
 void run(const uint8_t *data, size_t size) {
