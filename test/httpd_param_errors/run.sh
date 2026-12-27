@@ -108,7 +108,7 @@ req() {
     shift 2
     st=$(curl -s -m 5 -u $AUTH -D "$WORK/hdr" -o "$WORK/body" -w '%{http_code}' "$@")
     ct=$(tr -d '\r' < "$WORK/hdr" | sed -n 's/^[Cc]ontent-[Tt]ype: *//p' | tail -1)
-    [ -n "$SURVEY" ] && printf "survey %s | %s | %s | %s | %s\n" "$label" "${needle:0:24}" "$st" "$ct" "$(stat -c %s "$WORK/body")"
+    [ -n "$SURVEY" ] && printf "survey %s | %s | %s | %s | %s\n" "$label" "${needle:0:24}" "$st" "$ct" "$(wc -c < "$WORK/body" | tr -d ' ')"
 }
 
 # body_ok LABEL NEEDLE: the body doesn't echo the value or an exception, and Content-Type
@@ -197,7 +197,7 @@ expect "a query parameter that isn't a number" 400 "kq7bad" \
 expect_plain() {
     expect "$@"
     case "$ct" in text/plain*) ;; *) echo "FAIL $1: sent as '$ct'"; fail=1 ;; esac
-    [ "$(stat -c %s "$WORK/body")" -le 128 ] || { echo "FAIL $1: reply is not a short line"; fail=1; }
+    [ "$(wc -c < "$WORK/body" | tr -d ' ')" -le 128 ] || { echo "FAIL $1: reply is not a short line"; fail=1; }
 }
 
 # The pcapfile source, running (the helper stays up after the end of the file)
