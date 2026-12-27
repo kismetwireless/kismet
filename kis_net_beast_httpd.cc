@@ -285,8 +285,7 @@ void kis_net_beast_httpd::trigger_deferred_startup() {
 
         {
             kis_lock_guard<kis_mutex> lk(login_limit_mutex, "httpd login limit config");
-            basic_login_limit_.configure(ls);
-            uri_login_limit_.configure(ls);
+            login_limits_.configure(ls);
             login_lockout_alert_ref_ = alert_ref;
         }
 

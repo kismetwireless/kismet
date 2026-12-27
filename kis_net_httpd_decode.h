@@ -54,6 +54,16 @@ namespace kis_httpd_decode {
     // path with each run of slashes made one, so double slashes don't break route matching
     std::string collapse_slashes(std::string_view path);
 
+    struct basic_credentials {
+        std::string user;
+        std::string password;
+    };
+
+    // The user and password of an Authorization header value: the scheme before the first
+    // space is exactly "Basic" and the rest base64 decodes to user:password, split at the first
+    // ':'.  nullopt otherwise (another scheme, no colon).
+    std::optional<basic_credentials> basic_auth(std::string_view authorization);
+
     // Whether a Content-Type header is media_type, ignoring case, whitespace and parameters
     bool is_media_type(std::string_view content_type, std::string_view media_type);
 

@@ -2,6 +2,8 @@
  * window, lockout doubling and its cap, success clearing an address, record expiry, the
  * disabled limit, and the bounded table's eviction order.  Also the rate limit on the log line
  * for cross-site passwords: per key, the overall cap, the saturating count and its bounded table.
+ * And the per-kind tables (Basic, URI, websocket URI): apart from each other, all configured,
+ * and each bounded.
  *
  *   make test/httpd_login_limit/login_limit_test && test/httpd_login_limit/login_limit_test
  */
@@ -10,6 +12,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <string>
 
@@ -566,7 +569,107 @@ static void test_refusal_random() {
     CHECK(l.consistent());
 }
 
+static constexpr login_password_kind all_kinds[] = {
+    login_password_kind::basic, login_password_kind::uri, login_password_kind::websocket,
+};
+
+static_assert(std::size(all_kinds) == login_failure_limits::kinds);
+
+// Each kind's lockout leaves the other kinds' alone, from the same address
+static void test_kinds_apart() {
+    for (const auto locked : all_kinds) {
+        login_failure_limits ls;
+        ls.configure(small_settings());
+
+        auto t = clk::time_point{} + 1000s;
+        CHECK(lock(ls[locked], "192.0.2.7", t) == 4s);
+
+        for (const auto other : all_kinds) {
+            if (other == locked) {
+                CHECK(ls[other].locked_for("192.0.2.7", t) == 4s);
+                CHECK(ls[other].size() == 1);
+            } else {
+                CHECK(ls[other].locked_for("192.0.2.7", t) == 0s);
+                CHECK(ls[other].size() == 0);
+                // A full count of its own still to go
+                CHECK(!ls[other].failed("192.0.2.7", t).has_value());
+                CHECK(!ls[other].failed("192.0.2.7", t).has_value());
+                CHECK(ls[other].failed("192.0.2.7", t).has_value());
+            }
+        }
+    }
+
+    // A success in one kind doesn't clear another's count
+    login_failure_limits ls;
+    ls.configure(small_settings());
+    auto t = clk::time_point{} + 1000s;
+    CHECK(!ls[login_password_kind::uri].failed("192.0.2.8", t).has_value());
+    CHECK(!ls[login_password_kind::uri].failed("192.0.2.8", t).has_value());
+    ls[login_password_kind::websocket].succeeded("192.0.2.8", t);
+    ls[login_password_kind::basic].succeeded("192.0.2.8", t);
+    CHECK(ls[login_password_kind::uri].failed("192.0.2.8", t).has_value());
+}
+
+// configure reaches every kind, and a default table uses the defaults
+static void test_kinds_configure() {
+    login_failure_limits ls;
+    for (const auto k : all_kinds) {
+        CHECK(ls[k].config().max_failures == login_failure_limit::default_max_failures);
+        CHECK(ls[k].config().max_addrs == login_failure_limit::default_max_addrs);
+    }
+
+    ls.configure(small_settings());
+    for (const auto k : all_kinds) {
+        CHECK(ls[k].config().max_failures == 3);
+        CHECK(ls[k].config().window == 10s);
+        CHECK(ls[k].config().lockout == 4s);
+        CHECK(ls[k].config().max_lockout == 20s);
+        CHECK(ls[k].config().max_addrs == 8);
+    }
+
+    auto off = small_settings();
+    off.max_failures = 0;
+    ls.configure(off);
+    for (const auto k : all_kinds)
+        CHECK(!ls[k].enabled());
+
+    // The same object through the const and non-const index
+    const auto& cls = ls;
+    for (const auto k : all_kinds)
+        CHECK(&cls[k] == &ls[k]);
+    CHECK(&ls[login_password_kind::basic] != &ls[login_password_kind::uri]);
+    CHECK(&ls[login_password_kind::uri] != &ls[login_password_kind::websocket]);
+}
+
+// A flood of new addresses in every kind keeps each table at max_addrs
+static void test_kinds_bounded() {
+    login_failure_limits ls;
+    auto s = small_settings();
+    s.max_addrs = 64;
+    ls.configure(s);
+
+    auto t = clk::time_point{} + 1000s;
+    for (int i = 0; i < 5000; i++) {
+        const auto key = "198.18." + std::to_string(i / 250) + "." + std::to_string(i % 250);
+        for (const auto k : all_kinds) {
+            // Some addresses locked out, so eviction has both sets to work through
+            const int n = (i % 7 == 0) ? 3 : 1;
+            for (int f = 0; f < n; f++)
+                if (ls[k].locked_for(key, t) == 0s)
+                    ls[k].failed(key, t);
+        }
+        if (i % 500 == 0)
+            t += 1s;
+    }
+
+    for (const auto k : all_kinds)
+        CHECK(ls[k].size() <= 64 && ls[k].size() > 0);
+}
+
 int main() {
+    test_kinds_apart();
+    test_kinds_configure();
+    test_kinds_bounded();
     test_refusal_per_key();
     test_refusal_overall_cap();
     test_refusal_unlogged_saturates();
