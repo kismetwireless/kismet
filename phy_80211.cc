@@ -930,7 +930,8 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
             continue;
         }
 
-        mac_addr m(filter_toks[1]);
+        // A lone '*' is every MAC
+        const auto m = mac_filter_config_mac(filter_toks[1]);
         if (m.state.error) {
             _MSG_ERROR("Skipping invalid dot11.content_filter.rule option '{}', expected "
                     "filterblock,mac,filtertype but got error parsing '{}' as a MAC address.",

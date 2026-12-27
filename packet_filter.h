@@ -57,8 +57,6 @@ public:
     virtual bool filter_packet(const kis_packet* packet) = 0;
 
 protected:
-    bool filterstring_to_bool(const std::string& str);
-
     __ProxySet(filter_id, std::string, std::string, filter_id);
     __ProxySet(filter_description, std::string, std::string, filter_description);
     __ProxySet(filter_type, std::string, std::string, filter_type);
@@ -96,7 +94,8 @@ protected:
 // Filters can be applied to 'ANY', source, destination, network, or transmitter
 // (in wifi terms, source, dest, bssid, or 4mac transmitter for wds).
 // Filters are true (filter/reject packet), or false (pass packet).  Packets not matched
-// by any filter are passed to the default filter term.
+// by any address filter take the phy's '*' entry, the first set of source, destination,
+// network, other and any, and then the default filter term.
 class packet_filter_mac_addr : public packet_filter {
 public:
     packet_filter_mac_addr(const std::string& in_id, const std::string& in_description);
@@ -125,6 +124,14 @@ protected:
 		// Phy-based map
         register_field("kismet.packetfilter.macaddr.blocks_by_phy",
                 "MAC address filters", &filter_phy_blocks);
+
+        register_field("kismet.packetfilter.macaddr.phy_wide",
+                "Phy-wide ('*') filters by block, used when no address filter matches", &filter_phy_wide);
+
+        filter_phy_wide_blocks_id =
+            register_field("kismet.packetfilter.macaddr.phy_wide_blocks",
+                    tracker_element_factory<tracker_element_string_map>(),
+                    "Phy-wide filter values by block");
 
         filter_sub_value_id =
             register_field("kismet.packetfilter.macaddr.value",
@@ -164,17 +171,19 @@ protected:
 	void update_phy_map(std::shared_ptr<eventbus_event> evt);
 
     int filter_sub_value_id = -1, filter_source_id = -1, filter_dest_id = -1,
-        filter_network_id = -1, filter_other_id = -1, filter_any_id = -1;
+        filter_network_id = -1, filter_other_id = -1, filter_any_id = -1,
+        filter_phy_wide_blocks_id = -1;
 
-    // Externally exposed tracked table
+    // Externally exposed tracked tables; the phy-wide one is phy -> block name -> value
     std::shared_ptr<tracker_element_string_map> filter_phy_blocks;
+    std::shared_ptr<tracker_element_string_map> filter_phy_wide;
 
     struct phy_filter_group {
-        std::map<mac_addr, bool> filter_source;
-        std::map<mac_addr, bool> filter_dest;
-        std::map<mac_addr, bool> filter_network;
-        std::map<mac_addr, bool> filter_other;
-        std::map<mac_addr, bool> filter_any;
+        mac_filter_entries filter_source;
+        mac_filter_entries filter_dest;
+        mac_filter_entries filter_network;
+        mac_filter_entries filter_other;
+        mac_filter_entries filter_any;
     };
 
     // Lock order: mutex, then the device tracker's phy lookup, then phy_mac_filter_mutex.
@@ -187,8 +196,12 @@ protected:
 	// Internal unknown phy map for filters registered before we had a phy ID; under mutex
 	std::map<std::string, struct phy_filter_group> unknown_phy_mac_filter_map;
 
-    static std::map<mac_addr, bool> phy_filter_group::*group_block(mac_filter_block in_block);
+    static mac_filter_entries phy_filter_group::*group_block(mac_filter_block in_block);
     int block_field_id(mac_filter_block in_block) const;
+
+    // Sets or removes the tracked phy-wide entry of a block.  Needs mutex.
+    void set_tracked_phy_wide(const std::string& in_phy, mac_filter_block in_block, bool in_value);
+    void remove_tracked_phy_wide(const std::string& in_phy, mac_filter_block in_block);
 
     // The tracked block map shown by the REST API, created with all five blocks of the phy when
     // in_create is set; nullptr when it doesn't exist.  Needs mutex.

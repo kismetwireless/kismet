@@ -695,7 +695,8 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
             continue;
         }
 
-        mac_addr m(filter_toks[1]);
+        // A lone '*' is every MAC of the phy
+        const auto m = mac_filter_config_mac(filter_toks[1]);
         if (m.state.error) {
             _MSG_ERROR("Skipping invalid logging.kismetdb.device_filter option '{}', expected phyname,mac,filtertype "
                     "but got error parsing '{}' as a MAC address.", dfi, filter_toks[1]);
@@ -740,7 +741,7 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
             continue;
         }
 
-        mac_addr m(filter_toks[2]);
+        const auto m = mac_filter_config_mac(filter_toks[2]);
         if (m.state.error) {
             _MSG_ERROR("Skipping invalid logging.kismetdb.packet_filter option '{}', expected phyname,filterblock,mac,filtertype "
                     "but got error parsing '{}' as a MAC address.", dfi, filter_toks[2]);

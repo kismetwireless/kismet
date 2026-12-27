@@ -431,6 +431,11 @@ TEST_MAC_FILTER_REQUEST = test/mac_filter_request/request_test
 TEST_MAC_FILTER_REQUEST_O = \
 	test/mac_filter_request/request_test.cc.o macaddr.cc.o
 
+# uuid::from_string: exact 8-4-4-4-12 text, all fields zero on an error; built on request
+TEST_UUID = test/uuid/uuid_test
+TEST_UUID_O = \
+	test/uuid/uuid_test.cc.o uuid.cc.o
+
 # Config option names: the name table, and old and new names through config_file; built on request
 TEST_CONFIG_NAMES = test/config_names/names_test
 TEST_CONFIG_NAMES_O = \
@@ -1174,6 +1179,9 @@ $(TEST_HTTPD_ENDPOINT):	$(TEST_HTTPD_ENDPOINT_O)
 
 $(TEST_MAC_FILTER_REQUEST):	$(TEST_MAC_FILTER_REQUEST_O)
 	$(LD) $(LDFLAGS) -o $(TEST_MAC_FILTER_REQUEST) $(TEST_MAC_FILTER_REQUEST_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_UUID):	$(TEST_UUID_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UUID) $(TEST_UUID_O) $(LIBS) $(CXXLIBS)
 
 $(TEST_CONFIG_NAMES):	$(TEST_CONFIG_NAMES_O)
 	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_O) $(CXXLIBS)
@@ -2151,6 +2159,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_route/*.o $(TEST_HTTPD_ROUTE) $(TEST_HTTPD_ROUTE_FUZZ)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/mac_filter_request/*.o $(TEST_MAC_FILTER_REQUEST)
+	@-rm -f test/uuid/*.o $(TEST_UUID)
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
 		$(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_INCLUDE)
 	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ) \
