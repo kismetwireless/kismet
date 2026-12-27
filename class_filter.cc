@@ -23,6 +23,11 @@
 #include "util.h"
 #include "devicetracker.h"
 
+namespace {
+    // An API request error; doesn't repeat the request's value
+    constexpr const char *invalid_mac_error = "invalid MAC address in filter";
+}
+
 class_filter::class_filter(const std::string& in_id, const std::string& in_description,
         const std::string& in_type) :
     tracker_component() {
@@ -62,18 +67,8 @@ class_filter::class_filter(const std::string& in_id, const std::string& in_descr
 void class_filter::default_set_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    try {
-        set_filter_default(filterstring_to_bool(con->json()["default"]));
-        stream << "Default filter: " << get_filter_default() << "\n";
-        return;
-    } catch (const std::exception& e) {
-        con->set_status(500);
-        stream << "Invalid request: " << e.what() << "\n";
-        return;
-    }
-
-    con->set_status(500);
-    stream << "Unhandled request\n";
+    set_filter_default(filterstring_to_bool(con->json()["default"]));
+    stream << "Default filter: " << get_filter_default() << "\n";
 }
 
 void class_filter::build_self_content(std::shared_ptr<tracker_element_map> content) {
@@ -261,73 +256,52 @@ void class_filter_mac_addr::update_phy_map(std::shared_ptr<eventbus_event> evt) 
 void class_filter_mac_addr::edit_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    try {
-        auto filter = con->json()["filter"];
+    auto filter = con->json()["filter"];
 
-        if (!filter.is_object()) {
-            con->set_status(500);
-            stream << "Expected 'filter' as a dictionary\n";
-            return;
-        }
-
-        for (const auto& i : filter.items()) {
-            mac_addr m(i.key());
-            bool v = i.value();
-
-            if (m.state.error) {
-                throw std::runtime_error("invalid MAC address in filter");
-            }
-
-            auto phy_k = con->uri_params().find(":phyname");
-            set_filter(m, phy_k->second, v);
-        }
-
-        stream << "Set filter\n";
-        return;
-    } catch (const std::exception& e) {
+    if (!filter.is_object()) {
         con->set_status(500);
-        stream << "Error handling request: " << e.what() << "\n";
+        stream << "Expected 'filter' as a dictionary\n";
         return;
     }
 
-    con->set_status(500);
-    stream << "Unhandled request\n";
+    for (const auto& i : filter.items()) {
+        mac_addr m(i.key());
+        bool v = i.value();
+
+        if (m.state.error) {
+            throw kis_net_web_request_error(invalid_mac_error);
+        }
+
+        auto phy_k = con->uri_params().find(":phyname");
+        set_filter(m, phy_k->second, v);
+    }
+
+    stream << "Set filter\n";
 }
 
 void class_filter_mac_addr::remove_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    try {
-        auto filter = con->json()["filter"];
+    auto filter = con->json()["filter"];
 
-        if (!filter.is_array()) {
-            con->set_status(500);
-            stream << "Expected 'filter' as an array\n";
-            return;
-        }
-
-        for (const auto& i : filter) {
-            mac_addr m(i.get<std::string>());
-
-            if (m.state.error) {
-                throw std::runtime_error("invalid MAC address in filter");
-            }
-
-            auto phy_k = con->uri_params().find(":phyname");
-            remove_filter(m, phy_k->second);
-        }
-
-        stream << "Removed filter\n";
-        return;
-
-    } catch (const std::exception& e) {
+    if (!filter.is_array()) {
         con->set_status(500);
-        stream << "Error handling request: " << e.what() << "\n";
+        stream << "Expected 'filter' as an array\n";
         return;
     }
 
-    con->set_status(500);
-    stream << "Unhandled request\n";
+    for (const auto& i : filter) {
+        mac_addr m(i.get<std::string>());
+
+        if (m.state.error) {
+            throw kis_net_web_request_error(invalid_mac_error);
+        }
+
+        auto phy_k = con->uri_params().find(":phyname");
+        remove_filter(m, phy_k->second);
+    }
+
+    stream << "Removed filter\n";
 }
 
 bool class_filter_mac_addr::filter(mac_addr mac, unsigned int phy) {

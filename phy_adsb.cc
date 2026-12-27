@@ -36,6 +36,9 @@
 
 
 namespace {
+    // A proxy create request naming a UUID another source has; doesn't repeat the UUID
+    constexpr const char *uuid_in_use_error = "datasource with that UUID already exists";
+
     // ADSB JSON records from the capture tools and the proxy
     bool adsb_json_type(const std::string& type) {
         return type == "adsb" || type == "RTLadsb";
@@ -214,13 +217,10 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
                     if (!con->json()["uuid"].is_null()) {
                         src_uuid = string_to_n<uuid>(con->json()["uuid"].get<std::string>());
 
-                        if (src_uuid.error)
-                            throw std::runtime_error("invalid UUID");
-
                         auto ds = datasourcetracker->find_datasource(src_uuid);
 
                         if (ds != nullptr)
-                            throw std::runtime_error("datasource with that UUID already exists");
+                            throw kis_net_web_conflict_error(uuid_in_use_error);
                     } else {
                         src_uuid.generate_random_time_uuid();
                     }
@@ -244,7 +244,7 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
 
                     // Another request can add the same UUID after the check above
                     if (!datasourcetracker->merge_source(virtual_source))
-                        throw std::runtime_error("datasource with that UUID already exists");
+                        throw kis_net_web_conflict_error(uuid_in_use_error);
 
                     auto uri = fmt::format("/phy/ADSB/by-uuid/{}/proxy", src_uuid);
                     httpd->register_websocket_route(uri, {httpd->LOGON_ROLE, "datasource"}, {"ws"},
