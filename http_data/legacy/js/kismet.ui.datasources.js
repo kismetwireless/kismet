@@ -2394,6 +2394,58 @@ function send_channel_cmd(uuid, jscmd) {
     });
 }
 
+/* Show why an Activate / Close command failed, in the source's own pausediv.
+ * why == null clears it.  The pausediv ids repeat for every source, so the
+ * line is found by class inside this source's div. */
+function source_cmd_status(uuid, why) {
+    var sdiv = $('#' + uuid, ds_state['ds_content']);
+    var pausediv = $('#pausediv', sdiv);
+    var st = $('.k-ds-cmd-status', pausediv);
+
+    if (why == null) {
+        st.text('').hide();
+        return;
+    }
+
+    /* The modal otherwise stays up until the next good all_sources refresh */
+    $('.k-ds-modal', sdiv).hide();
+
+    if (st.length == 0) {
+        st = $('<div>', {
+            class: 'k-ds-cmd-status',
+            style: 'color: var(--ds-error-color); overflow-wrap: anywhere;'
+        });
+        pausediv.append(st);
+    }
+    st.text(why).show();
+}
+
+/* Only a text/plain reply is shown, capped; HTML from a proxy or a login page
+ * would be noise */
+function source_cmd_failed(uuid, xhr) {
+    var status = (xhr && xhr.status) || 0;
+    var status_text = (xhr && xhr.statusText) || 'error';
+
+    if (status == 0) {
+        source_cmd_status(uuid, 'no answer from the server (' + status_text + ')');
+        return;
+    }
+
+    var ctype = (xhr.getResponseHeader('Content-Type') || '').toLowerCase();
+    var body = (xhr.responseText || '').trim();
+
+    if (ctype.split(';')[0].trim() == 'text/plain' && body.length > 0) {
+        /* Cut by code point so a surrogate pair isn't split */
+        var chars = Array.from(body);
+        if (chars.length > 200)
+            body = chars.slice(0, 200).join('').trim() + '…';
+        source_cmd_status(uuid, body);
+        return;
+    }
+
+    source_cmd_status(uuid, 'the server refused (' + status + ' ' + status_text + ')');
+}
+
 function update_datasource2(data) {
     if (!"ds_content" in ds_state)
         return;
@@ -3016,6 +3068,7 @@ function update_datasource2(data) {
 
                     $.get(local_uri_prefix + '/datasource/by-uuid/' + uuid + '/open_source.cmd')
                     .done(function(data) {
+                        source_cmd_status(uuid, null);
                         data = kismet.sanitizeObject(data);
 
                         for (var u in ds_state['datasources']) {
@@ -3025,6 +3078,9 @@ function update_datasource2(data) {
                                 break;
                             }
                         }
+                    })
+                    .fail(function(xhr) {
+                        source_cmd_failed(uuid, xhr);
                     })
                     .always(function() {
                             ds_state['defer_command_progress'] = false;
@@ -3055,6 +3111,7 @@ function update_datasource2(data) {
 
                     $.get(local_uri_prefix + '/datasource/by-uuid/' + uuid + '/close_source.cmd')
                     .done(function(data) {
+                        source_cmd_status(uuid, null);
                         data = kismet.sanitizeObject(data);
 
                         for (var u in ds_state['datasources']) {
@@ -3065,6 +3122,9 @@ function update_datasource2(data) {
                                 break;
                             }
                         }
+                    })
+                    .fail(function(xhr) {
+                        source_cmd_failed(uuid, xhr);
                     })
                     .always(function() {
                         ds_state['remove_pending'].push(uuid);
