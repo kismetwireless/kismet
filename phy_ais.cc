@@ -522,12 +522,8 @@ void kis_ais_phy::register_aivdm_websocket(const std::string& uri, bool by_uuid)
 
                 uuid srcuuid;
 
-                if (by_uuid) {
-                    srcuuid = uuid(con->uri_params()[":uuid"]);
-
-                    if (srcuuid.error)
-                        throw kis_net_web_request_error("invalid UUID");
-                }
+                if (by_uuid)
+                    srcuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                 auto ws =
                     std::make_shared<kis_net_web_websocket_endpoint>(con,

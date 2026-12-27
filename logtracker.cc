@@ -208,9 +208,6 @@ void log_tracker::trigger_deferred_startup() {
 
                     auto u = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (u.error)
-                        throw kis_net_web_request_error("invalid uuid");
-
                     kis_lock_guard<kis_mutex> lk(tracker_mutex, static_cast<std::string>(con->uri()));
 
                     std::shared_ptr<kis_logfile> logfile;
@@ -238,9 +235,6 @@ void log_tracker::trigger_deferred_startup() {
                     std::ostream stream(&con->response_stream());
 
                     auto u = string_to_n<uuid>(con->uri_params()[":uuid"]);
-
-                    if (u.error)
-                        throw kis_net_web_request_error("invalid uuid");
 
                     kis_lock_guard<kis_mutex> lk(tracker_mutex, static_cast<std::string>(con->uri()));
 

@@ -162,8 +162,6 @@ void gps_tracker::trigger_deferred_startup() {
             std::make_shared<kis_net_web_tracked_endpoint>(
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto gpsuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
-                    if (gpsuuid.error)
-                        throw kis_net_web_request_error("invalid UUID");
 
                     auto gps = find_gps(gpsuuid);
 
@@ -245,8 +243,6 @@ void gps_tracker::trigger_deferred_startup() {
                     std::ostream stream(&con->response_stream());
 
                     auto gpsuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
-                    if (gpsuuid.error)
-                        throw kis_net_web_request_error("invalid UUID");
 
                     auto gps = find_gps(gpsuuid);
 
