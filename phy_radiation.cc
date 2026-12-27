@@ -382,9 +382,6 @@ kis_radiation_phy::kis_radiation_phy(int in_phyid) :
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto s_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (s_uuid.error)
-                        throw kis_net_web_request_error("invalid uuid");
-
                     auto gk = geiger_counters->find(s_uuid);
 
                     if (gk == geiger_counters->end())
@@ -406,9 +403,6 @@ kis_radiation_phy::kis_radiation_phy(int in_phyid) :
             std::make_shared<kis_net_web_tracked_endpoint>(
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto s_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
-
-                    if (s_uuid.error)
-                        throw kis_net_web_request_error("invalid uuid");
 
                     auto gk = geiger_counters->find(s_uuid);
 

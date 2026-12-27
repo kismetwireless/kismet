@@ -52,6 +52,7 @@
 #include "kis_net_httpd_decode.h"
 #include "kis_net_httpd_route.h"
 #include "kis_net_login_limit.h"
+#include "kis_net_web_errors.h"
 #include "json_adapter_v2.h"
 #include "trackedelement.h"
 
@@ -1135,35 +1136,6 @@ struct auth_construction_error : public std::exception {
         return "could not process auth json";
     }
 };
-
-// A request an endpoint refuses (a field missing or of the wrong type): a 400 with this text,
-// which names the problem and never echoes the request
-struct kis_net_web_request_error : public std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// A well-formed key, id or name in a request that matches nothing: a 404 with this text,
-// which never echoes the request
-struct kis_net_web_not_found_error : public std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// A request that conflicts with the current state (already running, already paused, already
-// exists): a 409 with this text, which never echoes the request
-struct kis_net_web_conflict_error : public std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// The string field in_key of a request's JSON; a kis_net_web_request_error when the JSON isn't
-// an object, or the field is missing or not a string
-inline std::string kis_net_web_request_string(const nlohmann::json& in_json, const std::string& in_key) {
-    const auto f = in_json.find(in_key);
-
-    if (f == in_json.end() || !f->is_string())
-        throw kis_net_web_request_error(fmt::format("'{}' must be a string", in_key));
-
-    return f->get<std::string>();
-}
 
 // Authentication record, loading from the http auth file.  Authentication tokens may have
 // optional role; a role of '*' has full access to all capabilities.  The meaning of roles is

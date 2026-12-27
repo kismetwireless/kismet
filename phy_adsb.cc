@@ -463,11 +463,7 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
             std::make_shared<kis_net_web_function_endpoint>(
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
 
-                auto srcuuid = 
-                    uuid(con->uri_params()[":uuid"]);
-
-                if (srcuuid.error)
-                    throw kis_net_web_request_error("invalid UUID");
+                auto srcuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                 auto ws = 
                     std::make_shared<kis_net_web_websocket_endpoint>(con,

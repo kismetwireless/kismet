@@ -978,7 +978,7 @@ void datasource_tracker::trigger_deferred_startup() {
                     auto set_ft = set_promise->get_future();
 
                     if (ds->get_source_running())
-                        throw kis_net_web_conflict_error("source already running");
+                        throw kis_net_web_conflict_error("Source already running");
 
                     _MSG_INFO("Re-opening source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
 

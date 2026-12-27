@@ -4,7 +4,8 @@
 # 4xx, never a 500; the body never contains the value, an exception's text or a C++ type
 # name; and the Content-Type matches the body (text/plain for an error message).  Also checks
 # the datasource routes against an unknown UUID (404) and a source already in the asked-for
-# state (409), and the class and packet filter routes against a bad MAC (400).
+# state (409), and the class and packet filter routes against a bad MAC, a wrong-shape body, a
+# list with one bad entry and a bad phy name (400).
 #
 # Usage: test/httpd_param_errors/run.sh [kismet build dir]
 # SURVEY=1 also prints one line per request: route, value, status, Content-Type, body size.
@@ -229,6 +230,26 @@ done
 expect "source by valid uuid" 200 "" "$URL/datasource/by-uuid/$src_uuid/source.json"
 expect_plain "open a running source" 409 "$src_uuid" -X POST --data-urlencode 'json={}' \
     "$URL/datasource/by-uuid/$src_uuid/open_source.cmd"
+[ "$(cat "$WORK/body")" = "ERROR: Source already running" ] || {
+    echo "FAIL open a running source: text '$(head -c 80 "$WORK/body" | tr -cd '[:print:]')'"; fail=1; }
+
+# A websocket handler that refuses before the upgrade sends nothing back yet, not even a
+# status line (T-581), so only "never a 500, never the value" can be seen; a reply, once
+# there is one, is the shared bad-value text
+for ws in adsb_raw ais_raw; do
+    # curl leaves the file alone on an empty reply
+    : > "$WORK/body"
+    : > "$WORK/hdr"
+    req "$ws by bad uuid" "kq7bad" --http0.9 --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+        -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+        "$URL/datasource/by-uuid/kq7bad/$ws.ws"
+    if [ "$st" = 500 ] || { [ -s "$WORK/body" ] && ! grep -qF 'ERROR: Invalid value in request' "$WORK/body"; }; then
+        echo "FAIL $ws by bad uuid: $st: $(head -c 120 "$WORK/body" | tr -cd '[:print:]')"; fail=1
+    else
+        echo "ok   $ws by bad uuid ($st)"
+    fi
+    body_ok "$ws by bad uuid" "kq7bad"
+done
 expect_plain "resume a running source" 409 "$src_uuid" -X POST --data-urlencode 'json={}' \
     "$URL/datasource/by-uuid/$src_uuid/resume_source.cmd"
 expect "pause a running source" 200 "" -X POST --data-urlencode 'json={}' \
@@ -257,6 +278,31 @@ expect "class filter, valid" 200 "" -X POST --data-urlencode 'json={"filter":{"0
     "$cf/IEEE802.11/set_filter.cmd"
 expect "class filter remove, valid" 200 "" -X POST --data-urlencode 'json={"filter":["02:00:00:00:4e:02"]}' \
     "$cf/IEEE802.11/remove_filter.cmd"
+
+# Wrong-shape bodies, lists with one bad entry and bad phy names on every filter's set and
+# remove routes: a 400 (the read-back that nothing changed is in test/filter_readback)
+for fp in "$cf/IEEE802.11" "$URL/filters/packet/kismetdb_packets/IEEE802.11/source" \
+        "$URL/filters/packet/dot11_content/IEEE802.11/network"; do
+    for b in '{"filter":"kq7str"}' '{"filter":5}' '{"filter":["02:00:00:00:4e:02"]}' '{"filtre":{}}' '[1,2]' \
+            '{"filter":{"02:00:00:00:4e:10":true,"kq7mac":true}}' \
+            '{"filter":{"02:00:00:00:4e:11":true,"02:00:00:00:4e:12":"kq7val"}}'; do
+        expect_plain "filter set ${fp#$URL/filters/} $b" 400 "kq7" -X POST --data-urlencode "json=$b" \
+            "$fp/set_filter.cmd"
+    done
+    for b in '{"filter":"kq7str"}' '{"filter":5}' '{"filter":{"02:00:00:00:4e:02":true}}' '{"filtre":[]}' '[1,2]' \
+            '{"filter":["02:00:00:00:4e:13","kq7mac"]}' '{"filter":["02:00:00:00:4e:13",5]}'; do
+        expect_plain "filter remove ${fp#$URL/filters/} $b" 400 "kq7" -X POST --data-urlencode "json=$b" \
+            "$fp/remove_filter.cmd"
+    done
+done
+# Route parameters aren't percent-decoded, so the encoded name arrives with its '%'
+for phy in 'kq7%2F..%2Fx' "kq7$(printf 'p%.0s' $(seq 1 62))"; do
+    expect_plain "class filter, bad phy name ${phy:0:12}" 400 "kq7" -X POST \
+        --data-urlencode 'json={"filter":{"02:00:00:00:4e:02":true}}' "$cf/$phy/set_filter.cmd"
+    expect_plain "packet filter, bad phy name ${phy:0:12}" 400 "kq7" -X POST \
+        --data-urlencode 'json={"filter":["02:00:00:00:4e:02"]}' \
+        "$URL/filters/packet/kismetdb_packets/$phy/source/remove_filter.cmd"
+done
 expect_plain "kismetdb packet filter, bad MAC" 400 "kq7mac" -X POST --data-urlencode 'json={"filter":{"kq7mac":true}}' \
     "$URL/filters/packet/kismetdb_packets/IEEE802.11/source/set_filter.cmd"
 expect_plain "packet filter default, no value" 400 "" -X POST --data-urlencode 'json={}' \

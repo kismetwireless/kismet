@@ -1,9 +1,11 @@
 # Sets and removes class and packet filter MACs through the REST API and reads every filter
 # back after each change, in each serializer, checking that the server stays up and that the
-# output strict-parses to exactly the entries set.  Then sets, removes and reads from several
-# threads at once.  Run by run.sh; synthetic, locally administered MACs only.
+# output strict-parses to exactly the entries set.  A set or remove with one bad entry must be
+# a 400 that changes nothing.  Then sets, removes, toggles the packet filter defaults and reads
+# from several threads at once while a pcapfile source replays data frames through the
+# filters.  Run by run.sh; synthetic, locally administered MACs only.
 #
-# Usage: python3 -I check.py URL USER PASSWORD
+# Usage: python3 -I check.py URL USER PASSWORD PCAP
 
 import base64
 import json
@@ -14,12 +16,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-URL, USER, PASSWORD = sys.argv[1:4]
+URL, USER, PASSWORD, PCAP = sys.argv[1:5]
 AUTH = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
 PHYS = ["IEEE802.11", "testphy"]
 BLOCKS = ["source", "destination", "network", "other", "any"]
 SERIALIZERS = ["json", "prettyjson", "ekjson", "itjson", "tjson"]
 MASKED = ("06:00:00:00:00:00/FF:FF:FF:00:00:00", "06:00:00:00:00:00")
+MASKED_STAR = ("0A:00:00:00:00:00*FF:FF:00:00:00:00", "0A:00:00:00:00:00")
 
 failures = 0
 
@@ -79,7 +82,9 @@ class target:
         if status != 200:
             fail(f"{self.fid} set {phy}/{block}: {status} {body[:80]!r}")
             return False
-        self.model.setdefault((phy, block), {}).update({shown: v for _, (shown, v) in entries.items()})
+        # An empty set creates nothing
+        if entries:
+            self.model.setdefault((phy, block), {}).update({shown: v for _, (shown, v) in entries.items()})
         return True
 
     def remove(self, phy, block, macs):
@@ -90,6 +95,14 @@ class target:
         for m in macs:
             self.model.get((phy, block), {}).pop(m, None)
         return True
+
+    def refused(self, label, phy, block, cmd, flt):
+        # A request with a bad entry: a 400, and the model stays as it is
+        status, body = request(self.base(phy, block) + f"/{cmd}.cmd", {"json": json.dumps({"filter": flt})})
+        if status != 400:
+            fail(f"{label} {self.fid} {cmd} {phy}/{block}: wanted 400, got {status} {body[:80]!r}")
+        elif b"kq7" in body:
+            fail(f"{label} {self.fid} {cmd}: the reply echoes the request")
 
     def maps(self, doc, sep):
         # The filter maps in a read-back, keyed as the model; sep is the field name separator
@@ -179,10 +192,82 @@ def sequence(targets):
             t.check(f"round {r}")
 
 
+def mixed(targets):
+    # One bad entry in a set or remove list changes nothing; JSON objects iterate in sorted key
+    # order, so the good entries come first and an apply-as-you-go loop would keep them
+    for t in targets:
+        block = t.blocks[0]
+        t.set("IEEE802.11", block, {"02:00:00:00:4e:13": ("02:00:00:00:4E:13", True)})
+        # '*' separates a mask the same as '/'; the read-back key is the address, as for '/'
+        t.set("IEEE802.11", block, {MASKED_STAR[0]: (MASKED_STAR[1], True)})
+        t.refused("mixed bad MAC", "IEEE802.11", block, "set_filter", {"02:00:00:00:4e:10": True, "kq7mac": True})
+        t.refused("mixed bad value", "IEEE802.11", block, "set_filter",
+                  {"02:00:00:00:4e:11": True, "02:00:00:00:4e:12": "kq7val"})
+        t.refused("mixed bad value on a new phy", "kq7newphy", block, "set_filter",
+                  {"02:00:00:00:4e:11": True, "02:00:00:00:4e:12": 1})
+        t.refused("mixed remove, bad MAC", "IEEE802.11", block, "remove_filter", ["02:00:00:00:4e:13", "kq7mac"])
+        t.refused("mixed remove, not a string", "IEEE802.11", block, "remove_filter", ["02:00:00:00:4e:13", 5])
+        # Neither creates a phy: an empty set, and a remove on a phy never set
+        t.set("kq7emptyphy", block, {})
+        t.remove("kq7neverphy", block, ["02:00:00:00:4e:15"])
+        t.check("after mixed lists")
+
+
+def packet_default(fid):
+    status, body = request(f"/filters/packet/{fid}/filter.json")
+    if status != 200:
+        return None
+    return strict(body).get("kismet.packetfilter.default")
+
+
+def add_source():
+    # pcapfile doesn't loop, so the source is added now and replays for longer than the phase
+    status, body = request("/datasource/add_source.cmd",
+                           {"json": json.dumps({"definition": f"{PCAP}:type=pcapfile,realtime=true,name=filterflow"})},
+                           timeout=60)
+    if status != 200:
+        fail(f"add_source: {status} {body[:120]!r}")
+        return None
+    return strict(body).get("kismet.datasource.uuid")
+
+
+def source_packets(uuid):
+    status, body = request(f"/datasource/by-uuid/{uuid}/source.json")
+    if status != 200:
+        return None
+    return strict(body).get("kismet.datasource.num_packets")
+
+
 def concurrent(targets, secs=4.0):
-    # Writers use their own MAC ranges and remove what they set, so the end state is the same
+    # Writers use their own MAC ranges and remove what they set, so the end state is the same.
+    # A toggler flips the packet filter defaults and puts them back; the readers only parse, so
+    # the default they see doesn't matter.
+    uuid = add_source()
+    before = None
+    if uuid is not None:
+        for _ in range(120):
+            before = source_packets(uuid)
+            if before:
+                break
+            time.sleep(0.25)
+        if not before:
+            fail("the flow source sent no packets")
+
     stop = time.monotonic() + secs
     errors = []
+    toggles = [0]
+
+    def toggler(fids):
+        on = False
+        while time.monotonic() < stop:
+            on = not on
+            for fid in fids:
+                s, _ = request(f"/filters/packet/{fid}/set_default.cmd",
+                               {"json": json.dumps({"default": "block" if on else "pass"})})
+                if s != 200:
+                    errors.append(f"toggler {fid}: {s}")
+                    return
+            toggles[0] += 1
 
     def writer(t, wi):
         n = 0
@@ -208,7 +293,8 @@ def concurrent(targets, secs=4.0):
                 errors.append(f"reader {t.fid}: {e}")
                 return
 
-    threads = []
+    packet_fids = [t.fid for t in targets if t.kind == "packet"]
+    threads = [threading.Thread(target=toggler, args=(packet_fids,))]
     for i, t in enumerate(targets):
         threads.append(threading.Thread(target=writer, args=(t, i)))
         threads.append(threading.Thread(target=reader, args=(t,)))
@@ -219,6 +305,20 @@ def concurrent(targets, secs=4.0):
         th.join()
     for e in errors[:10]:
         fail(f"concurrent {e}")
+
+    if uuid is not None and before:
+        after = source_packets(uuid)
+        if after is None or after <= before:
+            fail(f"no packets through the filters during the concurrent phase ({before} -> {after})")
+        else:
+            print(f"concurrent: {after - before} packets, {toggles[0]} default toggles")
+    if toggles[0] == 0:
+        fail("the default never toggled")
+
+    for fid in packet_fids:
+        s, _ = request(f"/filters/packet/{fid}/set_default.cmd", {"json": json.dumps({"default": "pass"})})
+        if s != 200 or packet_default(fid) != 0:
+            fail(f"{fid}: default not restored")
     for t in targets:
         t.check("after concurrent", ["json"])
 
@@ -234,6 +334,7 @@ def main():
         target("packet", "dot11_content", ["source", "network", "any"]),
     ]
     sequence(targets)
+    mixed(targets)
     concurrent(targets)
     print(f"checks done, {failures} failures")
     return 1 if failures else 0

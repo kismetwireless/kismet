@@ -68,6 +68,7 @@ test/httpd_decode/decode_fuzz
 test/httpd_route/route_test
 test/httpd_route/route_fuzz
 test/httpd_endpoint/endpoint_init_test
+test/mac_filter_request/request_test
 test/config_names/names_test
 test/config_names/config_test
 test/config_names/golden_test
