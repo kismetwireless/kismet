@@ -74,7 +74,12 @@ static std::string heap_pattern() {
 static long peak_rss_kib() {
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
+#ifdef __APPLE__
+    /* Bytes on macOS, KiB on Linux */
+    return ru.ru_maxrss / 1024;
+#else
     return ru.ru_maxrss;
+#endif
 }
 
 #if defined(HAVE_LIBPCRE2) || defined(HAVE_LIBPCRE1)
