@@ -1018,8 +1018,14 @@ private:
         int errnum;
         PCRE2_SIZE erroff;
 
+        // The compile context caps group nesting, which compiling recurses on
+        auto cctx = std::unique_ptr<pcre2_compile_context, decltype(&pcre2_compile_context_free)>(
+                kis_regex::new_compile_context(), &pcre2_compile_context_free);
+        if (cctx == nullptr)
+            throw std::bad_alloc();
+
         auto re = pcre2_compile((PCRE2_SPTR8) pattern.data(), pattern.size(), 0,
-                &errnum, &erroff, nullptr);
+                &errnum, &erroff, cctx.get());
 
         if (re == nullptr) {
             PCRE2_UCHAR buf[256];
@@ -1255,11 +1261,10 @@ void ruleset::compile(resolver& r) {
         throw std::runtime_error("ruleset already compiled");
 
 #ifdef HAVE_LIBPCRE2
-    mctx = pcre2_match_context_create(nullptr);
+    // Shared with the REST regex filters; the JIT applies only the match limit
+    mctx = kis_regex::new_match_context();
     if (mctx == nullptr)
         throw std::runtime_error("could not allocate regex context");
-    pcre2_set_match_limit(mctx, regex_match_limit);
-    pcre2_set_depth_limit(mctx, regex_match_limit);
 #endif
 
     compiler c(*this, r);

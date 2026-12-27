@@ -434,11 +434,12 @@ device_tracker::device_tracker() :
     auto device_time_endpoint = [this](bool modified) {
         return std::make_shared<kis_net_web_tracked_endpoint>(
                 [this, modified](shared_con con) -> std::shared_ptr<tracker_element> {
-                    std::ostream os(&con->response_stream());
                     auto ts_k = con->uri_params().find(":timestamp");
                     auto tv = string_to_n<long>(ts_k->second);
 
-                    auto regex = con->json()["regex"];
+                    // find() doesn't insert into the request, and a non-object has no regex
+                    const auto& req_json = con->json();
+                    const auto regex = req_json.find("regex");
 
                     time_t ts;
 
@@ -458,16 +459,14 @@ device_tracker::device_tracker() :
 
                     auto next_work_vec = do_device_work(ts_worker);
 
-                    if (!regex.is_null()) {
+                    if (regex != req_json.end() && !regex->is_null()) {
                         try {
-                            auto worker =
-                                device_tracker_view_regex_worker(regex);
-                            auto r_vec = do_readonly_device_work(worker, next_work_vec);
-                            next_work_vec = r_vec;
-                        } catch (const std::exception& e) {
-                            con->set_status(400);
-                            os << "Invalid regex: " << e.what() << "\n";
-                            return nullptr;
+                            auto worker = device_tracker_view_regex_worker(*regex,
+                                    std::chrono::steady_clock::now() + kis_regex::max_filter_time);
+                            next_work_vec = do_readonly_device_work(worker, next_work_vec);
+                            worker.report_skipped();
+                        } catch (const kis_regex::regex_error& e) {
+                            throw kis_net_web_request_error(e.what());
                         }
                     }
 

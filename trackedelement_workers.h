@@ -27,15 +27,7 @@
 #include "trackedelement.h"
 #include "trackedcomponent.h"
 #include "nlohmann/json.hpp"
-
-#ifdef HAVE_LIBPCRE1
-#include <pcre.h>
-#endif
-
-#ifdef HAVE_LIBPCRE2
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
-#endif
+#include "regex_filter.h"
 
 class tracker_element_worker {
 public:
@@ -84,28 +76,29 @@ protected:
 class tracker_element_regex_worker : public tracker_element_worker {
 public:
     struct pcre_filter {
-#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
         pcre_filter(const std::string& target, const std::string& in_regex);
-        ~pcre_filter();
 
         std::string target;
-
-#if defined(HAVE_LIBPCRE1)
-        pcre *re;
-        pcre_extra *study;
-#elif defined(HAVE_LIBPCRE2)
-        pcre2_code *re;
-        pcre2_match_data *match_data;
-#endif
-
-#endif
+        std::vector<int> target_path;
+        kis_regex::bounded_regex re;
     };
 
-    tracker_element_regex_worker(const std::vector<std::shared_ptr<tracker_element_regex_worker::pcre_filter>>& filter_vec); 
-    tracker_element_regex_worker(nlohmann::json& json_pcre_vec);
-    tracker_element_regex_worker(const std::vector<std::pair<std::string, std::string>>& str_pcre_vec);
-    tracker_element_regex_worker(const tracker_element_regex_worker& w) {
-        filter_vec = w.filter_vec;
+    using deadline_t = std::chrono::steady_clock::time_point;
+
+    // Limits and errors as device_tracker_view_regex_worker: a kis_regex::regex_error with
+    // fixed text; an entry whose matching hits a limit doesn't match and is counted, and
+    // matching throws only once the deadline passes
+    tracker_element_regex_worker(const std::vector<std::shared_ptr<tracker_element_regex_worker::pcre_filter>>& filter_vec,
+            deadline_t deadline = deadline_t::max());
+    tracker_element_regex_worker(const nlohmann::json& json_pcre_vec, deadline_t deadline = deadline_t::max());
+    tracker_element_regex_worker(const std::vector<std::pair<std::string, std::string>>& str_pcre_vec,
+            deadline_t deadline = deadline_t::max());
+
+    // A copy gets its own match scratch
+    tracker_element_regex_worker(const tracker_element_regex_worker& w) :
+        tracker_element_worker{},
+        filter_vec{w.filter_vec},
+        ticker{w.ticker} {
         matched = w.matched;
     }
 
@@ -113,8 +106,16 @@ public:
 
     virtual bool match_element(std::shared_ptr<tracker_element> element) override;
 
+    // Entries skipped on a limit hit, and the rate-limited log line for them (which names
+    // SSID groups, this worker's only user); call after the walk with no locks held
+    size_t get_skipped() const { return skipped; }
+    void report_skipped() const;
+
 protected:
     std::vector<std::shared_ptr<tracker_element_regex_worker::pcre_filter>> filter_vec;
+    kis_regex::match_scratch scratch;
+    kis_regex::deadline_ticker ticker;
+    size_t skipped = 0;
 };
 
 class tracker_element_stringmatch_worker : public tracker_element_worker {

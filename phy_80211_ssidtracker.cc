@@ -221,7 +221,14 @@ void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast
 
     auto order_field = std::vector<int>{};
 
-    auto regex = con->json()["regex"];
+    // A request without a body is null; the value() lookups below need an object
+    auto& req_json = con->json();
+    if (req_json.is_null())
+        req_json = nlohmann::json::object();
+
+    // find() doesn't insert into the request
+    const auto regex_k = req_json.find("regex");
+    const auto regex = regex_k != req_json.end() ? *regex_k : nlohmann::json{};
 
     std::shared_ptr<tracker_element_string_map> wrapper_elem;
 
@@ -369,12 +376,12 @@ void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast
     // Apply a regex filter
     if (!regex.is_null()) {
         try {
-            auto worker = 
-                tracker_element_regex_worker(regex);
+            auto worker = tracker_element_regex_worker(regex,
+                    std::chrono::steady_clock::now() + kis_regex::max_filter_time);
             next_work_vec = worker.do_work(next_work_vec);
-        } catch (const std::exception& e) {
-            con->set_status(400);
-            stream << "Invalid regex: " << e.what() << "\n";
+            worker.report_skipped();
+        } catch (const kis_regex::regex_error& e) {
+            throw kis_net_web_request_error(e.what());
         }
     }
 
