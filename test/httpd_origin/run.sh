@@ -533,11 +533,18 @@ fi
 # Many refusals: one line per address a minute, 10 a minute in all, and the server keeps up
 if start xsite-flood httpd.username=origintest httpd.password=origintest; then
     t0=$(date +%s)
-    got=$(for i in $(seq 0 299); do
-            getc $EVIL cross-site --interface "127.0.$((1 + i / 250)).$((i % 250 + 1))" \
-                "$STATUS?user=$XU&password=$XP"; echo
-        done | sort | uniq -c | awk '{ printf "%s%sx%s", s, $2, $1; s = "," }')
-    expect "300 cross-site passwords from 300 addresses" 401x300 "$got"
+    # macOS loopback has only 127.0.0.1, so the many-address checks need 127.0.1.x to bind
+    multi=yes
+    curl -s -o /dev/null -m 5 --interface 127.0.1.1 "$STATUS" || [ $? != 45 ] || multi=no
+    if [ $multi = yes ]; then
+        got=$(for i in $(seq 0 299); do
+                getc $EVIL cross-site --interface "127.0.$((1 + i / 250)).$((i % 250 + 1))" \
+                    "$STATUS?user=$XU&password=$XP"; echo
+            done | sort | uniq -c | awk '{ printf "%s%sx%s", s, $2, $1; s = "," }')
+        expect "300 cross-site passwords from 300 addresses" 401x300 "$got"
+    else
+        echo "skip 300 cross-site passwords from 300 addresses: can't bind 127.0.1.1"
+    fi
     # One -o covers only the first URL, so the bodies are filtered out instead
     got=$(curl -s -w 'CODE:%{http_code}\n' -m 120 -H "Origin: $EVIL" -H 'Sec-Fetch-Site: cross-site' \
         "$STATUS?user=$XU&password=[1-5000]" | grep -o 'CODE:[0-9]*' | sed 's/^CODE://' | sort | uniq -c | \
@@ -547,7 +554,9 @@ if start xsite-flood httpd.username=origintest httpd.password=origintest; then
     sleep 1
     n=$(loglines "$XLOG")
     bound=$(( 10 * (1 + (t1 - t0) / 60) ))
-    if [ "$n" -ge 10 ] && [ "$n" -le "$bound" ]; then
+    if [ $multi = no ]; then
+        echo "skip refusal lines capped: needs the many-address flood"
+    elif [ "$n" -ge 10 ] && [ "$n" -le "$bound" ]; then
         expect "refusal lines capped" yes yes
     else
         expect "refusal lines capped" "10-$bound" "$n"

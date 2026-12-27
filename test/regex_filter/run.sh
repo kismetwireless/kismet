@@ -84,7 +84,7 @@ curl -s -o /dev/null -X POST --data-urlencode username=regextest --data-urlencod
 
 # The requests and checks; the server's PID is passed so each check can see it's still up
 python3 -I - "$URL" "$pid" "${EQUIV_OUT:-}" "${PCRE1:-}" "${EQUIV_ONLY:-}" <<'EOF'
-import base64, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, json, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 url, pid, equiv_out, pcre1 = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4] == "1"
 equiv_only = sys.argv[5] == "1"
@@ -125,11 +125,16 @@ def strict_json(raw):
                       parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
 
 def vm_hwm_kib():
-    with open("/proc/%d/status" % pid) as f:
-        for line in f:
-            if line.startswith("VmHWM:"):
-                return int(line.split()[1])
-    return 0
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])
+        return 0
+    except FileNotFoundError:
+        # No /proc (macOS): current RSS, which can miss a peak that has already shrunk
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+        return int(out.stdout.strip() or 0)
 
 def bad(label, why):
     global fails
