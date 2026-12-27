@@ -146,8 +146,8 @@ packet_filter_mac_addr::packet_filter_mac_addr(const std::string& in_id, const s
 
     httpd->register_route(remurl, {"POST"}, httpd->LOGON_ROLE, {"cmd"},
             std::make_shared<kis_net_web_function_endpoint>(
-                [this, seturl](std::shared_ptr<kis_net_beast_httpd_connection> con) {
-                    kis_lock_guard<kis_mutex> lk(mutex, seturl);
+                [this, remurl](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    kis_lock_guard<kis_mutex> lk(mutex, remurl);
                     return remove_endp_handler(con);
                 }));
 

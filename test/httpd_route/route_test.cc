@@ -398,11 +398,11 @@ void test_known() {
         // Literal text is literal
         {"/dynamic.json", false, {}, "/dynamic.json", true, {{"GETVARS", ""}}},
         {"/dynamic.json", false, {}, "/dynamicXjson", false, {}},
-        {"/phy/phy80211/pcap/by-bssid/:mac/packets.pcapng", true, {"pcapng"},
-            "/phy/phy80211/pcap/by-bssid/02:00:00:00:00:01/packets.pcapng.pcapng", true,
+        {"/phy/phy80211/pcap/by-bssid/:mac/packets", true, {"pcapng"},
+            "/phy/phy80211/pcap/by-bssid/02:00:00:00:00:01/packets.pcapng", true,
             {{":mac", "02:00:00:00:00:01"}, {"FILETYPE", "pcapng"}, {"GETVARS", ""}}},
-        {"/phy/phy80211/pcap/by-bssid/:mac/packets.pcapng", true, {"pcapng"},
-            "/phy/phy80211/pcap/by-bssid/02:00:00:00:00:01/packets.pcapng", false, {}},
+        {"/phy/phy80211/pcap/by-bssid/:mac/packets", true, {"pcapng"},
+            "/phy/phy80211/pcap/by-bssid/02:00:00:00:00:01/packets.pcapng.pcapng", false, {}},
         // Several parameters
         {"/filters/packet/x/:phyname/:block/set_filter", true, {"cmd"},
             "/filters/packet/x/IEEE802.11/source/set_filter.cmd", true,
@@ -601,6 +601,24 @@ void bench(const std::vector<route_set>& routes, unsigned rounds) {
     printf("bench: by-key route, 400-byte key: regex %.0f ns, new %.0f ns (%.1fx)\n", o, n, o / n);
 }
 
+// A route that takes extensions doesn't name one of them itself, or it answers only at the
+// doubled form (the by-bssid pcapng download did)
+void test_no_doubled_ext(const std::vector<route_set>& routes) {
+    for (const auto& s : routes) {
+        if (!s.def->has_ext)
+            continue;
+
+        const std::string r = s.def->route;
+        for (const auto& e : route_table::split_exts(*s.def)) {
+            const auto tail = "." + e;
+            const bool doubled = r.size() > tail.size() && r.compare(r.size() - tail.size(), tail.size(), tail) == 0;
+            if (doubled)
+                fprintf(stderr, "FAIL: %s takes .%s and already ends in it\n", r.c_str(), e.c_str());
+            CHECK(!doubled);
+        }
+    }
+}
+
 }
 
 int main(int argc, char **argv) {
@@ -619,6 +637,7 @@ int main(int argc, char **argv) {
     test_known();
     test_equivalence(routes);
     test_long(routes);
+    test_no_doubled_ext(routes);
 
     if (failures != 0) {
         fprintf(stderr, "route_test: %d failures\n", failures);

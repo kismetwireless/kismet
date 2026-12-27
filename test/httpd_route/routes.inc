@@ -319,7 +319,7 @@
     {route_kind::route, "/phy/phy80211/related-to/:key/devices", true, ""},
     {route_kind::route, "/phy/phy80211/by-key/:key/device/:device/pcap/handshake", true, "pcap"},
     {route_kind::route, "/phy/phy80211/by-key/:key/pcap/handshake-pmkid", true, "pcap"},
-    {route_kind::route, "/phy/phy80211/pcap/by-bssid/:mac/packets.pcapng", true, "pcapng"},
+    {route_kind::route, "/phy/phy80211/pcap/by-bssid/:mac/packets", true, "pcapng"},
     {route_kind::route, "/phy/phy80211/by-key/:key/rate_history", true, ""},
     {route_kind::route, "/phy/phy80211/rate_history/status", true, ""},
     {route_kind::route, "/phy/phy80211/its/status", true, ""},

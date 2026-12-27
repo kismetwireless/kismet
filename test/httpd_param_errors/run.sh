@@ -5,7 +5,10 @@
 # name; and the Content-Type matches the body (text/plain for an error message).  Also checks
 # the datasource routes against an unknown UUID (404) and a source already in the asked-for
 # state (409), and the class and packet filter routes against a bad MAC, a wrong-shape body, a
-# list with one bad entry and a bad phy name (400).
+# list with one bad entry and a bad phy name (400).  Refusals before a route runs send a status
+# too: a websocket handler's error, oversized headers (431, also in a burst) and a body over the
+# limit (413, also for 2 MB bodies sent whole, chunked or with a Content-Length).  The by-bssid
+# and legacy UI pcapng download URLs answer.
 #
 # Usage: test/httpd_param_errors/run.sh [kismet build dir]
 # SURVEY=1 also prints one line per request: route, value, status, Content-Type, body size.
@@ -107,6 +110,8 @@ long=$(printf 'Q%.0s' $(seq 1 4000))
 req() {
     local label=$1 needle=$2
     shift 2
+    : > "$WORK/hdr"
+    : > "$WORK/body"
     st=$(curl -s -m 5 -u $AUTH -D "$WORK/hdr" -o "$WORK/body" -w '%{http_code}' "$@")
     ct=$(tr -d '\r' < "$WORK/hdr" | sed -n 's/^[Cc]ontent-[Tt]ype: *//p' | tail -1)
     [ -n "$SURVEY" ] && printf "survey %s | %s | %s | %s | %s\n" "$label" "${needle:0:24}" "$st" "$ct" "$(wc -c < "$WORK/body" | tr -d ' ')"
@@ -218,7 +223,7 @@ done
 [ -n "$src_uuid" ] || { echo "FAIL: no running source"; stop; exit 1; }
 
 unknown_uuid=5fe308bd-0000-0000-0000-00000000beef
-[ "${unknown_uuid,,}" != "${src_uuid,,}" ] || { echo "FAIL: the source has the test's unknown UUID"; stop; exit 1; }
+[ "$unknown_uuid" != "$(tr 'A-F' 'a-f' <<< "$src_uuid")" ] || { echo "FAIL: the source has the test's unknown UUID"; stop; exit 1; }
 
 expect_plain "source by unknown uuid" 404 "$unknown_uuid" "$URL/datasource/by-uuid/$unknown_uuid/source.json"
 expect_plain "pcap by unknown uuid" 404 "$unknown_uuid" "$URL/datasource/pcap/by-uuid/$unknown_uuid/packets.pcapng"
@@ -233,9 +238,8 @@ expect_plain "open a running source" 409 "$src_uuid" -X POST --data-urlencode 'j
 [ "$(cat "$WORK/body")" = "ERROR: Source already running" ] || {
     echo "FAIL open a running source: text '$(head -c 80 "$WORK/body" | tr -cd '[:print:]')'"; fail=1; }
 
-# A websocket handler that refuses before the upgrade sends nothing back yet, not even a
-# status line (T-581), so only "never a 500, never the value" can be seen; a reply, once
-# there is one, is the shared bad-value text
+# A websocket handler that refuses before the upgrade: never a 500, never the value, and a
+# reply is the shared bad-value text (the exact 400s are checked below)
 for ws in adsb_raw ais_raw; do
     # curl leaves the file alone on an empty reply
     : > "$WORK/body"
@@ -308,6 +312,85 @@ expect_plain "kismetdb packet filter, bad MAC" 400 "kq7mac" -X POST --data-urlen
 expect_plain "packet filter default, no value" 400 "" -X POST --data-urlencode 'json={}' \
     "$URL/filters/packet/kismetdb_packets/set_default.cmd"
 
+# A stream that never ends: only the status line matters
+stream_status() {
+    curl -s -m 3 -u $AUTH -D "$WORK/hdr" -o /dev/null -w '%{http_code}' "$1"
+}
+
+st=$(stream_status "$URL/phy/phy80211/pcap/by-bssid/$BSSID/packets.pcapng")
+if [ "$st" = 200 ]; then
+    echo "ok   by-bssid packets.pcapng ($st)"
+else
+    echo "FAIL by-bssid packets.pcapng: wanted 200, got $st"; fail=1
+fi
+
+# The legacy UI's download link, as the page writes it
+legacy_pcap=$(sed -nE 's/.*location\.href = (local_uri_prefix \+ )?"([^"]*\.pcapng)".*/\2/p' \
+    "$K/http_data/legacy/js/kismet.ui.base.js" | head -1)
+st=$(stream_status "$URL/legacy/$legacy_pcap")
+if [ -n "$legacy_pcap" ] && [ "$st" = 200 ]; then
+    echo "ok   legacy pcapng link ($st)"
+else
+    echo "FAIL legacy pcapng link '$legacy_pcap': wanted 200, got $st"; fail=1
+fi
+
+ws_hdrs="-H Connection:Upgrade -H Upgrade:websocket -H Sec-WebSocket-Version:13 -H Sec-WebSocket-Key:dGhlIHNhbXBsZSBub25jZQ=="
+# shellcheck disable=SC2086
+expect_plain "websocket, invalid uuid" 400 "kq7bad" --http1.1 $ws_hdrs "$URL/datasource/by-uuid/kq7bad/adsb_raw.ws"
+# shellcheck disable=SC2086
+expect_plain "ais websocket, invalid uuid" 400 "kq7bad" --http1.1 $ws_hdrs "$URL/datasource/by-uuid/kq7bad/ais_raw.ws"
+
+# Beast's header limit is 8 KB
+pad=$(printf 'h%.0s' $(seq 1 9000))
+expect "9 KB of headers" 431 "" -H "X-Pad: $pad" "$URL/system/status.json"
+
+# Over the 100 KB default body limit, sent chunked so there is no Content-Length to refuse first
+python3 -I -c 'import sys; sys.stdout.write("json=" + "x" * 120000)' > "$WORK/big.txt"
+expect "chunked body over the limit" 413 "" -X POST -H 'Transfer-Encoding: chunked' \
+    -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @"$WORK/big.txt" \
+    "$URL/devices/by-key/$key/set_name.cmd"
+
+# 2 MB bodies, far past what the server reads before it refuses them: the client still gets
+# the 413 rather than a reset.  No Expect: 100-continue, so the whole body is on its way.
+python3 -I -c 'import sys; sys.stdout.write("json=" + "x" * 2000000)' > "$WORK/huge.txt"
+n_huge=10
+for mode in chunked length; do
+    huge_pids=
+    for i in $(seq 1 $n_huge); do
+        if [ $mode = chunked ]; then te="Transfer-Encoding: chunked"; else te="X-Length: yes"; fi
+        curl -s -m 10 -u $AUTH -o /dev/null -w '%{http_code}\n' -X POST -H 'Expect:' -H "$te" \
+            -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @"$WORK/huge.txt" \
+            "$URL/devices/by-key/$key/set_name.cmd" > "$WORK/huge.$mode.$i" &
+        huge_pids="$huge_pids $!"
+    done
+    # shellcheck disable=SC2086
+    wait $huge_pids
+    n_413=$(cat "$WORK"/huge.$mode.* | grep -c '^413$')
+    if [ "$n_413" = $n_huge ]; then
+        echo "ok   2 MB $mode body, $n_huge at once (413 x $n_413)"
+    else
+        echo "FAIL 2 MB $mode body: $n_413 of $n_huge got 413: $(sort "$WORK"/huge.$mode.* | uniq -c | tr -s ' \n' ' ')"; fail=1
+    fi
+done
+
+# A burst of oversized headers: each one refused, and the server keeps serving
+n_burst=40
+burst_pids=
+for i in $(seq 1 $n_burst); do
+    curl -s -m 10 -u $AUTH -o /dev/null -w '%{http_code}\n' -H "X-Pad: $pad" "$URL/system/status.json" \
+        > "$WORK/burst.$i" &
+    burst_pids="$burst_pids $!"
+done
+# shellcheck disable=SC2086
+wait $burst_pids
+n_431=$(cat "$WORK"/burst.* | grep -c '^431$')
+if [ "$n_431" = $n_burst ]; then
+    echo "ok   burst of $n_burst oversized headers (431 x $n_431)"
+else
+    echo "FAIL burst of oversized headers: $n_431 of $n_burst got 431: $(sort "$WORK"/burst.* | uniq -c | tr -s ' \n' ' ')"; fail=1
+fi
+expect "after the burst" 200 "" "$URL/system/status.json"
+
 # Every parameterized route, with a short and an overlong malformed value: never a 500,
 # never the value echoed
 while read -r kind route exts; do
@@ -335,9 +418,7 @@ while read -r kind route exts; do
                 req "$label" "$v" "$URL$path.$ext"
             fi
         fi
-        # A websocket refused before the upgrade sends its error without an HTTP status line
-        # (a known gap), so only its body is checked
-        if [ "$st" = 500 ] || { [ "$st" = 000 ] && [ "$kind" != websocket ]; }; then
+        if [ "$st" = 500 ] || [ "$st" = 000 ]; then
             echo "FAIL $label: $st: $(head -c 120 "$WORK/body" | tr -cd '[:print:]')"; fail=1
         fi
         body_ok "$label" "$v"

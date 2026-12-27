@@ -493,8 +493,14 @@ public:
     tls_stream_t *tls() { return tls_; }
 
     // Relinquish raw stream entirely
-    boost::beast::tcp_stream release_stream() { return std::move(stream_); }
-    tls_stream_t release_tls_stream() { return std::move(*tls_); }
+    boost::beast::tcp_stream release_stream() {
+        stream_released_ = true;
+        return std::move(stream_);
+    }
+    tls_stream_t release_tls_stream() {
+        stream_released_ = true;
+        return std::move(*tls_);
+    }
 
     // Run f on the stream the connection talks over, TLS or plain
     template<class F>
@@ -689,11 +695,23 @@ protected:
 
     std::atomic<bool> first_response_write{false};
 
+    // Set when a websocket endpoint takes the stream; nothing more is written to it here
+    bool stream_released_{false};
+
     bool do_close();
 
-    // Sends a short html error page and closes; returns do_close()
+    // Sends a short html error page and closes; returns do_close().  With drain, the rest of
+    // a request the client may still be sending is read and dropped first (close_and_drain)
     bool close_with_error(boost::beast::http::status status, unsigned int version,
-            std::string_view title, std::string_view text);
+            std::string_view title, std::string_view text, bool drain = false);
+
+    // do_close(), then reads and drops up to 4 MB or 1 s of input, so a client still sending
+    // a refused request gets the reply instead of a reset; returns false
+    bool close_and_drain();
+
+    // A websocket handler that refused the request before taking the stream: its status and
+    // error text as a plain HTTP reply, then the close; returns do_close()
+    bool close_with_handler_error();
 
     // Login from the cookie, token, basic auth, or URI credentials in the request headers;
     // false, with no login checked, when the Cookie header has too many cookies.  A basic
