@@ -132,7 +132,7 @@ bool device_tracker_view_regex_worker::match_device(std::shared_ptr<kis_tracked_
 void device_tracker_view_regex_worker::report_skipped() const {
     const auto n = kis_regex::device_skip_log().add(skipped);
     if (n > 0)
-        _MSG_INFO("regex filter: {} devices skipped, too expensive to match", n);
+        _MSG_ERROR("regex filter: {} devices skipped, too expensive to match", n);
 }
 
 device_tracker_view_stringmatch_worker::device_tracker_view_stringmatch_worker(const std::string& in_query,

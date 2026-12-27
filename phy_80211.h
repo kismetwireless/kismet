@@ -1148,12 +1148,12 @@ protected:
     std::shared_ptr<tracker_element_string_map> ssidcanary_map;
     int ssidcanary_map_element_id;
 
-    // The same canary rules with each regex compiled once; filled at startup in rule order and
-    // read without locking by packet threads
+    // The same canary rules with each regex compiled once under the regex limits (empty
+    // without PCRE); filled at startup in rule order and read without locking by packet threads
     struct ssid_canary {
         std::string name;
         std::string regex;
-        compiled_regex re;
+        std::optional<kis_regex::bounded_regex> re;
     };
     std::vector<ssid_canary> ssid_canaries;
 
@@ -1482,6 +1482,18 @@ protected:
 
     // The monotonic minute (plus 1) of the last low-severity MULTIAKMASSOC, one a minute
     std::atomic<uint64_t> multiakm_low_minute{0};
+
+    // SSID matches against the apspoof and canary regexes that hit the regex limits, logged
+    // by regex_skip_timer (-1 without rules)
+    kis_regex::skip_log apspoof_skips;
+    kis_regex::skip_log canary_skips;
+    int regex_skip_timer = -1;
+    void log_regex_skips();
+
+    // Whether a canary rule's regex matches an SSID
+    bool canary_match(const ssid_canary& c, std::string_view ssid) {
+        return c.re && kis_regex::match_packet_text(*c.re, ssid, canary_skips);
+    }
 };
 
 struct pcapng_phy80211_accept_ftor {

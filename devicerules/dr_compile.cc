@@ -185,6 +185,7 @@ public:
             cur_origin = r->origin;
             cur_now = &r->uses_now;
             r->uses_now = false;
+            cur_regex = false;
             check(r->expr, true);
             if (r->request_filter)
                 order_predicates(*r->expr);
@@ -194,6 +195,7 @@ public:
                         "now, age(), uptime, hours_active, days_active or in_baseline()");
 
             compiled_rule cr;
+            cr.regex = cur_regex;
             cr.entry = rs.code.size();
             nregs = 1;
             gen(r->expr.get(), 0);
@@ -220,7 +222,9 @@ public:
                     continue;
                 }
 
+                cur_regex = false;
                 check(k.expr, false);
+                k.cr.regex = cur_regex;
 
                 if (is_multi(k.expr))
                     error(k.expr.get(), "fields with several values can't be sort keys");
@@ -261,6 +265,8 @@ private:
     std::string cur_what;
     std::string cur_origin;
     bool *cur_now;
+    // The rule or sort key being checked has a regex test
+    bool cur_regex = false;
     uint16_t nregs;
     ankerl::unordered_dense::map<std::string, int> slot_map;
     // Field tests made by text() so far, against max_text_terms
@@ -1014,6 +1020,7 @@ private:
     }
 
     int add_regex(const node *n, const std::string& pattern) {
+        cur_regex = true;
 #ifdef HAVE_LIBPCRE2
         int errnum;
         PCRE2_SIZE erroff;
@@ -1468,7 +1475,12 @@ bool ruleset::leaf_test(eval_ctx& ctx, bc o, const value& v, uint32_t k) const {
         }
         case bc::sre:
 #ifdef HAVE_LIBPCRE2
-            return pcre2_match(regexes[k].re, (PCRE2_SPTR8) v.s, v.len, 0, 0, ctx.md, mctx) >= 0;
+            if (ctx.over)
+                return false;
+            if (pcre2_match(regexes[k].re, (PCRE2_SPTR8) v.s, v.len, 0, 0, ctx.md, mctx) >= 0)
+                return true;
+            ctx.regex_missed();
+            return false;
 #else
             return false;
 #endif

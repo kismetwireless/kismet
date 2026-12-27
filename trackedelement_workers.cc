@@ -122,7 +122,7 @@ bool tracker_element_regex_worker::match_element(std::shared_ptr<tracker_element
 void tracker_element_regex_worker::report_skipped() const {
     const auto n = kis_regex::ssid_skip_log().add(skipped);
     if (n > 0)
-        _MSG_INFO("regex filter: {} SSID groups skipped, too expensive to match", n);
+        _MSG_ERROR("regex filter: {} SSID groups skipped, too expensive to match", n);
 }
 
 tracker_element_stringmatch_worker::tracker_element_stringmatch_worker(const std::string& in_query,

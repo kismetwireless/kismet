@@ -77,8 +77,13 @@ struct tree_eval {
                 return s.size() >= lit.size() && s.substr(s.size() - lit.size()) == lit;
             case op::matches:
 #ifdef HAVE_LIBPCRE2
-                return pcre2_match(rs.regexes[n->aux].re, (PCRE2_SPTR8) s.data(), s.size(),
-                        0, 0, ctx.md, rs.mctx) >= 0;
+                if (ctx.over)
+                    return false;
+                if (pcre2_match(rs.regexes[n->aux].re, (PCRE2_SPTR8) s.data(), s.size(),
+                        0, 0, ctx.md, rs.mctx) >= 0)
+                    return true;
+                ctx.regex_missed();
+                return false;
 #else
                 return false;
 #endif

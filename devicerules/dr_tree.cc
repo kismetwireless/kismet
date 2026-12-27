@@ -25,7 +25,8 @@ namespace devicerules {
 
 bool ruleset::eval_tree(eval_ctx& ctx, size_t r) const {
     tree_eval te{*this, ctx};
-    return te.eval(rules[r]->expr.get()).i != 0;
+    const bool hit = te.eval(rules[r]->expr.get()).i != 0;
+    return hit && !ctx.skips(compiled[r]);
 }
 
 }

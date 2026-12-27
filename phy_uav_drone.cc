@@ -19,6 +19,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "devicetracker.h"
@@ -27,52 +28,11 @@
 #include "messagebus.h"
 #include "phy_80211.h"
 #include "phy_uav_drone.h"
+#include "timetracker.h"
 
 void uav_manuf_match::set_uav_manuf_ssid_regex(const std::string& in_regexstr) {
-#if defined(HAVE_LIBPCRE1)
-    const char *compile_error, *study_error;
-    int erroroffset;
-    std::ostringstream errordesc;
-
-    re = pcre_compile(in_regexstr.c_str(), 0, &compile_error, &erroroffset, NULL);
-
-    if (re == NULL) {
-        errordesc << "Could not parse PCRE expression: " << compile_error << 
-            "at character " << erroroffset << " (" << in_regexstr.substr(erroroffset, 5) <<
-            ")";
-        throw std::runtime_error(errordesc.str());
-    }
-
-    study = pcre_study(re, 0, &study_error);
-    
-    if (study_error != NULL) {
-        errordesc << "Could not parse PCRE expression, optimization failure: " << study_error;
-        throw std::runtime_error(errordesc.str());
-    }
-#elif defined(HAVE_LIBPCRE2)
-    PCRE2_SIZE erroroffset;
-    int errornumber;
-
-    re = NULL;
-    match_data = NULL;
-
-    re = pcre2_compile((PCRE2_SPTR8) in_regexstr.c_str(),
-       PCRE2_ZERO_TERMINATED, 0, &errornumber, &erroroffset, NULL);
-
-    if (re == nullptr) {
-        PCRE2_UCHAR buffer[256];
-        pcre2_get_error_message(errornumber, buffer, sizeof(buffer));
-        const auto e = fmt::format("Could not parse PCRE regex: {} at {}",
-                (int) erroroffset, (char *) buffer);
-        throw std::runtime_error(e);
-    }
-
-	match_data = pcre2_match_data_create_from_pattern(re, NULL);
-#else
-    throw std::runtime_error("Cannot set PCRE match for SSID; Kismet was not compiled with PCRE "
-            "support");
-#endif
-
+    // Without PCRE this throws, so an ssid rule is refused rather than never matching
+    re.emplace(in_regexstr);
     uav_manuf_ssid_regex->set(in_regexstr);
 }
 
@@ -119,7 +79,8 @@ void uav_tracked_remoteid::add_auth_page(const odid::auth_msg& a) {
     auth_page_mask = 0;
 }
 
-bool uav_manuf_match::match_record(const mac_addr& in_mac, const std::string& in_ssid) {
+bool uav_manuf_match::match_record(const mac_addr& in_mac, const std::string& in_ssid,
+        kis_regex::skip_log& skips) {
     if (get_uav_manuf_mac().longmac != 0) {
         if (get_uav_manuf_mac() == in_mac) {
             if (get_uav_manuf_partial() || get_uav_manuf_ssid_regex() == "")
@@ -129,22 +90,7 @@ bool uav_manuf_match::match_record(const mac_addr& in_mac, const std::string& in
         }
     }
 
-#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
-    int r;
-#if defined(HAVE_LIBPCRE1)
-    int ovector[128];
-
-    r = pcre_exec(re, study, in_ssid.c_str(), in_ssid.length(), 0, 0, ovector, 128);
-#elif defined(HAVE_LIBPCRE2)
-    r = pcre2_match(re, (PCRE2_SPTR8) in_ssid.c_str(), in_ssid.length(), 
-            0, 0, match_data, NULL);
-#endif
-
-    if (r >= 0)
-        return true;
-#endif
-
-    return false;
+    return re && kis_regex::match_packet_text(*re, in_ssid, skips);
 }
 
 
@@ -199,6 +145,19 @@ kis_uav_phy::kis_uav_phy(int in_phyid) :
     for (auto l : uav_lines)
         parse_manuf_definition(l);
 
+    const bool any_ssid = std::any_of(manuf_match_vec->begin(), manuf_match_vec->end(), [](const auto& m) {
+            return std::static_pointer_cast<uav_manuf_match>(m)->get_uav_manuf_ssid_regex() != "";
+        });
+
+    if (any_ssid)
+        regex_skip_timer = Globalreg::fetch_mandatory_global_as<time_tracker>()->register_timer(
+                SERVER_TIMESLICES_SEC * 10, nullptr, 1, [this](int) -> int {
+                    if (const auto n = uav_skips.take(); n != 0)
+                        _MSG_ERROR("uav.match: {} SSID matches hit the regex limits in the last minute and "
+                                "were treated as not matching; a rule's ssid regex is too costly", n);
+                    return 1;
+                });
+
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
 
     httpd->register_route("/phy/phyuav/manuf_matchers", {"GET", "POST"}, httpd->RO_ROLE, {},
@@ -207,7 +166,11 @@ kis_uav_phy::kis_uav_phy(int in_phyid) :
 }
 
 kis_uav_phy::~kis_uav_phy() {
-
+    if (regex_skip_timer >= 0) {
+        auto timetracker = Globalreg::fetch_global_as<time_tracker>(time_tracker::global_name());
+        if (timetracker != nullptr)
+            timetracker->remove_timer(regex_skip_timer);
+    }
 }
 
 
@@ -517,7 +480,7 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
             for (auto mi : *(uavphy->manuf_match_vec)) {
                 auto m = std::static_pointer_cast<uav_manuf_match>(mi);
 
-                if (m->match_record(dot11info->bssid_mac, dot11info->ssid)) {
+                if (m->match_record(dot11info->bssid_mac, dot11info->ssid, uavphy->uav_skips)) {
                     auto uavdev =
                         basedev->get_sub_as<uav_tracked_device>(uavphy->uav_device_id);
 

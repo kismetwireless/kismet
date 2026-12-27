@@ -29,6 +29,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "censor.h"
@@ -38,6 +39,7 @@
 #include "globalregistry.h"
 #include "kis_mutex.h"
 #include "kis_net_beast_httpd.h"
+#include "regex_filter.h"
 #include "trackedcomponent.h"
 #include "webhooks.h"
 
@@ -409,6 +411,12 @@ protected:
     void test_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);
 
     int pack_comp_device;
+
+    // Device evaluations stopped at the regex time ceiling, logged by the timer pass
+    kis_regex::skip_log rule_skips;
+    void note_over(devicerules::eval_ctx& ctx) noexcept {
+        rule_skips.note(std::exchange(ctx.over_count, 0));
+    }
 };
 
 #endif

@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
@@ -499,7 +500,7 @@ match_result bounded_regex::match(std::string_view subject, match_scratch& scrat
 #endif
 }
 
-void deadline_ticker::set_cpu_ref(clock::time_point now) {
+void device_budget::set_cpu_ref(clock::time_point now) noexcept {
     struct timespec ts;
 
     cpu_ref_valid = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0;
@@ -510,7 +511,7 @@ void deadline_ticker::set_cpu_ref(clock::time_point now) {
     }
 }
 
-bool deadline_ticker::device_cpu_over(clock::time_point now) {
+bool device_budget::device_cpu_over(clock::time_point now) noexcept {
     // A thread's CPU clock advances no faster than the steady clock, so the CPU time at the
     // device's start is at most the last reading plus the wall time since it
     if (!cpu_base_set && cpu_ref_valid) {
@@ -527,14 +528,20 @@ bool deadline_ticker::device_cpu_over(clock::time_point now) {
     if (!cpu_ref_valid)
         return true;
 
-    return cpu_ref - cpu_base > max_device_match_time;
+    return cpu_ref - cpu_base > ceiling;
 }
 
 size_t skip_log::add(size_t n, clock::time_point now) {
     if (n == 0)
         return 0;
 
-    pending.fetch_add(n, std::memory_order_relaxed);
+    note(n);
+    return take(now);
+}
+
+size_t skip_log::take(clock::time_point now) noexcept {
+    if (pending.load(std::memory_order_relaxed) == 0)
+        return 0;
 
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
     const int64_t interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(skip_log_interval).count();
@@ -558,6 +565,49 @@ skip_log& device_skip_log() {
 skip_log& ssid_skip_log() {
     static skip_log log;
     return log;
+}
+
+std::optional<bounded_regex> config_regex(std::string_view pattern) {
+#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
+    return std::optional<bounded_regex>{std::in_place, pattern};
+#else
+    (void) pattern;
+    return std::nullopt;
+#endif
+}
+
+bool pattern_valid(std::string_view pattern) {
+    try {
+        (void) config_regex(pattern);
+        return true;
+    } catch (const regex_error&) {
+        return false;
+    }
+}
+
+bool match_packet_text(const bounded_regex& re, std::string_view subject, skip_log& skips) noexcept {
+    thread_local std::unique_ptr<match_scratch> scratch;
+
+    if (scratch == nullptr) {
+        try {
+            scratch = std::make_unique<match_scratch>();
+        } catch (const std::bad_alloc&) {
+            skips.note(1);
+            return false;
+        }
+    }
+
+    const auto r = re.match(subject, *scratch);
+
+    if (r == match_result::limit) {
+        // A new scratch for the next match, so a packet thread doesn't keep the heap frames
+        // of a limit hit
+        scratch.reset();
+        skips.note(1);
+        return false;
+    }
+
+    return r == match_result::match;
 }
 
 }

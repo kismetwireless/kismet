@@ -1,7 +1,8 @@
 /* The alerts.apspoof.rule and alerts.ssidcanary.rule readers as master had them before
  * alert_config read them (the kis_80211_phy constructor, phy_80211.cc at 402b58a23), without the
  * tracker and with the messages left out, for the old-vs-new tests.  set_regex's compile is
- * regex_string_compare's, which throws the same way.
+ * regex_string_compare's, which throws the same way, plus the regex limits set_regex compiles
+ * under since T-588.
  */
 
 #ifndef __TEST_ALERT_CONFIG_RULE_ORACLE_H__
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "macaddr.h"
+#include "regex_filter.h"
 #include "util.h"
 
 namespace rule_oracle {
@@ -62,6 +64,9 @@ inline std::vector<rule> read_apspoof(const std::vector<std::string>& in_lines) 
         } catch (const std::runtime_error&) {
             continue;
         }
+
+        if (!kis_regex::pattern_valid(ssid))
+            continue;
 
         ret.push_back({name, ssid, macvec});
     }

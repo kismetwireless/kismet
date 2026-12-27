@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_set>
 
@@ -29,18 +30,10 @@
 #include "trackedlocation.h"
 #include "phyhandler.h"
 #include "packetchain.h"
+#include "regex_filter.h"
 
 #include "dot11_parsers/dot11_ie_221_dji_droneid.h"
 #include "uav_parsers/opendroneid.h"
-
-#ifdef HAVE_LIBPCRE1
-#include <pcre.h>
-#endif
-
-#ifdef HAVE_LIBPCRE2
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
-#endif
 
 /* An abstract model of a UAV (drone/quadcopter/plane) device.
  *
@@ -454,62 +447,23 @@ class uav_manuf_match : public tracker_component {
 public:
     uav_manuf_match() :
         tracker_component() {
-
-#if defined(HAVE_LIBPCRE1)
-        re = NULL;
-        study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-        re = NULL;
-        match_data = NULL;
-#endif
-
         register_fields();
         reserve_fields(NULL);
     }
 
     uav_manuf_match(int in_id) :
         tracker_component(in_id) {
-
-#if defined(HAVE_LIBPCRE1)
-        re = NULL;
-        study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-        re = NULL;
-        match_data = NULL;
-#endif
-
         register_fields();
         reserve_fields(NULL);
     }
 
     uav_manuf_match(int in_id, std::shared_ptr<tracker_element_map> e) :
         tracker_component(in_id) {
-
-#if defined(HAVE_LIBPCRE1)
-        re = NULL;
-        study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-        re = NULL;
-        match_data = NULL;
-#endif
-
         register_fields();
         reserve_fields(e);
     }
 
-    virtual ~uav_manuf_match() { 
-#if defined(HAVE_LIBPCRE1)
-        if (re != NULL)
-            pcre_free(re);
-        if (study != NULL)
-            pcre_free_study(study);
-#elif defined(HAVE_LIBPCRE2)
-        if (match_data != NULL)
-            pcre2_match_data_free(match_data);
-        if (re != NULL)
-            pcre2_code_free(re);
-#endif
-    }
+    virtual ~uav_manuf_match() { }
 
     virtual uint32_t get_signature() const override {
         return adler32_checksum("uav_match");
@@ -528,12 +482,15 @@ public:
     __Proxy(uav_manuf_model, std::string, std::string, std::string, uav_manuf_model);
     __Proxy(uav_manuf_mac, mac_addr, mac_addr, mac_addr, uav_manuf_mac);
 
+    // Compiled under the regex limits; throws kis_regex::regex_error (a std::runtime_error)
+    // with text that never holds the pattern
     void set_uav_manuf_ssid_regex(const std::string&);
     __ProxyGet(uav_manuf_ssid_regex, std::string, std::string, uav_manuf_ssid_regex);
 
     __Proxy(uav_manuf_partial, uint8_t, bool, bool, uav_manuf_partial);
 
-    bool match_record(const mac_addr& in_mac, const std::string& in_ssid);
+    // An ssid match that hits the regex limits is noted in skips and doesn't count
+    bool match_record(const mac_addr& in_mac, const std::string& in_ssid, kis_regex::skip_log& skips);
 
 protected:
     virtual void register_fields() override {
@@ -557,13 +514,8 @@ protected:
     std::shared_ptr<tracker_element_string> uav_manuf_ssid_regex;
     std::shared_ptr<tracker_element_uint8> uav_manuf_partial;
 
-#if defined(HAVE_LIBPCRE1)
-    pcre *re;
-    pcre_extra *study;
-#elif defined(HAVE_LIBPCRE2)
-    pcre2_code *re;
-    pcre2_match_data *match_data;
-#endif
+    // Set at startup and only read after; packet threads match with their own scratch
+    std::optional<kis_regex::bounded_regex> re;
 };
 
 /* A 'light' phy which attaches additional records to existing phys */
@@ -756,6 +708,11 @@ protected:
 
     std::shared_ptr<tracker_element_string> dji_manuf;
     device_display_type devtype_uav, devtype_dji;
+
+    // uav.match ssid matches that hit the regex limits, logged by regex_skip_timer (-1
+    // without ssid rules)
+    kis_regex::skip_log uav_skips;
+    int regex_skip_timer = -1;
 };
 
 #endif

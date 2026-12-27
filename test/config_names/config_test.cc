@@ -1639,7 +1639,8 @@ static void test_alert_rules(const std::string& confdir) {
 
         const auto c = shipped_rules_with(confdir, canary, "alerts.ssidcanary.rule.FooCanary.ssid=(bad\n");
         CHECK((rule_names(c) == std::vector<std::string>{"FooCanart2"}));
-        CHECK(contains(c.messages, "the ssid isn't a valid regular expression (") && !contains(c.messages, "(bad"));
+        CHECK(contains(c.messages, "the ssid isn't a valid regular expression within the regex limits (4096 bytes, groups "
+                    "nested 32 deep) (") && !contains(c.messages, "(bad"));
     }
 
     // One option of a group in an override replaces just that value, and the group keeps its place

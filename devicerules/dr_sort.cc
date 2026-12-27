@@ -75,6 +75,15 @@ void sort_table::add(eval_ctx& ctx) {
     value *k = &keys[rows * nk];
     rs.eval_sort(ctx, si, k);
 
+    // Over its regex time, every key is taken again without regex tests, so keys taken before
+    // the time ran out see the same rules as the rest; keys with a regex test are missing
+    if (ctx.over) {
+        rs.eval_sort_vm(ctx, si, k);
+        for (size_t i = 0; i < nk; i++)
+            if (sd.keys[i].expr != nullptr && ctx.skips(sd.keys[i].cr))
+                k[i].valid = 0;
+    }
+
     for (size_t i = 0; i < nk; i++) {
         if (!k[i].valid)
             continue;
