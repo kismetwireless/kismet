@@ -2,12 +2,15 @@
 # Sends malformed, overlong, valid-but-unknown and valid path parameters to every web route
 # that takes one (test/httpd_route/routes.inc) and checks the reply: a malformed value is a
 # 4xx, never a 500; the body never contains the value, an exception's text or a C++ type
-# name; and the Content-Type matches the body (text/plain for an error message).
+# name; and the Content-Type matches the body (text/plain for an error message).  Also checks
+# the datasource routes against an unknown UUID (404) and a source already in the asked-for
+# state (409), and the class and packet filter routes against a bad MAC (400).
 #
 # Usage: test/httpd_param_errors/run.sh [kismet build dir]
 # SURVEY=1 also prints one line per request: route, value, status, Content-Type, body size.
 # Needs python3, curl and ss; uses port $HTTPD_PARAM_TEST_PORT (2741 by default) on
-# 127.0.0.1, and no remote capture port or log files.
+# 127.0.0.1, and no remote capture port.  A kismetdb log in the work dir registers the
+# kismetdb filter routes.
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 K=$(cd "${1:-$HERE/../..}" && pwd) || exit 1
@@ -42,9 +45,11 @@ with open(sys.argv[1], "wb") as f:
         f.write(struct.pack("<IIII", 1700000000 + i, 0, len(frame), len(frame)) + frame)
 EOF
 
-mkdir -p "$WORK/home"
-printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nkismet.helpers.path=%s\n" \
+mkdir -p "$WORK/home" "$WORK/logs"
+printf "httpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nkismet.helpers.path=%s\n" \
     "$PORT" "$K" > "$WORK/override.conf"
+printf "logging.enabled=true\nlogging.types=kismet\nlogging.prefix=%s\nlogging.title=paramtest\n" \
+    "$WORK/logs" >> "$WORK/override.conf"
 
 (cd "$K" && KISMET_LOCK_ORDER_ABORT=1 exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/home" \
     --confdir "$K/conf" --datadir "$K" --no-ncurses --override "$WORK/override.conf" \
@@ -186,6 +191,76 @@ expect "packet filter, valid" 200 "" -X POST --data-urlencode 'json={"filter":{"
     "$URL/filters/packet/dot11_content/IEEE802.11/source/set_filter.cmd"
 expect "a query parameter that isn't a number" 400 "kq7bad" \
     "$URL/devices/views/all/devices.json?page=kq7bad&length=10"
+
+# expect_plain LABEL WANT NEEDLE [curl args...] URL: as expect, and the reply is one short
+# text/plain line
+expect_plain() {
+    expect "$@"
+    case "$ct" in text/plain*) ;; *) echo "FAIL $1: sent as '$ct'"; fail=1 ;; esac
+    [ "$(stat -c %s "$WORK/body")" -le 128 ] || { echo "FAIL $1: reply is not a short line"; fail=1; }
+}
+
+# The pcapfile source, running (the helper stays up after the end of the file)
+src_uuid=
+for i in $(seq 1 40); do
+    curl -s -u $AUTH -o "$WORK/sources.json" "$URL/datasource/all_sources.json"
+    src_uuid=$(python3 -I - "$WORK/sources.json" <<'EOF'
+import json, sys
+for s in json.load(open(sys.argv[1])):
+    if s.get("kismet.datasource.running") == 1:
+        print(s["kismet.datasource.uuid"])
+EOF
+)
+    [ -n "$src_uuid" ] && break
+    sleep 0.5
+done
+[ -n "$src_uuid" ] || { echo "FAIL: no running source"; stop; exit 1; }
+
+unknown_uuid=5fe308bd-0000-0000-0000-00000000beef
+[ "${unknown_uuid,,}" != "${src_uuid,,}" ] || { echo "FAIL: the source has the test's unknown UUID"; stop; exit 1; }
+
+expect_plain "source by unknown uuid" 404 "$unknown_uuid" "$URL/datasource/by-uuid/$unknown_uuid/source.json"
+expect_plain "pcap by unknown uuid" 404 "$unknown_uuid" "$URL/datasource/pcap/by-uuid/$unknown_uuid/packets.pcapng"
+for c in set_channel set_hop close_source disable_source open_source update_definition pause_source resume_source; do
+    expect_plain "$c by unknown uuid" 404 "$unknown_uuid" -X POST --data-urlencode 'json={"channel":"6","options":{"x":"1"}}' \
+        "$URL/datasource/by-uuid/$unknown_uuid/$c.cmd"
+done
+
+expect "source by valid uuid" 200 "" "$URL/datasource/by-uuid/$src_uuid/source.json"
+expect_plain "open a running source" 409 "$src_uuid" -X POST --data-urlencode 'json={}' \
+    "$URL/datasource/by-uuid/$src_uuid/open_source.cmd"
+expect_plain "resume a running source" 409 "$src_uuid" -X POST --data-urlencode 'json={}' \
+    "$URL/datasource/by-uuid/$src_uuid/resume_source.cmd"
+expect "pause a running source" 200 "" -X POST --data-urlencode 'json={}' \
+    "$URL/datasource/by-uuid/$src_uuid/pause_source.cmd"
+expect_plain "pause a paused source" 409 "$src_uuid" -X POST --data-urlencode 'json={}' \
+    "$URL/datasource/by-uuid/$src_uuid/pause_source.cmd"
+expect "resume a paused source" 200 "" -X POST --data-urlencode 'json={}' \
+    "$URL/datasource/by-uuid/$src_uuid/resume_source.cmd"
+expect_plain "resume a resumed source" 409 "$src_uuid" -X POST --data-urlencode 'json={}' \
+    "$URL/datasource/by-uuid/$src_uuid/resume_source.cmd"
+
+expect_plain "adsb proxy, invalid uuid" 400 "kq7bad" -X POST --data-urlencode 'json={"uuid":"kq7bad"}' \
+    "$URL/phy/ADSB/proxy/create.cmd"
+expect_plain "adsb proxy, uuid in use" 409 "$src_uuid" -X POST --data-urlencode "json={\"uuid\":\"$src_uuid\"}" \
+    "$URL/phy/ADSB/proxy/create.cmd"
+
+cf=$URL/filters/class/kismetdb_devices
+expect_plain "class filter, bad MAC" 400 "kq7mac" -X POST --data-urlencode 'json={"filter":{"kq7mac":true}}' \
+    "$cf/IEEE802.11/set_filter.cmd"
+expect_plain "class filter remove, bad MAC" 400 "kq7mac" -X POST --data-urlencode 'json={"filter":["kq7mac"]}' \
+    "$cf/IEEE802.11/remove_filter.cmd"
+expect_plain "class filter, value not a bool" 400 "kq7val" -X POST \
+    --data-urlencode 'json={"filter":{"02:00:00:00:4e:02":"kq7val"}}' "$cf/IEEE802.11/set_filter.cmd"
+expect_plain "class filter default, no value" 400 "" -X POST --data-urlencode 'json={}' "$cf/set_default.cmd"
+expect "class filter, valid" 200 "" -X POST --data-urlencode 'json={"filter":{"02:00:00:00:4e:02":false}}' \
+    "$cf/IEEE802.11/set_filter.cmd"
+expect "class filter remove, valid" 200 "" -X POST --data-urlencode 'json={"filter":["02:00:00:00:4e:02"]}' \
+    "$cf/IEEE802.11/remove_filter.cmd"
+expect_plain "kismetdb packet filter, bad MAC" 400 "kq7mac" -X POST --data-urlencode 'json={"filter":{"kq7mac":true}}' \
+    "$URL/filters/packet/kismetdb_packets/IEEE802.11/source/set_filter.cmd"
+expect_plain "packet filter default, no value" 400 "" -X POST --data-urlencode 'json={}' \
+    "$URL/filters/packet/kismetdb_packets/set_default.cmd"
 
 # Every parameterized route, with a short and an overlong malformed value: never a 500,
 # never the value echoed

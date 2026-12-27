@@ -1148,6 +1148,12 @@ struct kis_net_web_not_found_error : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// A request that conflicts with the current state (already running, already paused, already
+// exists): a 409 with this text, which never echoes the request
+struct kis_net_web_conflict_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // The string field in_key of a request's JSON; a kis_net_web_request_error when the JSON isn't
 // an object, or the field is missing or not a string
 inline std::string kis_net_web_request_string(const nlohmann::json& in_json, const std::string& in_key) {

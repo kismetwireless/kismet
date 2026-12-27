@@ -732,13 +732,10 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) mutable -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     return ds;
                 }));
@@ -781,13 +778,10 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     bool set_success = false;
                     std::string set_reason;
@@ -893,13 +887,10 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     bool set_success = false;
                     std::string set_reason;
@@ -947,13 +938,10 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     _MSG_INFO("Closing source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
                     ds->stop_source();
@@ -965,13 +953,10 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     _MSG_INFO("Disabling source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
                     ds->disable_source();
@@ -983,20 +968,17 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     // Shared with the callback, which can run after a timed-out wait returns
                     auto set_promise = std::make_shared<std::promise<bool>>();
                     auto set_ft = set_promise->get_future();
 
                     if (ds->get_source_running())
-                        throw std::runtime_error("source already running");
+                        throw kis_net_web_conflict_error("source already running");
 
                     _MSG_INFO("Re-opening source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
 
@@ -1061,13 +1043,10 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     // Only the cell sources' restart-time settings; file, command and
                     // identity options can't be changed through here
@@ -1210,20 +1189,17 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     if (!ds->get_source_paused()) {
                         _MSG_INFO("Pausing source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
                         ds->pause_source();
                         return(ds);
                     } else {
-                        throw std::runtime_error("Source already paused");
+                        throw kis_net_web_conflict_error("Source already paused");
                     }
                 }), kis_net_route_effect::changes_state);
 
@@ -1232,20 +1208,17 @@ void datasource_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto ds_uuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (ds_uuid.error)
-                        throw std::runtime_error("invalid uuid");
-
                     auto ds = find_datasource(ds_uuid);
 
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     if (ds->get_source_paused()) {
                         _MSG_INFO("Resuming source '{}' ({})", ds->get_source_name(), ds->get_source_uuid());
                         ds->resume_source();
                         return(ds);
                     } else {
-                        throw std::runtime_error("Source already running");
+                        throw kis_net_web_conflict_error("Source already running");
                     }
                 }), kis_net_route_effect::changes_state);
 
@@ -1280,12 +1253,10 @@ void datasource_tracker::trigger_deferred_startup() {
             std::make_shared<kis_net_web_function_endpoint>(
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
                     auto dsuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
-                    if (dsuuid.error)
-                        throw std::runtime_error("invalid uuid");
 
                     auto ds = find_datasource(dsuuid);
                     if (ds == nullptr)
-                        throw std::runtime_error("no such datasource");
+                        throw kis_net_web_not_found_error("no such datasource");
 
                     auto dsnum = ds->get_source_number();
 

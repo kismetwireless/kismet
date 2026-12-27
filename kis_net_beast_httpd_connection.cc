@@ -443,9 +443,10 @@ namespace {
         }
     }
 
-    // A request an endpoint refused (kis_net_web_request_error) is a 400 with its text, and
-    // one naming something that doesn't exist (kis_net_web_not_found_error) a 404 with its
-    // text; neither text echoes the request.  A value that didn't parse (string_parse_error,
+    // A request an endpoint refused (kis_net_web_request_error) is a 400 with its text, one
+    // naming something that doesn't exist (kis_net_web_not_found_error) a 404, and one that
+    // conflicts with the current state (kis_net_web_conflict_error) a 409, each with its
+    // text; none of these texts echoes the request.  A value that didn't parse (string_parse_error,
     // from string_to_n on a path, query or form value) is a 400.  A malformed json request is
     // the client's error, 400; any other json error (such as 316, invalid UTF-8 on dump) is a
     // server fault, 500.  Neither sends the exception text.  Other exceptions are a 500 with
@@ -464,6 +465,12 @@ namespace {
 
         if (dynamic_cast<const kis_net_web_not_found_error *>(&e) != nullptr) {
             set_error_reply(con, 404);
+            os << "ERROR: " << e.what() << "\n";
+            return {};
+        }
+
+        if (dynamic_cast<const kis_net_web_conflict_error *>(&e) != nullptr) {
+            set_error_reply(con, 409);
             os << "ERROR: " << e.what() << "\n";
             return {};
         }

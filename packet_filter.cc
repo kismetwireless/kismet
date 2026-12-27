@@ -71,18 +71,8 @@ packet_filter::packet_filter(const std::string& in_id, const std::string& in_des
 void packet_filter::default_set_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    try {
-        set_filter_default(filterstring_to_bool(con->json()["default"]));
-        stream << "Default filter: " << get_filter_default() << "\n";
-        return;
-    } catch (const std::exception& e) {
-        con->set_status(500);
-        stream << "Invalid request: " << e.what() << "\n";
-        return;
-    }
-
-    con->set_status(500);
-    stream << "Unhandled request\n";
+    set_filter_default(filterstring_to_bool(con->json()["default"]));
+    stream << "Default filter: " << get_filter_default() << "\n";
 }
 
 void packet_filter::build_self_content(std::shared_ptr<tracker_element_map> content) {
