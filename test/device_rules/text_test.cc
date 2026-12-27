@@ -476,7 +476,24 @@ static void test_filter_mac() {
     check("test.other_mac == 02:00:00:00:00:01", std::nullopt);
 }
 
+/* Rule regexes compile under the shared nesting limit (regex_limits.h) */
+static void test_regex_nesting() {
+#ifdef HAVE_LIBPCRE2
+    const auto d = devices();
+    const auto nest = [](size_t depth) {
+        return std::string(depth, '(') + "^192\\\\.0\\\\.2\\\\.1" + std::string(depth, ')');
+    };
+
+    CHECK(matches(std::string(ip_addr) + " matches \"" + nest(kis_regex::max_nesting) + "\"", d,
+                {true, false, false, false, false}));
+    CHECK(fails_with(std::string(ip_addr) + " matches \"" + nest(kis_regex::max_nesting + 1) + "\"",
+                "too deeply nested"));
+    CHECK(fails_with(std::string(ip_addr) + " matches \"" + nest(200) + "\"", "too deeply nested"));
+#endif
+}
+
 int main() {
+    test_regex_nesting();
     test_filter_mac();
     test_ipv4_compare();
     test_text();

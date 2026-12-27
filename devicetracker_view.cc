@@ -542,7 +542,6 @@ std::shared_ptr<tracker_element>
 device_tracker_view::device_time_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con,
         bool modified) {
     auto ret = Globalreg::new_from_pool<tracker_element_vector>();
-    std::ostream os(&con->response_stream());
 
     auto tv_k = con->uri_params().find(":timestamp");
     auto tv = string_to_n_dfl<int64_t>(tv_k->second, 0);
@@ -554,8 +553,9 @@ device_tracker_view::device_time_endpoint(std::shared_ptr<kis_net_beast_httpd_co
         ts = tv;
     }
 
-    // Regular expression terms, if any
-    auto regex = con->json()["regex"];
+    // Regular expression terms, if any; find() doesn't insert into the request
+    const auto& req_json = con->json();
+    const auto regex = req_json.find("regex");
 
     auto worker =
         device_tracker_view_function_worker([&](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
@@ -569,16 +569,14 @@ device_tracker_view::device_time_endpoint(std::shared_ptr<kis_net_beast_httpd_co
     auto next_work_vec = do_device_work(worker);
 
     // Apply a regex filter
-    if (!regex.is_null()) {
+    if (regex != req_json.end() && !regex->is_null()) {
         try {
-            auto worker =
-                device_tracker_view_regex_worker(regex);
-            auto r_vec = do_readonly_device_work(worker, next_work_vec);
-            next_work_vec = r_vec;
-        } catch (const std::exception& e) {
-            con->set_status(400);
-            os << "Invalid regex: " << e.what() << "\n";
-            return nullptr;
+            auto worker = device_tracker_view_regex_worker(*regex,
+                    std::chrono::steady_clock::now() + kis_regex::max_filter_time);
+            next_work_vec = do_readonly_device_work(worker, next_work_vec);
+            worker.report_skipped();
+        } catch (const kis_regex::regex_error& e) {
+            throw kis_net_web_request_error(e.what());
         }
     }
 
@@ -620,8 +618,14 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     auto filter_sort = std::string{};
     auto text_fields = std::vector<std::string>{};
 
-    // Regular expression terms, if any
-    auto regex = con->json()["regex"];
+    // A request without a body is null; the value() lookups below need an object
+    auto& req_json = con->json();
+    if (req_json.is_null())
+        req_json = nlohmann::json::object();
+
+    // Regular expression terms, if any; find() doesn't insert into the request
+    const auto regex_k = req_json.find("regex");
+    const auto regex = regex_k != req_json.end() ? *regex_k : nlohmann::json{};
 
     // Wrapper, if any, we insert under
     std::shared_ptr<tracker_element_string_map> wrapper_elem;
@@ -949,15 +953,12 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     // Apply a regex filter
     if (!regex.is_null()) {
         try {
-            auto worker =
-                device_tracker_view_regex_worker(regex);
-            auto r_vec = do_readonly_device_work(worker, next_work_vec);
-            next_work_vec = r_vec;
-            // next_work_vec->set(r_vec->begin(), r_vec->end());
-        } catch (const std::exception& e) {
-            con->set_status(400);
-            os << "Invalid regex: " << e.what() << "\n";
-            return;
+            auto worker = device_tracker_view_regex_worker(regex,
+                    std::chrono::steady_clock::now() + kis_regex::max_filter_time);
+            next_work_vec = do_readonly_device_work(worker, next_work_vec);
+            worker.report_skipped();
+        } catch (const kis_regex::regex_error& e) {
+            throw kis_net_web_request_error(e.what());
         }
     }
 

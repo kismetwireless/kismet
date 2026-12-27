@@ -31,15 +31,7 @@
 #include "trackedcomponent.h"
 #include "devicetracker_component.h"
 #include "devicetracker_view_search.h"
-
-#ifdef HAVE_LIBPCRE1
-#include <pcre.h>
-#endif
-
-#ifdef HAVE_LIBPCRE2
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
-#endif
+#include "regex_filter.h"
 
 class device_tracker_view_worker {
 public:
@@ -86,40 +78,36 @@ protected:
 class device_tracker_view_regex_worker : public device_tracker_view_worker {
 public:
     struct pcre_filter {
-#if defined(HAVE_LIBPCRE1)
         pcre_filter(const std::string& target, const std::string& in_regex);
-        ~pcre_filter();
 
         std::string target;
         std::vector<int> target_path;
-        pcre *re;
-        pcre_extra *study;
-#elif defined(HAVE_LIBPCRE2)
-        pcre_filter(const std::string& target, const std::string& in_regex);
-        ~pcre_filter();
-
-        std::string target;
-        std::vector<int> target_path;
-
-        pcre2_code *re;
-        pcre2_match_data *match_data;
-#endif
+        kis_regex::bounded_regex re;
     };
 
+    using deadline_t = std::chrono::steady_clock::time_point;
+
+    // Filters and errors use the limits in regex_limits.h; every error is a
+    // kis_regex::regex_error with fixed text.  A device whose matching hits a limit or the
+    // per-device ceiling doesn't match and is counted; matching throws only once the
+    // deadline passes, which ends the device walk.
+
     // Filter based on a prepared vector
-    device_tracker_view_regex_worker(const std::vector<std::shared_ptr<device_tracker_view_regex_worker::pcre_filter>>& filter_vec);
+    device_tracker_view_regex_worker(const std::vector<std::shared_ptr<device_tracker_view_regex_worker::pcre_filter>>& filter_vec,
+            deadline_t deadline = deadline_t::max());
 
-    // Build a PCRE from a standard regex description on a POST.
-    // The JSON object is expected to be a vector of [field, regex] pairs.
-    // std::runtime_error may be thrown if there is a parsing failure
-    device_tracker_view_regex_worker(nlohmann::json& json_pcre_vec);
+    // Build the filters from a request's "regex" value, a list of [field, regex] pairs
+    device_tracker_view_regex_worker(const nlohmann::json& json_pcre_vec, deadline_t deadline = deadline_t::max());
 
-    // Build a PCRE from a vector of field:pcre pairs
-    // std::runtime_error may be thrown if there is a parsing failure
-    device_tracker_view_regex_worker(const std::vector<std::pair<std::string, std::string>>& str_pcre_vec);
+    // Build the filters from a vector of field:pcre pairs
+    device_tracker_view_regex_worker(const std::vector<std::pair<std::string, std::string>>& str_pcre_vec,
+            deadline_t deadline = deadline_t::max());
 
-    device_tracker_view_regex_worker(const device_tracker_view_regex_worker& w) {
-        filter_vec = w.filter_vec;
+    // A copy gets its own match scratch
+    device_tracker_view_regex_worker(const device_tracker_view_regex_worker& w) :
+        device_tracker_view_worker{},
+        filter_vec{w.filter_vec},
+        ticker{w.ticker} {
         matched = w.matched;
     }
 
@@ -127,9 +115,16 @@ public:
 
     virtual bool match_device(std::shared_ptr<kis_tracked_device_base> device) override;
 
+    // Devices skipped on a limit hit, and the rate-limited log line for them; call after the
+    // walk with no locks held
+    size_t get_skipped() const { return skipped; }
+    void report_skipped() const;
+
 protected:
     std::vector<std::shared_ptr<device_tracker_view_regex_worker::pcre_filter>> filter_vec;
-
+    kis_regex::match_scratch scratch;
+    kis_regex::deadline_ticker ticker;
+    size_t skipped = 0;
 };
 
 // Generic string search for any string-like value (and a few more complex values, like MAC addresses).

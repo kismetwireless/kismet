@@ -37,14 +37,8 @@
 #include <string_view>
 #include <vector>
 
+#include "regex_limits.h"
 #include "unordered_dense.h"
-
-#ifdef HAVE_LIBPCRE2
-#ifndef PCRE2_CODE_UNIT_WIDTH
-#define PCRE2_CODE_UNIT_WIDTH 8
-#endif
-#include <pcre2.h>
-#endif
 
 namespace devicerules {
 
@@ -411,8 +405,6 @@ struct regex_ent {
 #endif
 };
 
-// Backtracking cap for rule regexes
-constexpr uint32_t regex_match_limit = 100000;
 // Field tests every text() in a ruleset may expand to, together
 constexpr size_t max_text_terms = 4096;
 constexpr size_t max_regs = 4096;

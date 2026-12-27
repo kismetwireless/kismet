@@ -347,6 +347,11 @@ TEST_UTIL_REGEX = test/util_regex/compiled_regex_test
 TEST_UTIL_REGEX_O = \
 	test/util_regex/compiled_regex_test.cc.o util.cc.o
 
+# REST regex filter limit tests; built on request
+TEST_REGEX_FILTER = test/regex_filter/bounded_regex_test
+TEST_REGEX_FILTER_O = \
+	test/regex_filter/bounded_regex_test.cc.o regex_filter.cc.o
+
 # DHCP device name tests and the seeded run of its fuzz harness; built on request
 TEST_DHCP_NAME = test/dhcp_name/name_test
 TEST_DHCP_NAME_O = \
@@ -757,7 +762,7 @@ TEST_DATASOURCE_PROBED_O = \
 	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
 	util.cc.o alertracker.cc.o alert_config.cc.o configfile.cc.o config_definition.cc.o json_adapter_v2.cc.o \
 	kis_httpd_ssl.cc.o \
-	devicetracker.cc.o gpstracker.cc.o packet.cc.o packetchain.cc.o trackedelement_workers.cc.o \
+	devicetracker.cc.o gpstracker.cc.o packet.cc.o packetchain.cc.o trackedelement_workers.cc.o regex_filter.cc.o \
 	trackedlocation.cc.o crc32.cc.o device_rules.cc.o devicetracker_component.cc.o dhcp_name.cc.o \
 	devicetracker_httpd.cc.o devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
 	gpscellmodem.cc.o gpsfake.cc.o gpsgpsd_v3.cc.o gpsmeta.cc.o gpsserial_v3.cc.o \
@@ -964,7 +969,7 @@ PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o x
 	gpstracker.cc.o kis_gps.cc.o gpsnmea_v3.cc.o gpsubx_v1.cc.o gpssirf_v1.cc.o gpsframer_v1.cc.o gpsserial_v3.cc.o gpstcp_v2.cc.o \
 	gpsgpsd_v3.cc.o gpsfake.cc.o gpsweb.cc.o gpsmeta.cc.o gpscellmodem.cc.o \
 	packetchain.cc.o packet_filter.cc.o class_filter.cc.o \
-	trackedelement.cc.o trackedelement_workers.cc.o trackedcomponent.cc.o entrytracker.cc.o \
+	trackedelement.cc.o trackedelement_workers.cc.o regex_filter.cc.o trackedcomponent.cc.o entrytracker.cc.o \
 	trackedlocation.cc.o devicetracker_component.cc.o \
 	devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
 	devicetracker_view_workers_v2.cc.o \
@@ -1112,6 +1117,9 @@ $(TEST_UTIL_UTF8):	$(TEST_UTIL_UTF8_O)
 
 $(TEST_UTIL_REGEX):	$(TEST_UTIL_REGEX_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UTIL_REGEX) $(TEST_UTIL_REGEX_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_REGEX_FILTER):	$(TEST_REGEX_FILTER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_REGEX_FILTER) $(TEST_REGEX_FILTER_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_DHCP_NAME):	$(TEST_DHCP_NAME_O)
 	$(LD) $(LDFLAGS) -o $(TEST_DHCP_NAME) $(TEST_DHCP_NAME_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -2129,6 +2137,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_login_conf/*.o $(TEST_HTTPD_LOGIN_CONF)
 	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
 	@-rm -f test/util_regex/*.o $(TEST_UTIL_REGEX)
+	@-rm -f test/regex_filter/*.o $(TEST_REGEX_FILTER)
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
 	@-rm -f test/util_ipv4/*.o $(TEST_UTIL_IPV4)
 	@-rm -f test/util_case/*.o $(TEST_UTIL_CASE)

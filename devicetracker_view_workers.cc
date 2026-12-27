@@ -29,6 +29,7 @@
 
 #include "kis_mutex.h"
 #include "kismet_algorithm.h"
+#include "messagebus.h"
 
 void device_tracker_view_worker::set_matched_devices(std::shared_ptr<tracker_element_vector> devs) {
     kis_lock_guard<kis_mutex> lk(mutex);
@@ -42,123 +43,43 @@ bool device_tracker_view_function_worker::match_device(std::shared_ptr<kis_track
     return filter(device);
 }
 
-#if defined(HAVE_LIBPCRE1)
 device_tracker_view_regex_worker::pcre_filter::pcre_filter(const std::string& in_target,
-        const std::string& in_regex) {
+        const std::string& in_regex) :
+    target{kis_regex::checked_field(in_target)},
+    target_path{resolve_tracker_element_path(target)},
+    re{in_regex} { }
 
-    const char *compile_error, *study_error;
-    int err_offt;
-
-    target = in_target;
-    target_path = resolve_tracker_element_path(in_target);
-
-    re = pcre_compile(in_regex.c_str(), 0, &compile_error, &err_offt, NULL);
-
-    if (re == nullptr) {
-        const auto e = fmt::format("Could not parse PCRE Regex: {} at {}",
-                compile_error, err_offt);
-        throw std::runtime_error(e);
-    }
-
-    study = pcre_study(re, 0, &study_error);
-    if (study_error != nullptr) {
-        pcre_free(re);
-        
-        const auto e = fmt::format("Could not parse PCRE Regex, optimization failed: {}", study_error);
-        throw std::runtime_error(e);
-    }
-}
-
-device_tracker_view_regex_worker::pcre_filter::~pcre_filter() {
-    if (re != NULL)
-        pcre_free(re);
-    if (study != NULL)
-        pcre_free_study(study);
-}
-
-#elif defined(HAVE_LIBPCRE2)
-
-device_tracker_view_regex_worker::pcre_filter::pcre_filter(const std::string& in_target,
-        const std::string& in_regex) {
-
-    PCRE2_SIZE erroroffset;
-    int errornumber;
-
-    re = NULL;
-    match_data = NULL;
-
-    target = in_target;
-    target_path = resolve_tracker_element_path(in_target);
-
-    re = pcre2_compile((PCRE2_SPTR8) in_regex.c_str(),
-       PCRE2_ZERO_TERMINATED, 0, &errornumber, &erroroffset, NULL);
-
-    if (re == nullptr) {
-        PCRE2_UCHAR buffer[256];
-        pcre2_get_error_message(errornumber, buffer, sizeof(buffer));
-
-        const auto e = fmt::format("Could not parse PCRE regex: {} at {}",
-                (int) erroroffset, (char *) buffer);
-        throw std::runtime_error(e);
-    }
-
-	match_data = pcre2_match_data_create_from_pattern(re, NULL);
-}
-
-device_tracker_view_regex_worker::pcre_filter::~pcre_filter() {
-    if (match_data != nullptr)
-        pcre2_match_data_free(match_data);
-    if (re != nullptr)
-        pcre2_code_free(re);
-}
-
-#endif
-
-device_tracker_view_regex_worker::device_tracker_view_regex_worker(const std::vector<std::shared_ptr<device_tracker_view_regex_worker::pcre_filter>>& in_filter_vec) {
+device_tracker_view_regex_worker::device_tracker_view_regex_worker(const std::vector<std::shared_ptr<device_tracker_view_regex_worker::pcre_filter>>& in_filter_vec,
+        deadline_t deadline) :
+    ticker{deadline} {
 #if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
+    if (in_filter_vec.size() > kis_regex::max_filter_pairs)
+        throw kis_regex::regex_error(kis_regex::error_text::too_many_pairs);
     filter_vec = in_filter_vec;
 #else
-    throw std::runtime_error("Kismet was not compiled with PCRE support");
+    throw kis_regex::regex_error(kis_regex::error_text::no_pcre);
 #endif
 }
 
-device_tracker_view_regex_worker::device_tracker_view_regex_worker(nlohmann::json& json) {
+device_tracker_view_regex_worker::device_tracker_view_regex_worker(const nlohmann::json& json, deadline_t deadline) :
+    device_tracker_view_regex_worker(kis_regex::filter_pairs(json), deadline) { }
+
+device_tracker_view_regex_worker::device_tracker_view_regex_worker(const std::vector<std::pair<std::string, std::string>>& str_pcre_vec,
+        deadline_t deadline) :
+    ticker{deadline} {
 #if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
-    for (const auto& i : json) {
-        if (!i.is_array())
-            throw std::runtime_error("expected array of [field, regex] pairs for regex filter");
+    kis_regex::check_filter_pairs(str_pcre_vec);
 
-        if (i.size() != 2)
-            throw std::runtime_error("expected array of [field, regex] pairs for regex filter");
-
-        auto worker_filter = 
-            std::make_shared<device_tracker_view_regex_worker::pcre_filter>(i[0].get<std::string>(), i[1].get<std::string>());
-
-        filter_vec.push_back(worker_filter);
-    }
+    for (const auto& [field, regex] : str_pcre_vec)
+        filter_vec.push_back(std::make_shared<device_tracker_view_regex_worker::pcre_filter>(field, regex));
 #else
-    throw std::runtime_error("Kismet was not compiled with PCRE support");
-#endif
-}
-
-device_tracker_view_regex_worker::device_tracker_view_regex_worker(const std::vector<std::pair<std::string, std::string>>& str_pcre_vec) {
-#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
-    for (const auto& i : str_pcre_vec) {
-        auto field = std::get<0>(i);
-        auto regex = std::get<1>(i);
-
-        auto worker_filter = std::make_shared<device_tracker_view_regex_worker::pcre_filter>(field, regex);
-
-        filter_vec.push_back(worker_filter);
-    }
-#else
-    throw std::runtime_error("Kismet was not compiled with PCRE support");
+    throw kis_regex::regex_error(kis_regex::error_text::no_pcre);
 #endif
 }
 
 bool device_tracker_view_regex_worker::match_device(std::shared_ptr<kis_tracked_device_base> device) {
 #if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
-    bool matched = false;
+    ticker.tick();
 
     for (const auto& i : filter_vec) {
         auto fields = get_tracker_element_multi_path(i->target_path, device);
@@ -187,33 +108,31 @@ bool device_tracker_view_regex_worker::match_device(std::shared_ptr<kis_tracked_
                     break;
             }
 
-            int rc;
-
-#if defined(HAVE_LIBPCRE1)
-            int ovector[128];
-
-            rc = pcre_exec(i->re, i->study, val.c_str(), val.length(), 0, 0, ovector, 128);
-
-#else
-            rc = pcre2_match(i->re, (PCRE2_SPTR8) val.c_str(), val.length(), 
-                    0, 0, i->match_data, NULL);
-#endif
-
-            // Stop matching as soon as we find a hit
-            if (rc >= 0) {
-                matched = true;
-                break;
+            // Stop matching as soon as we find a hit; a device too expensive to match doesn't
+            switch (i->re.match(val, scratch)) {
+                case kis_regex::match_result::match:
+                    return true;
+                case kis_regex::match_result::limit:
+                    skipped++;
+                    return false;
+                case kis_regex::match_result::no_match:
+                    break;
             }
 
+            if (!ticker.end_match()) {
+                skipped++;
+                return false;
+            }
         }
-
-
-
-        if (matched)
-            return true;
     }
 #endif
     return false;
+}
+
+void device_tracker_view_regex_worker::report_skipped() const {
+    const auto n = kis_regex::device_skip_log().add(skipped);
+    if (n > 0)
+        _MSG_INFO("regex filter: {} devices skipped, too expensive to match", n);
 }
 
 device_tracker_view_stringmatch_worker::device_tracker_view_stringmatch_worker(const std::string& in_query,
