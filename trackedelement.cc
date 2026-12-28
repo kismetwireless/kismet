@@ -154,6 +154,13 @@ bool tracker_element_string::less_than(const tracker_element_string& rhs) const 
     return doj::alphanum_comp(value, rhs.value) < 0;
 }
 
+bool tracker_element_string_ptr::less_than(const tracker_element_string_ptr& rhs) const {
+    if (value == nullptr || rhs.value == nullptr)
+        return value == nullptr && rhs.value != nullptr;
+
+    return doj::alphanum_comp(*value, *rhs.value) < 0;
+}
+
 void tracker_element_uuid::coercive_set(const std::string& in_str) {
     uuid u(in_str);
 

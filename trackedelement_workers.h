@@ -111,6 +111,14 @@ public:
     size_t get_skipped() const { return skipped; }
     void report_skipped() const;
 
+    // Every filter's resolved field path
+    std::vector<std::vector<int>> target_paths() const {
+        auto r = std::vector<std::vector<int>>{};
+        for (const auto& f : filter_vec)
+            r.push_back(f->target_path);
+        return r;
+    }
+
 protected:
     std::vector<std::shared_ptr<tracker_element_regex_worker::pcre_filter>> filter_vec;
     kis_regex::match_scratch scratch;

@@ -105,6 +105,9 @@ static_assert(dot11_its::basic_type_ap == KIS_DEVICE_BASICTYPE_AP);
 static_assert(dot11_its::basic_type_client == KIS_DEVICE_BASICTYPE_CLIENT);
 static_assert(dot11_its::basic_type_wired == KIS_DEVICE_BASICTYPE_WIRED);
 static_assert(dot11_its::basic_type_peer == KIS_DEVICE_BASICTYPE_PEER);
+static_assert(dot11_adhoc_conflict::basic_type_ap == KIS_DEVICE_BASICTYPE_AP);
+static_assert(dot11_adhoc_conflict::basic_type_client == KIS_DEVICE_BASICTYPE_CLIENT);
+static_assert(dot11_adhoc_conflict::basic_type_peer == KIS_DEVICE_BASICTYPE_PEER);
 
 // static std::atomic<int> packetnum {0};
 
@@ -1656,6 +1659,7 @@ static void apply_dot11_channel(kis_tracked_device_base& dev, dot11_tracked_devi
         return true;
 
     dev->bitclear_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+    dot11->ibss_peer = false;
 
     if (!freq_applied)
         return true;
@@ -1670,6 +1674,36 @@ static void apply_dot11_channel(kis_tracked_device_base& dev, dot11_tracked_devi
         dot11->set_channel_memo(prev);
 
     return true;
+}
+
+// An advertised IBSS role: ad-hoc, until the device's own ESS beacons show it as an AP again
+// (restore_ap_role).  Caller holds the device.
+static void set_ibss_role(const std::shared_ptr<kis_tracked_device_base>& dev,
+        const std::shared_ptr<dot11_tracked_device>& dot11, const device_display_type& adhoc_type) {
+    if (!(dev->get_basic_type_set() & KIS_DEVICE_BASICTYPE_PEER))
+        dot11->ibss_peer = true;
+
+    dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+    dev->set_display_type(adhoc_type);
+    dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
+    dot11->update_randomized_mac(*dev);
+}
+
+// The BSSID's own ESS beacon or probe response after take_bss_role: undo the peer bit an IBSS
+// role added and show it as an AP again; the AP and ad-hoc history bits stay.  Caller holds the device.
+static void restore_ap_role(const std::shared_ptr<kis_tracked_device_base>& dev,
+        const std::shared_ptr<dot11_tracked_device>& dot11, const device_display_type& ap_type,
+        const device_display_type& adhoc_type) {
+    if (dot11->ibss_peer) {
+        dev->bitclear_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+        dot11->ibss_peer = false;
+    }
+
+    if (dev->get_display_type() == adhoc_type)
+        dev->set_display_type(ap_type);
+    else
+        // Don't override WDS AP flags
+        dev->set_display_type_ifnot(ap_type, (KIS_DEVICE_BASICTYPE_AP | KIS_DEVICE_BASICTYPE_PEER));
 }
 
 std::string kis_80211_phy::khz_to_channel(const double in_khz) {
@@ -2028,27 +2062,33 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 }
             }
 
-            // Detect if we're an adhoc bssid
+            const auto bssid_role = dot11_adhoc_conflict::advertised_role(
+                    dot11info->subtype == packet_sub_beacon ||
+                    dot11info->subtype == packet_sub_probe_resp,
+                    dot11info->ess, dot11info->ibss, bssid_sent);
+            const auto bssid_type = dot11_adhoc_conflict::frame_bss_type(bssid_role, dot11info->ibss);
+
+            // AP or ad-hoc, as the BSSID last advertised
             if (!bss_role) {
                 // Only named by the frame
-            } else if (dot11info->ibss) {
-                dot11info->bssid_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
-                dot11info->bssid_dev->set_display_type(d11phy->devtype_adhoc);
-                dot11info->bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
-                dot11info->bssid_dot11->update_randomized_mac(*dot11info->bssid_dev);
+            } else if (bssid_type == dot11_adhoc_conflict::bss_type::adhoc) {
+                set_ibss_role(dot11info->bssid_dev, dot11info->bssid_dot11, d11phy->devtype_adhoc);
+            } else if (bssid_type == dot11_adhoc_conflict::bss_type::keep) {
+                // The IBSS bit with no role, such as in (re)association frames
             } else if (take_bss_role(dot11info->bssid_dev, dot11info->bssid_dot11, in_pack,
                         bssid_sent, bssid_sent)) {
                 dot11info->bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
 
-                // Don't override WDS AP flags
-                dot11info->bssid_dev->set_display_type_ifnot(d11phy->devtype_ap, (KIS_DEVICE_BASICTYPE_AP | KIS_DEVICE_BASICTYPE_PEER));
+                if (bssid_type == dot11_adhoc_conflict::bss_type::ap)
+                    restore_ap_role(dot11info->bssid_dev, dot11info->bssid_dot11, d11phy->devtype_ap,
+                            d11phy->devtype_adhoc);
+                else
+                    // Don't override WDS AP flags, or the ad-hoc role the BSSID last advertised
+                    dot11info->bssid_dev->set_display_type_ifnot(d11phy->devtype_ap, (KIS_DEVICE_BASICTYPE_AP | KIS_DEVICE_BASICTYPE_PEER));
             }
 
             if (bss_role)
-                d11phy->note_adhoc_conflict_role(dot11info.get(), dot11_adhoc_conflict::advertised_role(
-                            dot11info->subtype == packet_sub_beacon ||
-                            dot11info->subtype == packet_sub_probe_resp,
-                            dot11info->ess, dot11info->ibss, bssid_sent));
+                d11phy->note_adhoc_conflict_role(dot11info.get(), bssid_role);
 
             // Do some maintenance on the bssid device if we're a beacon or other ssid-carrying
             // packet; the SSID alerts always run, but an OCB station only named as the BSSID
@@ -2143,15 +2183,22 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 apply_dot11_channel(*dot11info->source_dev, *dot11info->source_dot11, *in_pack,
                         no_element_channel, true, source_freq_changed);
 
+            // Not the BSSID, so only an IBSS beacon or probe response shows its role
+            const auto source_type = dot11_adhoc_conflict::frame_bss_type(
+                    dot11_adhoc_conflict::advertised_role(
+                        dot11info->subtype == packet_sub_beacon ||
+                        dot11info->subtype == packet_sub_probe_resp,
+                        dot11info->ess, dot11info->ibss, false),
+                    dot11info->ibss);
+
             if (dot11info->ocb) {
                 d11phy->handle_ocb_source(dot11info->source_dev, dot11info->source_dot11, in_pack,
                         dot11info.get(), UCD_UPDATE_DEFER_VIEWS);
-            } else if (dot11info->ibss) {
-                // If it's sending ibss-flagged packets it's got to be adoc
-                dot11info->source_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
-                dot11info->source_dev->set_display_type(d11phy->devtype_adhoc);
-                dot11info->source_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
-                dot11info->source_dot11->update_randomized_mac(*dot11info->source_dev);
+            } else if (source_type == dot11_adhoc_conflict::bss_type::adhoc) {
+                // An IBSS member advertising its network
+                set_ibss_role(dot11info->source_dev, dot11info->source_dot11, d11phy->devtype_adhoc);
+            } else if (source_type == dot11_adhoc_conflict::bss_type::keep) {
+                // The IBSS bit with no role, such as in (re)association frames
             } else if (take_bss_role(dot11info->source_dev, dot11info->source_dot11, in_pack,
                         true, true)) {
                 // If it's the source of a mgmt packet, it's got to be a wifi device of
@@ -2504,7 +2551,10 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
             if (bssid_named_only) {
                 // Only named by the frame
             } else if (dot11info->distrib == distrib_adhoc) {
-                // Otherwise, we're some sort of adhoc device
+                // Otherwise, we're some sort of adhoc device, until the BSSID's own ESS beacons
+                // say otherwise (restore_ap_role)
+                if (!(dot11info->bssid_dev->get_basic_type_set() & KIS_DEVICE_BASICTYPE_PEER))
+                    dot11info->bssid_dot11->ibss_peer = true;
                 dot11info->bssid_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
                 dot11info->bssid_dev->set_display_type(d11phy->devtype_adhoc);
             } else if (dot11info->distrib == distrib_inter) {
@@ -2617,6 +2667,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                             dot11info->source_dev->get_basic_type_set(), false) != dot11_its::ocb_bss_role::ignore) {
                     dot11info->source_dev->set_display_type_ifonly(d11phy->devtype_wds, KIS_DEVICE_BASICTYPE_PEER | KIS_DEVICE_BASICTYPE_DEVICE);
                     dot11info->source_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+                    dot11info->source_dot11->ibss_peer = false;
                 }
 
             } else if (dot11info->distrib == distrib_adhoc && dot11info->ibss) {
@@ -2689,6 +2740,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 if (dot11_its::ocb_bss_role_change(dot11info->dest_dot11->get_type_set(),
                             dot11info->dest_dev->get_basic_type_set(), false) != dot11_its::ocb_bss_role::ignore) {
                     dot11info->dest_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
+                    dot11info->dest_dot11->ibss_peer = false;
 
                     dot11info->dest_dev->set_display_type_ifonly(d11phy->devtype_wds, KIS_DEVICE_BASICTYPE_PEER | KIS_DEVICE_BASICTYPE_DEVICE);
                 }
@@ -2700,6 +2752,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                 // Otherwise, we're some sort of adhoc device; an OCB station receiving it keeps its type
                 if (dot11_its::ocb_bss_role_change(dot11info->dest_dot11->get_type_set(),
                             dot11info->dest_dev->get_basic_type_set(), false) != dot11_its::ocb_bss_role::ignore) {
+                    if (!(dot11info->dest_dev->get_basic_type_set() & KIS_DEVICE_BASICTYPE_PEER))
+                        dot11info->dest_dot11->ibss_peer = true;
                     dot11info->dest_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
                     dot11info->dest_dev->set_display_type(d11phy->devtype_adhoc);
                 }
@@ -2775,6 +2829,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                         true, true)) {
                 dot11info->transmit_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
                         KIS_DEVICE_BASICTYPE_PEER);
+                // The peer bit is the WDS role's now, and an ESS beacon keeps it
+                dot11info->transmit_dot11->ibss_peer = false;
                 dot11info->transmit_dev->set_display_type(d11phy->devtype_wds_ap);
             }
 
@@ -2828,6 +2884,7 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
                         false, false)) {
                 dot11info->receive_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP |
                         KIS_DEVICE_BASICTYPE_PEER);
+                dot11info->receive_dot11->ibss_peer = false;
                 dot11info->receive_dev->set_display_type(d11phy->devtype_wds_ap);
             }
 
@@ -3229,10 +3286,17 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
 
         uint64_t cryptset = 0;
 
+        // A scan report types only a device frames haven't; it is no evidence of a role change
+        const bool set_type = dot11_adhoc_conflict::scan_may_set_type(bssid_dev->get_basic_type_set());
+
         if (!capabilities_j.is_null()) {
             auto capabilities = capabilities_j.get<std::string>();
 
-            if (capabilities.find("IBSS") != std::string::npos) {
+            if (!set_type) {
+                // Typed already
+            } else if (capabilities.find("IBSS") != std::string::npos) {
+                // Untyped, so the peer bit is the report's, and the BSSID's own beacons undo it
+                bssid_dot11->ibss_peer = true;
                 bssid_dev->bitset_basic_type_set(KIS_DEVICE_BASICTYPE_PEER);
                 bssid_dev->set_display_type(d11phy->devtype_adhoc);
                 bssid_dot11->bitset_type_set(DOT11_DEVICE_TYPE_ADHOC);
@@ -3272,7 +3336,7 @@ int kis_80211_phy::packet_dot11_scan_json_classifier(CHAINCALL_PARMS) {
                     cryptset |= dot11_crypt_general_wep | dot11_crypt_group_wep104 | dot11_crypt_pairwise_wep104;
             }
 
-        } else {
+        } else if (set_type) {
             bssid_dev->bitset_basic_type_radio(KIS_DEVICE_BASICTYPE_AP);
             bssid_dev->set_display_type(d11phy->devtype_ap);
         }

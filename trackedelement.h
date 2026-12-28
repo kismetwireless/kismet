@@ -711,6 +711,26 @@ public:
                     e->get_type_as_string(), get_type_as_string()));
     }
 
+    // Interned strings sort by their text, as tracker_element_string does, not by pointer; a
+    // null string sorts first
+    bool less_than(const tracker_element_string_ptr& rhs) const;
+
+    bool less_than(const std::shared_ptr<tracker_element>& rhs) const {
+        if (get_type() != rhs->get_type())
+            throw std::runtime_error(fmt::format("Attempted to compare two non-equal field types, "
+                        "{} < {}", get_type_as_string(), rhs->get_type_as_string()));
+
+        return less_than(*static_cast<const tracker_element_string_ptr *>(rhs.get()));
+    }
+
+    bool operator<(const tracker_element_string_ptr& rhs) const {
+        return less_than(rhs);
+    }
+
+    bool operator<(const std::shared_ptr<tracker_element>& rhs) const {
+        return less_than(rhs);
+    }
+
     size_t length() {
         if (value == nullptr)
             return 0;
