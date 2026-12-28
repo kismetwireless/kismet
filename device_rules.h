@@ -48,7 +48,8 @@
 // checked on a timer against devices changed since the last pass, and rules marked
 // 'live' are also checked as packets update a device.
 
-// Rule results on a device; only present on devices that match a rule
+// Rule results on a device; only present on devices that match a rule or whose regex tests
+// live passes hold off
 class device_rule_state : public tracker_component {
 public:
     device_rule_state() :
@@ -97,6 +98,9 @@ public:
     // Rule set the hits are for, and which of its rules matched
     uint32_t gen = 0;
     std::vector<uint8_t> hits;
+
+    // Set when a live pass took the device over its regex time
+    devicerules::regex_hold regex_hold;
 
 protected:
     virtual void register_fields() override {
@@ -181,6 +185,8 @@ public:
         std::string jit_error;
 
         std::vector<uint8_t> live_want;
+        // Live rules without a regex test: a held live pass keeps the last result of the others
+        std::vector<uint8_t> live_held_want;
         bool any_live;
 
         // Rules using 'now', the only ones a device that hasn't changed can start or stop
@@ -335,6 +341,17 @@ protected:
     kis_mutex bl_stats_mutex;
     std::map<std::string, baseline_stats> bl_stats;
 
+    // Devices whose live regex hold started, oldest first, for the timer pass to check once the
+    // hold ends so a device that went quiet doesn't keep a rule state that only held it.  Each
+    // start costs a packet thread the 50 ms regex ceiling, which bounds the queue.  Taken under
+    // a device lock (device -> hold_mutex); never take a device lock under it.
+    struct held_device {
+        std::weak_ptr<kis_tracked_device_base> dev;
+        devicerules::regex_hold::clock::time_point until;
+    };
+    kis_mutex hold_mutex;
+    std::deque<held_device> held_devices;
+
     // Seconds between passes, and between checks of unchanged devices for rules using
     // 'now' without their own 'recheck' (0 never)
     unsigned int pass_interval;
@@ -384,11 +401,15 @@ protected:
         std::shared_ptr<kis_tracked_device_base> device;
     };
 
+    enum class eval_pass : uint8_t { other, live };
+
     // Evaluate one locked device, queueing view and alert changes for after it's unlocked.
-    // Baseline filters wanted this time queue their hits in bl_hits.
+    // Baseline filters wanted this time queue their hits in bl_hits.  Live passes hold off a
+    // device's regex tests after it goes over its regex time (devicerules::regex_hold).
     void eval_device(active_set& as, devicerules::eval_ctx& ctx, const std::shared_ptr<kis_tracked_device_base>& dev,
             const uint8_t *want, std::vector<uint8_t>& out, std::vector<uint8_t>& prev,
-            std::vector<pending_change>& changes, std::vector<baseline_hit> *bl_hits = nullptr);
+            std::vector<pending_change>& changes, std::vector<baseline_hit> *bl_hits = nullptr,
+            eval_pass kind = eval_pass::other);
 
     // Apply a pass's baseline filter hits: removes first, at most baseline_max_changes per
     // filter, with the tag writes batched

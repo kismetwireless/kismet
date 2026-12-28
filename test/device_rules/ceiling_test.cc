@@ -4,7 +4,8 @@
  * eval_all does), VM and JIT backends, for
  * every rule, the first-match search and sort keys (a regex key taken before the time ran out
  * is missing too), and stops soon after the ceiling; the next device starts over and matches.
- * Without PCRE2, 'matches' is refused.  Synthetic values only.
+ * Live passes hold off a device's regex tests for 60 s after it goes over, keeping its regex
+ * rules' last result (regex_hold, on a fake clock).  Without PCRE2, 'matches' is refused.  Synthetic values only.
  *
  *   make test/device_rules/ceiling_test && test/device_rules/ceiling_test
  */
@@ -264,6 +265,134 @@ static void check_backend(const ruleset& rs, eval_ctx& ctx, test_env& e, backend
     e.name = nullptr;
 }
 
+using hold_clock = regex_hold::clock;
+
+/* The wanted rules, the others 0, through one backend */
+static std::vector<uint8_t> eval_wanted(const ruleset& rs, eval_ctx& ctx, backend b, const std::vector<uint8_t>& want) {
+    std::vector<uint8_t> out(rs.size(), 0);
+
+    if (b == backend::tree) {
+        for (size_t r = 0; r < rs.size(); r++)
+            out[r] = want[r] && rs.eval_tree(ctx, r);
+    } else {
+        rs.eval_all(ctx, want.data(), out.data());
+    }
+
+    return out;
+}
+
+/* One live pass as device_rules::eval_device runs it, every rule live: a held device starts over
+ * its regex time and only its rules without a regex test are evaluated, the others keep their
+ * last result (prev); one that goes over in a pass that wasn't held starts the hold */
+static std::vector<uint8_t> live_pass(const ruleset& rs, eval_ctx& ctx, backend b, regex_hold& hold,
+        hold_clock::time_point now, const std::vector<uint8_t>& prev) {
+    const bool held = hold.started() && hold.held(now);
+
+    std::vector<uint8_t> want(rs.size(), 1);
+    if (held)
+        for (size_t r = 0; r < rs.size(); r++)
+            want[r] = !rs.compiled[r].regex;
+
+    ctx.next_device(0, held);
+    auto out = eval_wanted(rs, ctx, b, want);
+    for (size_t r = 0; r < rs.size(); r++)
+        if (!want[r])
+            out[r] = prev[r];
+
+    if (!held && ctx.over)
+        hold.start(now);
+    return out;
+}
+
+/* A timer pass, which never reads the hold */
+static std::vector<uint8_t> timer_pass(const ruleset& rs, eval_ctx& ctx, backend b) {
+    ctx.next_device(0);
+    return eval_rules(rs, ctx, b);
+}
+
+/* Live passes on a fake clock: after a device goes over, live passes run none of its regex tests
+ * (no new over count) for regex_hold::hold_time and its regex rules keep their last result, so
+ * live and timer passes interleaved during the hold don't flap; a held pass doesn't extend the
+ * hold, the rule without a regex test is still evaluated, other devices aren't held, and the
+ * regex rules are evaluated again once the hold is over */
+static void check_live_hold(const ruleset& rs, eval_ctx& ctx, test_env& e, backend b) {
+    const std::string costly = std::string(30, 'a') + "!";
+    const std::string quick = "aa";
+    const hold_clock::time_point t0{std::chrono::hours{1}};
+    const auto hold_time = regex_hold::hold_time;
+    const std::vector<uint8_t> none(rs.size(), 0);
+    regex_hold hold, other;
+
+    CHECK(!hold.started() && !hold.held(t0));
+    ctx.over_count = 0;
+
+    /* The pass that goes over reads the regex rules as missed and starts the hold */
+    e.name = &costly;
+    auto hit = live_pass(rs, ctx, b, hold, t0, none);
+    CHECK(!regex_hit(hit) && hit[cheap_rule]);
+    CHECK(ctx.over && ctx.over_count == 1);
+    CHECK(hold.started() && hold.held(t0));
+
+    /* Held: no regex test runs, so the costly device is quick and isn't counted again */
+    const auto t_cpu = thread_cpu();
+    hit = live_pass(rs, ctx, b, hold, t0 + std::chrono::seconds{1}, hit);
+    const auto held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(thread_cpu() - t_cpu).count();
+    printf("%s: held costly device %s, %s the rule without one, after %lld ms CPU\n",
+            backend_name(b), regex_hit(hit) ? "matched a regex rule" : "matched no regex rule",
+            hit[cheap_rule] ? "matched" : "missed", (long long) held_ms);
+    CHECK(!regex_hit(hit) && hit[cheap_rule]);
+    CHECK(ctx.over && ctx.over_count == 1);
+    CHECK(held_ms < 20);
+
+    /* A timer pass on a name the regex rules match; held live passes after it keep that result,
+     * whatever the name, and still evaluate the rule without a regex test */
+    e.name = &quick;
+    hit = timer_pass(rs, ctx, b);
+    CHECK(hit[0] && hit[costly_rules - 1] && !hit[not_rule] && !hit[cheap_rule]);
+    const auto timer_hit = hit;
+    for (int i = 0; i < 4; i++) {
+        e.name = (i & 1) ? &costly : &quick;
+        hit = live_pass(rs, ctx, b, hold, t0 + hold_time / 2 + std::chrono::seconds{i}, hit);
+        for (size_t r = 0; r <= not_rule; r++)
+            CHECK(hit[r] == timer_hit[r]);
+        CHECK(hit[cheap_rule] == ((i & 1) != 0));
+    }
+    CHECK(ctx.over_count == 1);
+
+    /* A timer pass that goes over: the held live passes keep its misses */
+    e.name = &costly;
+    hit = timer_pass(rs, ctx, b);
+    CHECK(!regex_hit(hit) && hit[cheap_rule] && ctx.over_count == 2);
+    e.name = &quick;
+    hit = live_pass(rs, ctx, b, hold, t0 + hold_time / 2 + std::chrono::seconds{10}, hit);
+    CHECK(!regex_hit(hit) && !hit[cheap_rule]);
+
+    /* Another device isn't held */
+    hit = live_pass(rs, ctx, b, other, t0 + std::chrono::seconds{1}, none);
+    CHECK(hit[0] && hit[costly_rules - 1] && !hit[not_rule] && !other.started());
+
+    /* Still held just before the hold ends, which the held passes didn't extend */
+    e.name = &costly;
+    hit = live_pass(rs, ctx, b, hold, t0 + hold_time - std::chrono::milliseconds{1}, none);
+    CHECK(!regex_hit(hit) && hit[cheap_rule] && ctx.over_count == 2);
+
+    /* Evaluated again at hold_time; a device that keeps under the ceiling isn't held again */
+    e.name = &quick;
+    hit = live_pass(rs, ctx, b, hold, t0 + hold_time, hit);
+    CHECK(hit[0] && hit[costly_rules - 1] && !hit[not_rule] && !ctx.over);
+    CHECK(!hold.held(t0 + hold_time));
+
+    /* Over again: a new hold from that pass */
+    const auto t1 = t0 + hold_time + std::chrono::seconds{1};
+    e.name = &costly;
+    hit = live_pass(rs, ctx, b, hold, t1, hit);
+    CHECK(!regex_hit(hit) && hit[cheap_rule] && ctx.over_count == 3);
+    CHECK(hold.held(t1 + hold_time - std::chrono::milliseconds{1}) && !hold.held(t1 + hold_time));
+
+    ctx.over_count = 0;
+    e.name = nullptr;
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
@@ -288,11 +417,14 @@ int main() {
 
     check_backend(rs_vm, ctx_vm, e_vm, backend::tree);
     check_backend(rs_vm, ctx_vm, e_vm, backend::vm);
+    check_live_hold(rs_vm, ctx_vm, e_vm, backend::tree);
+    check_live_hold(rs_vm, ctx_vm, e_vm, backend::vm);
 
     std::string jerr;
     if (rs_jit.jit(jerr)) {
         ctx_jit.bind(&rs_jit, &e_jit);
         check_backend(rs_jit, ctx_jit, e_jit, backend::jit);
+        check_live_hold(rs_jit, ctx_jit, e_jit, backend::jit);
     } else {
         printf("no JIT here (%s); checked the tree and VM only\n", jerr.c_str());
     }

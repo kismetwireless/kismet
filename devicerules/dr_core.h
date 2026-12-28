@@ -28,6 +28,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -454,6 +455,32 @@ struct mpred_ent {
 
 class ruleset;
 
+// A device that went over its regex time in a live (per-packet) pass: live passes run none of
+// its regex tests for hold_time and keep its regex rules' last result, then try them again.  A
+// held pass doesn't extend the hold.
+class regex_hold {
+public:
+    using clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds hold_time{60};
+
+    bool started() const noexcept {
+        return set;
+    }
+
+    bool held(clock::time_point now) const noexcept {
+        return set && now - since < hold_time;
+    }
+
+    void start(clock::time_point now) noexcept {
+        since = now;
+        set = true;
+    }
+
+private:
+    clock::time_point since{};
+    bool set = false;
+};
+
 // Per-thread evaluation state; one per evaluating thread
 struct eval_ctx {
     const ruleset *rs;
@@ -485,8 +512,9 @@ struct eval_ctx {
 
     void bind(const ruleset *in_rs, env *in_e);
 
-    // Start a new device; previous loads are dropped
-    void next_device(int64_t in_now) {
+    // Start a new device; previous loads are dropped.  A held device starts over its regex
+    // time, without counting in over_count.
+    void next_device(int64_t in_now, bool regex_held = false) {
         now = in_now;
         if (++gen == 0) {
             for (auto& c : cache)
@@ -498,7 +526,7 @@ struct eval_ctx {
             e->now = in_now;
         }
         budget.start();
-        over = false;
+        over = regex_held;
     }
 
     // The device's regex time; once over it the device's regex tests stop and no rule or sort

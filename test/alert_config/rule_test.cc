@@ -800,7 +800,7 @@ int main(int argc, char *argv[]) {
     const auto shipped_spoof = shipped_lines(file_spoof, spoof);
     const auto shipped_canary = shipped_lines(file_canary, canary);
 
-    CHECK(!regex_valid("(") && regex_valid("(?i:foobar)"));
+    CHECK(!kis_regex::pattern_valid("(") && kis_regex::pattern_valid("(?i:foobar)"));
 
     test_shipped_file(spoof, file_spoof, shipped_spoof);
     test_shipped_file(canary, file_canary, shipped_canary);

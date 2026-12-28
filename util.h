@@ -691,14 +691,6 @@ void string_vector_inline_filter(D& destination, S *filter,
     return string_vector_inline_filter<D, S>(&destination, filter, match_fn);
 }
 
-// an inefficient regex compare that has to compile the regex each time; only call from
-// queries that aren't high load
-bool regex_string_compare(const std::string& restr, const std::string& content);
-
-// The regex compiles (and, with PCRE1, studies) as regex_string_compare compiles it; always
-// true in a build without PCRE, where nothing is compiled or matched
-bool regex_valid(const std::string& restr);
-
 template <typename E>
 constexpr auto to_underlying(E e) noexcept {
     return static_cast<std::underlying_type_t<E>>(e);
