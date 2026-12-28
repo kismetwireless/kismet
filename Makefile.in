@@ -436,6 +436,11 @@ TEST_UUID = test/uuid/uuid_test
 TEST_UUID_O = \
 	test/uuid/uuid_test.cc.o uuid.cc.o
 
+# Time UUIDs from many threads at once: distinct and time ordered; built on request
+TEST_UUID_CLOCK = test/uuid/clock_test
+TEST_UUID_CLOCK_O = \
+	test/uuid/clock_test.cc.o uuid.cc.o
+
 # Source UUIDs from capture tools: refused when malformed or all zero; built on request
 TEST_EXTERNAL_UUID = test/external_uuid/reported_uuid_test
 TEST_EXTERNAL_UUID_O = \
@@ -1194,6 +1199,9 @@ $(TEST_MAC_FILTER_REQUEST):	$(TEST_MAC_FILTER_REQUEST_O)
 
 $(TEST_UUID):	$(TEST_UUID_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UUID) $(TEST_UUID_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_UUID_CLOCK):	$(TEST_UUID_CLOCK_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UUID_CLOCK) $(TEST_UUID_CLOCK_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_EXTERNAL_UUID):	$(TEST_EXTERNAL_UUID_O)
 	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_UUID) $(TEST_EXTERNAL_UUID_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -2178,7 +2186,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/httpd_route/*.o $(TEST_HTTPD_ROUTE) $(TEST_HTTPD_ROUTE_FUZZ)
 	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
 	@-rm -f test/mac_filter_request/*.o $(TEST_MAC_FILTER_REQUEST)
-	@-rm -f test/uuid/*.o $(TEST_UUID)
+	@-rm -f test/uuid/*.o $(TEST_UUID) $(TEST_UUID_CLOCK)
 	@-rm -f test/external_uuid/*.o $(TEST_EXTERNAL_UUID)
 	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
 		$(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_INCLUDE)

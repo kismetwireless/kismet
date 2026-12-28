@@ -53,6 +53,11 @@ void valid() {
     uuid gen;
     gen.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
     check(kis_external_uuid::usable(gen), "valid: generated time uuid usable");
+
+    // What the server makes for a source with no UUID of its own
+    uuid rgen;
+    rgen.generate_random_time_uuid();
+    check(kis_external_uuid::usable(rgen), "valid: generated random-node time uuid usable");
 }
 
 void missing() {
