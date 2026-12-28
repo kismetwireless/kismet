@@ -1,5 +1,5 @@
-/* Tests for str_lower and str_upper on bytes >= 0x80, and for the regex compile error
- * text from regex_string_compare.
+/* Tests for str_lower and str_upper on bytes >= 0x80, and for matching and the compile error
+ * text of kis_regex::bounded_regex, which replaced util's regex_string_compare.
  *
  *   make test/util_case/case_regex_test && test/util_case/case_regex_test
  */
@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "regex_filter.h"
 #include "util.h"
 
 // Calls to tolower/toupper with an argument outside EOF and 0..255 (ctype_probe.cc)
@@ -51,37 +52,27 @@ static void test_case_high_bytes() {
 }
 
 #if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
-static std::string regex_error(const std::string& re) {
+static std::string compile_error(const std::string& re) {
     try {
-        regex_string_compare(re, "x");
-    } catch (const std::runtime_error& e) {
+        kis_regex::bounded_regex r{re};
+    } catch (const kis_regex::regex_error& e) {
         return e.what();
     }
 
     return "";
 }
 
-static bool ends_with(const std::string& s, const std::string& tail) {
-    return s.length() >= tail.length() && s.compare(s.length() - tail.length(), tail.length(), tail) == 0;
-}
-
 static void test_regex_error() {
-    const std::string prefix = "could not parse PCRE regex: ";
+    kis_regex::match_scratch scratch;
+    const kis_regex::bounded_regex re{"^a.c$"};
 
-    CHECK(regex_string_compare("^a.c$", "abc"));
-    CHECK(!regex_string_compare("^a.c$", "abd"));
+    CHECK(re.match("abc", scratch) == kis_regex::match_result::match);
+    CHECK(re.match("abd", scratch) == kis_regex::match_result::no_match);
 
-    // The library's message first, then the offset of the error in the pattern
-    const auto e = regex_error("(abc");
-    CHECK(e.compare(0, prefix.length(), prefix) == 0);
-    CHECK(ends_with(e, " at 4"));
-    CHECK(e.length() > prefix.length() + 5);
-    CHECK(e.find_first_not_of("0123456789", prefix.length()) == prefix.length());
-
-#if defined(HAVE_LIBPCRE2)
-    CHECK(e == prefix + "missing closing parenthesis at 4");
-    CHECK(regex_error("[z-a]") == prefix + "range out of order in character class at 3");
-#endif
+    // Fixed text that never repeats the pattern or the library's message
+    CHECK(compile_error("(abc") == kis_regex::error_text::invalid);
+    CHECK(compile_error("[z-a]") == kis_regex::error_text::invalid);
+    CHECK(compile_error("(?i:foobar)").empty());
 }
 #endif
 

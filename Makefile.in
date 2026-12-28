@@ -360,10 +360,10 @@ TEST_UTIL_IPV4 = test/util_ipv4/ipv4_text_test
 TEST_UTIL_IPV4_O = \
 	test/util_ipv4/ipv4_text_test.cc.o util.cc.o
 
-# Case conversion of bytes >= 0x80 and regex error text tests; built on request
+# Case conversion of bytes >= 0x80 and bounded regex error text tests; built on request
 TEST_UTIL_CASE = test/util_case/case_regex_test
 TEST_UTIL_CASE_O = \
-	test/util_case/case_regex_test.cc.o test/util_case/ctype_probe.cc.o util.cc.o
+	test/util_case/case_regex_test.cc.o test/util_case/ctype_probe.cc.o util.cc.o regex_filter.cc.o
 
 # Packet thread count from kismet.packets.threads tests; built on request
 TEST_PACKET_THREADS = test/packet_threads/threads_test

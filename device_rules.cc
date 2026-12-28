@@ -1164,6 +1164,7 @@ device_rules::device_rules() :
     query_mutex.set_name("device_rules_query");
     count_mutex.set_name("device_rules_count");
     bl_stats_mutex.set_name("device_rules_baseline_stats");
+    hold_mutex.set_name("device_rules_hold");
 
     devicetracker = Globalreg::fetch_mandatory_global_as<device_tracker>();
     entrytracker = Globalreg::fetch_mandatory_global_as<entry_tracker>();
@@ -1379,6 +1380,7 @@ std::shared_ptr<device_rules::active_set> device_rules::finish_set(std::unique_p
 
     size_t n = as->rs->size();
     as->live_want.assign(n, 0);
+    as->live_held_want.assign(n, 0);
     as->now_want.assign(n, 0);
     as->rule_want.assign(n, 0);
     as->any_baseline = false;
@@ -1409,6 +1411,7 @@ std::shared_ptr<device_rules::active_set> device_rules::finish_set(std::unique_p
         as->tag_count = tag_index.size();
         if (rd.live) {
             as->live_want[i] = 1;
+            as->live_held_want[i] = !as->rs->compiled[i].regex;
             as->any_live = true;
         }
         if (rd.uses_now)
@@ -2050,10 +2053,13 @@ void device_rules::install_set(std::shared_ptr<active_set> as) {
 void device_rules::eval_device(active_set& as, devicerules::eval_ctx& ctx,
         const std::shared_ptr<kis_tracked_device_base>& dev, const uint8_t *want,
         std::vector<uint8_t>& out, std::vector<uint8_t>& prev, std::vector<pending_change>& changes,
-        std::vector<baseline_hit> *bl_hits) {
+        std::vector<baseline_hit> *bl_hits, eval_pass kind) {
 
     if (dev->get_removed())
         return;
+
+    using hold_clock = devicerules::regex_hold::clock;
+    const bool live = kind == eval_pass::live;
 
     const size_t n = as.rs->size();
     out.resize(n);
@@ -2069,12 +2075,34 @@ void device_rules::eval_device(active_set& as, devicerules::eval_ctx& ctx,
         days->set(mark_day(days->get(), dev->get_last_time() / 86400));
     }
 
+    auto state = dev->get_sub_as<device_rule_state>(rule_state_id);
+
+    const bool held = live && state != nullptr && state->regex_hold.started() &&
+        state->regex_hold.held(hold_clock::now());
+
+    // Held, the regex rules keep their last result; only timer passes change them
+    if (held)
+        want = as.live_held_want.data();
+
     auto env = static_cast<kismet_env *>(ctx.e);
     env->root = dev.get();
-    ctx.next_device(Globalreg::globalreg->last_tv_sec);
+    ctx.next_device(Globalreg::globalreg->last_tv_sec, held);
     as.rs->eval_all(ctx, want, out.data());
     env->reset();
     env->root = nullptr;
+
+    if (live && !held && ctx.over) {
+        if (state == nullptr) {
+            state = entrytracker->get_shared_instance_as<device_rule_state>(rule_state_id);
+            dev->insert(state);
+        }
+        const auto now = hold_clock::now();
+        state->regex_hold.start(now);
+
+        kis_lock_guard<kis_mutex> lk(hold_mutex, "device_rules eval_device");
+        held_devices.push_back(held_device{dev, now + devicerules::regex_hold::hold_time});
+    }
+
     note_over(ctx);
 
     // Baseline filters act on the baseline tag, never on the device's rule state
@@ -2116,8 +2144,6 @@ void device_rules::eval_device(active_set& as, devicerules::eval_ctx& ctx,
             out[r] = 0;
         }
     }
-
-    auto state = dev->get_sub_as<device_rule_state>(rule_state_id);
 
     if (state != nullptr) {
         if (state->gen == as.gen && state->hits.size() == n) {
@@ -2166,7 +2192,10 @@ void device_rules::eval_device(active_set& as, devicerules::eval_ctx& ctx,
     if (state == nullptr && !any)
         return;
 
-    if (state != nullptr && state->gen == as.gen && out == prev)
+    // A state that matches nothing stays only while it holds off the device's regex tests
+    const bool hold_only = !any && state->regex_hold.started() && state->regex_hold.held(hold_clock::now());
+
+    if (state != nullptr && state->gen == as.gen && out == prev && (any || hold_only))
         return;
 
     // After a reload a matching device joins its rule's view even when the rule
@@ -2208,7 +2237,7 @@ void device_rules::eval_device(active_set& as, devicerules::eval_ctx& ctx,
         }
     }
 
-    if (!any) {
+    if (!any && !hold_only) {
         dev->erase(state);
         return;
     }
@@ -2500,6 +2529,18 @@ void device_rules::timer_pass() {
     changed.clear();
     devicetracker->take_modified(changed);
 
+    // Devices whose regex hold has ended are checked as changed ones, which drops a rule state
+    // that only held them
+    {
+        const auto hold_now = devicerules::regex_hold::clock::now();
+        kis_lock_guard<kis_mutex> lk(hold_mutex, "device_rules timer_pass");
+        while (!held_devices.empty() && held_devices.front().until <= hold_now) {
+            if (auto d = held_devices.front().dev.lock())
+                changed.push_back(std::move(d));
+            held_devices.pop_front();
+        }
+    }
+
     auto as = get_current();
     if (as == nullptr || as->rs->size() == 0) {
         changed.clear();
@@ -2628,7 +2669,8 @@ int device_rules::packet_hook(const std::shared_ptr<kis_packet>& in_pack) {
         if (d.second == nullptr)
             continue;
         kis_device_lock dlk(d.second, false);
-        eval_device(*as, lc.ctx, d.second, as->live_want.data(), lc.out, lc.prev, lc.changes);
+        eval_device(*as, lc.ctx, d.second, as->live_want.data(), lc.out, lc.prev, lc.changes,
+                nullptr, eval_pass::live);
     }
 
     apply_changes(lc.changes);
