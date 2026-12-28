@@ -139,6 +139,9 @@ public:
         time_hi = ((clock_mid >> 16) & 0x0FFF) | 0x1000;
         uint8_t node_b[8] = {0};
         get_random_bytes(node_b, 6);
+        // RFC 4122 4.5: set the multicast bit (LSB of the first printed node octet, the low byte
+        // of node) so a random node never matches a real interface MAC
+        node_b[0] |= 0x01;
         node = kismet::load_le<uint64_t>(node_b);
         error = 0;
         hash = gen_hash();
