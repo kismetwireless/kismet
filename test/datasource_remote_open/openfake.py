@@ -21,6 +21,8 @@ Behaviour, from the environment:
                        seqno field; the frame header names the request), v2chan (v2 report with
                        an unprintable capture interface), v2garbage (v2 report that isn't
                        protobuf); the v2 ones need a server built with protobuf
+  OF_UUID_TEXT=text    without --uuid: the UUID sent in NEWSOURCE (remote) and OPENREPORT, as
+                       sent, so it can be malformed or all zero
   OF_RETRY=N           remote: connect again 1 s after the connection ends, up to N times
   OF_LOG=file          one line per event: "<time> <pid> <event>"; "open seq N" for each OPENREQ
   OF_MAX_S=300         exit after this long whatever happens
@@ -132,8 +134,9 @@ class Peer:
 
     def open_report(self, seqno, hw):
         rep = {1: seqno, 2: DLT_IEEE802_11, 3: 'fake0', 7: hw, 9: 'openfake opened', 10: 'openfake-1'}
-        if self.uuid:
-            rep[8] = self.uuid
+        u = self.uuid or env('UUID_TEXT')
+        if u:
+            rep[8] = u
         self.send(OPENREPORT, 1, seqno, rep)
         log('opened seq %d hw %s' % (seqno, hw))
 
@@ -316,8 +319,9 @@ def remote_once(target, userpass, definition, stype, uuid):
     peer = Peer(write, uuid)
     log('remote start %s' % ('ws' if userpass else 'tcp'))
     ns = {1: definition, 2: stype}
-    if uuid:
-        ns[3] = uuid
+    u = uuid or env('UUID_TEXT')
+    if u:
+        ns[3] = u
     peer.send(NEWSOURCE, 0, None, ns)
     try:
         run(peer, recv)

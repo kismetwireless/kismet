@@ -1235,6 +1235,9 @@ protected:
     bool settle_provisional_uuid(const std::optional<uuid>& in_reported, uint32_t in_seqno,
             kis_unique_lock<kis_mutex>& lock);
 
+    // An OPENREPORT UUID that wasn't used, with the reason from kis_external_uuid; without ext_mutex
+    void log_bad_reported_uuid(const std::string& in_problem);
+
     // common send functions that pick based on protocol version and compile time options
     virtual unsigned int send_configure_channel(const std::string& in_channel, unsigned int in_transaction,
             configure_callback_t in_cb);

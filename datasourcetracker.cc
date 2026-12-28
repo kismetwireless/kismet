@@ -44,6 +44,7 @@
 #include "kis_databaselogfile.h"
 #include "kis_external_frame.h"
 #include "kis_external_policy.h"
+#include "kis_external_uuid.h"
 #include "kis_httpd_registry.h"
 #include "kis_mutex.h"
 #include "messagebus.h"
@@ -2377,8 +2378,12 @@ namespace {
 }
 
 std::shared_ptr<kis_datasource> datasource_tracker::open_remote_datasource(dst_incoming_remote *incoming,
-        const std::string& in_type, const std::string& in_definition, const uuid& in_uuid,
+        const std::string& in_type, const std::string& in_definition, const uuid& in_announced_uuid,
         bool connect_tcp) {
+
+    // An all-zero UUID counts as none announced, as a malformed one does; the open report
+    // then logs it, and the source gets a UUID of its own
+    const uuid in_uuid = kis_external_uuid::usable(in_announced_uuid) ? in_announced_uuid : uuid{};
 
     shared_datasource merge_target_device;
 

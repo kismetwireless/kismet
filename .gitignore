@@ -72,6 +72,7 @@ test/httpd_route/route_fuzz
 test/httpd_endpoint/endpoint_init_test
 test/mac_filter_request/request_test
 test/uuid/uuid_test
+test/external_uuid/reported_uuid_test
 test/config_names/names_test
 test/config_names/config_test
 test/config_names/golden_test
