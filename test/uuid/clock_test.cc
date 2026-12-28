@@ -69,12 +69,18 @@ void run(node_kind kind, const std::string& label) {
         t.join();
 
     std::unordered_set<uuid> seen;
-    size_t dups = 0, bad = 0, unordered = 0;
+    size_t dups = 0, bad = 0, unordered = 0, unicast = 0;
 
     for (const auto& v : out) {
         for (size_t i = 0; i < v.size(); i++) {
             if (!seen.insert(v[i]).second)
                 dups++;
+
+            // RFC 4122 4.5: a random node sets the multicast bit, the LSB of the first printed
+            // node octet, so it can never equal a real interface MAC
+            if (kind == node_kind::random &&
+                    (std::stoul(v[i].uuid_to_string().substr(24, 2), nullptr, 16) & 0x01) == 0)
+                unicast++;
 
             if (v[i].error || (v[i].time_hi & 0xF000) != 0x1000 || (v[i].clock_seq & 0xC000) != 0x8000)
                 bad++;
@@ -84,12 +90,17 @@ void run(node_kind kind, const std::string& label) {
         }
     }
 
-    printf("%s: %u generated, %zu duplicates, %zu malformed, %zu out of order\n", label.c_str(),
+    printf("%s: %u generated, %zu duplicates, %zu malformed, %zu out of order", label.c_str(),
             num_threads * per_thread, dups, bad, unordered);
+    if (kind == node_kind::random)
+        printf(", %zu without the multicast bit", unicast);
+    printf("\n");
 
     check(dups == 0, label + ": no duplicates");
     check(bad == 0, label + ": version 1, RFC 4122 variant");
     check(unordered == 0, label + ": time ordered per thread");
+    if (kind == node_kind::random)
+        check(unicast == 0, label + ": multicast bit set in the node");
 }
 
 }
