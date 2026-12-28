@@ -23,10 +23,12 @@
 
 #include <array>
 #include <compare>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <sstream>
+#include <thread>
 #include <tuple>
 #include <sys/time.h>
 #ifdef HAVE_STDINT_H
@@ -39,6 +41,11 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #include "util.h"
 #include "fmt.h"
@@ -285,19 +292,43 @@ protected:
         return fields;
     }
 
-    void get_random_bytes(void *buf, int nbytes) {
+    // Unbuffered: stdio would pull a whole buffer from the device for a few bytes
+    static bool read_urandom(void *buf, size_t nbytes) {
+        int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            return false;
+
+        unsigned char *cp = static_cast<unsigned char *>(buf);
+        size_t got = 0;
+
+        while (got < nbytes) {
+            auto r = ::read(fd, cp + got, nbytes - got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            got += static_cast<size_t>(r);
+        }
+
+        ::close(fd);
+        return got == nbytes;
+    }
+
+    static void get_random_bytes(void *buf, int nbytes) {
         int i, r;
         unsigned char *cp = (unsigned char *) buf;
 
         FILE *random;
 
-        if ((random = fopen("/dev/urandom", "rb")) != NULL) {
-            r = fread(buf, nbytes, 1, random);
-            fclose(random);
+        if (nbytes <= 0)
+            return;
 
-            if (r >= 1)
-                return;
-        }
+        // getentropy takes at most 256 bytes a call
+        if (nbytes <= 256 && getentropy(buf, nbytes) == 0)
+            return;
+
+        if (read_urandom(buf, nbytes))
+            return;
 
         if ((random = fopen("/dev/random", "rb")) != NULL) {
             r = fread(buf, nbytes, 1, random);
@@ -316,19 +347,25 @@ protected:
         return;
     }
 
+    // Clock state is shared by every thread; the random clock sequence is read once, outside the lock
     int get_clock(uint32_t *in_clock_high, uint32_t *in_clock_low,
             uint16_t *in_clock_seq) {
+        static std::mutex clock_mutex;
+        static uint16_t last_clock_seq = []() {
+            uint16_t seq = 0;
+            get_random_bytes(&seq, sizeof(seq));
+            return static_cast<uint16_t>(seq & 0x3FFF);
+        }();
         static int adjustment = 0;
         static struct timeval last = {0, 0};
-        static uint16_t	last_clock_seq;
         struct timeval tv;
         unsigned long long clock_reg;
+
+        std::unique_lock<std::mutex> lock(clock_mutex);
 
 try_again:
         gettimeofday(&tv, 0);
         if ((last.tv_sec == 0) && (last.tv_usec == 0)) {
-            get_random_bytes(&last_clock_seq, sizeof(last_clock_seq));
-            last_clock_seq &= 0x3FFF;
             last = tv;
             last.tv_sec--;
         }
@@ -340,8 +377,14 @@ try_again:
             last = tv;
         } else if ((tv.tv_sec == last.tv_sec) &&
                 (tv.tv_usec == last.tv_usec)) {
-            if (adjustment >= MAX_ADJUSTMENT)
+            // Ticks 0-9 of this microsecond are used up (tick 10 is the next microsecond's 0);
+            // let other threads in while it passes
+            if (adjustment >= MAX_ADJUSTMENT - 1) {
+                lock.unlock();
+                std::this_thread::yield();
+                lock.lock();
                 goto try_again;
+            }
             adjustment++;
         } else {
             adjustment = 0;

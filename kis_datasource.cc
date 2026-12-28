@@ -505,7 +505,7 @@ void kis_datasource::open_interface(std::string in_definition, unsigned int in_t
         if (get_source_uuid().error && !local_uuid) {
             uuid nuuid;
 
-            nuuid.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
+            nuuid.generate_random_time_uuid();
 
             set_source_uuid(nuuid);
         }
@@ -1369,7 +1369,7 @@ void kis_datasource::assign_provisional_uuid() {
         return;
 
     uuid nuuid;
-    nuuid.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
+    nuuid.generate_random_time_uuid();
     set_source_uuid(nuuid);
     provisional_uuid = true;
 }
@@ -3635,7 +3635,7 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t in_seqno, uint1
         reported_uuid.reset();
     } else if (!reported_uuid.has_value() && !local_uuid && get_source_uuid() == 0) {
         uuid u;
-        u.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
+        u.generate_random_time_uuid();
         set_source_uuid(u);
     }
 
@@ -4806,7 +4806,7 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
     } else if (!reported_uuid.has_value() && !local_uuid && get_source_uuid() == 0) {
         // Only generate a new UUID if we don't already have one
         uuid nuuid;
-        nuuid.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
+        nuuid.generate_random_time_uuid();
         set_source_uuid(nuuid);
     }
 

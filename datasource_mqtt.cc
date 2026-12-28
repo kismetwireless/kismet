@@ -173,7 +173,7 @@ void kis_datasource_mqtt::open_interface(std::string in_definition, unsigned int
     if (get_source_uuid().error && !local_uuid) {
         uuid nuuid;
 
-        nuuid.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
+        nuuid.generate_random_time_uuid();
 
         set_source_uuid(nuuid);
         set_source_key(adler32_checksum(nuuid.uuid_to_string()));
