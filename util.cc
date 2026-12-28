@@ -578,31 +578,18 @@ std::string str_upper(const std::string& in_str) {
     return retstr;
 }
 
+// Trailing \r too, so CRLF files read as LF ones; a line of only whitespace strips to ""
 std::string str_strip(const std::string& in_str) {
-    std::string temp;
-    unsigned int start, end;
-
-    start = 0;
-    end = in_str.length();
-
-    if (in_str[0] == '\n')
+    if (in_str.empty() || in_str[0] == '\n')
         return "";
 
-    for (unsigned int x = 0; x < in_str.length(); x++) {
-        if (in_str[x] != ' ' && in_str[x] != '\t') {
-            start = x;
-            break;
-        }
-    }
-    for (unsigned int x = in_str.length(); x > 1; ) {
-        x--;
-        if (in_str[x] != ' ' && in_str[x] != '\t' && in_str[x] != '\n') {
-            end = x;
-            break;
-        }
-    }
+    const auto start = in_str.find_first_not_of(" \t");
+    const auto end = in_str.find_last_not_of(" \t\r\n");
 
-    return in_str.substr(start, end-start+1);
+    if (start == std::string::npos || end == std::string::npos || end < start)
+        return "";
+
+    return in_str.substr(start, end - start + 1);
 }
 
 std::string uint8_to_hex_str(uint8_t *in_buf, int in_buflen) {

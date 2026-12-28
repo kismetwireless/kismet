@@ -2,9 +2,10 @@
  * set, override, include and save alike; the old-name warning and the conflict message never
  * hold a value.  Source and GPS definitions, one-line and tree groups, read from real files.
  * Alert rates and SSID rules of the shipped config read as the old readers read them, and with
- * site overrides.
+ * site overrides.  A CRLF config reads as its LF copy.
  *
  *   make test/config_names/config_test && test/config_names/config_test [legacy.txt]
+ *   or test/config_names/run.sh
  */
 
 #include "config.h"
@@ -32,14 +33,17 @@
 #include "globalregistry.h"
 #include "kis_net_beast_httpd.h"
 #include "messagebus.h"
+#include "phy_80211_bssid_list.h"
 #include "timetracker.h"
+#include "uuid.h"
 
 // The web server isn't linked; the entry tracker and event bus only register their routes
 // with it once it starts, which it never does here
 const std::string kis_net_beast_httpd::RO_ROLE{"readonly"};
 
 void kis_net_beast_httpd::register_route(const std::string&, const std::list<std::string>&,
-        const std::string&, const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>) {
+        const std::string&, const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>,
+        kis_net_route_effect) {
     abort();
 }
 
@@ -1320,6 +1324,39 @@ static read_rates shipped_with(const std::string& confdir, const std::string& in
     return resolve_rates(cf);
 }
 
+// The alert names kismet_alerts.conf sets a rate for, read from its text: group labels
+// (alerts.rate.<label>.limit/burst, or the name on the group's own line) and one-line rates
+static std::set<std::string> shipped_rate_names(const std::string& confdir) {
+    std::set<std::string> names;
+    std::map<std::string, std::string> named;
+    std::ifstream f(confdir + "/kismet_alerts.conf");
+    CHECK(f.good());
+
+    const std::string group = "alerts.rate.";
+    std::string l;
+    while (std::getline(f, l)) {
+        if (l.rfind("alerts.rate=", 0) == 0 || l.rfind("alerts.rate+=", 0) == 0) {
+            const auto v = l.substr(l.find('=') + 1);
+            names.insert(str_upper(v.substr(0, v.find(','))));
+        } else if (l.rfind(group, 0) == 0) {
+            const auto eq = l.find('=');
+            const auto key = l.substr(group.size(), eq == std::string::npos ? std::string::npos : eq - group.size());
+            const auto dot = key.find('.');
+            if (dot == std::string::npos)
+                named[key] = eq == std::string::npos ? "" : l.substr(eq + 1);
+            else
+                names.insert(str_upper(key.substr(0, dot)));
+        }
+    }
+
+    for (const auto& [label, name] : named) {
+        if (names.erase(str_upper(label)))
+            names.insert(str_upper(name));
+    }
+
+    return names;
+}
+
 // The shipped alert rates read the same as master's reader read them, alone and restated as
 // groups, and site files change one alert or all of them as kismet_alerts.conf says
 static void test_alert_rates(const std::string& confdir) {
@@ -1334,7 +1371,10 @@ static void test_alert_rates(const std::string& confdir) {
 
     const auto now = resolve_rates(shipped);
     CHECK(now.messages.empty() && now.fatal.empty());
-    CHECK(old.size() == 66);
+    const auto want = shipped_rate_names(confdir);
+    CHECK(!want.empty() && old.size() == want.size());
+    for (const auto& n : want)
+        CHECK_NAME(old.count(n) == 1, n);
     CHECK(rates_are(now, old, {}));
     CHECK(old.count("DISASSOCTRAFFIC") == 0 && old.count("APSPOOF") == 1 && old.count("BLEEDINGTOOTH") == 1);
 
@@ -1342,11 +1382,20 @@ static void test_alert_rates(const std::string& confdir) {
     {
         std::string site;
 
+        const auto unit_text = [](alert_time_unit u) {
+            switch (u) {
+                case sat_second: return "sec";
+                case sat_minute: return "min";
+                case sat_hour: return "hour";
+                case sat_day: return "day";
+            }
+            return "?";
+        };
+
         for (const auto& [n, r] : old) {
             const auto l = str_lower(n);
-            site += fmt::format("alerts.rate.{}.limit={}/{}\n", l, r.limit.count, r.limit.unit == sat_minute ? "min" : "sec");
-            site += fmt::format("alerts.rate.{}.burst={}/{}\n", l, r.burst.count, r.burst.unit == sat_minute ? "min" : "sec");
-            CHECK_NAME(r.limit.unit == sat_minute && r.burst.unit == sat_second, n);
+            site += fmt::format("alerts.rate.{}.limit={}/{}\n", l, r.limit.count, unit_text(r.limit.unit));
+            site += fmt::format("alerts.rate.{}.burst={}/{}\n", l, r.burst.count, unit_text(r.burst.unit));
         }
 
         const auto g = shipped_with(confdir, site);
@@ -1709,6 +1758,82 @@ static void test_alert_rules(const std::string& confdir) {
     Globalreg::globalreg->etc_dir = saved_etc;
 }
 
+static std::string to_crlf(const std::string& in_text) {
+    std::string r;
+    for (const auto c : in_text) {
+        if (c == '\n')
+            r += '\r';
+        r += c;
+    }
+    return r;
+}
+
+// A config with CRLF line ends, included file too, reads the same values as its LF copy:
+// sources and GPS with uuid= last, groups, device rules, BSSID lists, blank and comment lines
+static void test_crlf() {
+    const std::string inc_text = "dot11.karma.ignore_bssids+=02:00:00:00:4B:03\n"
+        "kismet.source.up.uuid=AAAAAAAA-0000-0000-0000-00000000A002\n";
+    const std::string text = "# CRLF fixture\n"
+        "kismet.source=wlan0:name=a,uuid=AAAAAAAA-0000-0000-0000-00000000A001\n"
+        "source=wlan1:name=b,channel_hop=false\n"
+        "kismet.source.up=eth0\n"
+        "   \n"
+        "\t\n"
+        "kismet.gps=serial:device=/dev/ttyACM0,name=g,uuid=AAAAAAAA-0000-0000-0000-00000000A003\n"
+        "device_rules.rule=close-apple { when manuf contains \"Apple\" and signal > -60 tag \"close\" }\n"
+        "device_rules.rule_disable=close-apple\n"
+        "dot11.karma.ignore_bssids=02:00:00:00:4B:01, 02:00:00:00:4B:02 \n"
+        "dot11.directed_beacon.ignore_bssids=06:00:00:00:00:00/FF:FF:FF:00:00:00\n"
+        "include=";
+
+    config_file lf;
+    CHECK(lf.parse_config(conf(text + conf(inc_text) + "\n")) >= 0);
+    config_file crlf;
+    CHECK(crlf.parse_config(conf(to_crlf(text + conf(to_crlf(inc_text)) + "\n"))) >= 0);
+
+    for (const auto& k : {"kismet.source", "kismet.gps", "device_rules.rule", "device_rules.rule_disable",
+            "dot11.karma.ignore_bssids", "dot11.directed_beacon.ignore_bssids"}) {
+        CHECK_NAME(!lf.fetch_opt_vec(k).empty(), k);
+        CHECK_NAME(lf.fetch_opt_vec(k) == crlf.fetch_opt_vec(k), k);
+        CHECK_NAME(lines_of(lf.fetch_opt_definitions(k)) == lines_of(crlf.fetch_opt_definitions(k)), k);
+    }
+
+    CHECK(crlf.fetch_opt_vec("dot11.karma.ignore_bssids").size() == 2);
+    CHECK(crlf.fetch_opt_vec("device_rules.rule_disable") == vec{"close-apple"});
+
+    // Every uuid= reads as a valid uuid, as it does from the LF file
+    const auto uuids_of = [](config_file& cf) {
+        vec r;
+        for (const auto& k : {"kismet.source", "kismet.gps"}) {
+            for (const auto& d : cf.fetch_opt_definitions(k)) {
+                const auto u = d.first("uuid");
+                if (u.empty())
+                    continue;
+                CHECK_NAME(!uuid(u).error, u);
+                r.push_back(u);
+            }
+        }
+        return r;
+    };
+    const auto lu = uuids_of(lf);
+    CHECK(lu.size() == 3);
+    CHECK(lu == uuids_of(crlf));
+
+    for (const auto& k : {"dot11.karma.ignore_bssids", "dot11.directed_beacon.ignore_bssids"}) {
+        const auto a = dot11_bssid_list::parse(lf.fetch_opt_vec(k), 256);
+        const auto b = dot11_bssid_list::parse(crlf.fetch_opt_vec(k), 256);
+        CHECK_NAME(!a.macs.empty() && a.invalid.empty(), k);
+        CHECK_NAME(b.invalid.empty() && a.macs.size() == b.macs.size(), k);
+        for (const auto& m : a.macs)
+            CHECK_NAME(dot11_bssid_list::listed(b.macs, m), k);
+    }
+
+    // The old name source= is reported alike (reports are made once, and name their own files)
+    CHECK(crlf.legacy_name_uses().size() == lf.legacy_name_uses().size());
+    const auto lr = lf.legacy_name_reports(true);
+    CHECK(!lr.empty() && crlf.legacy_name_reports(true).size() == lr.size());
+}
+
 static std::string default_fixture() {
     std::string f{__FILE__};
     auto slash = f.rfind('/');
@@ -1724,8 +1849,9 @@ int main(int argc, char *argv[]) {
     auto eventbus = event_bus::create_eventbus();
     Globalreg::globalreg->messagebus = message_bus::create_messagebus();
 
-    char tmpl[] = "/tmp/kis_config_names_XXXXXX";
-    if (mkdtemp(tmpl) == nullptr) {
+    const char *td = getenv("TMPDIR");
+    std::string tmpl = std::string{td != nullptr && *td != '\0' ? td : "/tmp"} + "/kis_config_names_XXXXXX";
+    if (mkdtemp(tmpl.data()) == nullptr) {
         perror("mkdtemp");
         return 1;
     }
@@ -1745,6 +1871,7 @@ int main(int argc, char *argv[]) {
     test_saved_files();
     test_alert_rates(tree_conf_dir(argv[0]));
     test_alert_rules(tree_conf_dir(argv[0]));
+    test_crlf();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed; files left in %s\n", failures, tmpdir.c_str());

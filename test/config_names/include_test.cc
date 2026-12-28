@@ -35,7 +35,8 @@
 const std::string kis_net_beast_httpd::RO_ROLE{"readonly"};
 
 void kis_net_beast_httpd::register_route(const std::string&, const std::list<std::string>&,
-        const std::string&, const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>) {
+        const std::string&, const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>,
+        kis_net_route_effect) {
     abort();
 }
 
@@ -313,8 +314,9 @@ int main() {
     auto eventbus = event_bus::create_eventbus();
     Globalreg::globalreg->messagebus = message_bus::create_messagebus();
 
-    char tmpl[] = "/tmp/kis_config_include_XXXXXX";
-    if (mkdtemp(tmpl) == nullptr) {
+    const char *td = getenv("TMPDIR");
+    std::string tmpl = std::string{td != nullptr && *td != '\0' ? td : "/tmp"} + "/kis_config_include_XXXXXX";
+    if (mkdtemp(tmpl.data()) == nullptr) {
         perror("mkdtemp");
         return 1;
     }
