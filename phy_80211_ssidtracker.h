@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include <functional>
+#include <optional>
 
 #include "devicetracker.h"
 #include "devicetracker_component.h"
@@ -87,6 +88,50 @@ public:
 
     dot11_tracked_ssid_group(const dot11_tracked_ssid_group *p, const std::string& in_ssid, unsigned int in_ssid_len,
             size_t in_ssid_hash, unsigned int in_crypt_set);
+
+    // The changing fields of a group, read under the ssid tracker mutex
+    struct snapshot {
+        time_t first_time = 0;
+        time_t last_time = 0;
+        uint64_t advertising_len = 0;
+        uint64_t responding_len = 0;
+        uint64_t probing_len = 0;
+    };
+
+    // Caller holds the ssid tracker mutex, which every change to the times and device maps holds
+    snapshot take_snapshot() const {
+        return snapshot{get_first_time(), get_last_time(), advertising_device_map->size(),
+            responding_device_map->size(), probing_device_map->size()};
+    }
+
+    // Sorting without a copy, on a field id of this group type: the snapshot's value of a field
+    // that changes (times, device counts), or nullopt for any other field
+    std::optional<uint64_t> snapshot_value(int field_id, const snapshot& snap) const {
+        if (field_id == first_time->get_id())
+            return static_cast<uint64_t>(snap.first_time);
+        if (field_id == last_time->get_id())
+            return static_cast<uint64_t>(snap.last_time);
+        if (field_id == advertising_device_len->get_id())
+            return snap.advertising_len;
+        if (field_id == responding_device_len->get_id())
+            return snap.responding_len;
+        if (field_id == probing_device_len->get_id())
+            return snap.probing_len;
+        return std::nullopt;
+    }
+
+    // Fields set once before the group is published under the ssid tracker mutex, which can be
+    // read with no lock held
+    bool fixed_field(int field_id) const {
+        return field_id == ssid_hash->get_id() || field_id == ssid->get_id() ||
+            field_id == ssid_len->get_id() || field_id == crypt_set->get_id() ||
+            field_id == crypt_string->get_id();
+    }
+
+    // A copy of src for filtering and sorting with no lock held: the fields fixed when src was
+    // created, the times and device counts from the snapshot, and no device maps
+    dot11_tracked_ssid_group(const dot11_tracked_ssid_group *p, const dot11_tracked_ssid_group& src,
+            const snapshot& snap);
 
     virtual uint32_t get_signature() const override {
         return adler32_checksum("dot11_tracked_ssid_group");
@@ -165,6 +210,14 @@ public:
         mutex.unlock();
     }
 
+    // A summary can resolve paths into the device maps, which change under the group mutex
+    static std::shared_ptr<tracker_element> summarize(const std::shared_ptr<dot11_tracked_ssid_group>& group,
+            const std::vector<std::shared_ptr<tracker_element_summary>>& summary,
+            std::shared_ptr<tracker_element_serializer::rename_map> rename_map) {
+        kis_lock_guard<kis_mutex> lk(group->mutex, "dot11_tracked_ssid_group summarize");
+        return summarize_tracker_element(std::static_pointer_cast<tracker_element>(group), summary, rename_map);
+    }
+
     // Capture time of the newest directed probe request for the SSID, for karma detection;
     // not serialized, and only used under the ssid tracker mutex
     time_t last_probe_ts = 0;
@@ -232,7 +285,8 @@ public:
     // key the device's advertised, responded and probed SSID maps use; the printable ssid
     // can differ from those bytes
     //
-    // Callers hold the device lock; the lock order is device, then the ssid tracker.
+    // Callers hold the device lock; the lock order is device, then the ssid tracker, then a
+    // group's own mutex.  The REST handlers hold the ssid tracker or one group, never both.
     void handle_broadcast_ssid(const std::string& ssid, unsigned int ssid_len, size_t ssid_hash,
             uint64_t crypt_set, std::shared_ptr<kis_tracked_device_base> device);
     // Returns the capture time of the newest directed probe for the SSID, or 0
