@@ -68,6 +68,37 @@ constexpr change observe(role& last, role seen) {
     return change::none;
 }
 
+// The AP or ad-hoc type a management frame gives the device whose role it shows: the latest
+// advertised role wins, so a forged IBSS frame lasts only until the AP's next own beacon
+enum class bss_type : uint8_t {
+    // No clear role and the IBSS bit, such as (re)association frames: leave the type
+    keep,
+    // No clear role, no IBSS bit: an AP if nothing showed it as ad-hoc
+    ap_fallback,
+    // The BSSID's own ESS beacon or probe response: an AP again
+    ap,
+    // An IBSS beacon or probe response
+    adhoc,
+};
+
+constexpr bss_type frame_bss_type(role advertised, bool ibss) {
+    if (advertised == role::ap)
+        return bss_type::ap;
+    if (advertised == role::adhoc)
+        return bss_type::adhoc;
+    return ibss ? bss_type::keep : bss_type::ap_fallback;
+}
+
+// KIS_DEVICE_BASICTYPE_* bits; phy_80211.cc checks they match
+constexpr uint64_t basic_type_ap = 1;
+constexpr uint64_t basic_type_client = 2;
+constexpr uint64_t basic_type_peer = 8;
+
+// Scan reports aren't role evidence: they type only a device that frames haven't
+constexpr bool scan_may_set_type(uint64_t basic_type_set) {
+    return (basic_type_set & (basic_type_ap | basic_type_client | basic_type_peer)) == 0;
+}
+
 }
 
 #endif

@@ -77,6 +77,48 @@ int main() {
     CHECK(observe(bad, role::ap) == change::none);
     CHECK(bad == role::ap);
 
+    // The type a frame gives, for every frame class and capability combination
+    for (int adv = 0; adv < 2; adv++) {
+        for (int ess = 0; ess < 2; ess++) {
+            for (int ibss = 0; ibss < 2; ibss++) {
+                for (int sent = 0; sent < 2; sent++) {
+                    const auto r = advertised_role(adv, ess, ibss, sent);
+                    const auto t = frame_bss_type(r, ibss);
+                    bss_type want;
+
+                    if (adv && ess && !ibss && sent)
+                        want = bss_type::ap;
+                    else if (adv && ibss && !ess)
+                        want = bss_type::adhoc;
+                    else if (ibss)
+                        want = bss_type::keep;          // (re)association, both bits
+                    else
+                        want = bss_type::ap_fallback;   // other frames, ESS not from the BSSID
+
+                    if (t != want)
+                        fprintf(stderr, "frame_bss_type adv=%d ess=%d ibss=%d sent=%d: got %d want %d\n",
+                                adv, ess, ibss, sent, static_cast<int>(t), static_cast<int>(want));
+                    CHECK(t == want);
+                }
+            }
+        }
+    }
+
+    // Only an advertised role, never the IBSS bit alone, makes a BSSID ad-hoc or restores an AP
+    CHECK(frame_bss_type(role::none, true) == bss_type::keep);
+    CHECK(frame_bss_type(role::none, false) == bss_type::ap_fallback);
+    CHECK(frame_bss_type(role::ap, true) == bss_type::ap);
+    CHECK(frame_bss_type(role::adhoc, false) == bss_type::adhoc);
+
+    // Scan reports type only a device with no AP, client or peer bit; wired doesn't count
+    for (uint64_t b = 0; b < 16; b++) {
+        const bool typed = (b & (basic_type_ap | basic_type_client | basic_type_peer)) != 0;
+        CHECK(scan_may_set_type(b) == !typed);
+    }
+    CHECK(scan_may_set_type(4));
+    CHECK(!scan_may_set_type(~uint64_t{0}));
+    CHECK(scan_may_set_type(~uint64_t{0} & ~(basic_type_ap | basic_type_client | basic_type_peer)));
+
     if (failures == 0)
         printf("adhoc_conflict_test: all checks passed\n");
     return failures == 0 ? 0 : 1;

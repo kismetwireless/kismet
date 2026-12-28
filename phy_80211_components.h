@@ -1923,6 +1923,10 @@ public:
     // The role this BSSID's own frames last showed, for ADHOCCONFLICT
     dot11_adhoc_conflict::role adhoc_conflict_role = dot11_adhoc_conflict::role::none;
 
+    // The peer basic type bit came only from an IBSS role (beacon, scan report or IBSS data naming
+    // the BSSID), and the AP's own beacons undo it
+    bool ibss_peer = false;
+
     __Proxy(num_fragments, uint64_t, uint64_t, uint64_t, num_fragments);
     __ProxyIncDec(num_fragments, uint64_t, uint64_t, num_fragments);
 

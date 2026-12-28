@@ -14,6 +14,7 @@ TU = 102_400
 
 def dev(n, kind=0x02): return bytes([kind, 0, 0, 0, (n >> 8) & 0xff, n & 0xff])
 BSS = dev(0x5501)
+OTHER = dev(0x5502)
 STA1 = dev(0x5511, 0x06)
 STA2 = dev(0x5512, 0x06)
 CLIENT = dev(0x5521, 0x06)
@@ -119,6 +120,60 @@ def assoc_ibss_bit():
 def member_then_ap():
     return ibss_frames(0, 20) + ap_frames(3 * 1000 * MS, 20, ap=STA1)
 
+# Beacons alone: from-DS data would set the AP type on its own
+def ap_beacons(start, count, ap=BSS):
+    return [beacon(start + i * TU, ap, ap, CAP_ESS, b"adhoc-test-ap") for i in range(count)]
+
+# One IBSS beacon naming the AP's BSSID, sent by another station, then the AP's own beacons
+def forged_ibss_then_ap():
+    return ap_beacons(0, 10) + [beacon(2 * 1000 * MS, STA1, BSS, CAP_IBSS, b"adhoc-test-ap")] + \
+        ap_beacons(3 * 1000 * MS, 10)
+
+# The forged IBSS beacon is the latest role the BSSID advertised
+def ap_then_forged_ibss():
+    return ap_beacons(0, 10) + [beacon(2 * 1000 * MS, STA1, BSS, CAP_IBSS, b"adhoc-test-ap")]
+
+# A client's (re)association frames with the IBSS bit, and nothing from the AP after them
+def ibss_assoc_on_ap():
+    out = ap_beacons(0, 10)
+    for i in range(5):
+        t = 2 * 1000 * MS + i * 20 * MS
+        out += [assoc_req(t, CLIENT, BSS, CAP_IBSS, b"adhoc-test-ap"),
+                assoc_resp(t + 2 * MS, BSS, CLIENT, CAP_IBSS),
+                (t + 4 * MS, hdr(0x20, 0, BSS, CLIENT, BSS) + struct.pack("<HH", CAP_IBSS, 10) +
+                    BSS + ssid_ie(b"adhoc-test-ap") + RATES)]
+    return out
+
+# An IBSS beacon sent from the AP's address for another BSSID, then the AP's own beacons
+def spoofed_source_ibss():
+    return ap_beacons(0, 10) + [beacon(2 * 1000 * MS, BSS, OTHER, CAP_IBSS, b"adhoc-test-ibss")] + \
+        ap_beacons(3 * 1000 * MS, 10)
+
+# A forged IBSS beacon naming the AP, the AP's address in OCB frames (refused) and as a WDS
+# transmitter, then its own beacons: the peer bit is the WDS role's and stays
+def ibss_ocb_wds_then_ap():
+    out = ap_beacons(0, 10) + [beacon(2 * 1000 * MS, STA1, BSS, CAP_IBSS, b"adhoc-test-ap")]
+    for i in range(5):
+        t = 2500 * MS + i * 20 * MS
+        out += [(t, hdr(0x08, 0x00, BC, BSS, BC) + PAYLOAD),
+                (t + 500 * MS, hdr(0x08, 0x03, OTHER, BSS, CLIENT) + STA2 + PAYLOAD)]
+    return out + ap_beacons(4 * 1000 * MS, 10)
+
+# One forged to/from-DS 0 data frame naming the AP's BSSID, then the AP's own beacons
+def forged_data_then_ap():
+    return ap_beacons(0, 10) + [ibss_data(2 * 1000 * MS, STA1, STA2, BSS)] + ap_beacons(3 * 1000 * MS, 10)
+
+# The same, sent to the AP's address for another BSSID
+def forged_data_dest_then_ap():
+    return ap_beacons(0, 10) + [ibss_data(2 * 1000 * MS, STA1, BSS, OTHER)] + ap_beacons(3 * 1000 * MS, 10)
+
+# A forged IBSS beacon naming the AP, the AP only as receiver of 4-address frames, then its own
+# beacons: the peer bit is the WDS role's and stays
+def ibss_wds_rx_then_ap():
+    out = ap_beacons(0, 10) + [beacon(2 * 1000 * MS, STA1, BSS, CAP_IBSS, b"adhoc-test-ap")]
+    out += [(3000 * MS + i * 20 * MS, hdr(0x08, 0x03, BSS, OTHER, CLIENT) + STA2 + PAYLOAD) for i in range(5)]
+    return out + ap_beacons(4 * 1000 * MS, 10)
+
 def plain_ap():
     return ap_frames(0, 40)
 
@@ -136,6 +191,14 @@ SCENARIOS = {
     "member_then_ap": member_then_ap,
     "plain_ap": plain_ap,
     "plain_ibss": plain_ibss,
+    "forged_ibss_then_ap": forged_ibss_then_ap,
+    "ap_then_forged_ibss": ap_then_forged_ibss,
+    "ibss_assoc_on_ap": ibss_assoc_on_ap,
+    "spoofed_source_ibss": spoofed_source_ibss,
+    "ibss_ocb_wds_then_ap": ibss_ocb_wds_then_ap,
+    "forged_data_then_ap": forged_data_then_ap,
+    "forged_data_dest_then_ap": forged_data_dest_then_ap,
+    "ibss_wds_rx_then_ap": ibss_wds_rx_then_ap,
 }
 
 name, outdir = sys.argv[1], sys.argv[2]

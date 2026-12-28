@@ -41,10 +41,35 @@ expect() {
         member_then_ap)         echo "-" ;;  # IBSS member station runs an AP
         plain_ap)               echo "-" ;;
         plain_ibss)             echo "-" ;;
+        forged_ibss_then_ap)    echo "ap_to_adhoc,adhoc_to_ap" ;;
+        ap_then_forged_ibss)    echo "ap_to_adhoc" ;;
+        ibss_assoc_on_ap)       echo "-" ;;
+        spoofed_source_ibss)    echo "-" ;;  # the IBSS beacon names another BSSID
+        ibss_ocb_wds_then_ap)   echo "ap_to_adhoc,adhoc_to_ap" ;;
+        forged_data_then_ap)    echo "-" ;;  # data frames advertise no role
+        forged_data_dest_then_ap) echo "-" ;;
+        ibss_wds_rx_then_ap)    echo "ap_to_adhoc,adhoc_to_ap" ;;
+    esac
+}
+
+# The BSSID's type at the end, as the role it last advertised: type:peer bit (* either)
+# [:exact basic_type_set]
+expect_type() {
+    case "$1" in
+        ibss_then_ap)           echo "Wi-Fi AP:*" ;;  # from-DS data; only ESS beacons undo the peer bit
+        ap_then_ibss|probe_ap_then_ibss|member_then_ap|plain_ibss|ap_then_forged_ibss)
+                                echo "Wi-Fi Ad-Hoc:1" ;;
+        ibss_ocb_wds_then_ap|ibss_wds_rx_then_ap)
+                                echo "Wi-Fi WDS AP:1" ;;
+        forged_data_then_ap|forged_data_dest_then_ap|forged_ibss_then_ap)
+                                echo "Wi-Fi AP:0:1" ;;
+        *)                      echo "Wi-Fi AP:0" ;;
     esac
 }
 ORDER="ibss_then_ap ap_then_ibss flip flip_twice probe_ap_then_ibss ibss_then_ess_beacon assoc_ibss_bit
-       member_then_ap plain_ap plain_ibss"
+       member_then_ap plain_ap plain_ibss forged_ibss_then_ap ap_then_forged_ibss ibss_assoc_on_ap
+       spoofed_source_ibss ibss_ocb_wds_then_ap forged_data_then_ap forged_data_dest_then_ap
+       ibss_wds_rx_then_ap"
 
 fail=0
 for sc in ${@:-$ORDER}; do
@@ -55,9 +80,11 @@ for sc in ${@:-$ORDER}; do
     printf "alerts.rate.adhocconflict.limit=1000/min\nalerts.rate.adhocconflict.burst=100/sec\nhttpd.bind_address=127.0.0.1\nhttpd.port=%s\nkismet.remote_capture.enabled=false\nlogging.enabled=false\nhttpd.username=adtest\nhttpd.password=adtest\nkismet.helpers.path=%s\n" \
         "$PORT" "$K" > "$WORK/$sc/override.conf"
 
+    # Real time: frames for different addresses go to different packet threads, and the role
+    # checks need the capture's order
     (cd "$K" && KISMET_LOCK_ORDER_ABORT=1 exec ./kismet -f "$K/conf/kismet.conf" --homedir "$WORK/$sc/home" \
         --confdir "$K/conf" --datadir "$K" --no-ncurses --override "$WORK/$sc/override.conf" \
-        -c "$WORK/$sc/$sc.pcap:type=pcapfile,realtime=false" \
+        -c "$WORK/$sc/$sc.pcap:type=pcapfile,realtime=true" \
         > "$WORK/$sc/kismet.log" 2>&1 < /dev/null) &
     pid=$!
 
@@ -83,13 +110,14 @@ for sc in ${@:-$ORDER}; do
     kill $pid; wait $pid 2>/dev/null
 
     want=$(expect "$sc")
-    got=$(python3 -I - "$WORK/$sc" "$want" "$BSS" <<'EOF'
+    want_type=$(expect_type "$sc")
+    got=$(python3 -I - "$WORK/$sc" "$want" "$BSS" "$want_type" <<'EOF'
 import json, sys
 def load(p):
     with open(p, "rb") as f:
         return json.loads(f.read().decode("utf-8", "strict"),
                 parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-d, want, bss = sys.argv[1:4]
+d, want, bss, want_type = sys.argv[1:5]
 want = [] if want == "-" else want.split(",")
 texts = {
     "adhoc_to_ap": "switched from ad-hoc to access point",
@@ -105,6 +133,13 @@ if len(defs) != 1 or defs[0]["kismet.alert.definition.severity"] != 15 or \
 devs = load(d + "/devices.json")
 if len(devs) != 1:
     bad.append("bssid-device")
+else:
+    wt, wp, *wb = want_type.split(":")
+    t = devs[0]["kismet.device.base.type"]
+    basic = devs[0]["kismet.device.base.basic_type_set"]
+    peer = 1 if basic & 8 else 0
+    if t != wt or (wp != "*" and peer != int(wp)) or (wb and basic != int(wb[0])):
+        bad.append("type:%s:%d:%d" % (t.replace(" ", "_"), peer, basic))
 n = len(alerts)
 if n != len(want):
     bad.append("count:%d" % n)
