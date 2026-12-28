@@ -58,6 +58,7 @@ test/dhcp_name/name_test
 test/dhcp_name/name_fuzz
 test/util_ipv4/ipv4_text_test
 test/util_case/case_regex_test
+test/util_strip/strip_test
 test/packet_threads/threads_test
 test/util_sv_tokenize/sv_tokenize_test
 test/util_sv_tokenize/sv_tokenize_fuzz

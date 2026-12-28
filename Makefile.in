@@ -365,6 +365,11 @@ TEST_UTIL_CASE = test/util_case/case_regex_test
 TEST_UTIL_CASE_O = \
 	test/util_case/case_regex_test.cc.o test/util_case/ctype_probe.cc.o util.cc.o
 
+# Line and value stripping (CRLF, blank values) tests; built on request
+TEST_UTIL_STRIP = test/util_strip/strip_test
+TEST_UTIL_STRIP_O = \
+	test/util_strip/strip_test.cc.o util.cc.o uuid.cc.o macaddr.cc.o
+
 # Packet thread count from kismet.packets.threads tests; built on request
 TEST_PACKET_THREADS = test/packet_threads/threads_test
 TEST_PACKET_THREADS_O = \
@@ -440,20 +445,20 @@ TEST_CONFIG_NAMES_FILE_O = \
 	test/config_names/config_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o regex_filter.cc.o util.cc.o censor.cc.o \
 	globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
-	timetracker.cc.o
+	timetracker.cc.o macaddr.cc.o uuid.cc.o
 TEST_CONFIG_NAMES_GOLDEN = test/config_names/golden_test
 TEST_CONFIG_NAMES_GOLDEN_O = \
 	test/config_names/golden_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o regex_filter.cc.o util.cc.o censor.cc.o \
 	globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
-	timetracker.cc.o
+	timetracker.cc.o macaddr.cc.o uuid.cc.o
 # Include loops and include depth refused by config_file
 TEST_CONFIG_NAMES_INCLUDE = test/config_names/include_test
 TEST_CONFIG_NAMES_INCLUDE_O = \
 	test/config_names/include_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o regex_filter.cc.o util.cc.o censor.cc.o \
 	globalregistry.cc.o \
 	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
-	timetracker.cc.o
+	timetracker.cc.o macaddr.cc.o uuid.cc.o
 # Every option name the source passes to config_file is a namespaced name; run from the tree
 TEST_CONFIG_NAMES_LINT = test/config_names/lint_test
 TEST_CONFIG_NAMES_LINT_O = \
@@ -1136,6 +1141,9 @@ $(TEST_UTIL_IPV4):	$(TEST_UTIL_IPV4_O)
 
 $(TEST_UTIL_CASE):	$(TEST_UTIL_CASE_O)
 	$(LD) $(LDFLAGS) -o $(TEST_UTIL_CASE) $(TEST_UTIL_CASE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_UTIL_STRIP):	$(TEST_UTIL_STRIP_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_STRIP) $(TEST_UTIL_STRIP_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 $(TEST_PACKET_THREADS):	$(TEST_PACKET_THREADS_O)
 	$(LD) $(LDFLAGS) -o $(TEST_PACKET_THREADS) $(TEST_PACKET_THREADS_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
@@ -2151,6 +2159,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
 	@-rm -f test/util_ipv4/*.o $(TEST_UTIL_IPV4)
 	@-rm -f test/util_case/*.o $(TEST_UTIL_CASE)
+	@-rm -f test/util_strip/*.o $(TEST_UTIL_STRIP)
 	@-rm -f test/packet_threads/*.o $(TEST_PACKET_THREADS)
 	@-rm -f test/util_sv_tokenize/*.o $(TEST_UTIL_SV_TOKENIZE) $(TEST_UTIL_SV_TOKENIZE_FUZZ)
 	@-rm -f test/dhcp_name/*.o $(TEST_DHCP_NAME) $(TEST_DHCP_NAME_FUZZ)

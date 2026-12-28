@@ -1,11 +1,15 @@
 /* Golden test of the shipped config files: an older conf/ (old option names) and the current
  * conf/ (namespaced names) load to the same options, with the same values in the same order,
- * on their own and with the wardrive override, except for the values listed in removed_values.
+ * on their own and with the wardrive override, except for the values listed in removed_values
+ * and the options and alerts added since.
  * The alert rates and the APSPOOF and SSIDCANARY rules, which may be written one-line or as
  * groups, are compared by what they resolve to instead.  The current files use no old names.
  *
  *   test/config_names/golden.sh [ref]     (prepares both dirs and runs this)
  *   test/config_names/golden_test <old conf dir> <new conf dir>
+ *
+ * With --same, two copies of one conf/ (run.sh: the shipped files and their CRLF copy) load
+ * to exactly the same options and alerts.
  */
 
 #include "config.h"
@@ -15,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,7 +38,8 @@
 const std::string kis_net_beast_httpd::RO_ROLE{"readonly"};
 
 void kis_net_beast_httpd::register_route(const std::string&, const std::list<std::string>&,
-        const std::string&, const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>) {
+        const std::string&, const std::list<std::string>&, std::shared_ptr<kis_net_web_endpoint>,
+        kis_net_route_effect) {
     abort();
 }
 
@@ -248,6 +254,30 @@ static option_values without_removed(option_values in_old, const option_values& 
     return in_old;
 }
 
+// The new values without the options added since the old files, which have nothing to compare
+// against; an option in both must still have the same values
+static option_values without_added(option_values in_new, const option_values& in_old, size_t& out_added) {
+    out_added = std::erase_if(in_new, [&](const auto& kv) { return in_old.find(kv.first) == in_old.end(); });
+    return in_new;
+}
+
+// An alert's root and name ("alerts.rate APSPOOF"), what its rate or rule is compared under
+static std::string alert_key(const std::string& in_alert) {
+    const auto sp = in_alert.find(' ');
+    return sp == std::string::npos ? in_alert : in_alert.substr(0, in_alert.find(' ', sp + 1));
+}
+
+// The new alerts without the ones added since the old files
+static std::vector<std::string> alerts_without_added(std::vector<std::string> in_new, const std::vector<std::string>& in_old,
+        size_t& out_added) {
+    std::set<std::string> old_keys;
+    for (const auto& a : in_old)
+        old_keys.insert(alert_key(a));
+
+    out_added = std::erase_if(in_new, [&](const auto& a) { return old_keys.count(alert_key(a)) == 0; });
+    return in_new;
+}
+
 static option_values without_alert_roots(option_values in_values) {
     std::erase_if(in_values, [](const auto& kv) { return under_alert_root(kv.first); });
     return in_values;
@@ -298,11 +328,15 @@ static void compare(const std::string& old_dir, const std::string& new_dir, cons
     CHECK(o.values.size() > 100);
     CHECK(first_value(o.values, "httpd.port") == "2501");
 
-    // Only the removed values differ; the alert roots by what they resolve to, which can't be
-    // nothing
-    CHECK(same_options(without_alert_roots(without_removed(o.values, n.values, what)), without_alert_roots(n.values), what));
-    CHECK(same_alerts(alerts_without_removed(o.alerts, what), n.alerts, what));
+    // Only the removed values differ, apart from options and alerts added since; the alert roots
+    // by what they resolve to, which can't be nothing
+    size_t added_options = 0;
+    size_t added_alerts = 0;
+    const auto old_values = without_alert_roots(without_removed(o.values, n.values, what));
+    CHECK(same_options(old_values, without_added(without_alert_roots(n.values), old_values, added_options), what));
+    CHECK(same_alerts(alerts_without_removed(o.alerts, what), alerts_without_added(n.alerts, o.alerts, added_alerts), what));
     CHECK(n.alerts.size() >= 60);
+    printf("%s: %zu options and %zu alerts added since the old files\n", what.c_str(), added_options, added_alerts);
 
     for (const auto& m : o.alert_messages)
         fprintf(stderr, "%s: reading the old alert config: %s\n", what.c_str(), m.c_str());
@@ -323,9 +357,31 @@ static void compare(const std::string& old_dir, const std::string& new_dir, cons
             n.values.size(), o.legacy_uses.size(), n.legacy_uses.size());
 }
 
+// Two copies of the same files, such as LF and CRLF ones, load to exactly the same options,
+// alerts and old-name uses
+static void compare_same(const std::string& a_dir, const std::string& b_dir, const std::string& flavor) {
+    const auto what = flavor.empty() ? std::string{"same base"} : "same --override " + flavor;
+
+    const auto a = load(a_dir, flavor);
+    const auto b = load(b_dir, flavor);
+
+    CHECK(a.ok && b.ok);
+    CHECK(a.values.size() > 100);
+    CHECK(first_value(b.values, "httpd.port") == "2501");
+    CHECK(same_options(a.values, b.values, what));
+    CHECK(same_alerts(a.alerts, b.alerts, what));
+    CHECK(a.alert_messages.empty() && b.alert_messages.empty());
+    CHECK(a.legacy_uses == b.legacy_uses);
+
+    printf("%s: %zu options, %zu alerts\n", what.c_str(), b.values.size(), b.alerts.size());
+}
+
 int main(int argc, char *argv[]) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s <old conf dir> <new conf dir>\n", argv[0]);
+    const bool same = argc == 4 && std::string_view{argv[1]} == "--same";
+
+    if (argc != 3 && !same) {
+        fprintf(stderr, "usage: %s <old conf dir> <new conf dir>\n"
+                "       %s --same <conf dir> <copy of it>\n", argv[0], argv[0]);
         return 2;
     }
 
@@ -336,6 +392,19 @@ int main(int argc, char *argv[]) {
     auto timetracker = time_tracker::create_timetracker();
     auto eventbus = event_bus::create_eventbus();
     Globalreg::globalreg->messagebus = message_bus::create_messagebus();
+
+    if (same) {
+        compare_same(argv[2], argv[3], "");
+        compare_same(argv[2], argv[3], "wardrive");
+
+        if (failures) {
+            fprintf(stderr, "%d check(s) failed\n", failures);
+            return 1;
+        }
+
+        printf("golden_test --same: all checks passed\n");
+        return 0;
+    }
 
     compare(argv[1], argv[2], "");
     compare(argv[1], argv[2], "wardrive");

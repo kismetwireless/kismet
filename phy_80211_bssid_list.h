@@ -48,7 +48,7 @@ inline parsed parse(const std::vector<std::string>& lines, size_t max_entries) {
         for (const auto& m : str_tokenize(l, ",")) {
             const auto ms = str_strip(m);
 
-            // str_strip leaves an all-blank entry as it was
+            // Blank entries ("a,,b", "a, ") are skipped
             if (ms.find_first_not_of(" \t\r\n") == std::string::npos)
                 continue;
 
