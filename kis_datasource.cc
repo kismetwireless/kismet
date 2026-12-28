@@ -28,6 +28,7 @@
 #include "alertracker.h"
 #include "datasource_hwid.h"
 #include "kis_external_listreport.h"
+#include "kis_external_uuid.h"
 #include "packetchain.h"
 #include "timetracker.h"
 #include <algorithm>
@@ -53,6 +54,10 @@ namespace {
     constinit kis_log_limiter remote_source_error_log{remote_source_log_interval_s, remote_source_log_burst};
     constinit kis_log_limiter remote_source_definition_log{remote_source_log_interval_s};
     constinit kis_log_limiter remote_source_definition_warning_log{remote_source_log_interval_s, remote_source_log_burst};
+
+    // A remote whose capture tool reports a bad UUID is a new source on every connect
+    constexpr uint64_t remote_source_uuid_log_burst = 5;
+    constinit kis_log_limiter remote_source_uuid_log{remote_source_log_interval_s, remote_source_uuid_log_burst};
 
     // SOURCEERROR alerts from remotes, after each remote's own once-a-minute gate.  A remote
     // can connect with a new UUID every time, and raise_one_shot ignores the alert's rate, so
@@ -1885,7 +1890,8 @@ bool kis_datasource::parse_source_definition(std::string in_definition) {
     if (uuidstr != "") {
         uuid u(uuidstr);
 
-        if (u.error) {
+        // An all-zero UUID would collide with every other source given one
+        if (!kis_external_uuid::usable(u)) {
             _MSG("Invalid UUID for data source " + get_source_name() + "/" +
                     get_source_interface(), MSGFLAG_ERROR);
             return false;
@@ -3398,6 +3404,24 @@ void kis_datasource::handle_opensource_report_v3_callback(uint32_t in_seqno, uin
     }
 }
 
+void kis_datasource::log_bad_reported_uuid(const std::string& in_problem) {
+    const auto builder = get_source_builder();
+    const auto type = builder != nullptr ? builder->get_source_type() : std::string{"unknown"};
+
+    if (!get_source_remote()) {
+        _MSG_ERROR("The {} capture tool reported {} for data source '{}'; Kismet uses UUID {} for it "
+                "instead.  Set uuid= in the source definition to choose one.",
+                type, in_problem, get_source_name(), get_source_uuid().uuid_to_string());
+        return;
+    }
+
+    if (const auto suppressed = remote_source_uuid_log.due())
+        kis_log_limited_inject({}, censor::format("The {} capture tool reported {} for data source '{}' from {}; "
+                    "Kismet uses UUID {} for it instead.  Set uuid= in the source definition to choose one.",
+                    type, in_problem, get_source_name(), external_peer_address(), get_source_uuid().uuid_to_string()),
+                *suppressed, MSGFLAG_ERROR);
+}
+
 bool kis_datasource::settle_provisional_uuid(const std::optional<uuid>& in_reported, uint32_t in_seqno,
         kis_unique_lock<kis_mutex>& lock) {
     if (!provisional_uuid)
@@ -3586,6 +3610,9 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t in_seqno, uint1
     // Replaces a provisional UUID once the rest of the report is accepted
     std::optional<uuid> reported_uuid;
 
+    // A malformed or all-zero UUID counts as none sent; logged once the lock is released
+    std::string bad_uuid;
+
     auto uuid_n = mpack_node_map_uint_optional(root, KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_UUID);
     if (!mpack_node_is_missing(uuid_n) && (get_source_uuid() == 0 || provisional_uuid)) {
         auto uuid_s = mpack_node_str(uuid_n);
@@ -3598,12 +3625,15 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t in_seqno, uint1
             return;
         }
 
-        uuid u(std::string(uuid_s, uuid_sz));
-        if (provisional_uuid)
-            reported_uuid = u;
-        else
-            set_source_uuid(u);
-    } else if (!local_uuid && get_source_uuid() == 0) {
+        auto r = kis_external_uuid::check_reported(std::string_view(uuid_s, uuid_sz));
+        bad_uuid = std::move(r.problem);
+        reported_uuid = r.value;
+    }
+
+    if (reported_uuid.has_value() && !provisional_uuid) {
+        set_source_uuid(*reported_uuid);
+        reported_uuid.reset();
+    } else if (!reported_uuid.has_value() && !local_uuid && get_source_uuid() == 0) {
         uuid u;
         u.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
         set_source_uuid(u);
@@ -3875,12 +3905,17 @@ void kis_datasource::handle_packet_opensource_report_v3(uint32_t in_seqno, uint1
     if (code != 0 && !open_hw_key.empty())
         post_hw_contention_check();
 
-    if (bad_hw_id) {
+    if (bad_hw_id || !bad_uuid.empty())
         lock.unlock();
+
+    if (bad_hw_id) {
         _MSG_ERROR("The {} capture tool opened '{}' with a hardware id Kismet doesn't accept; it isn't "
                 "grouped with other interfaces.  This is reported once.",
                 get_source_builder()->get_source_type(), get_source_name());
     }
+
+    if (!bad_uuid.empty())
+        log_bad_reported_uuid(bad_uuid);
 }
 
 bool kis_datasource::handle_sub_gps(mpack_node_t& root, mpack_tree_t *tree,
@@ -4755,13 +4790,20 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
     // Replaces a provisional UUID only if the open worked
     std::optional<uuid> reported_uuid;
 
-    if (report.has_uuid() && provisional_uuid) {
-        reported_uuid = uuid(report.uuid());
-    } else if (report.has_uuid() && get_source_uuid() == 0) {
+    // A malformed or all-zero UUID counts as none sent; logged once the lock is released
+    std::string bad_uuid;
+
+    if (report.has_uuid() && (get_source_uuid() == 0 || provisional_uuid)) {
+        auto r = kis_external_uuid::check_reported(report.uuid());
+        bad_uuid = std::move(r.problem);
+        reported_uuid = r.value;
+    }
+
+    if (reported_uuid.has_value() && !provisional_uuid) {
         // Don't clobber local UUID
-        uuid u(report.uuid());
-        set_source_uuid(u);
-    } else if (!local_uuid && get_source_uuid() == 0) {
+        set_source_uuid(*reported_uuid);
+        reported_uuid.reset();
+    } else if (!reported_uuid.has_value() && !local_uuid && get_source_uuid() == 0) {
         // Only generate a new UUID if we don't already have one
         uuid nuuid;
         nuuid.generate_time_uuid((uint8_t *) "\x00\x00\x00\x00\x00\x00");
@@ -4908,6 +4950,10 @@ void kis_datasource::handle_packet_opensource_report_v2(uint32_t in_seqno,
         }
     }
 
+    if (!bad_uuid.empty()) {
+        lock.unlock();
+        log_bad_reported_uuid(bad_uuid);
+    }
 }
 
 void kis_datasource::handle_packet_interfaces_report_v2(uint32_t in_seqno,

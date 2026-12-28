@@ -2,7 +2,9 @@
 # Remote and local capture tools whose source open is answered late, never, or by a report for
 # an open sent on an earlier connection.  Each scenario runs its own Kismet server, with
 # openfake.py capture tools over TCP, websocket or local IPC; most take a minute or more (the
-# open deadline is 60 s), so run them in parallel with the audit tools' shard.sh.
+# open deadline is 60 s), so run them in parallel with the audit tools' shard.sh.  The uuid-*
+# scenarios cover malformed and all-zero source UUIDs from the capture tool or uuid=, and the
+# rate limit on remotes' bad-UUID lines.
 #
 # Usage: test/datasource_remote_open/run.sh [kismet build dir] [scenario...]
 # Needs python3; the local scenario reads /proc (Linux).  Uses port $REMOTE_OPEN_TEST_PORT (2691 by default) and that port + 1000 for
@@ -26,7 +28,10 @@ ORDER="tcp-new-noreply ws-new-noreply tcp-known-noreply ws-known-noreply local-n
        tcp-known-replaced ws-known-stale tcp-known-stale-closed ws-known-stale-closed
        tcp-known-cycles
        ws-known-stale-v3trunc tcp-known-stale-v3noseq tcp-idle-v3trunc ws-idle-v3noseq
-       tcp-known-badopen ws-known-badopen local-idle-v3trunc"
+       tcp-known-badopen ws-known-badopen local-idle-v3trunc
+       tcp-uuid-malformed tcp-uuid-zero ws-uuid-malformed ws-uuid-zero tcp-uuid-good
+       local-uuid-malformed local-uuid-zero tcp-uuid-defzero ws-uuid-defzero tcp-uuid-flood
+       local-uuid-defzero"
 
 # v2 (protobuf) capture tools: a server built with --enable-protobuf only; RUN_V2=1 adds them
 # to the default list (shard.sh: --order-var ORDER_V2)

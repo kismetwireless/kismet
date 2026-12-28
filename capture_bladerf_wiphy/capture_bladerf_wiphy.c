@@ -69,6 +69,8 @@
 #include "../capture_framework.h"
 #include "../wifi_ht_channels.h"
 
+#include "bladerf_wiphy_ids.h"
+
 #include <libbladeRF.h>
 
 #define DLT_IEEE802_11	        105	/* IEEE 802.11 wireless */
@@ -329,9 +331,9 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
     } else {
         /* Make a spoofed, but consistent, UUID based on the adler32 of the interface name
          * and the mac address of the device */
-        snprintf(errstr, STATUS_MAX, "%08X-0000-0000-0000-00%04X",
+        bladerf_wiphy_format_uuid(errstr, STATUS_MAX,
                 adler32_csum((unsigned char *) "kismet_cap_brf_wiphy",
-                    strlen("kismet_cap_brf_wiphy")) & 0xFFFFFFFF,
+                    strlen("kismet_cap_brf_wiphy")),
                 adler32_csum((unsigned char *) interface, strlen(interface)));
         *uuid = strdup(errstr);
     }
@@ -453,9 +455,9 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
         *uuid = strndup(placeholder, placeholder_len);
     } else {
-        snprintf(errstr, STATUS_MAX, "%08X-0000-0000-0000-00%04X",
+        bladerf_wiphy_format_uuid(errstr, STATUS_MAX,
                 adler32_csum((unsigned char *) "kismet_cap_brf_wiphy",
-                    strlen("kismet_cap_brf_wiphy")) & 0xFFFFFFFF,
+                    strlen("kismet_cap_brf_wiphy")),
                 adler32_csum((unsigned char *) local_wifi->interface,
                     strlen(local_wifi->interface)));
         *uuid = strdup(errstr);

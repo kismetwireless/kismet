@@ -9,6 +9,7 @@ Usage: remote_open.py TREE SCENARIO HTTPPORT REMOTEPORT WORKDIR
 import base64
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -125,8 +126,12 @@ class Server:
 class Helper:
     def __init__(self, srv, kind, uuid, tag, **of):
         self.log = os.path.join(srv.work, 'of-%s.log' % tag)
-        args = ['python3', '-I', FAKE, '--type', 'rtl433', '--source', 'rtl433-0:name=%s,uuid=%s' % (tag, uuid),
-                '--uuid', uuid]
+        # Without a uuid, the source's UUID is whatever the server makes of OF_UUID_TEXT
+        if uuid is None:
+            args = ['python3', '-I', FAKE, '--type', 'rtl433', '--source', 'rtl433-0:name=%s' % tag]
+        else:
+            args = ['python3', '-I', FAKE, '--type', 'rtl433', '--source', 'rtl433-0:name=%s,uuid=%s' % (tag, uuid),
+                    '--uuid', uuid]
         if kind == 'tcp':
             args += ['--connect', '127.0.0.1:%d' % srv.rport]
         else:
@@ -509,6 +514,151 @@ def sc_local_idle(tree, work, port, rport, helpers):
         srv.stop()
 
 
+# Helper-reported source UUIDs: a malformed one (nrf_52840's space-padded default) or an
+# all-zero one is used as none sent; the source gets a UUID of the server's and an error names it
+NRF_PADDED = '1B2C03E5-0000-0000-0000-    0A1B2C3D'
+ZERO_UUID = '00000000-0000-0000-0000-000000000000'
+GOOD_UUID = '5d1a0374-0000-4000-8000-00000000c0de'
+BAD_UUIDS = {'malformed': NRF_PADDED, 'zero': ZERO_UUID}
+BAD_UUID_TEXT = {'malformed': "reported a malformed UUID '%s'" % NRF_PADDED, 'zero': 'reported an all-zero UUID'}
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z', re.I)
+
+
+def listed_uuid(srv, name):
+    """(running, uuid) of the source with this name, or None"""
+    for s in srv.get('/datasource/all_sources.json') or []:
+        if s.get('kismet.datasource.name') == name:
+            return (s.get('kismet.datasource.running'), str(s.get('kismet.datasource.uuid', '')))
+    return None
+
+
+def messages(srv):
+    m = srv.get('/messagebus/last-time/0/messages.json') or {}
+    if isinstance(m, dict):
+        m = m.get('kismet.messagebus.list', [])
+    return [str(x.get('kismet.messagebus.message_string', '')) for x in m if isinstance(x, dict)]
+
+
+def bad_uuid_lines(srv, name):
+    """Messages naming this source's refused UUID"""
+    return [l for l in messages(srv) if "for data source '%s'" % name in l and 'Kismet uses UUID' in l]
+
+
+def expect_own_uuid(srv, name, how):
+    """The source runs with a well-formed, non-zero UUID, and the error names it and that UUID"""
+    st = wait_for(lambda: (listed_uuid(srv, name) or (0,))[0] == 1 and listed_uuid(srv, name), 15)
+    check(st, 'source %s never ran: %s' % (name, listed_uuid(srv, name)))
+    u = st[1]
+    check(UUID_RE.match(u) and u != ZERO_UUID, '%s has UUID %r' % (name, u))
+    lines = wait_for(lambda: bad_uuid_lines(srv, name), 5)
+    check(len(lines) == 1, '%d error lines for %s: %s' % (len(lines), name, lines))
+    check(BAD_UUID_TEXT[how] in lines[0], 'error line %r' % lines[0])
+    check(('Kismet uses UUID %s ' % u).lower() in lines[0].lower(), 'error names another UUID: %r (listed %s)' % (lines[0], u))
+    return u
+
+
+def sc_bad_uuid(srv, kind, how, helpers):
+    """Two capture tools report the same bad UUID: each source runs under a distinct UUID of its own"""
+    got = []
+    for tag in ('bad%sa' % how, 'bad%sb' % how):
+        h = Helper(srv, kind, None, tag, hw='%shw' % tag, uuid_text=BAD_UUIDS[how])
+        helpers.append(h)
+        got.append(expect_own_uuid(srv, tag, how))
+        check(h.alive(), 'capture tool %s dropped' % tag)
+    check(got[0].lower() != got[1].lower(), 'both sources have UUID %s' % got[0])
+    return 'sources run as %s and %s, one error each' % (got[0], got[1])
+
+
+def sc_good_uuid(srv, kind, helpers):
+    """A well-formed UUID from the capture tool is the source's, with no error"""
+    h = Helper(srv, kind, None, 'gooduuid', hw='goodhw', uuid_text=GOOD_UUID)
+    helpers.append(h)
+    st = wait_for(lambda: (listed_uuid(srv, 'gooduuid') or (0,))[0] == 1 and listed_uuid(srv, 'gooduuid'), 15)
+    check(st and st[1].lower() == GOOD_UUID, 'source state %s' % (listed_uuid(srv, 'gooduuid'),))
+    time.sleep(1)
+    check(not bad_uuid_lines(srv, 'gooduuid'), 'error for a good UUID: %s' % bad_uuid_lines(srv, 'gooduuid'))
+    return 'source runs as %s' % st[1]
+
+
+INVALID_DEF_UUID = 'Invalid UUID for data source'
+
+
+def sc_def_zero_uuid(srv, kind, helpers):
+    """A remote started with uuid= all zero is refused, as a malformed uuid= is"""
+    h = Helper(srv, kind, ZERO_UUID, 'defzero', hw='defzerohw')
+    helpers.append(h)
+    check(wait_for(lambda: any(INVALID_DEF_UUID in l for l in messages(srv)), 10),
+          'no "%s" line: %s' % (INVALID_DEF_UUID, messages(srv)[-5:]))
+    time.sleep(2)
+    st = listed_uuid(srv, 'defzero')
+    check(st is None or st[0] != 1, 'source running: %s' % (st,))
+    zeros = [s for s in srv.get('/datasource/all_sources.json') or []
+             if str(s.get('kismet.datasource.uuid', '')) == ZERO_UUID and s.get('kismet.datasource.running')]
+    check(not zeros, 'a running source has the all-zero UUID')
+    return 'refused, state %s' % (st,)
+
+
+def sc_bad_uuid_flood(srv, kind, helpers, n=20):
+    """Remotes connecting over and over with a bad UUID: their error lines are rate limited,
+    and the next one let through counts the held-back ones"""
+    t0 = time.time()
+    for i in range(n):
+        helpers.append(Helper(srv, kind, None, 'flood%02d' % i, hw='floodhw', uuid_text=NRF_PADDED))
+    check(wait_for(lambda: sum((listed_uuid(srv, 'flood%02d' % i) or (0,))[0] == 1 for i in range(n)) == n, 20),
+          'not every flood source ran')
+    elapsed = time.time() - t0
+
+    def flood_lines():
+        return [l for l in messages(srv) if "for data source 'flood" in l and BAD_UUID_TEXT['malformed'] in l]
+
+    time.sleep(1)
+    lines = flood_lines()
+    # Burst of 5 per 10 s window
+    limit = 5 * (int(elapsed // 10) + 1)
+    check(1 <= len(lines) <= limit, '%d lines for %d connects in %.1f s (limit %d)' % (len(lines), n, elapsed, limit))
+    # A later connect, in a new window, carries the count of the held-back lines
+    time.sleep(max(0, 11 - (time.time() - t0)))
+    helpers.append(Helper(srv, kind, None, 'floodlast', hw='floodhw', uuid_text=NRF_PADDED))
+    last = wait_for(lambda: [l for l in messages(srv) if "for data source 'floodlast'" in l], 10)
+    check(last and 'similar suppressed' in last[0], 'next line %r' % (last[0] if last else None))
+    return '%d lines for %d connects in %.1f s; next: ...%s' % (len(lines), n, elapsed, last[0][-40:])
+
+
+def sc_local_def_zero_uuid(tree, work, port, rport, helpers):
+    """A local source line with uuid= all zero is refused, as a malformed uuid= is"""
+    bindir = os.path.join(work, 'bin')
+    os.makedirs(bindir)
+    subprocess.run(['python3', '-I', FAKE, '--make-bin', bindir, 'kismet_cap_pcapfile'], check=True)
+    srv = Server(tree, work, port, rport, ['helper_binary_path=%s' % bindir,
+                                           'source=fake0:type=pcapfile,name=localdefzero,uuid=%s' % ZERO_UUID],
+                 env={'OF_LOG': os.path.join(work, 'of-local.log')})
+    try:
+        check(wait_for(lambda: any(INVALID_DEF_UUID in l for l in messages(srv)), 15),
+              'no "%s" line: %s' % (INVALID_DEF_UUID, messages(srv)[-5:]))
+        time.sleep(2)
+        st = listed_uuid(srv, 'localdefzero')
+        check(st is None or (st[0] != 1 and st[1] != ZERO_UUID), 'source state %s' % (st,))
+        return 'refused, state %s' % (st,)
+    finally:
+        srv.stop()
+
+
+def sc_local_bad_uuid(tree, work, port, rport, helpers, how):
+    """sc_bad_uuid over local IPC, where the source has a provisional UUID until it opens"""
+    bindir = os.path.join(work, 'bin')
+    os.makedirs(bindir)
+    subprocess.run(['python3', '-I', FAKE, '--make-bin', bindir, 'kismet_cap_pcapfile'], check=True)
+    name = 'localbad%s' % how
+    srv = Server(tree, work, port, rport, ['helper_binary_path=%s' % bindir,
+                                           'source=fake0:type=pcapfile,name=%s' % name],
+                 env={'OF_UUID_TEXT': BAD_UUIDS[how], 'OF_LOG': os.path.join(work, 'of-local.log')})
+    try:
+        u = expect_own_uuid(srv, name, how)
+        return 'source runs as %s, one error' % u
+    finally:
+        srv.stop()
+
+
 SCENARIOS = {
     'tcp-new-noreply': lambda s, h: sc_noreply(s, 'tcp', 'new', h),
     'ws-new-noreply': lambda s, h: sc_noreply(s, 'ws', 'new', h),
@@ -533,6 +683,14 @@ SCENARIOS = {
     'ws-idle-v3noseq': lambda s, h: sc_idle_bad(s, 'ws', 'v3noseq', h),
     'tcp-known-badopen': lambda s, h: sc_badopen(s, 'tcp', h),
     'ws-known-badopen': lambda s, h: sc_badopen(s, 'ws', h),
+    'tcp-uuid-malformed': lambda s, h: sc_bad_uuid(s, 'tcp', 'malformed', h),
+    'tcp-uuid-zero': lambda s, h: sc_bad_uuid(s, 'tcp', 'zero', h),
+    'ws-uuid-malformed': lambda s, h: sc_bad_uuid(s, 'ws', 'malformed', h),
+    'ws-uuid-zero': lambda s, h: sc_bad_uuid(s, 'ws', 'zero', h),
+    'tcp-uuid-good': lambda s, h: sc_good_uuid(s, 'tcp', h),
+    'tcp-uuid-defzero': lambda s, h: sc_def_zero_uuid(s, 'tcp', h),
+    'ws-uuid-defzero': lambda s, h: sc_def_zero_uuid(s, 'ws', h),
+    'tcp-uuid-flood': lambda s, h: sc_bad_uuid_flood(s, 'tcp', h),
     # Server built with protobuf (configure --enable-protobuf) only
     'tcp-known-stale-v2chan': lambda s, h: sc_stale_bad(s, 'tcp', 'v2chan', h),
     'ws-known-stale-v2chan': lambda s, h: sc_stale_bad(s, 'ws', 'v2chan', h),
@@ -544,6 +702,9 @@ SCENARIOS = {
 LOCAL = {
     'local-noreply': sc_local,
     'local-idle-v3trunc': sc_local_idle,
+    'local-uuid-malformed': lambda t, w, p, r, h: sc_local_bad_uuid(t, w, p, r, h, 'malformed'),
+    'local-uuid-zero': lambda t, w, p, r, h: sc_local_bad_uuid(t, w, p, r, h, 'zero'),
+    'local-uuid-defzero': sc_local_def_zero_uuid,
 }
 
 
