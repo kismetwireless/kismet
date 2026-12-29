@@ -68,7 +68,92 @@ static int reopen(kis_capture_handler_t *caph, const char *def) {
     return r;
 }
 
-int main(void) {
+typedef struct {
+    int fd;
+    int silent_reg;         /* stop answering at the first registration verb */
+    volatile int stop;
+    int cgmm;               /* AT+CGMM requests seen */
+} refuser_t;
+
+/* A modem that names itself and refuses every survey and registration verb */
+static void *refuser(void *arg) {
+    refuser_t *f = (refuser_t *)arg;
+    char line[256], r[128];
+    size_t n = 0;
+    int silent = 0;
+
+    while (!f->stop) {
+        struct pollfd p = { .fd = f->fd, .events = POLLIN };
+        char c;
+
+        if (poll(&p, 1, 20) <= 0)
+            continue;
+        if (read(f->fd, &c, 1) != 1) {
+            usleep(5000);   /* no slave open: EIO */
+            continue;
+        }
+        if (c != '\r' && c != '\n') {
+            if (n < sizeof(line) - 1)
+                line[n++] = c;
+            continue;
+        }
+        line[n] = '\0';
+        if (n == 0)
+            continue;
+        n = 0;
+
+        const char *v = NULL;
+        if (strcmp(line, "AT") == 0)
+            v = "";
+        else if (strcmp(line, "AT+CGMI") == 0)
+            v = "TESTMAKE\r\n\r\n";
+        else if (strcmp(line, "AT+CGMM") == 0)
+            v = "TESTMODEL\r\n\r\n";
+        else if (strcmp(line, "AT+CGMR") == 0)
+            v = "TESTFW01\r\n\r\n";
+        else if (strcmp(line, "AT+CGSN") == 0)
+            v = IMEI_A "\r\n\r\n";
+        if (strcmp(line, "AT+CGMM") == 0)
+            f->cgmm++;
+        if (f->silent_reg && strcmp(line, STDAT_GENERIC_TEST[0]) == 0)
+            silent = 1;
+        if (silent)
+            continue;
+
+        snprintf(r, sizeof(r), "\r\n%s%s\r\n", v ? v : "", v ? "OK" : "ERROR");
+        if (write(f->fd, r, strlen(r)) < 0)
+            break;
+    }
+    return NULL;
+}
+
+/* Open on a refusing modem; the refusal's text goes to `msg` */
+static int open_refuser(kis_capture_handler_t *caph, refuser_t *f, char *msg) {
+    char def[512];
+    uint32_t dlt = 0;
+    char *uuid = NULL;
+    cf_params_interface_t *iface = NULL;
+    cf_params_spectrum_t *spec = NULL;
+    pthread_t th;
+
+    f->fd = posix_openpt(O_RDWR | O_NOCTTY);
+    if (f->fd < 0 || grantpt(f->fd) != 0 || unlockpt(f->fd) != 0 ||
+        pthread_create(&th, NULL, refuser, f) != 0) {
+        printf("FAIL: no pseudo-terminal\n");
+        exit(1);
+    }
+    snprintf(def, sizeof(def), "cellat:type=cellat,atport=%s", ptsname(f->fd));
+    int r = open_callback(caph, 1, def, msg, &dlt, &uuid, &iface, &spec);
+    f->stop = 1;
+    pthread_join(th, NULL);
+    close(f->fd);
+    free(uuid);
+    if (iface != NULL)
+        cf_params_interface_free(iface);
+    return r;
+}
+
+int main(int argc, char **argv) {
     local_cell_t local = {
         .serial_fd = -1,
         .gnss_fd = -1,
@@ -88,7 +173,31 @@ int main(void) {
     caph->list_devices = 1;
     cf_handler_set_userdata(caph, &local);
 
-    printf("[reopen] the second open's strings replace the first's\n");
+    printf("[refusal] a modem with no known command is named, without its IMEI\n");
+    {
+        static refuser_t f;
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == -1, "refused");
+        check(strstr(msg, "(TESTMAKE TESTMODEL)") != NULL, "make and model in the message");
+        check(strstr(msg, "TESTFW01") != NULL, "firmware in the message");
+        check(strstr(msg, IMEI_A) == NULL, "no IMEI in the message");
+        check(local.serial_fd == -1, "the port is released");
+    }
+    /* Waits out every registration verb's timeout, so only when asked for */
+    if (argc > 1 && strcmp(argv[1], "--silent") == 0) {
+        static refuser_t f = { .silent_reg = 1 };
+        char msg[STATUS_MAX] = "";
+
+        printf("\n[refusal] a port that went silent is not asked for its model\n");
+        check(open_refuser(caph, &f, msg) == -1, "refused");
+        check(f.cgmm == 0, "no AT+CGMM");
+        check(strstr(msg, "model not reported") != NULL, "the message says so");
+        check(strstr(msg, "stopped answering") != NULL && strstr(msg, "refuse") == NULL &&
+              strstr(msg, "SIM") == NULL, "silence is not called a refusal");
+    }
+
+    printf("\n[reopen] the second open's strings replace the first's\n");
     check(reopen(caph, "cellat-" IMEI_A ":enabled=false") == 1, "first disabled open");
     check(local.modem_imei && strcmp(local.modem_imei, IMEI_A) == 0, "first open's imei");
     check(reopen(caph, "cellat-" IMEI_B ":enabled=false") == 1, "second disabled open");
