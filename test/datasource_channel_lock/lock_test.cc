@@ -157,7 +157,7 @@ static void test_hop_keys() {
         n++;
     }
 
-    CHECK(n == 7);
+    CHECK(n == 8);
 
     for (const char *k : {"name", "uuid", "channels_x", "CHANNELS", "Channel_Hop", "", "hopgroup", "channel "})
         CHECK(!is_hop_definition_key(k));

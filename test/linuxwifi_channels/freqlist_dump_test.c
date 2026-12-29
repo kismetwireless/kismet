@@ -96,6 +96,81 @@ static void feed(struct nl80211_channel_block *cb, const char *phy, int band, in
     nlmsg_free(m);
 }
 
+/* The driver's 10MHz support comes in a message without bands */
+static void feed_10mhz(struct nl80211_channel_block *cb, const char *phy) {
+    struct nl_msg *m = nlmsg_alloc();
+
+    if (m == NULL || genlmsg_put(m, 0, 0, 0x10, 0, 0, NL80211_CMD_NEW_WIPHY, 0) == NULL ||
+            nla_put_string(m, NL80211_ATTR_WIPHY_NAME, phy) < 0 ||
+            nla_put_flag(m, NL80211_ATTR_SUPPORT_10_MHZ) < 0) {
+        printf("FAIL: could not build a test message\n");
+        failures++;
+    } else {
+        nl80211_freqlist_cb(m, cb);
+    }
+
+    nlmsg_free(m);
+}
+
+/* One band with a normal, a disabled and a no-10MHz frequency */
+static void feed_flagged(struct nl80211_channel_block *cb, const char *phy) {
+    static const struct { unsigned int freq; int attr; } list[] = {
+        { 5180, 0 },
+        { 5900, NL80211_FREQUENCY_ATTR_DISABLED },
+        { 5910, NL80211_FREQUENCY_ATTR_NO_10MHZ },
+    };
+    struct nl_msg *m = nlmsg_alloc();
+    struct nlattr *bands, *b, *freqs, *f;
+    size_t i;
+
+    if (m == NULL || genlmsg_put(m, 0, 0, 0x10, 0, 0, NL80211_CMD_NEW_WIPHY, 0) == NULL ||
+            nla_put_string(m, NL80211_ATTR_WIPHY_NAME, phy) < 0 ||
+            (bands = nest_start(m, NL80211_ATTR_WIPHY_BANDS)) == NULL ||
+            (b = nest_start(m, 1)) == NULL ||
+            (freqs = nest_start(m, NL80211_BAND_ATTR_FREQS)) == NULL)
+        goto fail;
+
+    for (i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+        if ((f = nest_start(m, (int) i)) == NULL ||
+                nla_put_u32(m, NL80211_FREQUENCY_ATTR_FREQ, list[i].freq) < 0 ||
+                (list[i].attr != 0 && nla_put_flag(m, list[i].attr) < 0))
+            goto fail;
+        nest_end(m, f);
+    }
+
+    nest_end(m, freqs);
+    nest_end(m, b);
+    nest_end(m, bands);
+
+    nl80211_freqlist_cb(m, cb);
+    nlmsg_free(m);
+    return;
+
+fail:
+    printf("FAIL: could not build a test message\n");
+    failures++;
+    nlmsg_free(m);
+}
+
+static void expect_flags(const char *what, const struct nl80211_channel_block *cb,
+        unsigned int freq, unsigned int flags) {
+    size_t i;
+
+    for (i = 0; i < cb->nfreqs; i++) {
+        if (cb->freqs[i].freq == freq) {
+            if (cb->freqs[i].flags != flags) {
+                printf("FAIL: %s: %u flags 0x%x, expected 0x%x\n", what, freq,
+                        cb->freqs[i].flags, flags);
+                failures++;
+            }
+            return;
+        }
+    }
+
+    printf("FAIL: %s: %u not collected\n", what, freq);
+    failures++;
+}
+
 static void expect(const char *what, const struct nl80211_channel_block *cb, unsigned int freq,
         int present, unsigned int band_caps) {
     size_t i;
@@ -135,6 +210,10 @@ int main(void) {
     struct nl80211_channel_block b = { .phyname = phy_b };
     struct nl80211_channel_block c = { .phyname = phy_c };
 
+    /* As mac80211_get_freqs starts one */
+    struct nl80211_channel_block all = { .phyname = phy_a, .keep_disabled = 1 };
+    struct nl80211_channel_block listed = { .phyname = phy_a };
+
     /* Radio A: 2.4GHz with HT40, 5GHz with VHT and 160MHz, one frequency per
      * message after the capabilities, as split dumps arrive */
     feed(&a, "phy-other", 0, 1 << 1, -1, 0);
@@ -166,6 +245,33 @@ int main(void) {
     expect("radio b", &b, 5200, 0, 0);
     expect("radio b", &b, 5180, 1, 0);
 
+    /* The 10MHz flag of another phy isn't ours; disabled frequencies are kept,
+     * flagged, only when asked for */
+    feed_10mhz(&all, phy_b);
+    if (all.driver_10mhz) {
+        printf("FAIL: 10MHz support taken from another phy\n");
+        failures++;
+    }
+    feed_10mhz(&all, phy_a);
+    if (!all.driver_10mhz) {
+        printf("FAIL: 10MHz support not collected\n");
+        failures++;
+    }
+    feed_flagged(&all, phy_a);
+    expect_flags("all frequencies", &all, 5180, 0);
+    expect_flags("all frequencies", &all, 5900, MAC80211_FREQ_DISABLED);
+    expect_flags("all frequencies", &all, 5910, MAC80211_FREQ_NO_10MHZ);
+
+    feed_flagged(&listed, phy_a);
+    expect("channel list", &listed, 5900, 0, 0);
+    expect_flags("channel list", &listed, 5180, 0);
+    if (listed.driver_10mhz) {
+        printf("FAIL: 10MHz support without the attribute\n");
+        failures++;
+    }
+
+    free(all.freqs);
+    free(listed.freqs);
     free(a.freqs);
     free(b.freqs);
     free(c.freqs);

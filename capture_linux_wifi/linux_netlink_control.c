@@ -728,6 +728,12 @@ struct nl80211_channel_block {
     size_t freqs_sz;
     int oom;
 
+    /* Collect disabled frequencies too, flagged MAC80211_FREQ_DISABLED */
+    int keep_disabled;
+
+    /* The driver supports 10MHz channels */
+    int driver_10mhz;
+
     /* Dump state, all zero for a new dump.  A split dump names the phy in
      * every message and sends a band's capabilities once, ahead of its
      * frequencies, as MAC80211_BAND_* in band_caps */
@@ -792,6 +798,9 @@ static int nl80211_freqlist_cb(struct nl_msg *msg, void *arg) {
         /* fprintf(stderr, "DEBUG - message not for our phy, skipping\n"); */
         return NL_SKIP;
     }
+
+    if (tb_msg[NL80211_ATTR_SUPPORT_10_MHZ])
+        chanb->driver_10mhz = 1;
 
     if (tb_msg[NL80211_ATTR_WIPHY_BANDS]) {
         /* fprintf(stderr, "DEBUG - processing bands\n"); */
@@ -861,7 +870,7 @@ static int nl80211_freqlist_cb(struct nl_msg *msg, void *arg) {
                     /* fprintf(stderr, "DEBUG - freq %u\n", freq);  */
 
                     /* Don't list disabled channels */
-                    if (tb_freq[NL80211_FREQUENCY_ATTR_DISABLED]) {
+                    if (tb_freq[NL80211_FREQUENCY_ATTR_DISABLED] && !chanb->keep_disabled) {
                         /* fprintf(stderr, "DEBUG - freq %u disabled\n", freq);  */
                         continue;
                     }
@@ -882,6 +891,10 @@ static int nl80211_freqlist_cb(struct nl_msg *msg, void *arg) {
                         fi.flags |= MAC80211_FREQ_NO_80MHZ;
                     if (tb_freq[NL80211_FREQUENCY_ATTR_NO_160MHZ])
                         fi.flags |= MAC80211_FREQ_NO_160MHZ;
+                    if (tb_freq[NL80211_FREQUENCY_ATTR_NO_10MHZ])
+                        fi.flags |= MAC80211_FREQ_NO_10MHZ;
+                    if (tb_freq[NL80211_FREQUENCY_ATTR_DISABLED])
+                        fi.flags |= MAC80211_FREQ_DISABLED;
 
                     fi.band_caps = chanb->band_caps;
 
@@ -895,67 +908,47 @@ static int nl80211_freqlist_cb(struct nl_msg *msg, void *arg) {
 
     return NL_SKIP;
 }
-#endif
 
-int mac80211_get_chanlist(const char *interface, unsigned int extended_flags, char *errstr,
-        unsigned int default_ht20, unsigned int expand_ht20,
-        char ***ret_chan_list, size_t *ret_num_chans) {
-    struct nl80211_channel_block cblock = {
-        .phyname = NULL,
-        .freqs = NULL,
-        .nfreqs = 0,
-        .freqs_sz = 0,
-        .oom = 0,
-        .in_proper_phy = 0,
-        .have_band = 0,
-        .band = 0,
-        .band_caps = 0
-    };
-
-    *ret_chan_list = NULL;
-    *ret_num_chans = 0;
-
-#ifndef HAVE_LINUX_NETLINK
-    snprintf(errstr, STATUS_MAX, "Kismet was not compiled with netlink/nl80211 "
-            "support, check the output of ./configure for why");
-    return -1;
-#else
-
+/* Dump the phy of an interface into a zeroed cblock.  Returns 0, with
+ * cblock->freqs for the caller to free, or a negative error with nothing to
+ * free and errstr filled. */
+static int nl80211_dump_freqs(const char *interface, struct nl80211_channel_block *cblock,
+        char *errstr) {
     void *nl_sock;
     int nl80211_id;
 
     struct nl_cb *cb;
-    int err, ret;
+    int err;
     struct nl_msg *msg;
 
-    cblock.phyname = mac80211_find_parent(interface);
-    if (cblock.phyname == NULL || strlen(cblock.phyname) == 0) {
+    cblock->phyname = mac80211_find_parent(interface);
+    if (cblock->phyname == NULL || strlen(cblock->phyname) == 0) {
         if (if_nametoindex(interface) <= 0) {
             snprintf(errstr, STATUS_MAX, 
                     "failed to get channels from interface '%s': interface does "
                     "not exist.", interface);
-            free(cblock.phyname);
+            free(cblock->phyname);
             return -1;
         } 
 
         snprintf(errstr, STATUS_MAX, 
                 "failed to find parent phy interface for interface '%s': interface "
                 "may not be a mac80211 wifi device?", interface);
-        free(cblock.phyname);
+        free(cblock->phyname);
         return -1;
     }
 
     nl_sock = nl_socket_alloc();
     if (!nl_sock) {
         snprintf(errstr, STATUS_MAX, "FATAL: Failed to allocate netlink socket");
-        free(cblock.phyname);
+        free(cblock->phyname);
         return -1;
     }
 
     if (genl_connect(nl_sock)) {
         snprintf(errstr, STATUS_MAX, "FATAL: Failed to connect to generic netlink");
         nl_socket_free(nl_sock);
-        free(cblock.phyname);
+        free(cblock->phyname);
         return -1;
     }
 
@@ -963,7 +956,7 @@ int mac80211_get_chanlist(const char *interface, unsigned int extended_flags, ch
     if (nl80211_id < 0) {
         snprintf(errstr, STATUS_MAX, "FATAL: Failed to resolve nl80211");
         nl_socket_free(nl_sock);
-        free(cblock.phyname);
+        free(cblock->phyname);
         return -1;
     }
 
@@ -973,7 +966,7 @@ int mac80211_get_chanlist(const char *interface, unsigned int extended_flags, ch
 
     err = 1;
 
-    nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, nl80211_freqlist_cb, &cblock);
+    nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, nl80211_freqlist_cb, cblock);
 	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, nl80211_ack_cb, &err);
     nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, nl80211_finish_cb, &err);
     nl_cb_err(cb, NL_CB_CUSTOM, nl80211_error_cb, &err);
@@ -990,7 +983,7 @@ int mac80211_get_chanlist(const char *interface, unsigned int extended_flags, ch
         nlmsg_free(msg);
         nl_cb_put(cb);
         nl_socket_free(nl_sock);
-        free(cblock.phyname);
+        free(cblock->phyname);
         return -1;
     }
 
@@ -1005,21 +998,68 @@ int mac80211_get_chanlist(const char *interface, unsigned int extended_flags, ch
     nlmsg_free(msg);
     nl_socket_free(nl_sock);
 
-    free(cblock.phyname);
+    free(cblock->phyname);
+    cblock->phyname = NULL;
 
     if (err < 0) {
         snprintf(errstr, STATUS_MAX, "failed to fetch channels from interface '%s': "
                 "netlink error %d", interface, err);
-        free(cblock.freqs);
+        free(cblock->freqs);
         return err;
     }
 
-    if (cblock.oom) {
+    if (cblock->oom) {
         snprintf(errstr, STATUS_MAX, "failed to fetch channels from interface '%s': "
                 "out of memory", interface);
-        free(cblock.freqs);
+        free(cblock->freqs);
         return -1;
     }
+
+    return 0;
+}
+#endif
+
+int mac80211_get_freqs(const char *interface, struct mac80211_freq_info **ret_freqs,
+        size_t *ret_nfreqs, int *ret_driver_10mhz, char *errstr) {
+    *ret_freqs = NULL;
+    *ret_nfreqs = 0;
+    *ret_driver_10mhz = 0;
+
+#ifndef HAVE_LINUX_NETLINK
+    snprintf(errstr, STATUS_MAX, "Kismet was not compiled with netlink/nl80211 "
+            "support, check the output of ./configure for why");
+    return -1;
+#else
+    struct nl80211_channel_block cblock = { .keep_disabled = 1 };
+    int ret;
+
+    if ((ret = nl80211_dump_freqs(interface, &cblock, errstr)) < 0)
+        return ret;
+
+    *ret_freqs = cblock.freqs;
+    *ret_nfreqs = cblock.nfreqs;
+    *ret_driver_10mhz = cblock.driver_10mhz;
+
+    return 0;
+#endif
+}
+
+int mac80211_get_chanlist(const char *interface, unsigned int extended_flags, char *errstr,
+        unsigned int default_ht20, unsigned int expand_ht20,
+        char ***ret_chan_list, size_t *ret_num_chans) {
+    *ret_chan_list = NULL;
+    *ret_num_chans = 0;
+
+#ifndef HAVE_LINUX_NETLINK
+    snprintf(errstr, STATUS_MAX, "Kismet was not compiled with netlink/nl80211 "
+            "support, check the output of ./configure for why");
+    return -1;
+#else
+    struct nl80211_channel_block cblock = { .phyname = NULL };
+    int ret;
+
+    if ((ret = nl80211_dump_freqs(interface, &cblock, errstr)) < 0)
+        return ret;
 
     ret = mac80211_build_chanlist(cblock.freqs, cblock.nfreqs, extended_flags,
             default_ht20, expand_ht20, ret_chan_list, ret_num_chans);

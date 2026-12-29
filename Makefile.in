@@ -832,6 +832,13 @@ TEST_DATASOURCE_PROBE_FREE_O = \
 	test/datasource_probe_free/probe_free_test.cc.o \
 	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
 
+# The Linux Wi-Fi its= option's hop default and the 10 MHz radiotap width; built on request,
+# with the server's objects but not its main
+TEST_DATASOURCE_LINUX_WIFI_ITS = test/datasource_linux_wifi/its_test
+TEST_DATASOURCE_LINUX_WIFI_ITS_O = \
+	test/datasource_linux_wifi/its_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
 # Saving and reading back the web login config; built on request, with the same objects
 TEST_HTTPD_LOGIN_CONF = test/httpd_login_conf/login_conf_test
 TEST_HTTPD_LOGIN_CONF_O = \
@@ -1463,6 +1470,9 @@ $(TEST_DATASOURCE_DEFINITION_READERS):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H
 
 $(TEST_DATASOURCE_PROBE_FREE):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_PROBE_FREE_O)
 	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_PROBE_FREE_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_LINUX_WIFI_ITS):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_LINUX_WIFI_ITS_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_LINUX_WIFI_ITS_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
 
 $(TEST_HTTPD_LOGIN_CONF):	$(TEST_HTTPD_LOGIN_CONF_O)
 	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_CONF) $(TEST_HTTPD_LOGIN_CONF_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
@@ -2169,6 +2179,7 @@ clean: all-plugins-clean depclean
 	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
 	@-rm -f test/datasource_definition/*.o $(TEST_DATASOURCE_DEFINITION_READERS)
 	@-rm -f test/datasource_probe_free/*.o $(TEST_DATASOURCE_PROBE_FREE)
+	@-rm -f test/datasource_linux_wifi/*.o $(TEST_DATASOURCE_LINUX_WIFI_ITS)
 	@-rm -f test/httpd_login_conf/*.o $(TEST_HTTPD_LOGIN_CONF)
 	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
 	@-rm -f test/regex_filter/*.o $(TEST_REGEX_FILTER)

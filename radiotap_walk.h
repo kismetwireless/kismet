@@ -84,6 +84,22 @@ constexpr bool openbsd_bits = true;
 constexpr bool openbsd_bits = false;
 #endif
 
+// Channel field flags of the 10 and 5 MHz channels
+constexpr uint16_t chan_flag_half = 0x4000;
+constexpr uint16_t chan_flag_quarter = 0x8000;
+
+// Width in MHz from the channel field flags; 0 when they don't give one
+constexpr unsigned int half_quarter_width_mhz(uint16_t chan_flags) noexcept {
+    switch (chan_flags & (chan_flag_half | chan_flag_quarter)) {
+        case chan_flag_half:
+            return 10;
+        case chan_flag_quarter:
+            return 5;
+        default:
+            return 0;
+    }
+}
+
 // Version, pad, it_len, first presence word
 constexpr size_t header_min_len = 8;
 constexpr size_t max_records = 16;

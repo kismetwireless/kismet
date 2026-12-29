@@ -6,6 +6,7 @@ MONITOR_OBJS = \
 	linux_wireless_control.c.o \
 	linux_netlink_control.c.o \
 	linux_chanlist.c.o \
+	linux_its.c.o \
 	linux_nexmon_control.c.o \
 	linux_wireless_rfkill.c.o \
 	capture_linux_wifi.c.o
@@ -45,13 +46,32 @@ TEST_POPULATE_FILTER_O = \
 	../test/linuxwifi_channels/populate_filter_test.c.o \
 	$(filter-out capture_linux_wifi.c.o,$(MONITOR_OBJS))
 
+# The its= regions (make -C capture_linux_wifi its_region_test)
+TEST_ITS_REGION = ../test/linuxwifi_channels/its_region_test
+TEST_ITS_REGION_O = \
+	../test/linuxwifi_channels/its_region_test.c.o \
+	linux_its.c.o
+
+# Opening an its= source on a simulated radio; built like populate_filter_test
+TEST_ITS_OPEN = ../test/linuxwifi_channels/its_open_test
+TEST_ITS_OPEN_O = \
+	../test/linuxwifi_channels/its_open_test.c.o \
+	$(filter-out capture_linux_wifi.c.o,$(MONITOR_OBJS))
+TEST_ITS_OPEN_WRAP = -Wl,--wrap=mac80211_connect,--wrap=mac80211_disconnect \
+	-Wl,--wrap=mac80211_get_iftype_cache,--wrap=mac80211_get_freqs,--wrap=mac80211_get_chanlist \
+	-Wl,--wrap=mac80211_set_frequency_cache,--wrap=mac80211_set_channel_cache \
+	-Wl,--wrap=mac80211_get_frequency_cache,--wrap=cf_send_warning,--wrap=pcap_setfilter \
+	-Wl,--wrap=ifconfig_get_hwaddr,--wrap=ifconfig_interface_up,--wrap=pcap_open_live
+
 # Test .d files too: freqlist_dump_test and populate_filter_test #include
 # helper sources and must rebuild when those change
 TEST_OBJS = \
 	../test/linuxwifi_channels/freq_to_chan_test.c.o \
 	../test/linuxwifi_channels/chanlist_test.c.o \
 	../test/linuxwifi_channels/freqlist_dump_test.c.o \
-	../test/linuxwifi_channels/populate_filter_test.c.o
+	../test/linuxwifi_channels/populate_filter_test.c.o \
+	../test/linuxwifi_channels/its_region_test.c.o \
+	../test/linuxwifi_channels/its_open_test.c.o
 
 PCAPLIBS=@PCAPLIBS@
 NMLIBS=@NMLIBS@
@@ -85,8 +105,20 @@ $(TEST_POPULATE_FILTER): $(TEST_POPULATE_FILTER_O) ../libkismetdatasource.a
 			-o $@ $(TEST_POPULATE_FILTER_O) \
 			../libkismetdatasource.a $(PCAPLIBS) $(NMLIBS) $(NETLINKLIBS) $(DATASOURCE_LIBS)
 
+its_region_test: $(TEST_ITS_REGION)
+
+$(TEST_ITS_REGION): $(TEST_ITS_REGION_O)
+		$(CCLD) $(LDFLAGS) -o $@ $(TEST_ITS_REGION_O)
+
+its_open_test: $(TEST_ITS_OPEN)
+
+$(TEST_ITS_OPEN): $(TEST_ITS_OPEN_O) ../libkismetdatasource.a
+		$(CCLD) $(LDFLAGS) $(TEST_ITS_OPEN_WRAP) -o $@ $(TEST_ITS_OPEN_O) \
+			../libkismetdatasource.a $(PCAPLIBS) $(NMLIBS) $(NETLINKLIBS) $(DATASOURCE_LIBS)
+
 clean:
 	@-rm -f $(MONITOR_BIN) $(TEST_FREQ_TO_CHAN) $(TEST_CHANLIST) $(TEST_FREQLIST_DUMP) $(TEST_POPULATE_FILTER)
+	@-rm -f $(TEST_ITS_REGION) $(TEST_ITS_OPEN)
 	@-rm -f ../test/linuxwifi_channels/*.o ../test/linuxwifi_channels/*.d
 	@-rm -f *.o
 	@-rm -f *.d
