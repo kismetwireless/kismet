@@ -13,6 +13,7 @@ BASIC_AP, BASIC_CLIENT, BASIC_PEER = 1, 2, 8
 A, B, C = "02:00:00:00:4B:01", "02:00:00:00:4B:02", "02:00:00:00:4B:03"
 R, O, R2 = "02:00:00:00:4B:04", "02:00:00:00:4B:05", "02:00:00:00:4B:06"
 D = "02:00:00:00:4B:07"
+E, F, G = "02:00:00:00:4B:08", "02:00:00:00:4B:09", "02:00:00:00:4B:0A"
 AP, CL = "02:00:00:00:4B:21", "06:00:00:00:4B:22"
 
 SERVER_ALERTS = {"GLOBALHTTPDUSER", "LOGDISABLED"}
@@ -21,7 +22,8 @@ CAPTURE_POS = (-29.0, -139.0)
 
 ITS_FIELDS = ["last_time", "station_id", "station_type", "station_type_name", "station_type_source", "gn_mid",
     "gn_manual",
-    "gn_packets", "secured_packets", "undecoded_secured", "forwarded_packets", "parse_errors", "cam_packets",
+    "gn_packets", "secured_packets", "undecoded_secured", "forwarded_packets", "parse_errors", "misplaced_cams",
+    "cam_packets",
     "denm_packets", "mapem_packets", "spatem_packets", "ivim_packets", "cpm_packets", "vam_packets",
     "other_packets"]
 
@@ -31,7 +33,7 @@ DENM_FIELDS = ["last_time", "action_station_id", "action_sequence", "detection_t
     "subcause", "validity_duration"]
 
 # its_pcaps.py: station ids, C's DENMs (the newest is sequence 4) and their event position
-IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, AP: 0xf0000021}
+IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, F: 0x80000009, G: 0x8000000a, AP: 0xf0000021}
 DETECTION = 0x0123456789
 EVENT = (-32.5, -142.5)
 
@@ -195,10 +197,11 @@ def check(scenario, d, logs):
 
     if scenario in ("its", "logs", "noview"):
         # A: 10 unsecured CAMs, then WSMP, an encrypted packet, an older CAM claiming another
-        # type, place and station id, and two older ones that don't decode (a DENM header on the
-        # CAM port, a CAM cut short); the older ones count but don't move or retype it
-        its_station(A, 13, 5, -30.0, -140.0, 50.004, 90.0, alt=123.45, station_id=IDS[A], cam_packets=13,
-                undecoded_secured=1, secured_packets=0, forwarded_packets=0, parse_errors=2,
+        # type, place and station id, two older ones that don't decode (a DENM header on the
+        # CAM port, a CAM cut short) and an older one shifted off its place; the older ones count
+        # but don't move or retype it
+        its_station(A, 14, 5, -30.0, -140.0, 50.004, 90.0, alt=123.45, station_id=IDS[A], cam_packets=14,
+                undecoded_secured=1, secured_packets=0, forwarded_packets=0, parse_errors=2, misplaced_cams=1,
                 station_type_name="passenger car", station_type_source="cam")
         # B: signed CAMs, heading out of range (unknown), reversing, altitude unavailable
         its_station(B, 10, 5, -31.0, -141.0, 18.0, None, station_id=IDS[B], cam_packets=10,
@@ -217,6 +220,16 @@ def check(scenario, d, logs):
         # own DENMs, and neither its unknown GN type nor the newer DENM it repeats for O changes that
         its_station(D, 5, 10, -34.0, -144.0, 0.0, 0.0, denm=True, denm_packets=4, other_packets=1, cam_packets=0,
                 parse_errors=0, station_type_name="special vehicle", station_type_source="denm")
+        # E: every CAM shifted, so its type is its GN address's, with no station id or altitude
+        its_station(E, 5, 5, -36.0, -145.0, 36.0, 270.0, cam_packets=5, misplaced_cams=5, parse_errors=0,
+                station_type_name="passenger car", station_type_source="gn")
+        # F: the CAM 900 m away gives the station id; the newer one 1100 m away doesn't, drops the
+        # first one's type for the GN address's, and leaves the header's position without altitude
+        its_station(F, 2, 5, -37.0, -146.0, 36.0, 270.0, station_id=IDS[F], cam_packets=2, misplaced_cams=1,
+                parse_errors=0, station_type_name="passenger car", station_type_source="gn")
+        # G: typed by a CAM it had no position to check by, then by its GN address
+        its_station(G, 4, 5, -36.0, -147.0, 36.0, 270.0, station_id=IDS[G], cam_packets=4, misplaced_cams=3,
+                parse_errors=0, station_type_name="passenger car", station_type_source="gn")
         ocb_only(R2)
         expect(O, "devices", len(bymac.get(O, [])), 0)
         expect("alerts", "OCB spoof", len(spoof), 0)
@@ -226,7 +239,7 @@ def check(scenario, d, logs):
             expect("view", "code", view["code"], 404)
         else:
             vm = sorted(x["kismet.device.base.macaddr"].upper() for x in view["body"] or [])
-            expect("view", "members", vm, sorted([A, B, C, R, D]))
+            expect("view", "members", vm, sorted([A, B, C, R, D, E, F, G]))
 
         # Field paths through its.device and device rules over each field
         fa = [x for x in p["fields"]["body"] or [] if x.get("kismet.device.base.macaddr", "").upper() == A]
@@ -255,7 +268,7 @@ def check(scenario, d, logs):
             expect("denm rules", f, rules.get("matches", {}).get("d_" + f), True)
 
     elif scenario in ("hidedata", "nodecode"):
-        for m in (A, B, C, R, R2, D):
+        for m in (A, B, C, R, R2, D, E, F, G):
             ocb_only(m)
         expect(O, "devices", len(bymac.get(O, [])), 0)
         expect("view", "code", view["code"], 404)
@@ -314,9 +327,13 @@ def check(scenario, d, logs):
                 B: {(-31.0, -141.0, 0.0)},
                 C: {(-32.0, -142.0, 0.0)},
                 R: {(-33.0, -143.0, 180.0)},
-                D: {(-34.0, -144.0, 0.0)}},
+                D: {(-34.0, -144.0, 0.0)},
+                E: {(-36.0, -145.0, 270.0)},
+                F: {(-37.0, -146.0, 270.0)},
+                G: {(-36.0, -147.0, 270.0)}},
             {A: (-30.0, -140.0), B: (-31.0, -141.0), C: (-32.0, -142.0), R: (-33.0, -143.0),
-                D: (-34.0, -144.0)})
+                D: (-34.0, -144.0), E: (-36.0, -145.0), F: (-37.0, -146.0),
+                G: (-36.0, -147.0)})
     elif scenario == "forged":
         # The forged positions reach no row or export: the AP and client stay where the
         # capture GPS saw them (the exports name an AP by its SSID)
@@ -369,7 +386,7 @@ def check_logs(logs, errors, expect_rows, want):
             errors.append("%s CSV: no WiGLE header" % name)
             continue
         for row in csv.reader(io.StringIO("\n".join(lines[2:]))):
-            if row and row[0].upper() in (A, B, C, R, R2, D):
+            if row and row[0].upper() in (A, B, C, R, R2, D, E, F, G):
                 errors.append("%s CSV: row for %s" % (name, row[0]))
 
     # KML and GPX place each ITS station at the position it reported, others where they were seen

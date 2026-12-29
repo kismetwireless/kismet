@@ -393,6 +393,9 @@ struct pdu_summary {
     // Didn't decode, or its messageId isn't its port's: a parse error
     bool error = false;
 
+    // A CAM ignored for its position (sender_position_conflicts); the CAM fields stay unset
+    bool cam_misplaced = false;
+
     bool cam = false;
     bool cam_basic = false;
     uint8_t cam_station_type = 0;
@@ -454,6 +457,29 @@ constexpr pdu_summary summarize(const its_uper::result& r) {
     }
 
     return s;
+}
+
+// A CAM placed farther than this from its packet's own GeoNetworking sender position doesn't
+// describe the sender: some stacks add bytes to the CAM, and the shifted fields can stay in range
+constexpr double sender_position_max_m = 1000;
+
+inline bool sender_position_conflicts(int32_t lat, int32_t lon, int32_t pv_lat, int32_t pv_lon) {
+    return position_ok(lat, lon) && position_ok(pv_lat, pv_lon) &&
+        its_hazard::distance_m(lat, lon, pv_lat, pv_lon) > sender_position_max_m;
+}
+
+// The summary of a PDU in a packet sent from pv_lat / pv_lon, with nothing kept of a CAM that
+// conflicts with it.  A DENM's position is its event's, so it can't be checked this way.
+inline pdu_summary summarize(const its_uper::result& r, int32_t pv_lat, int32_t pv_lon) {
+    const auto s = summarize(r);
+
+    if (!s.cam_basic || !sender_position_conflicts(r.cam.position.lat, r.cam.position.lon, pv_lat, pv_lon))
+        return s;
+
+    pdu_summary ignored;
+    ignored.error = s.error;
+    ignored.cam_misplaced = true;
+    return ignored;
 }
 
 static_assert(denm_termination(false, 0) == its_hazard::termination_none);
@@ -553,6 +579,16 @@ constexpr bool station_type_replaces(station_type_claim packet, station_type_cla
     const auto pr = station_type_rank(packet);
     const auto sr = station_type_rank(stored);
     return pr > sr || (pr == sr && (pr != 0 || packet.source >= stored.source));
+}
+
+// The stored type a newest packet's claim is held against.  A CAM's type is dropped when a newer
+// CAM of the station is misplaced: it can come from a CAM heard while the station had no position
+// to check it by, and a lower-ranked source would never replace it.
+constexpr station_type_claim stored_type_for(const pdu_summary& pdu, station_type_claim stored) {
+    if (pdu.cam_misplaced && stored.source == station_type_source::cam)
+        return {};
+
+    return stored;
 }
 
 // Capture times more than this past the server's clock don't take part in the newest-wins merge
