@@ -577,6 +577,8 @@ static pdu_summary cam_pdu(uint8_t st) {
 
 static pdu_summary denm_pdu(uint8_t st, uint32_t header_id, uint32_t action_id) {
     pdu_summary p;
+    p.denm_header = true;
+    p.denm_originator_valid = true;
     p.denm = true;
     p.denm_station_type = st;
     p.denm_station_id = header_id;
@@ -706,6 +708,71 @@ static void test_station_type() {
     CHECK(station_type_rank({src::cam, 255}) == 3);
 }
 
+static void test_unsigned() {
+    using sec = its_gn::security;
+
+    const auto cam = cam_pdu(5);
+    const auto denm = denm_pdu(5, 1, 1);
+
+    for (const auto& pdu : {cam, denm}) {
+        CHECK(unsigned_message(sec::none, pdu));
+        // An envelope around unsecured data carries no signature
+        CHECK(unsigned_message(sec::unsecured_data, pdu));
+        CHECK(!unsigned_message(sec::signed_data, pdu));
+    }
+
+    // Other messages, and packets whose message didn't decode
+    for (const auto s : {sec::none, sec::unsecured_data, sec::signed_data})
+        CHECK(!unsigned_message(s, pdu_summary{}));
+
+    // A DENM repeated for another station isn't its sender's own
+    CHECK(!unsigned_message(sec::none, denm_pdu(5, 1, 2)));
+
+    // Only the header read: a CAM, and a DENM whose originator isn't known, still count
+    its_uper::result r;
+    r.header_valid = true;
+    r.hdr.station_id = 1;
+    r.st = its_uper::status::unknown_version;
+    r.kind = its_uper::message::cam;
+    CHECK(unsigned_message(sec::none, summarize(r)));
+    r.kind = its_uper::message::denm;
+    CHECK(unsigned_message(sec::none, summarize(r)) && !summarize(r).denm);
+    CHECK(!unsigned_message(sec::signed_data, summarize(r)));
+
+    // Cut in the management container, after the originator
+    r.st = its_uper::status::truncated;
+    r.denm_originator_valid = true;
+    r.denm_originator = 1;
+    CHECK(unsigned_message(sec::none, summarize(r)));
+    r.denm_originator = 2;
+    CHECK(!unsigned_message(sec::none, summarize(r)));
+    r.header_valid = false;
+    CHECK(!unsigned_message(sec::none, summarize(r)));
+}
+
+static void test_once_alert() {
+    constexpr uint64_t t = 5'000'000;
+    constexpr auto retry = once_alert::retry_usec;
+
+    once_alert a;
+    CHECK(a.due(0) && a.due(t));
+
+    // Rate limited: not marked, and tried again only after a second
+    a.refused(t);
+    CHECK(!a.due(t) && !a.due(t + retry - 1) && a.due(t + retry));
+
+    // Two stations queue on the last slot; the one whose alert wasn't raised tries again
+    once_alert b;
+    a.mark();
+    b.mark();
+    CHECK(!a.due(t + retry) && !b.due(t + retry));
+    b.refused(t + retry);
+    CHECK(!a.due(UINT64_MAX));
+    CHECK(!b.due(t + retry) && b.due(t + 2 * retry));
+    b.mark();
+    CHECK(!b.due(UINT64_MAX));
+}
+
 static void test_newer() {
     CHECK(newer_or_same(10, 0));
     CHECK(newer_or_same(10, 10));
@@ -746,6 +813,8 @@ int main() {
     test_pdu_values();
     test_summarize();
     test_station_type();
+    test_unsigned();
+    test_once_alert();
     test_newer();
 
     if (failures) {

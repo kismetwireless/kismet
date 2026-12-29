@@ -39,6 +39,8 @@ enum class kind : uint8_t {
     // An OCB frame from the address of an AP, client, WDS peer or bridged device; flags hold
     // the roles it has (dot11_its::claim_*)
     ocb_spoof,
+    // An ITS station's own unsigned message; reason: 1 for a DENM, 0 for a CAM
+    its_unsigned,
     // number: the delay from the open authentication in ms; reason: seconds since an earlier
     // SAE authentication, when flags say there was one
     sae_open_login,

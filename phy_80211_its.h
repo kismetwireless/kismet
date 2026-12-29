@@ -28,6 +28,7 @@
 #include <span>
 #include <string_view>
 
+#include "its_geonet.h"
 #include "its_hazard.h"
 #include "its_uper.h"
 
@@ -399,9 +400,14 @@ struct pdu_summary {
     int32_t cam_altitude = 0;
     uint32_t station_id = 0;
 
-    // A DENM whose management container decoded, and its ItsPduHeader station id
-    bool denm = false;
+    // A DENM's ItsPduHeader decoded, and its station id; the originator (action_station_id) is
+    // known unless the DENM was cut before it or has an unknown version
+    bool denm_header = false;
     uint32_t denm_station_id = 0;
+    bool denm_originator_valid = false;
+
+    // Its management container decoded too; the fields below need it, but for action_station_id
+    bool denm = false;
     uint8_t denm_termination = 0;
     uint8_t denm_station_type = 0;
     bool denm_cause_valid = false;
@@ -432,10 +438,16 @@ constexpr pdu_summary summarize(const its_uper::result& r) {
         }
     }
 
-    const auto& d = r.denm;
-    if (r.header_valid && r.kind == its_uper::message::denm && d.management_valid) {
-        s.denm = true;
+    if (r.header_valid && r.kind == its_uper::message::denm) {
+        s.denm_header = true;
         s.denm_station_id = r.hdr.station_id;
+        s.denm_originator_valid = r.denm_originator_valid;
+        s.action_station_id = r.denm_originator;
+    }
+
+    const auto& d = r.denm;
+    if (s.denm_header && d.management_valid) {
+        s.denm = true;
         s.action_station_id = d.action_station_id;
         s.action_sequence = d.action_sequence;
         s.detection_time = d.detection_time;
@@ -455,6 +467,43 @@ constexpr pdu_summary summarize(const its_uper::result& r) {
 
     return s;
 }
+
+// Whether a DENM's sender originated it, or repeats another station's (its header station id
+// isn't the actionId's originator)
+constexpr bool denm_own(const pdu_summary& s) {
+    return s.denm_station_id == s.action_station_id;
+}
+
+// A station's own CAM or DENM without a 1609.2 signature: plain, or in an envelope that only wraps
+// unsecured data.  The ITS header is enough, whatever its version and even when the rest is cut; a
+// DENM whose originator isn't known counts as its own.  Encrypted packets have no message here.
+constexpr bool unsigned_message(its_gn::security sec, const pdu_summary& s) {
+    if (sec == its_gn::security::signed_data)
+        return false;
+
+    return s.cam || (s.denm_header && (!s.denm_originator_valid || denm_own(s)));
+}
+
+// An alert raised once per station.  mark() when it's queued; refused() when it couldn't be, or
+// wasn't raised after all, so a later message tries again.  Times are the server's steady clock,
+// as alert rate limits run on the server's time in a replay too.
+class once_alert {
+public:
+    static constexpr uint64_t retry_usec = 1'000'000;
+
+    constexpr bool due(uint64_t now_usec) const { return !marked_ && now_usec >= next_usec_; }
+
+    constexpr void mark() { marked_ = true; }
+
+    constexpr void refused(uint64_t now_usec) {
+        marked_ = false;
+        next_usec_ = now_usec + retry_usec;
+    }
+
+private:
+    bool marked_ = false;
+    uint64_t next_usec_ = 0;
+};
 
 static_assert(denm_termination(false, 0) == its_hazard::termination_none);
 static_assert(denm_termination(true, 0) == its_hazard::termination_cancel);
@@ -525,7 +574,7 @@ struct station_type_claim {
 // station originated it (its header station id is the actionId's originator); one repeated for
 // another station carries that station's type.
 constexpr station_type_claim station_type_of(const pdu_summary& pdu, uint8_t gn_type) {
-    const bool own_denm = pdu.denm && pdu.denm_station_id == pdu.action_station_id;
+    const bool own_denm = pdu.denm && denm_own(pdu);
 
     if (pdu.cam_basic && pdu.cam_station_type != 0)
         return {station_type_source::cam, pdu.cam_station_type};

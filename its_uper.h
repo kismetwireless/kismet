@@ -325,6 +325,10 @@ struct result {
     cam_fields cam;
     denm_fields denm;
 
+    // A DENM's originatingStationId, kept even when the management container is cut after it
+    bool denm_originator_valid = false;
+    uint32_t denm_originator = 0;
+
     // Bits consumed
     size_t bits_read = 0;
 };

@@ -57,6 +57,12 @@ inline const char *uper_invariants(const result& r, size_t in_bits, uint16_t por
         return "vehicle HF without HF";
     if (d.management_valid && (!r.header_valid || kind != message::denm))
         return "DENM body without a DENM header";
+    // 57 bits of header and presence bits, then the originator's 32
+    if (r.denm_originator_valid != (r.header_valid && kind == message::denm && r.bits_read >= 89))
+        return "DENM originator";
+    if (r.denm_originator_valid ? d.management_valid && r.denm_originator != d.action_station_id :
+            d.management_valid || r.denm_originator)
+        return "DENM originator isn't the management container's";
     if (d.situation_valid && (!d.management_valid || !d.situation_present || r.stopped_at_extension))
         return "situation without management";
 

@@ -2,8 +2,10 @@
 # from gen_uper.py) in 802.11 OCB frames, plain and in a signed 1609.2 envelope, over radiotap at
 # 5900 MHz and as raw 802.11 with an FCS (DLT 105); older and undecodable CAMs and DENMs; a
 # station relaying another's packet; a station typed only by its own DENMs; and OCB frames
-# claiming an AP's and a client's addresses, after them ("forged") or before them ("forgefirst").
-# Usage: its_pcaps.py its|forged|forgefirst <outdir>
+# claiming an AP's and a client's addresses, after them ("forged") or before them ("forgefirst");
+# and stations sending unsigned, signed, encrypted, relayed and repeated messages ("unsigned", and
+# "unsignedrate" with a longer throttled part).
+# Usage: its_pcaps.py its|forged|forgefirst|unsigned|unsignedrate <outdir>
 # Writes <scenario>-0.pcap and <scenario>-fcs-0.pcap (read at full speed) and <scenario>-1.pcap
 # (read throttled, so it follows every frame of the first ones).
 # Locally administered MACs, open-ocean positions and made-up values only.
@@ -22,6 +24,9 @@ R = mac("02:00:00:00:4b:04")     # its own CAMs, then relays O's packets
 O = mac("02:00:00:00:4b:05")     # originator of relayed packets; never transmits
 R2 = mac("02:00:00:00:4b:06")    # relays only
 D = mac("02:00:00:00:4b:07")     # unknown GN type, DENMs of its own, then one it repeats for O
+E = mac("02:00:00:00:4b:08")     # encrypted packets only ("unsigned")
+F = mac("02:00:00:00:4b:09")     # DENMs cut before their actionId ("unsigned")
+G = mac("02:00:00:00:4b:0a")     # DENMs it repeats for O ("unsigned")
 AP = mac("02:00:00:00:4b:21")
 CL = mac("06:00:00:00:4b:22")
 T0 = 1_790_000_000
@@ -39,6 +44,9 @@ POS = {
     R: dict(lat=deg(-33.0), lon=deg(-143.0), speed=2000, heading=1800, station_type=6),
     O: dict(lat=deg(-35.0), lon=deg(-150.0), speed=100, heading=100, station_type=5),
     D: dict(lat=deg(-34.0), lon=deg(-144.0), speed=0, heading=0, station_type=0),
+    E: dict(lat=deg(-36.0), lon=deg(-145.0), speed=0, heading=0, station_type=5),
+    F: dict(lat=deg(-37.0), lon=deg(-146.0), speed=0, heading=0, station_type=5),
+    G: dict(lat=deg(-38.0), lon=deg(-147.0), speed=0, heading=0, station_type=5),
     AP: dict(lat=deg(-40.0), lon=deg(-160.0), speed=0, heading=0, station_type=15),
     CL: dict(lat=deg(-41.0), lon=deg(-161.0), speed=0, heading=0, station_type=5),
 }
@@ -55,8 +63,8 @@ def ocb(tx, llc, seq):
 
 # ITS station ids (ItsPduHeader) and CAM altitudes (cm; 800001 is unavailable)
 IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, O: 0xe0000005, AP: 0xf0000021,
-        CL: 0xf0000022, D: 0x90000007}
-ALT = {A: 12345, B: 800001, C: 0, R: 50000, O: 0, AP: 0, CL: 0, D: 0}
+        CL: 0xf0000022, D: 0x90000007, E: 0x80000008, F: 0x80000009, G: 0x8000000a}
+ALT = {A: 12345, B: 800001, C: 0, R: 50000, O: 0, AP: 0, CL: 0, D: 0, E: 0, F: 0, G: 0}
 # DENM management stationType where it isn't the SO PV's
 DENM_ST = {D: 10}
 
@@ -86,6 +94,12 @@ def gn(tx, origin=None, port=2001, sec=None, ht=5, hst=0, rhl=1, mhl=1, body=Non
     so = g.pv(src, **dict(POS[src], **kw))
     v = g.build("x", ht=ht, hst=hst, tx=tx, so=so, rhl=rhl, mhl=mhl, ports=(port, 0), sec=sec, body=body)
     return bytes.fromhex(v["llc"])
+
+def encrypted(tx):
+    # The envelope's content tag, after LLC/SNAP and the basic header and version
+    p = bytearray(gn(tx, sec="signed"))
+    p[8 + 5] = 0x82
+    return bytes(p)
 
 WSMP = b"\xaa\xaa\x03\x00\x00\x00\x88\xdc" + b"\x03\x00\x80\x20" + bytes(16)
 
@@ -127,9 +141,7 @@ def build(name):
         later = []
         for i in range(3):
             later.append((2_000_000 + i * 100_000, OCB_MHZ, -55, ocb(A, WSMP, 50 + i)))
-        enc = bytearray(gn(A, sec="signed"))
-        enc[8 + 5] = 0x82
-        later.append((2_500_000, OCB_MHZ, -55, ocb(A, bytes(enc), 60)))
+        later.append((2_500_000, OCB_MHZ, -55, ocb(A, encrypted(A), 60)))
         later.append((0, OCB_MHZ, -55, ocb(A, gn(A, station_type=15, lat=deg(-20.0),
                 body=cam_body(A, station=0xa0000099, station_type=15, lat=deg(-20.0))), 61)))
         later.append((2_600_000, OCB_MHZ, -65, ocb(R, gn(R, lat=900000001), 62)))
@@ -171,6 +183,39 @@ def build(name):
             infra.append((1_000_000 + i * 102_400, AP_MHZ, -60, beacon(AP, i)))
             infra.append((1_000_000 + i * 102_400 + 10_000, AP_MHZ, -50, to_ds(CL, AP, 200 + i)))
         return {"0": (127, forged), "1": (127, infra)}
+    if name in ("unsigned", "unsignedrate"):
+        # A sends plain CAMs, C CAMs in an envelope around unsecured data, D plain DENMs, F plain
+        # DENMs cut after their ITS header.  B's own CAMs are signed; it also sends an encrypted
+        # packet and relays O's plain DENMs, as R2 does.  R sends only a plain IVIM port packet, E
+        # only encrypted ones.  G repeats O's DENMs in its own plain packets, whole and cut after
+        # the actionId.
+        def round_of(t, seq):
+            return [
+                (t, OCB_MHZ, -55, ocb(A, gn(A), seq)),
+                (t + 1_000, OCB_MHZ, -55, ocb(C, gn(C, sec="unsecured"), seq)),
+                (t + 2_000, OCB_MHZ, -55, ocb(D, gn(D, port=2002, body=denm_body(D, seq=seq)), seq)),
+                (t + 3_000, OCB_MHZ, -55, ocb(F, gn(F, port=2002, body=denm_body(F, seq=seq)[:7]), seq)),
+            ]
+        f = []
+        for i in range(5):
+            t = 1_000_000 + i * 100_000
+            f += round_of(t, i)
+            f.append((t + 10_000, OCB_MHZ, -60, ocb(B, gn(B, sec="signed"), i)))
+            f.append((t + 20_000, OCB_MHZ, -60, ocb(B, encrypted(B), 100 + i)))
+            f.append((t + 30_000, OCB_MHZ, -60, ocb(B, gn(B, origin=O, port=2002, ht=4, mhl=3), 200 + i)))
+            f.append((t + 40_000, OCB_MHZ, -60, ocb(R2, gn(R2, origin=O, port=2002, ht=4, mhl=3), i)))
+            f.append((t + 50_000, OCB_MHZ, -60, ocb(R, gn(R, port=2006, body=bytes(8)), i)))
+            f.append((t + 60_000, OCB_MHZ, -60, ocb(E, encrypted(E), i)))
+            repeated = denm_body(G, seq=i, originator=O)
+            f.append((t + 70_000, OCB_MHZ, -60, ocb(G, gn(G, port=2002, body=repeated), i)))
+            f.append((t + 80_000, OCB_MHZ, -60, ocb(G, gn(G, port=2002, body=repeated[:16]), 100 + i)))
+        # The unsigned ones again, at 10 packets a second.  At one alert a second (up to 2 s
+        # apart, as the limit counts whole seconds) and a retry a second, the fourth is raised
+        # within 9 seconds; "unsignedrate" sends for 20
+        later = []
+        for i in range(50 if name == "unsignedrate" else 5):
+            later += round_of(2_000_000 + i * 100_000, 10 + i)
+        return {"0": (127, f), "1": (127, later)}
     raise SystemExit("unknown scenario " + name)
 
 def write(outdir, name, built):

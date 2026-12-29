@@ -12,7 +12,8 @@ BASIC_AP, BASIC_CLIENT, BASIC_PEER = 1, 2, 8
 
 A, B, C = "02:00:00:00:4B:01", "02:00:00:00:4B:02", "02:00:00:00:4B:03"
 R, O, R2 = "02:00:00:00:4B:04", "02:00:00:00:4B:05", "02:00:00:00:4B:06"
-D = "02:00:00:00:4B:07"
+D, E = "02:00:00:00:4B:07", "02:00:00:00:4B:08"
+F, G = "02:00:00:00:4B:09", "02:00:00:00:4B:0A"
 AP, CL = "02:00:00:00:4B:21", "06:00:00:00:4B:22"
 
 SERVER_ALERTS = {"GLOBALHTTPDUSER", "LOGDISABLED"}
@@ -189,8 +190,13 @@ def check(scenario, d, logs):
     status = p["status"]
     alerts = p["alerts"]["body"] or []
     spoof = [a for a in alerts if a.get("kismet.alert.header") == "DOT11OCBSPOOF"]
-    # Beyond the test server's own setup alerts, only the spoof alert may be raised
-    other = sorted({a.get("kismet.alert.header") for a in alerts} - SERVER_ALERTS - {"DOT11OCBSPOOF"})
+    unsigned = [a for a in alerts if a.get("kismet.alert.header") == "DOT11ITSUNSIGNED"]
+    # Beyond the test server's own setup alerts, only the spoof alert may be raised, and the
+    # unsigned one where it's turned on
+    allowed = SERVER_ALERTS | {"DOT11OCBSPOOF"}
+    if scenario in ("unsigned", "unsignedrate"):
+        allowed = SERVER_ALERTS | {"DOT11ITSUNSIGNED"}
+    other = sorted({a.get("kismet.alert.header") for a in alerts} - allowed)
     expect("alerts", "others", other, [])
 
     if scenario in ("its", "logs", "noview"):
@@ -307,6 +313,20 @@ def check(scenario, d, logs):
         expect("status", "revoked", (status["body"] or {}).get("dot11.its.revoked"), 2)
         vm = sorted(x["kismet.device.base.macaddr"].upper() for x in view["body"] or [])
         expect("view", "members", vm, [A])
+
+    elif scenario in ("unsigned", "unsignedrate"):
+        # One alert for each station with unsigned messages of its own, though each sent many
+        n = 55 if scenario == "unsignedrate" else 10
+        got = sorted((a["kismet.alert.source_mac"].upper(), a["kismet.alert.text"].split(" sent a ")[-1][:4])
+                for a in unsigned)
+        expect("alerts", "unsigned", got, [(A, "CAM "), (C, "CAM "), (D, "DENM"), (F, "DENM")])
+        for m, field, want in ((A, "cam_packets", n), (C, "cam_packets", n), (D, "denm_packets", n),
+                (F, "denm_packets", n), (F, "parse_errors", n), (G, "denm_packets", 10),
+                (B, "cam_packets", 5), (B, "undecoded_secured", 5), (B, "forwarded_packets", 5),
+                (R, "ivim_packets", 5)):
+            expect(m, field, ((dev(m) or {}).get("its.device") or {}).get("its.device." + field), want)
+        for m in (R2, E):
+            ocb_only(m)
 
     if scenario == "logs":
         check_logs(logs, errors, {
