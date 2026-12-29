@@ -26,8 +26,8 @@
 // for the owner to publish.
 //
 // Times are packet times in unix microseconds.  Expiry runs on an ITS clock: the newest packet
-// time heard, advanced by steady time since, so a fast replay expires warnings as its packet
-// times pass them and an idle live server as wall time does.
+// time heard, but never later than wall time, advanced by steady time since, so a fast replay
+// expires warnings as its packet times pass them and an idle live server as wall time does.
 //
 // Pure: no tracker, no globals, no locking; the owner serializes every call.  The station key is
 // the owner's device key type, compared only with <=>.
@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -65,11 +66,14 @@ constexpr uint64_t skew_usec = 60 * usec_per_s;
 constexpr uint64_t ended_retain_usec = 60 * usec_per_s;
 // Warnings one station may have created and that are still in the table
 constexpr size_t max_per_station = 32;
-// Events waiting for the owner; the owner drains them once a second.  New and changed events
-// stop at max_pending_events; ended ones may use max_pending_ended more, so a flood of new
-// warnings never drops an end
+// How far the ITS clock may be ahead of wall time (rounding, a slew, a leap second) before wall
+// time is taken to have stepped back
+constexpr uint64_t clock_tolerance_usec = 2 * usec_per_s;
+// New and changed events waiting for the owner, which drains them once a second; both events of
+// a warning already over when it was heard count too.  Other ended events are never dropped:
+// each is for a warning whose new event was queued, so at most the table's size plus
+// max_pending_events of them wait
 constexpr size_t max_pending_events = 1024;
-constexpr size_t max_pending_ended = 1024;
 constexpr size_t default_max_entries = 1024;
 constexpr size_t limit_max_entries = 65536;
 // An event position moving less than this updates the warning without a changed event
@@ -222,11 +226,18 @@ struct hazard {
     station<Key> link;
     uint64_t link_usec = 0;
 
-    // The station whose DENM created it, for the per-station cap
+    // The station whose DENM raised it (or the termination kept for it): the per-station cap
+    // and revocation go by it
     Key creator{};
 
     bool terminated = false;
     mac terminated_by{};
+
+    // The station it was revoked with, valid with state::revoked
+    Key revoked{};
+
+    // Its new event was queued; without one, no other event of it is sent
+    bool announced = false;
 
     // Changed events so far
     uint32_t revision = 0;
@@ -243,12 +254,14 @@ struct counters {
     uint64_t refused = 0;
     // Active warnings pushed out of a full table
     uint64_t evicted = 0;
+    // DENMs already over, with no warning to end or remember
     uint64_t stale = 0;
     uint64_t future = 0;
     // DENMs older than the warning's newest (reference time), ignored
     uint64_t older = 0;
     // Cancellations and negations of warnings not active here
     uint64_t unmatched = 0;
+    // New and changed ones
     uint64_t events_dropped = 0;
 };
 
@@ -292,21 +305,39 @@ public:
         return clock_base_ + elapsed;
     }
 
-    // A packet heard at pkt_usec moves the clock up to it, never back
-    void advance(uint64_t pkt_usec, uint64_t steady_usec) {
+    // A packet heard at pkt_usec moves the clock up to it, never back, and never past wall time:
+    // one packet from a clock ahead of ours would keep it ahead for good
+    void advance(uint64_t pkt_usec, uint64_t steady_usec, uint64_t wall_usec) {
         if (pkt_usec == 0)
             return;
 
-        clock_base_ = std::max(clock_now(steady_usec), pkt_usec);
+        clock_base_ = std::max(sync(steady_usec, wall_usec), std::min(pkt_usec, wall_usec));
         clock_steady_ = std::max(clock_steady_, steady_usec);
     }
 
-    // A DENM from a station's own packet
-    void apply(const denm_in& d, const station<Key>& from, uint64_t pkt_usec, uint64_t steady_usec) {
+    // The ITS clock, taken back to wall time first when wall time stepped back behind it; the
+    // warnings move with it, so each keeps the time it has left
+    uint64_t sync(uint64_t steady_usec, uint64_t wall_usec) {
+        const uint64_t now = clock_now(steady_usec);
+        if (now <= wall_usec || now - wall_usec <= clock_tolerance_usec)
+            return now;
+
+        shift_back(now - wall_usec);
+        clock_base_ = wall_usec;
+        clock_steady_ = std::max(clock_steady_, steady_usec);
+        return wall_usec;
+    }
+
+    // A DENM from a station's own packet, heard at heard_usec by its capture's clock.  A time past
+    // wall time counts as wall time, so a source whose clock is ahead can't make a DENM look
+    // over, stretch a warning or hold its station link
+    void apply(const denm_in& d, const station<Key>& from, uint64_t heard_usec, uint64_t steady_usec,
+            uint64_t wall_usec) {
+        const uint64_t pkt_usec = std::min(heard_usec, wall_usec);
         if (pkt_usec == 0 || max_entries_ == 0)
             return;
 
-        advance(pkt_usec, steady_usec);
+        advance(pkt_usec, steady_usec, wall_usec);
         const uint64_t now = clock_now(steady_usec);
         expire(now);
 
@@ -317,13 +348,13 @@ public:
             return;
         }
 
-        if (t.f == freshness::stale) {
-            stats_.stale++;
-            return;
-        }
-
         const action_key k{d.originator, d.sequence};
         auto it = entries_.find(k);
+
+        if (t.f == freshness::stale) {
+            apply_over(it, d, from, pkt_usec, now);
+            return;
+        }
 
         if (d.termination != termination_none) {
             terminate(it, d, from, pkt_usec, now);
@@ -331,31 +362,41 @@ public:
         }
 
         // Already over by the clock other packets set (a replay mixed with live capture, or this
-        // station's packet thread behind another's in a fast replay): kept as history, it ends
-        // at once, and is never served as active
+        // station's packet thread behind another's in a fast replay): kept as history when
+        // there's room, it ends at once, and is never served as active
         if (it == entries_.end()) {
             create(k, d, from, pkt_usec, t.end_usec, now);
-            expire(now);
             return;
         }
 
         auto& e = it->second;
 
         if (e.h.st != state::active) {
-            // Heard again after it ended: only a newer DENM raises it again
-            if (d.reference_time <= e.h.reference_time) {
+            // Heard again after it ended: only a newer DENM raises it again, or the same one
+            // from another station than the revoked one it ended with
+            const bool still_sent = e.h.st == state::revoked && from.key != e.h.revoked &&
+                d.reference_time == e.h.reference_time;
+
+            if (d.reference_time <= e.h.reference_time && !still_sent) {
                 stats_.older++;
                 return;
             }
 
-            unindex(ended_until_, {e.end_until, k});
-            const auto creator = e.h.creator;
+            if (e.h.creator != from.key) {
+                if (creator_count(from.key) >= max_per_station) {
+                    stats_.refused++;
+                    return;
+                }
+
+                uncount_station(e.h.creator);
+                count_station(from.key);
+            }
+
+            unindex(ended_index(e.h), {e.end_until, k});
             e.h = hazard<Key>{};
-            e.h.creator = creator;
+            e.h.creator = from.key;
             fill(e.h, k, d, from, pkt_usec, t.end_usec);
-            index_active(k, e.h);
-            push(change::added, e.h);
-            expire(now);
+            raise(k, e, now);
             return;
         }
 
@@ -373,6 +414,9 @@ public:
             // A repetition: the same DENM again
             heard(h, from, pkt_usec);
             reindex(active_heard_, {was_last, k}, {h.last_usec, k});
+            // Its new event was dropped: sent once there's room
+            if (!h.announced && pending_open_ < max_pending_events)
+                push_new(h);
             return;
         }
 
@@ -386,8 +430,11 @@ public:
         reindex(active_end_, {was_end, k}, {h.end_usec, k});
         reindex(active_heard_, {was_last, k}, {h.last_usec, k});
 
-        // A change only counts as announced when its event is queued
-        if (changed && pending_open_ < max_pending_events) {
+        // A change only counts as announced when its event is queued.  When the new event was
+        // dropped, this is the first one sent, so it's the new one
+        if (!h.announced) {
+            push_new(h);
+        } else if (changed && pending_open_ < max_pending_events) {
             h.revision++;
             announce(h);
             push(change::changed, h);
@@ -405,34 +452,43 @@ public:
             end(k, entries_.at(k), state::expired, now);
         }
 
-        while (!ended_until_.empty() && ended_until_.begin()->first <= now)
-            erase(ended_until_.begin()->second);
+        for (auto *s : {&ended_until_, &terminated_until_}) {
+            while (!s->empty() && s->begin()->first <= now)
+                erase(s->begin()->second);
+        }
     }
 
-    // The station's warnings end as revoked (its ITS record was dropped as spoofed)
+    // The warnings the station raised, or sent the newest DENM of, end as revoked (its ITS record
+    // was dropped as spoofed)
     void end_station(const Key& key, uint64_t steady_usec) {
         const uint64_t now = clock_now(steady_usec);
 
         std::vector<action_key> ks;
         for (const auto& [k, e] : entries_) {
-            if (e.h.st == state::active && e.h.link.key == key)
+            if (e.h.st == state::active && (e.h.creator == key || e.h.link.key == key))
                 ks.push_back(k);
         }
 
-        for (const auto& k : ks)
-            end(k, entries_.at(k), state::revoked, now);
+        for (const auto& k : ks) {
+            auto& e = entries_.at(k);
+            e.h.revoked = key;
+            end(k, e, state::revoked, now);
+        }
     }
 
-    std::vector<hazard<Key>> active() const {
-        std::vector<hazard<Key>> r;
-        r.reserve(active_end_.size());
+    // Appends the active warnings among the next max_scan entries past the cursor (from the
+    // start when it's empty) and moves it there; false once the end is reached.  Lets the owner
+    // copy a large table in short steps, unlocked in between.
+    bool active_chunk(std::optional<action_key>& cursor, size_t max_scan, std::vector<hazard<Key>>& into) const {
+        auto it = cursor.has_value() ? entries_.upper_bound(*cursor) : entries_.begin();
 
-        for (const auto& [k, e] : entries_) {
-            if (e.h.st == state::active)
-                r.push_back(e.h);
+        for (size_t n = 0; n < max_scan && it != entries_.end(); n++, ++it) {
+            if (it->second.h.st == state::active)
+                into.push_back(it->second.h);
+            cursor = it->first;
         }
 
-        return r;
+        return it != entries_.end();
     }
 
     // The queued events, oldest first
@@ -529,6 +585,19 @@ private:
         unindex(active_heard_, {h.last_usec, k});
     }
 
+    // Retained cancelled, negated and revoked warnings are indexed apart: a full table drops them
+    // after the others, as they stop a warning that would otherwise come back
+    std::set<deadline>& ended_index(const hazard<Key>& h) {
+        return h.st == state::cancelled || h.st == state::negated || h.st == state::revoked ?
+            terminated_until_ : ended_until_;
+    }
+
+    void uncount_station(const Key& key) {
+        auto c = per_station_.find(key);
+        if (c != per_station_.end() && --c->second == 0)
+            spare_station_ = per_station_.extract(c);
+    }
+
     void count_station(const Key& key) {
         auto it = per_station_.find(key);
         if (it != per_station_.end()) {
@@ -562,33 +631,58 @@ private:
             return;
         }
 
-        if (entries_.size() >= max_entries_)
-            make_room(now);
+        if (entries_.size() >= max_entries_ && !make_room(end_usec <= now, now)) {
+            stats_.stale++;
+            return;
+        }
 
         entry e;
         e.h.creator = from.key;
         fill(e.h, k, d, from, pkt_usec, end_usec);
 
-        index_active(k, e.h);
         count_station(from.key);
-        const auto& h = insert_entry(k, std::move(e)).h;
-        push(change::added, h);
+        raise(k, insert_entry(k, std::move(e)), now);
     }
 
-    // The oldest retained ended warning goes first, else the active one heard least recently
-    void make_room(uint64_t now) {
-        if (!ended_until_.empty()) {
-            erase(ended_until_.begin()->second);
+    // A filled entry, not indexed yet, becomes active; or ended when it's already over
+    void raise(const action_key& k, entry& e, uint64_t now) {
+        if (e.h.end_usec > now) {
+            index_active(k, e.h);
+            push_new(e.h);
             return;
         }
 
+        push_over(e.h);
+        e.h.st = state::expired;
+        e.end_until = now + ended_retain_usec;
+        index(ended_index(e.h), {e.end_until, k});
+    }
+
+    // The oldest retained ended warning goes first, then the oldest terminated or revoked one
+    // (without it a repetition of its DENM raises it again), then the active one heard least
+    // recently.  A warning that's already over only replaces the first kind.
+    bool make_room(bool over, uint64_t now) {
+        if (!ended_until_.empty()) {
+            erase(ended_until_.begin()->second);
+            return true;
+        }
+
+        if (over)
+            return false;
+
+        if (!terminated_until_.empty()) {
+            erase(terminated_until_.begin()->second);
+            return true;
+        }
+
         if (active_heard_.empty())
-            return;
+            return false;
 
         const auto k = active_heard_.begin()->second;
         end(k, entries_.at(k), state::evicted, now);
         stats_.evicted++;
         erase(k);
+        return true;
     }
 
     void end(const action_key& k, entry& e, state why, uint64_t now) {
@@ -597,8 +691,9 @@ private:
         if (why != state::cancelled && why != state::negated)
             e.h.end_usec = std::min(e.h.end_usec, now);
         e.end_until = now + ended_retain_usec;
-        index(ended_until_, {e.end_until, k});
-        push(change::ended, e.h);
+        index(ended_index(e.h), {e.end_until, k});
+        if (e.h.announced)
+            push(change::ended, e.h);
     }
 
     void erase(const action_key& k) {
@@ -611,12 +706,9 @@ private:
         if (e.h.st == state::active)
             unindex_active(k, e.h);
         else
-            unindex(ended_until_, {e.end_until, k});
+            unindex(ended_index(e.h), {e.end_until, k});
 
-        auto c = per_station_.find(e.h.creator);
-        if (c != per_station_.end() && --c->second == 0)
-            spare_station_ = per_station_.extract(c);
-
+        uncount_station(e.h.creator);
         spare_entry_ = entries_.extract(it);
     }
 
@@ -630,6 +722,7 @@ private:
 
         if (it->second.h.st != state::active) {
             stats_.unmatched++;
+            forget_older(it->second.h, d, pkt_usec);
             return;
         }
 
@@ -651,6 +744,40 @@ private:
         end(it->first, it->second, d.termination == termination_cancel ? state::cancelled : state::negated, now);
     }
 
+    // An ended warning's reference time moves on to a newer DENM's that doesn't raise it, so
+    // what's older than that doesn't either; not to one dated after its own packet, as in
+    // remember_termination
+    static void forget_older(hazard<Key>& h, const denm_in& d, uint64_t pkt_usec) {
+        if (its_to_unix_usec(d.reference_time) <= pkt_usec)
+            h.reference_time = std::max(h.reference_time, d.reference_time);
+    }
+
+    // A DENM whose validity was already over when it was heard.  A termination counts all the
+    // same; a newer one ends the active warning it updates, whatever end the older one gave
+    void apply_over(typename std::map<action_key, entry>::iterator it, const denm_in& d,
+            const station<Key>& from, uint64_t pkt_usec, uint64_t now) {
+        if (d.termination != termination_none) {
+            terminate(it, d, from, pkt_usec, now);
+            return;
+        }
+
+        if (it == entries_.end() || it->second.h.st != state::active ||
+                d.reference_time <= it->second.h.reference_time) {
+            stats_.stale++;
+            if (it != entries_.end() && it->second.h.st != state::active)
+                forget_older(it->second.h, d, pkt_usec);
+            return;
+        }
+
+        auto& h = it->second.h;
+
+        unindex_active(it->first, h);
+        set_fields(h, d);
+        heard(h, from, pkt_usec);
+        h.end_usec = std::min(h.end_usec, pkt_usec);
+        end(it->first, it->second, state::expired, now);
+    }
+
     // A termination of a warning not heard yet: packets of different stations are handled on
     // different threads, so the event can arrive after its cancellation or negation.  Kept as
     // an ended entry with no event, so the older DENM is ignored when it comes; only in room
@@ -664,9 +791,10 @@ private:
             return;
 
         if (entries_.size() >= max_entries_) {
-            if (ended_until_.empty())
+            const auto& s = ended_until_.empty() ? terminated_until_ : ended_until_;
+            if (s.empty())
                 return;
-            erase(ended_until_.begin()->second);
+            erase(s.begin()->second);
         }
 
         const action_key k{d.originator, d.sequence};
@@ -679,19 +807,35 @@ private:
         e.h.terminated_by = from.addr;
         e.end_until = now + ended_retain_usec;
 
-        index(ended_until_, {e.end_until, k});
+        index(ended_index(e.h), {e.end_until, k});
         count_station(from.key);
         insert_entry(k, std::move(e));
     }
 
-    // When full, new and changed events are dropped before ended ones (they have a reserve)
+    // The new event of an active warning, with the position it announces
+    void push_new(hazard<Key>& h) {
+        h.announced = pending_open_ < max_pending_events;
+        announce(h);
+        push(change::added, h);
+    }
+
+    // The new and ended events of a warning that was over when it was heard: both or neither
+    void push_over(hazard<Key>& h) {
+        if (pending_open_ + 2 > max_pending_events) {
+            stats_.events_dropped += 2;
+            return;
+        }
+
+        h.announced = true;
+        events_.push_back({change::added, h});
+        events_.push_back({change::ended, h});
+        events_.back().h.st = state::expired;
+        pending_open_ += 2;
+    }
+
+    // New and changed events are dropped when too many wait, ended ones never
     void push(change what, const hazard<Key>& h) {
-        if (what == change::ended) {
-            if (events_.size() >= max_pending_events + max_pending_ended) {
-                stats_.events_dropped++;
-                return;
-            }
-        } else {
+        if (what != change::ended) {
             if (pending_open_ >= max_pending_events) {
                 stats_.events_dropped++;
                 return;
@@ -700,6 +844,30 @@ private:
         }
 
         events_.push_back({what, h});
+    }
+
+    // Every time the table keeps moves back with the clock; rare, so the indexes are rebuilt
+    void shift_back(uint64_t by) {
+        const auto back = [by](uint64_t& v) { v = v > by ? v - by : 0; };
+
+        active_end_.clear();
+        active_heard_.clear();
+        ended_until_.clear();
+        terminated_until_.clear();
+
+        for (auto& [k, e] : entries_) {
+            back(e.h.first_usec);
+            back(e.h.last_usec);
+            back(e.h.anchor_usec);
+            back(e.h.end_usec);
+            back(e.h.link_usec);
+            back(e.end_until);
+
+            if (e.h.st == state::active)
+                index_active(k, e.h);
+            else
+                index(ended_index(e.h), {e.end_until, k});
+        }
     }
 
     // Set nodes reused by the indexes, so updating a warning doesn't allocate
@@ -738,15 +906,17 @@ private:
     size_t max_entries_ = 0;
 
     std::map<action_key, entry> entries_;
-    // Active warnings by end time and by last heard; ended ones by retention deadline
+    // Active warnings by end time and by last heard; ended ones by retention deadline, the
+    // cancelled, negated and revoked ones in terminated_until_
     std::set<deadline> active_end_;
     std::set<deadline> active_heard_;
     std::set<deadline> ended_until_;
+    std::set<deadline> terminated_until_;
     // Entries per creating station, erased at zero
     std::map<Key, size_t> per_station_;
 
     std::vector<event<Key>> events_;
-    // New and changed events queued
+    // New and changed events queued, and both events of warnings already over when heard
     size_t pending_open_ = 0;
     counters stats_;
 

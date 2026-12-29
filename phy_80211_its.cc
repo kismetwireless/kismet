@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -89,7 +90,7 @@ void kis_80211_phy::register_its() {
     its_status_fields.hazards_evicted = reg_count("hazards_evicted",
             "active hazard warnings dropped (least recently heard first) because the table was full");
     its_status_fields.hazards_stale = reg_count("hazards_stale",
-            "DENMs not tracked because their validity had ended by their own packet time (replayed)");
+            "DENMs not tracked because their validity had already ended when they were heard");
     its_status_fields.hazards_future = reg_count("hazards_future",
             "DENMs not tracked because their detection or reference time was ahead of the packet time");
     its_status_fields.hazards_older = reg_count("hazards_older",
@@ -97,7 +98,7 @@ void kis_80211_phy::register_its() {
     its_status_fields.hazards_unmatched = reg_count("hazards_unmatched",
             "cancellations and negations of warnings not active here");
     its_status_fields.hazard_events_dropped = reg_count("hazard_events_dropped",
-            "DOT11_ITS_HAZARD events dropped because too many were waiting (1024 new or changed, 2048 in all)");
+            "new and changed DOT11_ITS_HAZARD events dropped because 1024 were already waiting");
 
     its_decode = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.decode", true);
     its_reported_location =
@@ -158,6 +159,12 @@ uint64_t steady_usec() {
     const auto d = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
 }
+
+uint64_t wall_usec() {
+    const auto d = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::max<int64_t>(0,
+                std::chrono::duration_cast<std::chrono::microseconds>(d).count()));
+}
 }
 
 void kis_80211_phy::register_its_hazards() {
@@ -185,18 +192,31 @@ void kis_80211_phy::advance_its_clock(uint64_t pkt_usec) {
 
     // Most ITS packets are CAMs, far more often than the clock needs; the steady clock covers the
     // gap, so the clock is at most a step behind the newest packet
-    const auto seen = its_clock_seen.load(std::memory_order_relaxed);
-    if (pkt_usec <= seen || pkt_usec - seen < its_clock_step_usec)
+    const auto due = [this](uint64_t t) {
+        const auto seen = its_clock_seen.load(std::memory_order_relaxed);
+        return t > seen && t - seen >= its_clock_step_usec;
+    };
+
+    if (!due(pkt_usec))
+        return;
+
+    // A source whose clock is ahead gets here with every packet; the table goes no further than
+    // wall time, so most of them stop here
+    if (!due(std::min(pkt_usec, wall_usec())))
         return;
 
     kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard advance");
-    its_hazards->advance(pkt_usec, steady_usec());
-    note_its_clock(pkt_usec);
+    // Steady before wall: a stall in between can't look like wall time stepping back
+    const auto steady = steady_usec();
+    its_hazards->advance(pkt_usec, steady, wall_usec());
+    its_clock_seen.store(its_hazards->clock_now(steady), std::memory_order_relaxed);
 }
 
-void kis_80211_phy::note_its_clock(uint64_t pkt_usec) {
-    if (pkt_usec > its_clock_seen.load(std::memory_order_relaxed))
-        its_clock_seen.store(pkt_usec, std::memory_order_relaxed);
+uint64_t kis_80211_phy::sync_its_clock() {
+    const auto steady = steady_usec();
+    const auto now = its_hazards->sync(steady, wall_usec());
+    its_clock_seen.store(now, std::memory_order_relaxed);
+    return now;
 }
 
 void kis_80211_phy::apply_its_hazard(const std::shared_ptr<kis_tracked_device_base>& dev,
@@ -219,8 +239,9 @@ void kis_80211_phy::apply_its_hazard(const std::shared_ptr<kis_tracked_device_ba
     const auto d = dot11_its::hazard_denm(pdu);
 
     kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard apply");
-    its_hazards->apply(d, from, pkt_usec, steady_usec());
-    note_its_clock(pkt_usec);
+    const auto steady = steady_usec();
+    its_hazards->apply(d, from, pkt_usec, steady, wall_usec());
+    its_clock_seen.store(its_hazards->clock_now(steady), std::memory_order_relaxed);
 }
 
 void kis_80211_phy::its_hazard_tick() {
@@ -230,7 +251,7 @@ void kis_80211_phy::its_hazard_tick() {
     // Only this timer uses its_hazard_events, and a timer never runs twice at once
     {
         kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard tick");
-        its_hazards->expire(its_hazards->clock_now(steady_usec()));
+        its_hazards->expire(sync_its_clock());
         its_hazards->take_events(its_hazard_events);
     }
 
@@ -242,6 +263,10 @@ void kis_80211_phy::its_hazard_tick() {
                 std::make_shared<tracker_element_string>(std::string(its_hazard::change_name(e.what))));
         eventbus->publish(evt);
     }
+
+    // A burst of ended warnings can be as large as the table; don't keep its memory
+    if (its_hazard_events.capacity() > 2 * its_hazard::max_pending_events)
+        std::vector<its_hazard::event<device_key>>().swap(its_hazard_events);
 }
 
 std::shared_ptr<dot11_its_hazard> kis_80211_phy::make_its_hazard(const its_hazard::hazard<device_key>& h) {
@@ -283,18 +308,25 @@ std::shared_ptr<tracker_element> kis_80211_phy::its_hazards_endpoint() {
     if (its_hazards == nullptr)
         return ret;
 
+    // Copied in chunks, so a large table doesn't hold up the packet threads
     std::vector<its_hazard::hazard<device_key>> active;
+    active.reserve(its_hazard_chunk);
+    std::optional<its_hazard::action_key> cursor;
+    bool more = true;
 
-    {
-        // Expired since the last tick: never served; its event leaves with the next tick
-        kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard endpoint");
-        its_hazards->expire(its_hazards->clock_now(steady_usec()));
-        active = its_hazards->active();
+    while (more) {
+        active.clear();
+
+        {
+            // Expired since the last tick: never served; its event leaves with the next tick
+            kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard endpoint");
+            its_hazards->expire(sync_its_clock());
+            more = its_hazards->active_chunk(cursor, its_hazard_chunk, active);
+        }
+
+        for (const auto& h : active)
+            ret->push_back(make_its_hazard(h));
     }
-
-    ret->reserve(active.size());
-    for (const auto& h : active)
-        ret->push_back(make_its_hazard(h));
 
     return ret;
 }

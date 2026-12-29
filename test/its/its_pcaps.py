@@ -197,9 +197,10 @@ def build(name):
         return {"0": (127, forged), "1": (127, infra)}
     raise SystemExit("unknown scenario " + name)
 
-def write(outdir, name, built):
+def write(outdir, name, built, in_order=True):
     for suffix, (dlt, frames) in built.items():
-        frames = sorted(frames, key=lambda x: x[0])
+        if in_order:
+            frames = sorted(frames, key=lambda x: x[0])
         with open("%s/%s-%s.pcap" % (outdir, name, suffix), "wb") as f:
             f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, dlt))
             for t, mhz, dbm, p in frames:

@@ -98,14 +98,15 @@ def run(scenario, port, d, pcap, log):
     # Read in order: frames of different stations go to different packet threads, so at full
     # speed a negation can be handled before the warning it ends (then the warning is ignored,
     # which the unit tests cover).  The flood is read at full speed on purpose.
-    opt = "realtime=false" if scenario == "hz_flood" else "pps=20"
+    opt = "realtime=false" if scenario in ("hz_flood", "hz_cap") else "pps=20"
     code, raw = req(port, "/datasource/add_source.cmd", {"definition": pcap + ":type=pcapfile," + opt})
     if code != 200:
         raise SystemExit("add_source: %d %r" % (code, raw[:200]))
     if not wait_read(ev, log):
         raise SystemExit("the pcap was not read")
-    # Published by the 1 s timer; hz_expire's last warning runs out 4 s after the replay
-    ev.poll(8 if scenario == "hz_expire" else 2.5)
+    # Published by the 1 s timer; the last warnings of hz_expire and hz_ahead run out 4 and 2 s
+    # after the replay
+    ev.poll(8 if scenario in ("hz_expire", "hz_ahead") else 2.5)
 
     out = {"events": ev.got}
     for name, path, body in [
@@ -227,13 +228,27 @@ def check(scenario, out):
         if h and h["its.hazard.cause"] != 9:
             errors.append("cause %r after an older update" % h["its.hazard.cause"])
         counters(hazards_stale=1, hazards_future=1, hazards_older=1)
+    elif scenario == "hz_over":
+        events_are([("new", "active", s1, 1), ("ended", "expired", s1, 1)])
+        if len(events) == 2 and (events[1][EVENT]["its.hazard.end_time"],
+                events[1][EVENT]["its.hazard.validity_duration"]) != (t0 + 4, 2):
+            errors.append("ended record %r" % events[1][EVENT])
+        if hz:
+            errors.append("%d active warnings, want 0" % len(hz))
+        counters(hazards_active=0, hazards_stale=0, hazards_older=1)
+    elif scenario == "hz_ahead":
+        events_are([("new", "active", s1, 1), ("changed", "active", s1, 1), ("new", "active", s2, 2),
+            ("ended", "expired", s2, 2)])
+        one_active(s1, 1, hp.S1)
+        counters(hazards_active=1, hazards_stale=0, hazards_future=0, hazards_older=0)
     elif scenario == "hz_flood":
         # Packet threads interleave the two floods, so the rotating addresses can push out S1's
-        # warnings while it's still sending and S1 gets more in; the totals still have to agree
+        # warnings while it's still sending and S1 gets more in, up to all of them (the unit tests
+        # cover the refusals); the totals still have to agree
         news = sum(1 for e in ev if e[0] == "new")
         ended = [e for e in ev if e[0] == "ended"]
         refused = st.get("dot11.its.hazards_refused", -1)
-        if not 1 <= refused <= 68 or news != 300 - refused or len(ended) != news - 64 or \
+        if not 0 <= refused <= 68 or news != 300 - refused or len(ended) != news - 64 or \
                 any(e[1] != "evicted" for e in ended):
             errors.append("%d new and %d ended events, %d refused (%r)" % (news, len(ended), refused, ended[:3]))
         if len(hz) != 64:
@@ -244,6 +259,12 @@ def check(scenario, out):
         if max(per.values(), default=0) > 32:
             errors.append("a station holds %d warnings" % max(per.values()))
         counters(hazards_max=64, hazards_active=64, hazards_evicted=len(ended), hazard_events_dropped=0)
+    elif scenario == "hz_cap":
+        # Nothing is evicted, so the station's limit refuses the same number however the packet
+        # threads interleave
+        if len(ev) != 232 or any(e[0] != "new" for e in ev):
+            errors.append("%d events, want 232 new" % len(ev))
+        counters(hazards_active=232, hazards_refused=68, hazards_evicted=0, hazard_events_dropped=0)
     elif scenario == "hz_revoke":
         events_are([("new", "active", s1, 1), ("new", "active", s2, 1), ("ended", "revoked", s1, 1)])
         one_active(s2, 1, hp.S2)
