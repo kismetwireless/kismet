@@ -370,7 +370,7 @@ int kis_80211_phy::packet_dot11_its_dissector(CHAINCALL_PARMS) {
             r.pdu_len <= payload->length() - r.pdu_offset) {
         const auto pdu = std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(payload->data()) + r.pdu_offset, r.pdu_len);
-        its->pdu = dot11_its::summarize(its_uper::decode(pdu, r.btp_dst_port));
+        its->pdu = dot11_its::summarize(its_uper::decode(pdu, r.btp_dst_port), r.so_pv.lat, r.so_pv.lon);
     }
 
     in_pack->insert(d11phy->pack_comp_its, its);
@@ -423,6 +423,8 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
     const auto& pdu = its->pdu;
     if (pdu.error)
         station->inc_parse_errors();
+    if (pdu.cam_misplaced)
+        station->inc_misplaced_cams();
 
     const uint64_t pkt_usec = dot11_its::merge_usec(in_pack->ts.tv_sec, in_pack->ts.tv_usec,
             Globalreg::globalreg->last_tv_sec);
@@ -434,7 +436,7 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
         station->set_last_time(static_cast<uint64_t>(in_pack->ts.tv_sec));
 
         const auto claim = dot11_its::station_type_of(pdu, gn.so_pv.station_type);
-        const dot11_its::station_type_claim stored{station->type_source, station->get_station_type()};
+        const auto stored = dot11_its::stored_type_for(pdu, {station->type_source, station->get_station_type()});
 
         // A claim always has a source, so a new or restored station without one takes the first
         if (dot11_its::station_type_replaces(claim, stored) &&

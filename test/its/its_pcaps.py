@@ -1,8 +1,9 @@
 # Test pcaps for ITS-G5 stations (its_run.sh): GeoNetworking CAM and DENM packets (UPER bodies
 # from gen_uper.py) in 802.11 OCB frames, plain and in a signed 1609.2 envelope, over radiotap at
-# 5900 MHz and as raw 802.11 with an FCS (DLT 105); older and undecodable CAMs and DENMs; a
-# station relaying another's packet; a station typed only by its own DENMs; and OCB frames
-# claiming an AP's and a client's addresses, after them ("forged") or before them ("forgefirst").
+# 5900 MHz and as raw 802.11 with an FCS (DLT 105); older and undecodable CAMs and DENMs; CAMs
+# placed away from their packet's sender position; a station relaying another's packet; a station
+# typed only by its own DENMs; and OCB frames claiming an AP's and a client's addresses, after
+# them ("forged") or before them ("forgefirst").
 # Usage: its_pcaps.py its|forged|forgefirst <outdir>
 # Writes <scenario>-0.pcap and <scenario>-fcs-0.pcap (read at full speed) and <scenario>-1.pcap
 # (read throttled, so it follows every frame of the first ones).
@@ -22,6 +23,9 @@ R = mac("02:00:00:00:4b:04")     # its own CAMs, then relays O's packets
 O = mac("02:00:00:00:4b:05")     # originator of relayed packets; never transmits
 R2 = mac("02:00:00:00:4b:06")    # relays only
 D = mac("02:00:00:00:4b:07")     # unknown GN type, DENMs of its own, then one it repeats for O
+E = mac("02:00:00:00:4b:08")     # CAMs with 6 bytes added after generationDeltaTime
+F = mac("02:00:00:00:4b:09")     # a CAM 900 m from its sender position, then one 1100 m away
+G = mac("02:00:00:00:4b:0a")     # E's CAMs, the first before it has a position
 AP = mac("02:00:00:00:4b:21")
 CL = mac("06:00:00:00:4b:22")
 T0 = 1_790_000_000
@@ -39,6 +43,9 @@ POS = {
     R: dict(lat=deg(-33.0), lon=deg(-143.0), speed=2000, heading=1800, station_type=6),
     O: dict(lat=deg(-35.0), lon=deg(-150.0), speed=100, heading=100, station_type=5),
     D: dict(lat=deg(-34.0), lon=deg(-144.0), speed=0, heading=0, station_type=0),
+    E: dict(lat=deg(-36.0), lon=deg(-145.0), speed=1000, heading=2700, station_type=5),
+    F: dict(lat=deg(-37.0), lon=deg(-146.0), speed=1000, heading=2700, station_type=5),
+    G: dict(lat=deg(-36.0), lon=deg(-147.0), speed=1000, heading=2700, station_type=5),
     AP: dict(lat=deg(-40.0), lon=deg(-160.0), speed=0, heading=0, station_type=15),
     CL: dict(lat=deg(-41.0), lon=deg(-161.0), speed=0, heading=0, station_type=5),
 }
@@ -55,8 +62,8 @@ def ocb(tx, llc, seq):
 
 # ITS station ids (ItsPduHeader) and CAM altitudes (cm; 800001 is unavailable)
 IDS = {A: 0xa0000001, B: 0xb0000002, C: 0xc0000003, R: 0xd0000004, O: 0xe0000005, AP: 0xf0000021,
-        CL: 0xf0000022, D: 0x90000007}
-ALT = {A: 12345, B: 800001, C: 0, R: 50000, O: 0, AP: 0, CL: 0, D: 0}
+        CL: 0xf0000022, D: 0x90000007, E: 0x80000008, F: 0x80000009, G: 0x8000000a}
+ALT = {A: 12345, B: 800001, C: 0, R: 50000, O: 0, AP: 0, CL: 0, D: 0, E: 1000, F: 2000, G: 1000}
 # DENM management stationType where it isn't the SO PV's
 DENM_ST = {D: 10}
 
@@ -70,6 +77,11 @@ def cam_body(tx, station=None, **kw):
     v = u.cam("x", station=station or IDS[tx], st=kw.pop("station_type", p["station_type"]), p=pos,
             heading=min(p["heading"], 3601), speed=abs(p["speed"]), **kw)
     return bytes.fromhex(v["pdu"])
+
+# The shifted CAM still decodes, as a pedestrian near the pole
+def shifted_cam_body(tx, counter):
+    body = cam_body(tx)
+    return body[:8] + b"\x00\x10\x00\x00\x00" + bytes([counter]) + body[8:]
 
 def denm_body(tx, seq=0, cause=2, subcause=3, originator=None):
     pos = u.pos(lat=deg(EVENT[0]), lon=deg(EVENT[1]), altitude=0)
@@ -117,6 +129,16 @@ def build(name):
             f.append((1_050_000 + i * 100_000, OCB_MHZ, -60, ocb(D, gn(D, port=2002,
                     body=denm_body(D, seq=i)), i)))
         f.append((1_950_000, OCB_MHZ, -60, ocb(D, gn(D, port=2002, body=denm_body(D, seq=3, originator=O)), 3)))
+        for i in range(5):
+            f.append((1_060_000 + i * 100_000, OCB_MHZ, -60, ocb(E, gn(E, body=shifted_cam_body(E, i)), i)))
+        # F: 0.0081 degrees of latitude is 901 m, 0.0099 is 1101 m
+        f.append((1_070_000, OCB_MHZ, -60, ocb(F, gn(F, body=cam_body(F, lat=deg(-37.0081))), 0)))
+        f.append((1_170_000, OCB_MHZ, -60, ocb(F, gn(F, body=cam_body(F, lat=deg(-37.0099),
+                station=0x80000099, station_type=15)), 1)))
+        # G: the first shifted CAM can't be checked and types it a pedestrian, until the next one
+        f.append((1_080_000, OCB_MHZ, -60, ocb(G, gn(G, lat=0, lon=0, body=shifted_cam_body(G, 0)), 0)))
+        for i in range(1, 4):
+            f.append((1_080_000 + i * 100_000, OCB_MHZ, -60, ocb(G, gn(G, body=shifted_cam_body(G, i)), i)))
         # C: raw 802.11 with an FCS; DENMs from a roadside unit, heading north
         fcs = []
         for i in range(5):
@@ -137,6 +159,8 @@ def build(name):
         # cut inside its reference position
         later.append((500_000, OCB_MHZ, -55, ocb(A, gn(A, body=cam_body(A, msg=1)), 64)))
         later.append((600_000, OCB_MHZ, -55, ocb(A, gn(A, body=cam_body(A, cut_bits=100)), 65)))
+        # An older shifted CAM from A: counted, and A keeps the type its newer CAMs gave
+        later.append((700_000, OCB_MHZ, -55, ocb(A, gn(A, body=shifted_cam_body(A, 9)), 67)))
         # An older DENM from C, with another cause: counted, not shown
         later.append((0, OCB_MHZ, -65, ocb(C, gn(C, port=2002, body=denm_body(C, seq=99, cause=9,
                 subcause=9)), 66)))

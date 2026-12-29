@@ -2,7 +2,8 @@
  * sent outside a BSS, which devices an OCB frame may show as an OCB station, which BSS frames
  * end an OCB station's role and which roles the spoof alert names, and the ITS station values
  * (message kinds, station type names, the device type each station type shows and which source
- * sets the type, reported position units).  The replays are ocb_run.sh and its_run.sh.
+ * sets the type, reported position units, CAMs ignored for their position).  The replays are
+ * ocb_run.sh and its_run.sh.
  *
  *   make test/its/its_classify_test && test/its/its_classify_test
  */
@@ -13,9 +14,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "its_uper_vectors.h"
 #include "phy_80211_its.h"
 
 using namespace dot11_its;
@@ -567,6 +570,92 @@ static void test_summarize() {
     CHECK(summarize(r).denm_station_id == 0);
 }
 
+static uint8_t hex_digit(char c) {
+    return static_cast<uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+}
+
+static std::vector<uint8_t> vector_pdu(std::string_view name) {
+    std::vector<uint8_t> pdu;
+    for (const auto& v : uper_vectors) {
+        if (name != v.name)
+            continue;
+        const std::string_view hex(v.pdu_hex);
+        for (size_t i = 0; i + 1 < hex.size(); i += 2)
+            pdu.push_back(static_cast<uint8_t>(hex_digit(hex[i]) << 4 | hex_digit(hex[i + 1])));
+    }
+    CHECK(!pdu.empty());
+    return pdu;
+}
+
+static bool cam_ignored(const pdu_summary& s) {
+    return s.cam_misplaced && !s.cam && !s.cam_basic && s.station_id == 0 && s.cam_station_type == 0 &&
+        s.cam_altitude == 0;
+}
+
+// Raw units a metre north on the sphere distance_m uses
+constexpr double raw_per_m = 1e7 / 111195.08;
+
+static void test_misplaced_cam() {
+    constexpr int32_t lat = -300000000, lon = -1400000000;
+    constexpr uint16_t cam_port = its_uper::port_cam;
+
+    // The limit itself, both ways, and across the date line
+    CHECK(!sender_position_conflicts(lat, lon, lat, lon));
+    for (int sign : {-1, 1}) {
+        const auto at = [&](double m) { return lat + sign * static_cast<int32_t>(m * raw_per_m); };
+        CHECK(!sender_position_conflicts(at(999), lon, lat, lon));
+        CHECK(sender_position_conflicts(at(1001), lon, lat, lon));
+        CHECK(sender_position_conflicts(lat, lon, at(1001), lon));
+    }
+    CHECK(!sender_position_conflicts(1, 1799999000, 1, -1799999000));
+    CHECK(sender_position_conflicts(-900000000, -1800000000, 900000000, 1800000000));
+
+    // Either position unavailable, out of range or 0/0: nothing to compare
+    const std::pair<int32_t, int32_t> none[] = {
+        {0, 0}, {900000001, lon}, {lat, 1800000001}, {INT32_MIN, INT32_MIN}, {INT32_MAX, INT32_MAX},
+    };
+    for (const auto& [la, lo] : none) {
+        CHECK(!sender_position_conflicts(la, lo, lat, lon));
+        CHECK(!sender_position_conflicts(lat, lon, la, lo));
+    }
+
+    // A good CAM at the sender, then from a sender elsewhere, then one without a position
+    const auto good = vector_pdu("cam_v2_vehicle");
+    auto r = its_uper::decode(good, cam_port);
+    auto s = summarize(r, lat, lon);
+    CHECK(!s.error && !s.cam_misplaced && s.cam && s.cam_basic && s.cam_station_type == 5);
+    CHECK(s.station_id == 0x12345678 && s.cam_altitude == 12345);
+    s = summarize(r, lat + 200000, lon);
+    CHECK(!s.error && cam_ignored(s));
+    s = summarize(r, 0, 0);
+    CHECK(!s.cam_misplaced && s.cam_basic);
+
+    // The same CAM with 6 bytes added after generationDeltaTime: still in range, a pedestrian
+    auto shifted = good;
+    shifted.insert(shifted.begin() + 8, {0x00, 0x10, 0x00, 0x00, 0x00, 0x2a});
+    r = its_uper::decode(shifted, cam_port);
+    CHECK(r.st == its_uper::status::ok && r.cam.basic_valid && r.cam.station_type == 1);
+    CHECK(position_ok(r.cam.position.lat, r.cam.position.lon));
+    s = summarize(r, lat, lon);
+    CHECK(!s.error && cam_ignored(s));
+    // The packet's type then comes from its GN address
+    CHECK(station_type_of(s, 5).source == station_type_source::gn && station_type_of(s, 5).type == 5);
+
+    // Every cut: ignored exactly once the position is whole, and a cut CAM stays an error
+    for (size_t bits = 0; bits <= shifted.size() * 8; bits++) {
+        r = its_uper::decode_bits(shifted, bits, cam_port);
+        s = summarize(r, lat, lon);
+        CHECK(s.cam_misplaced == r.cam.basic_valid);
+        CHECK(!s.cam_misplaced || cam_ignored(s));
+        CHECK(s.error == its_uper::is_error(r.st));
+    }
+
+    // A DENM's event can be anywhere
+    r = its_uper::decode(vector_pdu("denm_v2_full"), its_uper::port_denm);
+    s = summarize(r, -lat, lon);
+    CHECK(s.denm && !s.cam_misplaced);
+}
+
 static pdu_summary cam_pdu(uint8_t st) {
     pdu_summary p;
     p.cam = true;
@@ -587,6 +676,7 @@ static pdu_summary denm_pdu(uint8_t st, uint32_t header_id, uint32_t action_id) 
 // What handle_its_source keeps for a newest packet
 static station_type_claim apply_type(station_type_claim stored, const pdu_summary& pdu, uint8_t gn_type) {
     const auto c = station_type_of(pdu, gn_type);
+    stored = stored_type_for(pdu, stored);
     return station_type_replaces(c, stored) ? c : stored;
 }
 
@@ -706,6 +796,44 @@ static void test_station_type() {
     CHECK(station_type_rank({src::cam, 255}) == 3);
 }
 
+// A misplaced CAM drops the type an earlier CAM gave: that one may never have been checked
+static void test_misplaced_type() {
+    using src = station_type_source;
+    constexpr int32_t lat = -300000000, lon = -1400000000;
+    constexpr uint32_t self = 0x12345678;
+
+    auto bytes = vector_pdu("cam_v2_vehicle");
+    const auto good = its_uper::decode(bytes, its_uper::port_cam);
+    bytes.insert(bytes.begin() + 8, {0x00, 0x10, 0x00, 0x00, 0x00, 0x2a});
+    const auto shifted = its_uper::decode(bytes, its_uper::port_cam);
+
+    // Shifted CAMs from a station without a position (0/0 or unavailable), then with one: a car,
+    // or unknown when its GN address names no type
+    for (const auto& [la, lo] : {std::pair<int32_t, int32_t>{0, 0}, {900000001, 1800000001}}) {
+        for (const uint8_t gn_type : std::array<uint8_t, 2>{5, 0}) {
+            auto st = apply_type({}, summarize(shifted, la, lo), gn_type);
+            CHECK(is(st, src::cam, 1));
+            st = apply_type(st, summarize(shifted, lat, lon), gn_type);
+            CHECK(is(st, src::gn, gn_type));
+            st = apply_type(st, summarize(shifted, lat, lon), gn_type);
+            CHECK(is(st, src::gn, gn_type));
+            // One that passes sets it again
+            st = apply_type(st, summarize(good, lat, lon), gn_type);
+            CHECK(is(st, src::cam, 5));
+        }
+    }
+
+    // Only a CAM's type is dropped, and only by a misplaced CAM
+    const auto bad = summarize(shifted, lat, lon);
+    auto st = apply_type({}, denm_pdu(15, self, self), 0);
+    st = apply_type(st, bad, 5);
+    CHECK(is(st, src::denm, 15));
+    st = apply_type(apply_type({}, cam_pdu(6), 0), pdu_summary{}, 5);
+    CHECK(is(st, src::cam, 6));
+    CHECK(is(stored_type_for(bad, {src::gn, 5}), src::gn, 5));
+    CHECK(is(stored_type_for(bad, {src::cam, 1}), src::none, 0));
+}
+
 static void test_newer() {
     CHECK(newer_or_same(10, 0));
     CHECK(newer_or_same(10, 10));
@@ -745,7 +873,9 @@ int main() {
     test_position();
     test_pdu_values();
     test_summarize();
+    test_misplaced_cam();
     test_station_type();
+    test_misplaced_type();
     test_newer();
 
     if (failures) {

@@ -305,7 +305,7 @@ TEST_DOT11_ADHOC_CONFLICT_O = \
 # The 802.11 OCB (802.11p) frame and station decisions; built on request
 TEST_ITS_CLASSIFY = test/its/its_classify_test
 TEST_ITS_CLASSIFY_O = \
-	test/its/its_classify_test.cc.o
+	test/its/its_classify_test.cc.o its_uper.cc.o its_hazard.cc.o
 
 # The decisions for beacons and probe responses captured short; built on request
 TEST_DOT11_CUT_FRAME = test/dot11_cut_frames/cut_frame_test
