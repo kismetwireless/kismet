@@ -2904,7 +2904,8 @@ int kis_80211_phy::packet_dot11_common_classifier(CHAINCALL_PARMS) {
         dev_held.unlock();
 
         // The alerts decided under the device locks: OCB spoof (an OCB frame refused, or an ITS
-        // station revoked by this frame) and ADHOCCONFLICT; nothing else is queued yet on this path
+        // station revoked by this frame), an ITS station's unsigned message and ADHOCCONFLICT;
+        // nothing else is queued yet on this path
         if (!dot11info->pending_alerts.empty())
             d11phy->raise_pending_alerts(in_pack, dot11info.get());
 
@@ -6765,7 +6766,7 @@ void kis_80211_phy::handle_ocb_source(const std::shared_ptr<kis_tracked_device_b
     dot11->update_randomized_mac(*dev);
 
     if (pack_comp_its >= 0)
-        handle_its_source(dev, dot11, in_pack);
+        handle_its_source(dev, dot11, in_pack, dot11info);
 
     // Last, so a view update sees the type
     devicetracker->update_device_seenby(dev, in_pack, UCD_UPDATE_SEENBY | view_flags);
@@ -7414,9 +7415,12 @@ namespace {
     constexpr uint8_t pending_first_frame = 0x80;
 }
 
-void kis_80211_phy::queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e) {
-    if (!dot11info->pending_alerts.push(e))
-        pending_alert_drops.fetch_add(1, std::memory_order_relaxed);
+bool kis_80211_phy::queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e) {
+    if (dot11info->pending_alerts.push(e))
+        return true;
+
+    pending_alert_drops.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 void kis_80211_phy::check_ids_client_mgmt(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
@@ -7754,6 +7758,10 @@ void kis_80211_phy::raise_pending_alerts(const std::shared_ptr<kis_packet>& in_p
 
             case dot11_pending_alert::kind::ocb_spoof:
                 raise_ocb_spoof(in_pack, dot11info, a);
+                break;
+
+            case dot11_pending_alert::kind::its_unsigned:
+                raise_its_unsigned(in_pack, dot11info, a);
                 break;
 
             case dot11_pending_alert::kind::sae_open_login:

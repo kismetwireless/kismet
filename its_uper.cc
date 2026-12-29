@@ -177,6 +177,10 @@ status read_denm(field_reader& f, result& r) {
 
     // ActionId / ActionID: originatingStationId, sequenceNumber
     f.get<0, station_id_max>(d.action_station_id);
+    if (f.ok()) {
+        r.denm_originator_valid = true;
+        r.denm_originator = d.action_station_id;
+    }
     f.get<0, sequence_number_max>(d.action_sequence);
 
     f.get<0, timestamp_its_max>(d.detection_time);

@@ -73,6 +73,7 @@ static std::vector<std::pair<std::string_view, int64_t>> fields(const result& r)
         {"cam_hf_valid", c.hf_valid}, {"cam_hf_vehicle", c.hf_vehicle}, {"cam_heading", c.heading},
         {"cam_heading_confidence", c.heading_confidence}, {"cam_speed", c.speed},
         {"cam_speed_confidence", c.speed_confidence},
+        {"denm_originator_valid", r.denm_originator_valid}, {"denm_originator", r.denm_originator},
         {"denm_management_valid", d.management_valid}, {"denm_action_station_id", d.action_station_id},
         {"denm_action_sequence", d.action_sequence},
         {"denm_detection_time", static_cast<int64_t>(d.detection_time)},
@@ -254,6 +255,8 @@ static bool kept_subset(const result& cut, const result& full) {
 
     const auto& d = cut.denm;
     const auto& g = full.denm;
+    if (cut.denm_originator_valid && (!full.denm_originator_valid || cut.denm_originator != full.denm_originator))
+        return false;
     if (d.management_valid && (!g.management_valid || d.detection_time != g.detection_time ||
             d.reference_time != g.reference_time || d.station_type != g.station_type))
         return false;
@@ -324,6 +327,48 @@ static void test_bit_flips() {
     printf("bit flips: %zu, %zu still decode ok\n", flips, ok);
 }
 
+// An unsigned CAM or DENM counts from its header on, wherever it's cut and whatever its version; a
+// DENM repeated for another station stops counting once the originator is read
+static void test_unsigned_cuts() {
+    using dot11_its::summarize;
+    using dot11_its::unsigned_message;
+    constexpr auto none = its_gn::security::none;
+
+    size_t own = 0, repeated = 0, versions = 0;
+
+    for (const auto& v : uper_vectors) {
+        const auto pdu = from_hex(v.pdu_hex);
+        const auto full = decode(pdu, v.port);
+
+        if (!full.header_valid || full.kind == message::other)
+            continue;
+
+        if (full.st == status::unknown_version)
+            versions++;
+
+        const bool other = full.denm_originator_valid && full.denm_originator != full.hdr.station_id;
+        (other ? repeated : own)++;
+
+        for (size_t n = 0; n <= pdu.size() * 8; n++) {
+            const bool want = n >= 48 && !(other && n >= 89);
+            if (unsigned_message(none, summarize(decode_bits(pdu, n, v.port))) != want)
+                fail(v.name, "unsigned message", n);
+        }
+
+        // The same DENM with another originator: bits 57 to 88, all in a 16 byte prefix
+        if (full.denm_originator_valid && !other) {
+            bytes b(pdu);
+            b[8] ^= 0xff;
+            CHECK(!unsigned_message(none, summarize(decode(b, v.port))));
+            CHECK(!unsigned_message(none, summarize(decode_bits(b, 89, v.port))));
+            CHECK(unsigned_message(none, summarize(decode_bits(b, 88, v.port))));
+        }
+    }
+
+    CHECK(own > 0 && versions > 0);
+    printf("unsigned cuts: %zu own, %zu repeated, %zu of an unknown version\n", own, repeated, versions);
+}
+
 // Every port: the counted message (dot11_its) and the decoded header (its_uper) agree
 static void test_ports() {
     for (unsigned int p = 0; p <= 0xffff; p++) {
@@ -345,6 +390,7 @@ int main() {
     test_timestamps();
     test_vectors();
     test_truncation();
+    test_unsigned_cuts();
     test_bit_flips();
     test_ports();
 

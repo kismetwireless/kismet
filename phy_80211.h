@@ -1010,6 +1010,8 @@ protected:
             const dot11_pending_alert::entry& a);
     void raise_ocb_spoof(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
+    void raise_its_unsigned(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
     void raise_sae_open_login(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
     void raise_assoc_ssid_mismatch(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
@@ -1102,7 +1104,8 @@ protected:
     // record for this one
     void check_ids_assoc_ssid(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
             dot11_packinfo *dot11info, bool other_bss, bool first_frame);
-    void queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
+    // False when the queue was full and the alert dropped
+    bool queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
 
     // A broadcast DHCP offer or ACK names its client only in chaddr
     void process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
@@ -1402,8 +1405,10 @@ protected:
     std::array<device_display_type, dot11_its::device_kind_count> devtype_its;
     bool its_decode = false;
     bool its_reported_location = false;
+    bool its_alert_unsigned = false;
     std::shared_ptr<device_tracker_view> its_view;
     int alert_ocb_spoof_ref = -1;
+    int alert_its_unsigned_ref = -1;
 
     // OCB frames whose transmitter the OCB guard refused; packet threads count, the status
     // endpoint reads
@@ -1421,15 +1426,21 @@ protected:
     void register_its();
 
     // The GeoNetworking packet of an OCB frame from a transmitter the OCB guard allowed: its
-    // its.device, ITS type and reported location; under the caller's device lock
+    // its.device, ITS type and reported location, and the unsigned message alert queued; under
+    // the caller's device lock
     void handle_its_source(const std::shared_ptr<kis_tracked_device_base>& dev,
             const std::shared_ptr<dot11_tracked_device>& dot11,
-            const std::shared_ptr<kis_packet>& in_pack);
+            const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo *dot11info);
 
     // A DENM of the station's own into its.device.last_denm, when it's at least as new as the
     // one there; under the caller's device lock
     void update_its_denm(const std::shared_ptr<dot11_its_station>& station,
             const dot11_its::pdu_summary& d, uint64_t pkt_usec, time_t pkt_sec);
+
+    // Queues DOT11ITSUNSIGNED for a station's own unsigned message, once per station and with
+    // retries a second apart while it's rate limited; under the caller's device lock
+    void check_its_unsigned(const std::shared_ptr<dot11_its_station>& station,
+            const dot11_its::pdu_summary& pdu, dot11_packinfo *dot11info);
 
     // An OCB frame the guard refused: counted, and the spoof alert queued when the address
     // belongs to an AP, client, WDS peer or bridged device; under the caller's device lock

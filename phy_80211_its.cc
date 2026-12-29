@@ -63,6 +63,16 @@ void kis_80211_phy::register_its() {
                 "plant a position or station record on that device; Kismet ignores it.",
                 phyid);
 
+    alert_its_unsigned_ref =
+        alertracker->activate_configured_alert("DOT11ITSUNSIGNED",
+                "OTHER", kis_alert_severity::low,
+                "An ITS-G5 station sent a CAM or DENM without an IEEE 1609.2 signature.  Deployed "
+                "stations sign their messages, so receivers ignore an unsigned one; it may come from a "
+                "test or misconfigured station, or be spoofed.  Kismet only looks for the signed "
+                "envelope and doesn't check signatures.  Raised once per station, and only when "
+                "dot11.its.alert_unsigned is set.",
+                phyid);
+
     auto reg = [this](const std::string& name, auto builder, const std::string& desc) {
         return entrytracker->register_field("dot11.its." + name, std::move(builder), desc);
     };
@@ -103,12 +113,19 @@ void kis_80211_phy::register_its() {
     its_decode = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.decode", true);
     its_reported_location =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.reported_location", true);
+    its_alert_unsigned =
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.alert_unsigned", false);
 
     if (its_decode && !dissect_data) {
         _MSG_INFO("dot11.hide_data is set, so ITS-G5 (802.11p) GeoNetworking isn't decoded; OCB stations "
                 "are still shown as Wi-Fi OCB devices");
         its_decode = false;
     }
+
+    if (its_alert_unsigned && !its_decode)
+        _MSG_ERROR("dot11.its.alert_unsigned is set, but ITS-G5 packets aren't decoded "
+                "(dot11.its.decode is off or dot11.hide_data is set), so the DOT11ITSUNSIGNED alert "
+                "can't be raised");
 
     if (its_decode) {
         pack_comp_its = packetchain->register_packet_component("DOT11ITS");
@@ -412,7 +429,7 @@ int kis_80211_phy::packet_dot11_its_dissector(CHAINCALL_PARMS) {
 
 void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_base>& dev,
         const std::shared_ptr<dot11_tracked_device>& dot11,
-        const std::shared_ptr<kis_packet>& in_pack) {
+        const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo *dot11info) {
     auto its = in_pack->fetch<dot11_its_packinfo>(pack_comp_its);
 
     if (its == nullptr)
@@ -457,6 +474,9 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
         station->inc_parse_errors();
     if (pdu.cam_misplaced)
         station->inc_misplaced_cams();
+
+    if (its_alert_unsigned && dot11_its::unsigned_message(gn.sec, pdu))
+        check_its_unsigned(station, pdu, dot11info);
 
     const uint64_t pkt_usec = dot11_its::merge_usec(in_pack->ts.tv_sec, in_pack->ts.tv_usec,
             Globalreg::globalreg->last_tv_sec);
@@ -637,6 +657,49 @@ void kis_80211_phy::revoke_its_station(const std::shared_ptr<kis_tracked_device_
     e.flags = roles | dot11_its::claim_revoked;
 
     queue_pending_alert(dot11info, e);
+}
+
+void kis_80211_phy::check_its_unsigned(const std::shared_ptr<dot11_its_station>& station,
+        const dot11_its::pdu_summary& pdu, dot11_packinfo *dot11info) {
+    const auto now = steady_usec();
+
+    if (!station->unsigned_alert.due(now))
+        return;
+
+    dot11_pending_alert::entry e;
+    e.what = dot11_pending_alert::kind::its_unsigned;
+    e.bssid = dot11info->bssid_mac;
+    e.client = dot11info->source_mac;
+    e.reason = pdu.denm_header ? 1 : 0;
+
+    if (alertracker->potential_alert(alert_its_unsigned_ref) && queue_pending_alert(dot11info, e))
+        station->unsigned_alert.mark();
+    else
+        station->unsigned_alert.refused(now);
+}
+
+void kis_80211_phy::raise_its_unsigned(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info, const dot11_pending_alert::entry& a) {
+    auto al = censor::format("ITS-G5 station {} sent a {} without an IEEE 1609.2 signature.  Deployed "
+            "stations sign their messages; this may be a test or misconfigured station, or a spoofed "
+            "message.", a.client, a.reason != 0 ? "DENM (hazard warning)" : "CAM (position beacon)");
+
+    if (alertracker->raise_alert(alert_its_unsigned_ref, in_pack,
+                dot11info->bssid_mac, dot11info->source_mac,
+                dot11info->dest_mac, dot11info->other_mac,
+                dot11info->channel, al) == 1)
+        return;
+
+    // Another station took the last alert the rate limit allowed since potential_alert; a later
+    // message tries again, unless the station's record was dropped in between
+    if (dot11info->source_dev == nullptr)
+        return;
+
+    kis_device_lock lk(dot11info->source_dev, false);
+
+    auto station = dot11info->source_dev->get_sub_as<dot11_its_station>(its_device_entry_id);
+    if (station != nullptr)
+        station->unsigned_alert.refused(steady_usec());
 }
 
 void kis_80211_phy::raise_ocb_spoof(const std::shared_ptr<kis_packet>& in_pack,

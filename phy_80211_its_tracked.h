@@ -418,6 +418,10 @@ public:
     // packet sets them
     uint64_t last_usec = 0;
 
+    // DOT11ITSUNSIGNED for this station; not exported, so it starts over after a restore.  Under
+    // the device lock
+    dot11_its::once_alert unsigned_alert;
+
     // station_type_source as stored, for the precedence check without a string compare
     dot11_its::station_type_source type_source = dot11_its::station_type_source::none;
 
