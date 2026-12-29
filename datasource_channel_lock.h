@@ -120,7 +120,7 @@ namespace datasource_channel_lock {
     // Definition options the tracker decides hopping and the channel split from
     inline constexpr std::string_view hop_definition_keys[] = {
         "channel_hop", "channel_hoprate", "channels", "channel", "add_channels",
-        "block_channels", "split_same_sources"
+        "block_channels", "split_same_sources", "its"
     };
 
     // in_key in lower case, as definition options are kept

@@ -279,6 +279,10 @@ int kis_dlt_radiotap::handle_packet(const std::shared_ptr<kis_packet>& in_pack) 
                     in_pack->signal_info.freq_khz /= 10;
                 }
 
+                // S1G widths come from the S1G TLV
+                in_pack->signal_info.chan_width_mhz = IEEE80211_IS_CHAN_S1G(chan_flags) ? 0 :
+                    kis_radiotap::half_quarter_width_mhz(chan_flags);
+
                 if (IEEE80211_IS_CHAN_S1G(chan_flags))
                     in_pack->signal_info.carrier = carrier_80211ah;
                 else if (IEEE80211_IS_CHAN_FHSS(chan_flags))

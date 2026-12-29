@@ -322,6 +322,7 @@ public:
         datarate = 0;
         phy_rate = {};
         freq_khz = 0;
+        chan_width_mhz = 0;
         accuracy = 0;
         channel.assign(1, '0');
         antenna_signal_map.clear();
@@ -336,6 +337,10 @@ public:
 
     // Frequency seen on
     double freq_khz;
+
+    // Channel width of a half (10) or quarter (5) rate channel, as 802.11p uses; 0 for any other.
+    // Nothing shows it yet.
+    unsigned int chan_width_mhz;
 
     // Logical channel
     std::string channel;
