@@ -2080,7 +2080,7 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
 
     /* A libusb sibling: the DIAG interface is one of the same modem's, chosen
      * the way the tty path below chooses -- an exact profile pin, else the
-     * descriptor, else the interface the model table calls diag. */
+     * interface the model table calls diag, else the descriptor. */
     if (cell_usbport_is_spec(sibling_port)) {
         char udev[CELL_USBPORT_SPEC_MAX];
         cell_usbport_info_t sib[CELL_USBPORT_MAX];
@@ -2107,10 +2107,13 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
                 if (ucands[i].if_num == pin_if)
                     upick = i;
         } else {
-            upick = diag_ifclass_pick(ucands, n_uc);
+            /* The model table was measured; ff/ff/ff alone is a guess (the
+             * C505's lowest ff/ff/ff interface is an AT port). */
             for (int i = 0; upick < 0 && i < n_sib; i++)
                 if (strcmp(sib[i].role, "diag") == 0)
                     upick = i;
+            if (upick < 0)
+                upick = diag_ifclass_pick(ucands, n_uc);
         }
 
         if (upick < 0) {
@@ -2193,6 +2196,7 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
     /* Descriptor-based selection. Precedence:
      *   diagport=            (handled by the caller, never reaches here)
      *   profile match=interface  -- an explicit operator/profile pin wins
+     *   measured port table      -- diag_portadmit's DIAG entry for this model
      *   USB descriptor class     -- this: deterministic, zero device I/O
      *   lowest interface number  -- the conventional if00, fallback
      *
@@ -2203,7 +2207,16 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
      * reads. Declining (-1) leaves `best` exactly as the lowest-interface
      * heuristic computed it, so an unrecognised composition degrades to that
      * rather than to a wrong answer. */
-    if (want_if < 0) {
+    char measured[sizeof(best)];
+    if (want_if < 0 && diag_portadmit_find_role("/sys", sibling_port, "DIAG",
+                                                measured, sizeof(measured))) {
+        if (strcmp(measured, best) != 0 && diag && diagsz)
+            snprintf(diag, diagsz,
+                     "DIAG port %s is this modem's measured one on %s "
+                     "(lowest-interface would have picked %s)",
+                     measured, target_dev, best[0] ? best : "nothing");
+        snprintf(best, sizeof(best), "%s", measured);
+    } else if (want_if < 0) {
         int pick = diag_ifclass_pick(cands, n_cands);
         if (pick >= 0 && strcmp(cands[pick].path, best) != 0) {
             /* The descriptor disagrees with lowest-interface: trust it, and say

@@ -69,10 +69,21 @@ static const usbserial_role_t orbic_rc400l_roles[] = {
     { 0, NULL },
 };
 
+/* BandLuxe C505 (1a8d:100d, MDM9200) in its AT,diag,AT,ECM,storage composition:
+ * if00, if01 and if02 are all ff/ff/ff, so the descriptors can't tell them apart.
+ * if00 and if02 answer AT and only if01 answers DIAG. */
+static const usbserial_role_t bandluxe_c505_roles[] = {
+    { 0, "at" },
+    { 1, "diag" },
+    { 2, "modem" },
+    { 0, NULL },
+};
+
 static const usbserial_model_t models[] = {
     { 0x1bc7, 0x1040, "Telit LM960A18", telit_lm960_roles },
     { 0x05c6, 0xf622, "Orbic RC400L", orbic_rc400l_roles },
     { 0x0e8d, 0x7127, "Fibocom FM350-GL", fibocom_fm350_roles },
+    { 0x1a8d, 0x100d, "BandLuxe C505", bandluxe_c505_roles },
     { 0x2c7c, 0x0121, "Quectel EC21", quectel_roles },
     { 0x2c7c, 0x0125, "Quectel EC25 / EG25-G", quectel_roles },
     { 0x2c7c, 0x0191, "Quectel EG91", quectel_roles },
@@ -1204,6 +1215,13 @@ static void check_roles(void) {
             "at");
     check_role("RC400L if07 (QMI) has no role, though ff/ff/ff like its DIAG", 0x05c6,
             0xf622, 7, 0xff, 0xff, 0xff, NULL);
+    check_role("C505 if00 is at, though ff/ff/ff and the lowest interface", 0x1a8d, 0x100d,
+            0, 0xff, 0xff, 0xff, "at");
+    check_role("C505 if01 is diag from its map", 0x1a8d, 0x100d, 1, 0xff, 0xff, 0xff,
+            "diag");
+    check_role("C505 if02 is its second AT port", 0x1a8d, 0x100d, 2, 0xff, 0xff, 0xff,
+            "modem");
+    check_role("C505 if03 (ECM) has no role", 0x1a8d, 0x100d, 3, 0x02, 0x06, 0x00, NULL);
     check_role("another 05c6 product still gets no role for ff/ff/ff", 0x05c6, 0x9999, 2,
             0xff, 0xff, 0xff, NULL);
 
