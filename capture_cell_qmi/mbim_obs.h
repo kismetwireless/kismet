@@ -51,6 +51,11 @@ int mbim_obs_build(const mbim_register_t *reg, const mbim_base_stations_t *bs,
                    double captured_at, char rows[][QMI_OBS_JSON_MAX], int max_rows,
                    qmi_obs_stats_t *stats);
 
+/* Why a registered modem's poll wrote no row, for the operator.  `bs` and `loc`
+ * are NULL when not read, or the read failed. */
+void mbim_obs_why_empty(const mbim_base_stations_t *bs, const mbim_atds_location_t *loc,
+                        char *out, size_t outsz);
+
 #ifdef __cplusplus
 }
 #endif
