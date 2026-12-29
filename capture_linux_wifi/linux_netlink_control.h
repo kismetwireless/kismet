@@ -27,6 +27,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "linux_chanlist.h"
+
 /* Create a monitor vif using nl80211, based on existing interface *interface
  * and named *newinterface.
  *
@@ -152,6 +154,17 @@ char *mac80211_find_parent(const char *interface);
 int mac80211_get_chanlist(const char *interface, unsigned int extended_flags, char *errstr,
         unsigned int default_ht20, unsigned int expand_ht20,
         char ***ret_chanlist, size_t *ret_chanlist_len);
+
+/* Get every frequency the interface's phy reports that has a channel number,
+ * including those the regulatory domain disables (MAC80211_FREQ_DISABLED), and
+ * whether its driver supports 10MHz channels.
+ *
+ * Returns:
+ * negative Error, with errstr filled
+ *  0       Success, with a malloc'd array in *ret_freqs (NULL when there are none)
+ */
+int mac80211_get_freqs(const char *interface, struct mac80211_freq_info **ret_freqs,
+        size_t *ret_nfreqs, int *ret_driver_10mhz, char *errstr);
 
 /* The channel number of a frequency in MHz, or 0 when it has none we can tune,
  * such as in the S1G band */

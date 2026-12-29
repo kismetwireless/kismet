@@ -30,6 +30,10 @@
 #define MAC80211_FREQ_NO_HT40PLUS       (1 << 1)
 #define MAC80211_FREQ_NO_80MHZ          (1 << 2)
 #define MAC80211_FREQ_NO_160MHZ         (1 << 3)
+#define MAC80211_FREQ_NO_10MHZ          (1 << 4)
+/* Not usable at all, by the regulatory domain; only in lists from
+ * mac80211_get_freqs */
+#define MAC80211_FREQ_DISABLED          (1 << 5)
 
 /* Widths the frequency's band supports, from its HT and VHT capabilities */
 #define MAC80211_BAND_HT40              (1 << 0)

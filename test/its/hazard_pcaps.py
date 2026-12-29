@@ -10,12 +10,18 @@
 #   hz_relayed a DENM relayed for another station (counted only) and one repeated by a station
 #              for another's action id (tracked, linked to the repeating station)
 #   hz_replay  an old DENM replayed, one stamped in the future, an update older than the newest
+#   hz_over    an update that was over when it was sent ends the warning; a longer, older one
+#              heard after it doesn't raise it again
+#   hz_ahead   a live-time capture, not in time order, with S2 heard by a source up to 200 s
+#              ahead: a CAM, an update that looks over by that clock, a short warning and a
+#              repetition; S1's warning stays active and its own next repetition links it again
 #   hz_flood   one station minting 100 action ids, then 200 stations with one each
+#   hz_cap     the same, with the default table size
 #   hz_revoke  a station with an active warning later beacons as an access point
 #   hz_off     a DENM with hazard tracking turned off
 # Usage: hazard_pcaps.py <scenario> <outdir>
 # Locally administered MACs, open-ocean positions and made-up values only.
-import os, sys
+import os, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_uper as u
@@ -102,7 +108,19 @@ def build(name):
         f.append(frame(1, S1, denm(S1, 3, 1), seq=3))
         f.append(frame(2, S1, denm(S1, 3, 1, ref=2, cause=9), seq=4))
         f.append(frame(3, S1, denm(S1, 3, 1, ref=1.5, cause=1), seq=5))
-    elif name == "hz_flood":
+    elif name == "hz_over":
+        f.append(frame(0, S1, denm(S1, 1, 0, validity=600), seq=1))
+        f.append(frame(4, S1, denm(S1, 1, 0, ref=4, validity=2), seq=2))
+        f.append(frame(5, S1, denm(S1, 1, 0, ref=3, validity=600), seq=3))
+    elif name == "hz_ahead":
+        p.T0 = int(time.time()) - 5
+        f.append(frame(0, S1, denm(S1, 1, 0, validity=120), seq=1))
+        f.append(cam(200, S2, 1))
+        f.append(frame(200.05, S2, denm(S2, 1, 0, ref=1, orig=S1, validity=120, cause=9), seq=2))
+        f.append(frame(51, S2, denm(S2, 2, 1, validity=2), seq=3))
+        f.append(frame(200.1, S2, denm(S2, 1, 0, ref=1, orig=S1, validity=120, cause=9), seq=4))
+        f.append(frame(60, S1, denm(S1, 1, 0, ref=1, validity=120, cause=9), seq=2))
+    elif name in ("hz_flood", "hz_cap"):
         for i in range(100):
             f.append(frame(i * 0.01, S1, denm(S1, i, 0), seq=i))
         for i, m in enumerate(FLOOD):
@@ -119,4 +137,4 @@ def build(name):
     return {"0": (127, f)}
 
 if __name__ == "__main__":
-    p.write(sys.argv[2], sys.argv[1], build(sys.argv[1]))
+    p.write(sys.argv[2], sys.argv[1], build(sys.argv[1]), in_order=sys.argv[1] != "hz_ahead")

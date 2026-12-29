@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -62,6 +63,16 @@ void kis_80211_phy::register_its() {
                 "plant a position or station record on that device; Kismet ignores it.",
                 phyid);
 
+    alert_its_unsigned_ref =
+        alertracker->activate_configured_alert("DOT11ITSUNSIGNED",
+                "OTHER", kis_alert_severity::low,
+                "An ITS-G5 station sent a CAM or DENM without an IEEE 1609.2 signature.  Deployed "
+                "stations sign their messages, so receivers ignore an unsigned one; it may come from a "
+                "test or misconfigured station, or be spoofed.  Kismet only looks for the signed "
+                "envelope and doesn't check signatures.  Raised once per station, and only when "
+                "dot11.its.alert_unsigned is set.",
+                phyid);
+
     auto reg = [this](const std::string& name, auto builder, const std::string& desc) {
         return entrytracker->register_field("dot11.its." + name, std::move(builder), desc);
     };
@@ -89,7 +100,7 @@ void kis_80211_phy::register_its() {
     its_status_fields.hazards_evicted = reg_count("hazards_evicted",
             "active hazard warnings dropped (least recently heard first) because the table was full");
     its_status_fields.hazards_stale = reg_count("hazards_stale",
-            "DENMs not tracked because their validity had ended by their own packet time (replayed)");
+            "DENMs not tracked because their validity had already ended when they were heard");
     its_status_fields.hazards_future = reg_count("hazards_future",
             "DENMs not tracked because their detection or reference time was ahead of the packet time");
     its_status_fields.hazards_older = reg_count("hazards_older",
@@ -97,17 +108,24 @@ void kis_80211_phy::register_its() {
     its_status_fields.hazards_unmatched = reg_count("hazards_unmatched",
             "cancellations and negations of warnings not active here");
     its_status_fields.hazard_events_dropped = reg_count("hazard_events_dropped",
-            "DOT11_ITS_HAZARD events dropped because too many were waiting (1024 new or changed, 2048 in all)");
+            "new and changed DOT11_ITS_HAZARD events dropped because 1024 were already waiting");
 
     its_decode = Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.decode", true);
     its_reported_location =
         Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.reported_location", true);
+    its_alert_unsigned =
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.its.alert_unsigned", false);
 
     if (its_decode && !dissect_data) {
         _MSG_INFO("dot11.hide_data is set, so ITS-G5 (802.11p) GeoNetworking isn't decoded; OCB stations "
                 "are still shown as Wi-Fi OCB devices");
         its_decode = false;
     }
+
+    if (its_alert_unsigned && !its_decode)
+        _MSG_ERROR("dot11.its.alert_unsigned is set, but ITS-G5 packets aren't decoded "
+                "(dot11.its.decode is off or dot11.hide_data is set), so the DOT11ITSUNSIGNED alert "
+                "can't be raised");
 
     if (its_decode) {
         pack_comp_its = packetchain->register_packet_component("DOT11ITS");
@@ -158,6 +176,12 @@ uint64_t steady_usec() {
     const auto d = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
 }
+
+uint64_t wall_usec() {
+    const auto d = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::max<int64_t>(0,
+                std::chrono::duration_cast<std::chrono::microseconds>(d).count()));
+}
 }
 
 void kis_80211_phy::register_its_hazards() {
@@ -185,18 +209,31 @@ void kis_80211_phy::advance_its_clock(uint64_t pkt_usec) {
 
     // Most ITS packets are CAMs, far more often than the clock needs; the steady clock covers the
     // gap, so the clock is at most a step behind the newest packet
-    const auto seen = its_clock_seen.load(std::memory_order_relaxed);
-    if (pkt_usec <= seen || pkt_usec - seen < its_clock_step_usec)
+    const auto due = [this](uint64_t t) {
+        const auto seen = its_clock_seen.load(std::memory_order_relaxed);
+        return t > seen && t - seen >= its_clock_step_usec;
+    };
+
+    if (!due(pkt_usec))
+        return;
+
+    // A source whose clock is ahead gets here with every packet; the table goes no further than
+    // wall time, so most of them stop here
+    if (!due(std::min(pkt_usec, wall_usec())))
         return;
 
     kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard advance");
-    its_hazards->advance(pkt_usec, steady_usec());
-    note_its_clock(pkt_usec);
+    // Steady before wall: a stall in between can't look like wall time stepping back
+    const auto steady = steady_usec();
+    its_hazards->advance(pkt_usec, steady, wall_usec());
+    its_clock_seen.store(its_hazards->clock_now(steady), std::memory_order_relaxed);
 }
 
-void kis_80211_phy::note_its_clock(uint64_t pkt_usec) {
-    if (pkt_usec > its_clock_seen.load(std::memory_order_relaxed))
-        its_clock_seen.store(pkt_usec, std::memory_order_relaxed);
+uint64_t kis_80211_phy::sync_its_clock() {
+    const auto steady = steady_usec();
+    const auto now = its_hazards->sync(steady, wall_usec());
+    its_clock_seen.store(now, std::memory_order_relaxed);
+    return now;
 }
 
 void kis_80211_phy::apply_its_hazard(const std::shared_ptr<kis_tracked_device_base>& dev,
@@ -219,8 +256,9 @@ void kis_80211_phy::apply_its_hazard(const std::shared_ptr<kis_tracked_device_ba
     const auto d = dot11_its::hazard_denm(pdu);
 
     kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard apply");
-    its_hazards->apply(d, from, pkt_usec, steady_usec());
-    note_its_clock(pkt_usec);
+    const auto steady = steady_usec();
+    its_hazards->apply(d, from, pkt_usec, steady, wall_usec());
+    its_clock_seen.store(its_hazards->clock_now(steady), std::memory_order_relaxed);
 }
 
 void kis_80211_phy::its_hazard_tick() {
@@ -230,7 +268,7 @@ void kis_80211_phy::its_hazard_tick() {
     // Only this timer uses its_hazard_events, and a timer never runs twice at once
     {
         kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard tick");
-        its_hazards->expire(its_hazards->clock_now(steady_usec()));
+        its_hazards->expire(sync_its_clock());
         its_hazards->take_events(its_hazard_events);
     }
 
@@ -242,6 +280,10 @@ void kis_80211_phy::its_hazard_tick() {
                 std::make_shared<tracker_element_string>(std::string(its_hazard::change_name(e.what))));
         eventbus->publish(evt);
     }
+
+    // A burst of ended warnings can be as large as the table; don't keep its memory
+    if (its_hazard_events.capacity() > 2 * its_hazard::max_pending_events)
+        std::vector<its_hazard::event<device_key>>().swap(its_hazard_events);
 }
 
 std::shared_ptr<dot11_its_hazard> kis_80211_phy::make_its_hazard(const its_hazard::hazard<device_key>& h) {
@@ -283,18 +325,25 @@ std::shared_ptr<tracker_element> kis_80211_phy::its_hazards_endpoint() {
     if (its_hazards == nullptr)
         return ret;
 
+    // Copied in chunks, so a large table doesn't hold up the packet threads
     std::vector<its_hazard::hazard<device_key>> active;
+    active.reserve(its_hazard_chunk);
+    std::optional<its_hazard::action_key> cursor;
+    bool more = true;
 
-    {
-        // Expired since the last tick: never served; its event leaves with the next tick
-        kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard endpoint");
-        its_hazards->expire(its_hazards->clock_now(steady_usec()));
-        active = its_hazards->active();
+    while (more) {
+        active.clear();
+
+        {
+            // Expired since the last tick: never served; its event leaves with the next tick
+            kis_lock_guard<kis_mutex> lk(its_hazard_mutex, "its_hazard endpoint");
+            its_hazards->expire(sync_its_clock());
+            more = its_hazards->active_chunk(cursor, its_hazard_chunk, active);
+        }
+
+        for (const auto& h : active)
+            ret->push_back(make_its_hazard(h));
     }
-
-    ret->reserve(active.size());
-    for (const auto& h : active)
-        ret->push_back(make_its_hazard(h));
 
     return ret;
 }
@@ -370,7 +419,7 @@ int kis_80211_phy::packet_dot11_its_dissector(CHAINCALL_PARMS) {
             r.pdu_len <= payload->length() - r.pdu_offset) {
         const auto pdu = std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(payload->data()) + r.pdu_offset, r.pdu_len);
-        its->pdu = dot11_its::summarize(its_uper::decode(pdu, r.btp_dst_port));
+        its->pdu = dot11_its::summarize(its_uper::decode(pdu, r.btp_dst_port), r.so_pv.lat, r.so_pv.lon);
     }
 
     in_pack->insert(d11phy->pack_comp_its, its);
@@ -380,7 +429,7 @@ int kis_80211_phy::packet_dot11_its_dissector(CHAINCALL_PARMS) {
 
 void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_base>& dev,
         const std::shared_ptr<dot11_tracked_device>& dot11,
-        const std::shared_ptr<kis_packet>& in_pack) {
+        const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo *dot11info) {
     auto its = in_pack->fetch<dot11_its_packinfo>(pack_comp_its);
 
     if (its == nullptr)
@@ -423,6 +472,11 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
     const auto& pdu = its->pdu;
     if (pdu.error)
         station->inc_parse_errors();
+    if (pdu.cam_misplaced)
+        station->inc_misplaced_cams();
+
+    if (its_alert_unsigned && dot11_its::unsigned_message(gn.sec, pdu))
+        check_its_unsigned(station, pdu, dot11info);
 
     const uint64_t pkt_usec = dot11_its::merge_usec(in_pack->ts.tv_sec, in_pack->ts.tv_usec,
             Globalreg::globalreg->last_tv_sec);
@@ -434,7 +488,7 @@ void kis_80211_phy::handle_its_source(const std::shared_ptr<kis_tracked_device_b
         station->set_last_time(static_cast<uint64_t>(in_pack->ts.tv_sec));
 
         const auto claim = dot11_its::station_type_of(pdu, gn.so_pv.station_type);
-        const dot11_its::station_type_claim stored{station->type_source, station->get_station_type()};
+        const auto stored = dot11_its::stored_type_for(pdu, {station->type_source, station->get_station_type()});
 
         // A claim always has a source, so a new or restored station without one takes the first
         if (dot11_its::station_type_replaces(claim, stored) &&
@@ -603,6 +657,49 @@ void kis_80211_phy::revoke_its_station(const std::shared_ptr<kis_tracked_device_
     e.flags = roles | dot11_its::claim_revoked;
 
     queue_pending_alert(dot11info, e);
+}
+
+void kis_80211_phy::check_its_unsigned(const std::shared_ptr<dot11_its_station>& station,
+        const dot11_its::pdu_summary& pdu, dot11_packinfo *dot11info) {
+    const auto now = steady_usec();
+
+    if (!station->unsigned_alert.due(now))
+        return;
+
+    dot11_pending_alert::entry e;
+    e.what = dot11_pending_alert::kind::its_unsigned;
+    e.bssid = dot11info->bssid_mac;
+    e.client = dot11info->source_mac;
+    e.reason = pdu.denm_header ? 1 : 0;
+
+    if (alertracker->potential_alert(alert_its_unsigned_ref) && queue_pending_alert(dot11info, e))
+        station->unsigned_alert.mark();
+    else
+        station->unsigned_alert.refused(now);
+}
+
+void kis_80211_phy::raise_its_unsigned(const std::shared_ptr<kis_packet>& in_pack,
+        const dot11_packinfo *dot11info, const dot11_pending_alert::entry& a) {
+    auto al = censor::format("ITS-G5 station {} sent a {} without an IEEE 1609.2 signature.  Deployed "
+            "stations sign their messages; this may be a test or misconfigured station, or a spoofed "
+            "message.", a.client, a.reason != 0 ? "DENM (hazard warning)" : "CAM (position beacon)");
+
+    if (alertracker->raise_alert(alert_its_unsigned_ref, in_pack,
+                dot11info->bssid_mac, dot11info->source_mac,
+                dot11info->dest_mac, dot11info->other_mac,
+                dot11info->channel, al) == 1)
+        return;
+
+    // Another station took the last alert the rate limit allowed since potential_alert; a later
+    // message tries again, unless the station's record was dropped in between
+    if (dot11info->source_dev == nullptr)
+        return;
+
+    kis_device_lock lk(dot11info->source_dev, false);
+
+    auto station = dot11info->source_dev->get_sub_as<dot11_its_station>(its_device_entry_id);
+    if (station != nullptr)
+        station->unsigned_alert.refused(steady_usec());
 }
 
 void kis_80211_phy::raise_ocb_spoof(const std::shared_ptr<kis_packet>& in_pack,

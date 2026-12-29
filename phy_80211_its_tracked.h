@@ -338,6 +338,7 @@ public:
         __ImportField(undecoded_secured, p);
         __ImportField(forwarded_packets, p);
         __ImportField(parse_errors, p);
+        __ImportField(misplaced_cams, p);
         __ImportField(cam_packets, p);
         __ImportField(denm_packets, p);
         __ImportField(mapem_packets, p);
@@ -375,6 +376,7 @@ public:
     __ProxyIncDec(undecoded_secured, uint64_t, uint64_t, undecoded_secured);
     __ProxyIncDec(forwarded_packets, uint64_t, uint64_t, forwarded_packets);
     __ProxyIncDec(parse_errors, uint64_t, uint64_t, parse_errors);
+    __ProxyIncDec(misplaced_cams, uint64_t, uint64_t, misplaced_cams);
 
     __Proxy(cam_packets, uint64_t, uint64_t, uint64_t, cam_packets);
     __Proxy(denm_packets, uint64_t, uint64_t, uint64_t, denm_packets);
@@ -416,6 +418,10 @@ public:
     // packet sets them
     uint64_t last_usec = 0;
 
+    // DOT11ITSUNSIGNED for this station; not exported, so it starts over after a restore.  Under
+    // the device lock
+    dot11_its::once_alert unsigned_alert;
+
     // station_type_source as stored, for the precedence check without a string compare
     dot11_its::station_type_source type_source = dot11_its::station_type_source::none;
 
@@ -429,7 +435,7 @@ protected:
                 "ITS-S station id (ItsPduHeader of the station's CAMs)", &station_id);
         register_field("its.device.station_type",
                 "ITS-S station type (CAM basic container, else a DENM the station originated, else GN address; "
-                "an unknown type never replaces a known one)", &station_type);
+                "an unknown type never replaces a known one, unless a newer CAM is misplaced)", &station_type);
         register_field("its.device.station_type_name", "ITS-S station type name", &station_type_name);
         register_field("its.device.station_type_source", "where the station type came from (cam, denm, gn)",
                 &station_type_source);
@@ -444,6 +450,8 @@ protected:
                 &forwarded_packets);
         register_field("its.device.parse_errors",
                 "packets whose GeoNetworking headers or ITS message did not decode", &parse_errors);
+        register_field("its.device.misplaced_cams",
+                "CAMs ignored for a position over 1 km from their packet's own sender position", &misplaced_cams);
         register_field("its.device.cam_packets", "CAM packets (BTP port 2001)", &cam_packets);
         register_field("its.device.denm_packets", "DENM packets (BTP port 2002)", &denm_packets);
         register_field("its.device.mapem_packets", "MAPEM packets (BTP port 2003)", &mapem_packets);
@@ -467,6 +475,7 @@ protected:
     std::shared_ptr<tracker_element_uint64> undecoded_secured;
     std::shared_ptr<tracker_element_uint64> forwarded_packets;
     std::shared_ptr<tracker_element_uint64> parse_errors;
+    std::shared_ptr<tracker_element_uint64> misplaced_cams;
     std::shared_ptr<tracker_element_uint64> cam_packets;
     std::shared_ptr<tracker_element_uint64> denm_packets;
     std::shared_ptr<tracker_element_uint64> mapem_packets;

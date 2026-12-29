@@ -2,13 +2,18 @@
 # Replay the ITS-G5 test pcaps (its_pcaps.py) through a Kismet build and check the result
 # (its_check.py): ITS stations with their its.device records (station id from their CAMs, the
 # newest DENM in last_denm), reported positions (an unknown heading 0 and not marked valid, a
-# CAM's altitude), relayed packets only counted, the ITS view, device rules over its.device
-# fields, and no alerts; "logs" also the kismetdb rows, KML and GPX exports and both WiGLE CSVs;
+# CAM's altitude), relayed packets only counted, the contents (station id, type, altitude) of
+# CAMs over 1 km from their packet's sender position ignored and counted while the header's
+# position, speed and heading are used, the ITS view, device rules over its.device fields, and no
+# alerts; "logs" also the kismetdb rows, KML and GPX exports and both WiGLE CSVs;
 # "hidedata" and "nodecode" that nothing is decoded; "noview" the view turned off; "forged" that
 # CAMs claiming an AP's and a client's addresses change neither, reach no log or export, and
 # raise DOT11OCBSPOOF; "forgefirst" that the same CAMs sent before the AP and client are seen
-# are dropped (ITS type, its.device, reported position) once they are, with the alert.  Each
-# scenario runs in its own Kismet instance.
+# are dropped (ITS type, its.device, reported position) once they are, with the alert; "unsigned"
+# that dot11.its.alert_unsigned raises DOT11ITSUNSIGNED once for each station sending unsigned
+# CAMs or DENMs of its own and for no other, "unsignedrate" that a rate limited one is raised
+# later, and "hidedata" and "nodecode" that Kismet says the alert can't work.
+# Each scenario runs in its own Kismet instance.
 #
 # Usage: test/its/its_run.sh [kismet build dir] [scenario...]
 # Needs python3, curl and ss; uses port $ITS_TEST_PORT (2682 by default) on 127.0.0.1, and no
@@ -19,7 +24,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 K=$(cd "${1:-$HERE/../..}" && pwd) || exit 1
 shift
 PORT=${ITS_TEST_PORT:-2682}
-ORDER="its logs hidedata nodecode noview forged forgefirst"
+ORDER="its logs hidedata nodecode noview forged forgefirst unsigned unsignedrate"
 
 for b in kismet kismet_cap_pcapfile log_tools/kismetdb_to_wiglecsv log_tools/kismetdb_to_kml \
         log_tools/kismetdb_to_gpx; do
@@ -39,7 +44,9 @@ for sc in ${@:-$ORDER}; do
     d=$WORK/$sc
     mkdir -p "$d/home" "$d/logs"
     gen=its
-    case "$sc" in forged|forgefirst) gen=$sc ;; esac
+    case "$sc" in
+        forged|forgefirst|unsigned|unsignedrate) gen=$sc ;;
+    esac
     python3 -I "$HERE/its_pcaps.py" "$gen" "$d" > /dev/null || { echo "FAIL $sc: no pcap"; fail=1; continue; }
 
     {
@@ -50,9 +57,13 @@ for sc in ${@:-$ORDER}; do
         echo "kismet.remote_capture.enabled=false"
         echo "kismet.helpers.path=$K"
         case "$sc" in
-            hidedata) echo "dot11.hide_data=true" ;;
-            nodecode) echo "dot11.its.decode=false" ;;
+            hidedata) echo "dot11.hide_data=true"; echo "dot11.its.alert_unsigned=true" ;;
+            nodecode) echo "dot11.its.decode=false"; echo "dot11.its.alert_unsigned=true" ;;
             noview) echo "dot11.views.its=false" ;;
+            unsigned) echo "dot11.its.alert_unsigned=true" ;;
+            unsignedrate)
+                echo "dot11.its.alert_unsigned=true"
+                echo "alerts.rate.dot11itsunsigned.burst=1/sec" ;;
         esac
         if [ "$sc" = logs ] || [ "$sc" = forged ] || [ "$sc" = forgefirst ]; then
             echo "logging.enabled=true"
@@ -104,6 +115,13 @@ for sc in ${@:-$ORDER}; do
 
     if grep -v "Remote side closed read pipe" "$d/kismet.log" | grep -E "FATAL|lock order|Uncaught"; then
         echo "FAIL $sc: errors in the server output"; fail=1; continue
+    fi
+
+    want=0
+    case "$sc" in hidedata|nodecode) want=1 ;; esac
+    got=$(grep -c "dot11.its.alert_unsigned is set, but" "$d/kismet.log")
+    if [ "$got" != $want ]; then
+        echo "FAIL $sc: $got messages that DOT11ITSUNSIGNED can't be raised"; fail=1; continue
     fi
 
     logs=()

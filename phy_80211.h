@@ -1010,6 +1010,8 @@ protected:
             const dot11_pending_alert::entry& a);
     void raise_ocb_spoof(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
+    void raise_its_unsigned(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
+            const dot11_pending_alert::entry& a);
     void raise_sae_open_login(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
             const dot11_pending_alert::entry& a);
     void raise_assoc_ssid_mismatch(const std::shared_ptr<kis_packet>& in_pack, const dot11_packinfo *dot11info,
@@ -1102,7 +1104,8 @@ protected:
     // record for this one
     void check_ids_assoc_ssid(const std::shared_ptr<dot11_tracked_device>& bssiddot11,
             dot11_packinfo *dot11info, bool other_bss, bool first_frame);
-    void queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
+    // False when the queue was full and the alert dropped
+    bool queue_pending_alert(dot11_packinfo *dot11info, const dot11_pending_alert::entry& e);
 
     // A broadcast DHCP offer or ACK names its client only in chaddr
     void process_broadcast_dhcp_lease(const std::shared_ptr<dot11_packinfo>& dot11info,
@@ -1402,8 +1405,10 @@ protected:
     std::array<device_display_type, dot11_its::device_kind_count> devtype_its;
     bool its_decode = false;
     bool its_reported_location = false;
+    bool its_alert_unsigned = false;
     std::shared_ptr<device_tracker_view> its_view;
     int alert_ocb_spoof_ref = -1;
+    int alert_its_unsigned_ref = -1;
 
     // OCB frames whose transmitter the OCB guard refused; packet threads count, the status
     // endpoint reads
@@ -1421,15 +1426,21 @@ protected:
     void register_its();
 
     // The GeoNetworking packet of an OCB frame from a transmitter the OCB guard allowed: its
-    // its.device, ITS type and reported location; under the caller's device lock
+    // its.device, ITS type and reported location, and the unsigned message alert queued; under
+    // the caller's device lock
     void handle_its_source(const std::shared_ptr<kis_tracked_device_base>& dev,
             const std::shared_ptr<dot11_tracked_device>& dot11,
-            const std::shared_ptr<kis_packet>& in_pack);
+            const std::shared_ptr<kis_packet>& in_pack, dot11_packinfo *dot11info);
 
     // A DENM of the station's own into its.device.last_denm, when it's at least as new as the
     // one there; under the caller's device lock
     void update_its_denm(const std::shared_ptr<dot11_its_station>& station,
             const dot11_its::pdu_summary& d, uint64_t pkt_usec, time_t pkt_sec);
+
+    // Queues DOT11ITSUNSIGNED for a station's own unsigned message, once per station and with
+    // retries a second apart while it's rate limited; under the caller's device lock
+    void check_its_unsigned(const std::shared_ptr<dot11_its_station>& station,
+            const dot11_its::pdu_summary& pdu, dot11_packinfo *dot11info);
 
     // An OCB frame the guard refused: counted, and the spoof alert queued when the address
     // belongs to an AP, client, WDS peer or bridged device; under the caller's device lock
@@ -1454,14 +1465,16 @@ protected:
     int its_hazard_timer = -1;
     int its_hazard_entry_id = -1;
     std::shared_ptr<dot11_its_hazard> its_hazard_builder;
-    // Newest packet time the table's clock was moved to (written under its_hazard_mutex): lets
-    // the packets that would barely move it skip the lock
+    // The table's clock when it was last moved or read (written under its_hazard_mutex): lets the
+    // packets that would barely move it skip the lock
     std::atomic<uint64_t> its_clock_seen{0};
     // The timer's drain buffer, kept so draining doesn't allocate
     std::vector<its_hazard::event<device_key>> its_hazard_events;
 
     static constexpr const char *its_hazard_event = "DOT11_ITS_HAZARD";
     static constexpr uint64_t its_clock_step_usec = 10 * its_hazard::usec_per_ms;
+    // Table entries the hazards endpoint looks at per lock
+    static constexpr size_t its_hazard_chunk = 256;
 
     void register_its_hazards();
 
@@ -1472,7 +1485,9 @@ protected:
 
     // Any accepted ITS packet moves the ITS clock
     void advance_its_clock(uint64_t pkt_usec);
-    void note_its_clock(uint64_t pkt_usec);
+    // The ITS clock now, corrected if wall time stepped back (each second by the timer, as the
+    // packets it would stop from moving the clock skip the lock); under its_hazard_mutex
+    uint64_t sync_its_clock();
 
     // The timer: expiry on the ITS clock, then the queued events published with no lock held
     void its_hazard_tick();
