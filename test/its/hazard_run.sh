@@ -4,9 +4,10 @@
 # event bus, then the events, /phy/phy80211/its/hazards.json, the ITS status counters and the
 # stations' newest DENM are checked, all parsed strictly.  Scenarios: new, changed and cancelled
 # warnings; expiry by packet time and with the server idle; negation by another station;
-# relayed and repeated DENMs; replayed, future-stamped and out-of-order DENMs; a flood of action
-# ids from one station and from 200 addresses (dot11.its.hazards_max=64); a station revoked as
-# spoofed; tracking turned off.
+# relayed and repeated DENMs; replayed, future-stamped and out-of-order DENMs; an update that was
+# already over; a source whose clock is ahead; a flood of action ids from one station and from
+# 200 addresses (dot11.its.hazards_max=64), and the same with room for all but what one station
+# may raise; a station revoked as spoofed; tracking turned off.
 #
 # Usage: test/its/hazard_run.sh [kismet build dir] [scenario...]
 # Needs python3, curl and ss; uses port $HAZARD_TEST_PORT (2683 by default) on 127.0.0.1, and no
@@ -17,7 +18,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 K=$(cd "${1:-$HERE/../..}" && pwd) || exit 1
 shift
 PORT=${HAZARD_TEST_PORT:-2683}
-ORDER="hz_life hz_expire hz_negate hz_relayed hz_replay hz_flood hz_revoke hz_off"
+ORDER="hz_life hz_expire hz_negate hz_relayed hz_replay hz_over hz_ahead hz_flood hz_cap hz_revoke hz_off"
 
 for b in kismet kismet_cap_pcapfile; do
     [ -x "$K/$b" ] || { echo "FAIL $K/$b not built"; exit 1; }

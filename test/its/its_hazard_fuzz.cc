@@ -6,10 +6,12 @@
  *  - the table holds at most its maximum, and its active list matches its active count;
  *  - no station created more than max_per_station of the warnings it holds;
  *  - no active warning ends at or before the ITS clock once expiry has run;
- *  - the event queue holds at most max_pending_events new and changed events, and
- *    max_pending_ended more ended ones;
- *  - with no event dropped, every ended event follows a new event for that action id, and
- *    every changed one is for an active warning.
+ *  - the event queue holds at most max_pending_events new and changed events, and never drops
+ *    the end of a warning whose new event it sent;
+ *  - every changed and ended event follows a new event for that action id, dropped events or
+ *    not, and every changed one is for an active warning;
+ *  - no packet moves the clock past wall time, and it follows wall time back;
+ *  - a revoked station has no active warning it raised or sent last.
  *
  * Built without KIS_UNIT_FUZZ it runs seeded random operation sequences instead, for the
  * normal, asan and ubsan flavors.
@@ -17,10 +19,12 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <vector>
@@ -51,6 +55,13 @@ uint16_t u16(const uint8_t *p) {
     return static_cast<uint16_t>(p[0] | (p[1] << 8));
 }
 
+std::vector<hazard<key>> active(const table<key>& t, size_t chunk) {
+    std::optional<action_key> cursor;
+    std::vector<hazard<key>> r;
+    while (t.active_chunk(cursor, chunk, r)) { }
+    return r;
+}
+
 void run(const uint8_t *data, size_t size) {
     if (size < 1)
         return;
@@ -58,13 +69,11 @@ void run(const uint8_t *data, size_t size) {
     table<key> t(1 + data[0] % 200);
     uint64_t pkt = t0;
     uint64_t steady = 1;
+    uint64_t wall = t0;
     std::set<std::pair<uint32_t, uint16_t>> announced;
 
     auto drain = [&]() {
         auto q = t.take_events();
-        if (q.size() > max_pending_events + max_pending_ended)
-            fail("event queue over its cap");
-
         size_t open = 0;
         for (const auto& e : q)
             open += e.what != change::ended;
@@ -75,7 +84,7 @@ void run(const uint8_t *data, size_t size) {
             const auto k = std::make_pair(e.h.originator, e.h.sequence);
             if (e.what == change::added)
                 announced.insert(k);
-            else if (t.stats().events_dropped == 0 && !announced.contains(k))
+            else if (!announced.contains(k))
                 fail("changed or ended event without a new one");
 
             if (e.what == change::ended) {
@@ -86,6 +95,14 @@ void run(const uint8_t *data, size_t size) {
                 fail("new or changed event for an ended warning");
             }
         }
+
+        std::set<std::pair<uint32_t, uint16_t>> held;
+        for (const auto& h : active(t, 64))
+            held.insert({h.originator, h.sequence});
+        for (const auto& k : announced) {
+            if (!held.contains(k))
+                fail("a warning ended without an event");
+        }
     };
 
     for (size_t off = 1; off + op_len <= size; off += op_len) {
@@ -95,6 +112,13 @@ void run(const uint8_t *data, size_t size) {
         // Packet time moves back and forth, mostly forward
         pkt += (static_cast<int8_t>(p[1]) + 40) * static_cast<int64_t>(usec_per_s / 4);
         steady += p[2] * usec_per_s / 8;
+
+        // Now and then a packet from a clock ahead of ours, or wall time stepping back
+        if (p[5] % 8 != 0)
+            wall = std::max(wall, pkt);
+        else if (p[6] % 4 == 0)
+            wall -= p[6] * usec_per_s;
+        const uint64_t clock_before = t.clock_now(steady);
 
         bool expired = false;
 
@@ -121,17 +145,21 @@ void run(const uint8_t *data, size_t size) {
             s.key.id = p[11] % 3;
             s.addr[5] = static_cast<uint8_t>(s.key.id);
 
-            t.apply(d, s, pkt, steady);
+            t.apply(d, s, pkt, steady, wall);
             expired = true;
         } else if (op == 8) {
-            t.advance(pkt, steady);
+            t.advance(pkt, steady, wall);
         } else if (op == 9) {
-            t.expire(t.clock_now(steady));
+            t.expire(t.sync(steady, wall));
             expired = true;
         } else if (op == 10) {
             key k;
             k.id = p[11] % 3;
             t.end_station(k, steady);
+            for (const auto& h : active(t, 1 + p[3] % 16)) {
+                if (h.creator == k || h.link.key == k)
+                    fail("active warning of a revoked station");
+            }
         } else {
             drain();
         }
@@ -139,7 +167,12 @@ void run(const uint8_t *data, size_t size) {
         if (t.size() > t.max_entries())
             fail("table over its maximum");
 
-        const auto act = t.active();
+        if (t.clock_now(steady) > std::max(clock_before, wall))
+            fail("clock past wall time");
+        if (op <= 9 && t.clock_now(steady) > wall + clock_tolerance_usec)
+            fail("clock didn't follow wall time back");
+
+        const auto act = active(t, 1 + p[3] % 16);
         if (act.size() != t.active_count())
             fail("active list and count disagree");
 

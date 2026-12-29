@@ -1454,14 +1454,16 @@ protected:
     int its_hazard_timer = -1;
     int its_hazard_entry_id = -1;
     std::shared_ptr<dot11_its_hazard> its_hazard_builder;
-    // Newest packet time the table's clock was moved to (written under its_hazard_mutex): lets
-    // the packets that would barely move it skip the lock
+    // The table's clock when it was last moved or read (written under its_hazard_mutex): lets the
+    // packets that would barely move it skip the lock
     std::atomic<uint64_t> its_clock_seen{0};
     // The timer's drain buffer, kept so draining doesn't allocate
     std::vector<its_hazard::event<device_key>> its_hazard_events;
 
     static constexpr const char *its_hazard_event = "DOT11_ITS_HAZARD";
     static constexpr uint64_t its_clock_step_usec = 10 * its_hazard::usec_per_ms;
+    // Table entries the hazards endpoint looks at per lock
+    static constexpr size_t its_hazard_chunk = 256;
 
     void register_its_hazards();
 
@@ -1472,7 +1474,9 @@ protected:
 
     // Any accepted ITS packet moves the ITS clock
     void advance_its_clock(uint64_t pkt_usec);
-    void note_its_clock(uint64_t pkt_usec);
+    // The ITS clock now, corrected if wall time stepped back (each second by the timer, as the
+    // packets it would stop from moving the clock skip the lock); under its_hazard_mutex
+    uint64_t sync_its_clock();
 
     // The timer: expiry on the ITS clock, then the queued events published with no lock held
     void its_hazard_tick();
