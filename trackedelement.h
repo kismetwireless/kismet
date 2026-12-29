@@ -104,7 +104,8 @@ public:
 
     device_key();
 
-    device_key(const device_key& k);
+    device_key(const device_key& k) = default;
+    device_key& operator=(const device_key& k) = default;
 
     // Create a key from a computed phy hash and a mac address
     device_key(uint32_t in_pkey, mac_addr in_device);

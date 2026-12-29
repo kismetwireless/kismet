@@ -11,12 +11,6 @@ device_key::device_key() {
     error = true;
 }
 
-device_key::device_key(const device_key& k) {
-    spkey = k.spkey;
-    dkey = k.dkey;
-    error = k.error;
-}
-
 device_key::device_key(uint32_t in_pkey, uint64_t in_dkey) {
     spkey = in_pkey & 0xFFFFFFFF;
     dkey = in_dkey;
