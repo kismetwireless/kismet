@@ -316,7 +316,7 @@ int main(void) {
          * field index would corrupt these rather than the RSSI. */
         check_has(obs[0], "\"rsrp\":-96", "rsrp still fields[13]");
         check_has(obs[0], "\"rsrq\":-11", "rsrq still fields[14]");
-        check_has(obs[0], "\"sinr\":14", "sinr still fields[16]");
+        check_has(obs[0], "\"sinr\":8", "sinr is fields[16], index 14 -> 8 dB");
 
         /* Hex identity decode, verified against a live modem. */
         check_has(obs[0], "\"cell_id\":12301088", "cell_id 0xBBB320 decoded as hex");
@@ -727,11 +727,13 @@ int main(void) {
     check(n == 1, "21-field form parsed");
     if (n == 1)
         check_lacks(obs[0], "\"cqi\"", "21-field: an unknown layout, no CQI");
+    if (n == 1)
+        check_has(obs[0], "\"sinr\":14", "21-field: an unknown layout, sinr as printed");
     n = parse_qeng_serving(SERVING_LTE_CQI9, obs, MAX_OBS);
     check(n == 1, "20-field CQI 9 parsed");
     if (n == 1) {
         check_has(obs[0], "\"cqi\":9", "CQI 9 from fields[17]");
-        check_has(obs[0], "\"sinr\":14", "sinr 14 is 8 dB beside it");
+        check_has(obs[0], "\"sinr\":8", "sinr 14 is 8 dB beside it");
     }
     n = parse_qeng_serving(SERVING_LTE_CQI_BAD, obs, MAX_OBS);
     check(n == 1, "20-field CQI 16 parsed");
@@ -741,12 +743,35 @@ int main(void) {
     check(n == 1, "18-field form parsed");
     if (n == 1) {
         check_lacks(obs[0], "\"cqi\"", "18-field: fields[17] is srxlev, not CQI");
-        check_has(obs[0], "\"sinr\":14", "18-field sinr");
+        check_has(obs[0], "\"sinr\":14", "18-field sinr is passed as printed");
     }
     n = parse_qeng_serving(SERVING_LTE_19, obs, MAX_OBS);
     check(n == 1, "19-field form parsed");
     if (n == 1)
         check_lacks(obs[0], "\"cqi\"", "19-field: no CQI column");
+    if (n == 1)
+        check_has(obs[0], "\"sinr\":8", "19-field sinr, index 14 -> 8 dB");
+    {
+        static const struct { const char *row; const char *want; const char *what; } sn[] = {
+            { "0", "\"sinr\":-20", "sinr index 0 -> -20 dB" },
+            { "25", "\"sinr\":30", "sinr index 25 -> 30 dB" },
+            { "26", NULL, "sinr index 26 is out of range: no key" },
+            { "-1", NULL, "sinr index -1 is out of range: no key" },
+        };
+        for (size_t i = 0; i < sizeof(sn) / sizeof(sn[0]); i++) {
+            char r[256];
+            snprintf(r, sizeof(r), "+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",001,01,"
+                     "ABCDE1,9,100,1,5,5,1234,-96,-11,-56,%s,0,-,29\nOK\n", sn[i].row);
+            n = parse_qeng_serving(r, obs, MAX_OBS);
+            check(n == 1, "row parsed");
+            if (n != 1)
+                continue;
+            if (sn[i].want)
+                check_has(obs[0], sn[i].want, sn[i].what);
+            else
+                check_lacks(obs[0], "\"sinr\"", sn[i].what);
+        }
+    }
     n = parse_qeng_serving(SERVING_NR5G_SA_CONNECT, obs, MAX_OBS);
     if (n >= 1)
         check_lacks(obs[0], "\"cqi\"", "NR5G-SA: no CQI column");
@@ -782,6 +807,7 @@ int main(void) {
         check_has(obs[0], "\"rsrp\":-96", "anchor rsrp");
         check_has(obs[0], "\"rsrq\":-11", "anchor rsrq");
         check_has(obs[0], "\"rssi\":-56", "anchor rssi");
+        check_has(obs[0], "\"sinr\":8", "anchor sinr, index 14 -> 8 dB");
         check_lacks(obs[0], "\"cqi\"", "no cqi: the anchor line does not print the state");
         check_has(obs[1], "\"observation_type\":\"serving_secondary\"", "the NR leg is the secondary");
         check_has(obs[1], "\"earfcn\":620000", "secondary channel");

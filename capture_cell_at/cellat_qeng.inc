@@ -851,6 +851,11 @@ static int qeng_nsa_level(const char *s, long *out) {
  *   19 fields  ...,SINR,tx_power,srxlev       EM06x-K
  *   18 fields  ...,SINR,srxlev                EG25-G, EG95, EM06, EM12/EM16
  * so fields[17] is CQI only in the 20-field form; elsewhere it is srxlev.
+ * The 19- and 20-field forms, and the EN-DC anchor, print SINR as an index X
+ * from 0 to 25, where dB = 2X - 20 (RG50xQ/RM5xxQ, RG520N/RM520N and EM06x-K
+ * manuals). The 18-field form is dB on EG95 and current EG25-G firmware and the
+ * same index on EM12/EM16 and older EG25-G. Nothing in the reply says which, so
+ * it is passed as printed.
  * CQI is only measured in RRC-connected state; an idle reply still fills
  * the column (often with 0), so it is read only when the state is CONNECT.
  *
@@ -961,6 +966,11 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
                  * versions, and the reply does not say which it is. */
                 if (n > 14 && strcmp(rat_raw, "LTE") == 0)
                     h_sinr = parse_int(f[14], &sinr);
+                if (h_sinr && (n == 17 || n == 18)) {
+                    h_sinr = sinr >= 0 && sinr <= 25;
+                    if (h_sinr)
+                        sinr = 2 * sinr - 20;
+                }
                 /* CQI only from the 20-field form while connected (see
                  * above); 0 is a real CQI, and 0..15 is the whole range. */
                 if (n == 18 && state && strcmp(state, "CONNECT") == 0)
