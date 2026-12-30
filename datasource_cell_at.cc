@@ -104,7 +104,8 @@ const cellat_field_spec CELLAT_FIELDS[] = {
         "channels are then the lock presets" },
     { "kismet.datasource.cellat.lock_channel", cellat_ft::str,
         "the band/RAT lock IN FORCE, as the helper wrote it: AUTO = the "
-        "settings as found; empty = not capable" },
+        "settings as found; ? = a write failed partway or got no answer; "
+        "empty = not capable" },
     { "kismet.datasource.cellat.lock_error", cellat_ft::str,
         "why the last lock or restore failed; empty = none" },
     { "kismet.datasource.cellat.at_port", cellat_ft::str,
@@ -511,7 +512,8 @@ void kis_datasource_cell_at::open_interface(std::string in_definition, unsigned 
     //     own error-retry callback does not do this for cellat, although it
     //     looks like it: it replays get_source_channel(), which the new
     //     helper's open report has already reset to AUTO by the time the
-    //     callback runs.
+    //     callback runs.  A lock that reads "?" (a lock or AUTO that failed
+    //     partway or got no answer) is not sent back: that open stays AUTO.
     //
     // Everything is decided at success time, never here.  An open that meets
     // a graceful close still in flight is parked in pending_open (one whose
@@ -567,7 +569,7 @@ void kis_datasource_cell_at::open_interface(std::string in_definition, unsigned 
                 if (runtime.touched_strategy && !runtime.strategy.empty())
                     restore.push_back("strategy=" + runtime.strategy);
                 if (error_reopen && !runtime.lock_channel.empty() &&
-                        runtime.lock_channel != "AUTO")
+                        runtime.lock_channel != "AUTO" && runtime.lock_channel != "?")
                     restore.push_back(runtime.lock_channel);
             }
         }

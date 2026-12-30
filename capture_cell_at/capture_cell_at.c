@@ -2241,25 +2241,32 @@ static void cellat_compose_uuid(const char *key, char *definition, char **uuid) 
 
 /* -----------------------------------------------------------------------
  * Band/RAT lock -- the logic is cellat_lock.c; this is the
- * AT I/O and the lifecycle. Every write here lands in the modem's NV.
+ * AT I/O and the lifecycle. Every write here outlives the capture.
  * ----------------------------------------------------------------------- */
 
 /* One lock write. OK means the modem said OK and nothing said ERROR. */
 static int cellat_lock_send(local_cell_t *local, const char *cmd,
                             char *resp, size_t resp_sz) {
+    resp[0] = '\0';   /* a write to a dead port leaves it as it was */
     int n = at_command_t(local, cmd, resp, resp_sz, 5000);
     return n > 0 && strstr(resp, "OK") != NULL && strstr(resp, "ERROR") == NULL;
 }
 
 /* Take the modem from lock_cur to `target`. On a failed write, lock_cur keeps
- * the writes that DID land -- the teardown restores from there. Returns 1 when
- * every write landed. */
+ * the writes that DID land -- the teardown restores from there -- and a write
+ * with no answer, which may have, leaves its lever unknown. A lock stops at
+ * the first failure. A restore goes on past a write the modem refused, so a
+ * band list it will not take back cannot keep its RAT locked too; when the
+ * modem gave no answer, nothing more is sent. Returns 1 when every write
+ * landed, else 0 with the first failure in `why`. */
 static int cellat_lock_write(local_cell_t *local, const cellat_lock_settings_t *target,
                              char *why, size_t why_sz, size_t *n_out) {
     char cmds[3][CELLAT_LOCK_CMD_MAX];
     char resp[1024];
     size_t n = cellat_lock_writes(&local->lock_cur, target, cmds, 3);
     *n_out = n;
+    int restoring = memcmp(target, &local->lock_orig, sizeof(*target)) == 0;
+    int ok = 1;
     for (size_t i = 0; i < n; i++) {
         if (!cellat_lock_send(local, cmds[i], resp, sizeof(resp))) {
             char r1[128];
@@ -2267,12 +2274,18 @@ static int cellat_lock_write(local_cell_t *local, const cellat_lock_settings_t *
             for (char *c = r1; *c; c++)
                 if (*c == '\r' || *c == '\n')
                     *c = ' ';
-            snprintf(why, why_sz, "%s -> %s", cmds[i], r1[0] ? r1 : "no answer");
+            if (ok)
+                snprintf(why, why_sz, "%s -> %s", cmds[i], r1[0] ? r1 : "no answer");
+            ok = 0;
+            if (strstr(resp, "ERROR") == NULL)
+                cellat_lock_note_write(&local->lock_cur, NULL, cmds[i]);
+            else if (restoring)
+                continue;
             return 0;
         }
         cellat_lock_note_write(&local->lock_cur, target, cmds[i]);
     }
-    return 1;
+    return ok;
 }
 
 /* At open: probe, read the settings as found, restore any a crashed session
@@ -2369,6 +2382,12 @@ static void cellat_lock_open(local_cell_t *local, kis_capture_handler_t *caph,
         if (r == 0 || at_command_t(local, "AT+CNMP=?", resp, sizeof(resp), 5000) <= 0 ||
             !cellat_lock_parse_cnmp_list(resp, &now))
             return;
+        /* The bands too, when both lists read as lists; else the RAT only. */
+        if (at_command_t(local, "AT+CSYSSEL=\"lte_band\"", resp, sizeof(resp), 5000) <= 0 ||
+            !cellat_lock_parse_csyssel(resp, "lte_band", now.lte_band, sizeof(now.lte_band)) ||
+            at_command_t(local, "AT+CSYSSEL=\"nr5g_band\"", resp, sizeof(resp), 5000) <= 0 ||
+            !cellat_lock_parse_csyssel(resp, "nr5g_band", now.nr5g_band, sizeof(now.nr5g_band)))
+            memset(now.lte_band, 0, sizeof(now.lte_band));
     } else {
         return;
     }
@@ -2392,6 +2411,7 @@ static void cellat_lock_open(local_cell_t *local, kis_capture_handler_t *caph,
     local->lock_capable = 1;
     if (st == 1) {
         size_t n = 0;
+        cellat_lock_state_fill(&local->lock_orig, &now);
         local->lock_state_written = 1;
         if (cellat_lock_write(local, &local->lock_orig, err, sizeof(err), &n)) {
             cell_safe_unlink(local->lock_state_path);
@@ -2460,7 +2480,11 @@ static void cellat_lock_apply(local_cell_t *local, kis_capture_handler_t *caph,
     }
 
     size_t n = 0;
+    cellat_lock_settings_t was = local->lock_cur;
     if (!cellat_lock_write(local, &target, err, sizeof(err), &n)) {
+        /* Some of it landed, or may have: no channel is known to be in force */
+        if (memcmp(&was, &local->lock_cur, sizeof(was)) != 0)
+            snprintf(local->lock_channel, sizeof(local->lock_channel), "?");
         snprintf(local->lock_error, sizeof(local->lock_error), "lock to %s failed: %s",
                  channel, err);
         snprintf(buf, sizeof(buf), "%s: %s", local->name, local->lock_error);
