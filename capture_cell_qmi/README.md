@@ -65,8 +65,9 @@ Rules that follow from sharing a modem:
 - The source never sends QMI CTL Sync. Through a proxy it would reset every
   other client's client IDs.
 - It releases its NAS client ID when it closes, and on SIGTERM, SIGINT and
-  SIGHUP. Neither the modem nor the proxies reclaim a dead client's IDs, and
-  each service has only a few.
+  SIGHUP. Losing the server closes it too, once the request under way is
+  answered or times out (3 s). Neither the modem nor the proxies reclaim a dead
+  client's IDs, and each service has only a few.
 - No handler runs on SIGKILL, so a direct open also records its client ID in
   `~/.kismet/cellqmi-<node>.cid`, written at the caller's own ids under a
   suid install. The next direct open of the same node releases a recorded ID
@@ -172,4 +173,6 @@ Rules:
 
 `./configure --enable-cell-selftest` builds `test_cellqmi`: the framing, the NAS
 decoders, the observation records and the open order, on synthetic frames, with
-no modem and no server. It exits non-zero on a failure.
+no modem and no server. `test_cellqmi_server` runs the whole helper against a
+fake modem and ends its server during the open and during a poll: the helper has
+to end too, with its client ID released. Each exits non-zero on a failure.
