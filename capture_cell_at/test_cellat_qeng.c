@@ -174,6 +174,19 @@ static const char *NEIGHBOUR_UNKNOWN_RAT =
     "+QENG: \"neighbourcell\",\"ZZ-RAT\",654321,101,-12,-90,-,-,-,-,-\n"
     "OK\n";
 
+/* The EG800Q order, RSRP first; the short form seen from GSM, with levels a
+ * tenth of a dBm reading and with real ones; an all-zero row; LTE Cat-M. */
+static const char *NEIGHBOUR_RSRP_FIRST =
+    "+QENG: \"neighbourcell intra\",\"LTE\",100,1,-101,-14,-75,4,-,-,-,-,-\nOK\n";
+static const char *NEIGHBOUR_FROM_GSM =
+    "+QENG: \"neighbourcell\",\"LTE\",100,1,-10,-1\n"
+    "+QENG: \"neighbourcell\",\"LTE\",100,2,-101,-14\nOK\n";
+static const char *NEIGHBOUR_ZEROS =
+    "+QENG: \"neighbourcell inter\",\"LTE\",100,0,0,0,0,0,0,0,0,0\n"
+    "+QENG: \"neighbourcell inter\",\"LTE\",100,0,-14,-101,-75,-,20,6,2,0\nOK\n";
+static const char *NEIGHBOUR_EMTC =
+    "+QENG: \"neighbourcell intra\",\"eMTC\",100,3,-16,-101,-71,-20,22,6,2,0,46\nOK\n";
+
 /* Recognised by normalize_rat(), declined by parse_qeng_neighbor()'s LTE-only
  * body. Distinct from the row above: this is policy, that is a surprise. */
 static const char *NEIGHBOUR_NR_DECLINED =
@@ -502,8 +515,9 @@ int main(void) {
 
         /* Still a drop. If this ever becomes 12 the legacy-rat policy has been
          * violated, whatever the tally says. */
-        check(nn == 4, "the four LTE rows are the only observations");
-        check(d.emitted == 4, "tally agrees with the return value");
+        check(nn == 2, "the two LTE rows with a cell are the only observations");
+        check(d.no_cell == 2, "the two LTE rows with only a channel are counted");
+        check(d.emitted == 2, "tally agrees with the return value");
 
         /* The count the operator was missing. */
         check(d.rows == 12, "all twelve neighbour rows were seen");
@@ -532,6 +546,7 @@ int main(void) {
               "a summary is rendered when rows were dropped");
         check_has(summary, "8 out-of-scope", "summary carries the drop count");
         check_has(summary, "GSM x8", "summary attributes them to GSM");
+        check_has(summary, "; 2 with no cell)", "summary carries the channel-only rows");
     }
 
     printf("\n[6] an UNRECOGNISED token is not the same event as a declined one\n");
@@ -578,7 +593,7 @@ int main(void) {
         /* The tally is optional: the parser must still work for a caller that
          * does not want it. */
         nn = parse_qeng_neighbor(NEIGHBOUR_EG25G_MIXED, nobs, MAX_OBS, NULL);
-        check(nn == 4, "a NULL tally pointer is accepted");
+        check(nn == 2, "a NULL tally pointer is accepted");
 
         /* A too-small buffer must truncate, not overrun.
          *
@@ -949,8 +964,38 @@ int main(void) {
         n = parse_qeng_neighbor(QENG_NEIGH_PCI("1"), nobs, MAX_OBS, NULL);
         check(n == 1 && json_has(nobs[0], "\"pci\":1"), "QENG neighbour pci 1 kept");
         n = parse_qeng_neighbor(QENG_NEIGH_PCI("504"), nobs, MAX_OBS, NULL);
-        check(n == 1 && !strstr(nobs[0], "\"pci\"") && json_has(nobs[0], "\"earfcn\":1950"),
-              "QENG neighbour pci 504 is no pci");
+        check(n == 0, "QENG neighbour pci 504 is no pci, so no cell");
+    }
+
+    printf("\n[neighbour levels] which column is RSRP, and whether it is one\n");
+    {
+        char nobs[MAX_OBS][JSON_BUF_MAX];
+        n = parse_qeng_neighbor(NEIGHBOUR_RSRP_FIRST, nobs, MAX_OBS, NULL);
+        check(n == 1, "RSRP-first row parsed");
+        if (n == 1) {
+            check_has(nobs[0], "\"rsrp\":-101", "RSRP-first: rsrp");
+            check_has(nobs[0], "\"rsrq\":-14", "RSRP-first: rsrq");
+            check_has(nobs[0], "\"rssi\":-75", "RSRP-first: rssi");
+        }
+        n = parse_qeng_neighbor(NEIGHBOUR_LTE, nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"rsrp\":-96") && json_has(nobs[0], "\"rsrq\":-10"),
+              "RSRQ-first row keeps its order");
+        n = parse_qeng_neighbor(NEIGHBOUR_FROM_GSM, nobs, MAX_OBS, NULL);
+        check(n == 2, "both short rows parsed");
+        if (n == 2) {
+            check_has(nobs[0], "\"pci\":1", "short row: the cell is kept");
+            check_has(nobs[0], "\"earfcn\":100", "short row: earfcn");
+            check_lacks(nobs[0], "\"rsrp\"", "a tenth of an rsrp is left out");
+            check_lacks(nobs[0], "\"rsrq\"", "...and so is its rsrq");
+            check_has(nobs[1], "\"rsrp\":-101", "short row in dBm: rsrp is fields[4]");
+            check_has(nobs[1], "\"rsrq\":-14", "short row in dBm: rsrq is fields[5]");
+        }
+        n = parse_qeng_neighbor(NEIGHBOUR_ZEROS, nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"pci\":0") && json_has(nobs[0], "\"rsrp\":-101"),
+              "an all-zero row is dropped, a real PCI 0 is kept");
+        n = parse_qeng_neighbor(NEIGHBOUR_EMTC, nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"rat\":\"LTE\"") && json_has(nobs[0], "\"pci\":3"),
+              "an eMTC neighbour is an LTE neighbour");
     }
 
     printf("\n== values no cell has ==\n");

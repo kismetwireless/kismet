@@ -358,7 +358,7 @@ static const char *normalize_rat(const char *raw) {
  * render as "LTE B2" in WiGLE-bound output.
  *
  * The drop still needs an OBSERVABLE. A SIM-less EG25-G at LIMSRV can report
- * 12 neighbours per poll, 8 of them GSM; `observation: 4 cells` alone hides
+ * 12 neighbours per poll, 8 of them GSM; the count of cells alone hides
  * that 8 more were seen and declined. That matters twice over: "this modem
  * contributes 4 neighbours" and "4 of 12, 8 out of scope" are different facts
  * about a setup; and a correct outcome with
@@ -366,11 +366,12 @@ static const char *normalize_rat(const char *raw) {
  * regressed, or a firmware shipped a new token, the symptom would be identical
  * to health.
  *
- * Two categories, deliberately kept apart:
+ * Three categories, deliberately kept apart:
  *   declined -- normalize_rat() recognised the RAT and this parser does not
  *               decode it. Policy. Expected. A counter, nothing more.
  *   unknown  -- normalize_rat() returned NULL. A firmware surprise, worth
  *               reporting once with the offending token attached.
+ *   no_cell  -- an LTE row that lists only a channel to search.
  *
  * Counters, never per-row log lines: 8 rows every 5 s per modem is 96
  * lines/min, which is its own kind of unreadable.
@@ -398,6 +399,7 @@ typedef struct {
     int emitted;                         /* ...that became observations */
     int declined;                        /* ...recognised RAT, not decoded */
     int unknown;                         /* ...RAT token not recognised */
+    int no_cell;                         /* ...LTE, a channel but no cell */
     int declined_by_rat[QENG_RAT_COUNT]; /* declined, split by QENG_RAT_* */
     char unknown_token[QENG_RAT_TOKEN_MAX]; /* FIRST unrecognised token seen */
 } qeng_neighbor_drops_t;
@@ -418,13 +420,13 @@ static int qeng_rat_slot(const char *rat) {
  * e.g. " (8 out-of-scope: GSM x8)".
  *
  * Returns the number of bytes written, 0 if nothing was dropped. A zero return
- * leaves buf as the empty string, so a modem whose rows are all in scope keeps
+ * leaves buf as the empty string, so a modem whose rows are all cells keeps
  * an unchanged log line.
  */
 static int qeng_drops_summary(const qeng_neighbor_drops_t *d, char *buf, size_t buf_sz) {
     if (!buf || buf_sz == 0) return 0;
     buf[0] = '\0';
-    if (!d || (d->declined == 0 && d->unknown == 0)) return 0;
+    if (!d || (d->declined == 0 && d->unknown == 0 && d->no_cell == 0)) return 0;
 
     size_t off = 0;
 
@@ -458,6 +460,10 @@ static int qeng_drops_summary(const qeng_neighbor_drops_t *d, char *buf, size_t 
     if (d->unknown > 0)
         QENG_SUMMARY_APPEND("%s%d unrecognised RAT: \"%s\"",
                             d->declined > 0 ? "; " : "", d->unknown, d->unknown_token);
+
+    if (d->no_cell > 0)
+        QENG_SUMMARY_APPEND("%s%d with no cell",
+                            d->declined > 0 || d->unknown > 0 ? "; " : "", d->no_cell);
 
     QENG_SUMMARY_APPEND(")");
 #undef QENG_SUMMARY_APPEND
@@ -1079,6 +1085,17 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
  *
  * LTE intra-frequency: +QENG: "neighbourcell intra","LTE",EARFCN,PCID,RSRQ,RSRP,RSSI,...
  * LTE inter-frequency: +QENG: "neighbourcell inter","LTE",EARFCN,PCID,RSRQ,RSRP,RSSI,...
+ * LTE seen from 2G/3G:  +QENG: "neighbourcell","LTE",EARFCN,PCID,RSRP,RSRQ,...
+ *
+ * An EG800Q has printed RSRP before RSRQ in the first two forms as well. An
+ * LTE RSRP is always the lower of the two, so the values say which is which.
+ *
+ * In the third form EG25-G firmware prints what looks like a tenth of each
+ * level, which is not in the manual. Such a pair is not a reading in dBm and
+ * is left out; the cell is still reported.
+ *
+ * A row can also list a channel the modem searches with "-" in every other
+ * column. That is not a cell: it is counted, not reported.
  *
  * Non-LTE rows are dropped by policy and tallied into `drops`, which
  * may be NULL if the caller does not want the tally. See qeng_neighbor_drops_t
@@ -1163,7 +1180,26 @@ static int parse_qeng_neighbor(const char *response, char json_out[][JSON_BUF_MA
                 if (nf > 3) h_pci = parse_int(fields[3], &pci);
                 if (nf > 4) h_rsrq = parse_int(fields[4], &rsrq);
                 if (nf > 5) h_rsrp = parse_int(fields[5], &rsrp);
-                if (nf > 6) h_rssi = parse_int(fields[6], &rssi);
+                if (h_rsrq && h_rsrp && rsrq < rsrp) {
+                    long v = rsrq;
+                    rsrq = rsrp;
+                    rsrp = v;
+                }
+                if (strcmp(header, "neighbourcell") == 0) {
+                    /* -44 dBm is the top of the RSRP range (TS 36.133) */
+                    if (!h_rsrp || rsrp > -44)
+                        h_rsrp = h_rsrq = 0;
+                } else if (nf > 6) {
+                    h_rssi = parse_int(fields[6], &rssi);
+                }
+
+                /* All zeros is an empty row, not PCI 0 at 0 dBm */
+                if (!h_pci || !cell_pci_ok(rat, pci) || !h_earfcn ||
+                    (pci == 0 && h_rsrp && rsrp == 0)) {
+                    if (drops) drops->no_cell++;
+                    line = strtok_r(NULL, "\n", &saveptr);
+                    continue;
+                }
 
                 build_cell_json(json_out[obs_count], JSON_BUF_MAX,
                                 rat, NULL,

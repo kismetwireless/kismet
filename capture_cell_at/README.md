@@ -218,30 +218,31 @@ the server re-types it on the way into the log:
   here: every serving cell, every DIAG row, and every neighbour that carried a
   PCI.
 - **`CellModem`** — phy_cell **rejected** the observation (no metablob), so it
-  keeps the type the source sent. In practice these are `AT+QENG="neighbourcell"`
-  lines that report an EARFCN but **no PCI**: with neither a full identity nor a
-  PCI+EARFCN partial, `cell_decisions::derive_key()` returns invalid and the row
-  is logged, un-promoted, as `CellModem`.
+  keeps the type the source sent. With neither a full identity nor a PCI+EARFCN
+  partial, `cell_decisions::derive_key()` returns invalid and the row is logged,
+  un-promoted, as `CellModem`. Logs from older versions hold many of these:
+  `AT+QENG="neighbourcell"` lines that report an EARFCN but **no PCI**, which
+  `cellat` no longer sends.
 - **`Cell`** / **`RawAT`** / **`ClockAnchor`** / **`CellLog`** — the PHY's
   pre-rename name, raw AT exchanges, host↔modem clock anchors, and the
   session/debug log ([4f](#4f-session-and-debug-log-celllog)). None pass
   through phy_cell, so each keeps its own type.
 
 **A kismetdb consumer must read all of these types, not one.** Filtering
-`type='CellModem'` alone sees only the un-keyable EARFCN-only neighbour sightings
+`type='CellModem'` alone sees only the un-keyable observations
 and **none** of the serving / DIAG / PCI-bearing-neighbour stream; filtering
-`type='Cellular'` alone silently drops those EARFCN-only neighbours. The blessed
+`type='Cellular'` alone silently drops the un-keyable ones. The blessed
 predicate that spans the full stream is `cell_types_where()` in
 `log_tools/kismetdb_to_cellndjson.cc` (`Cellular` OR `CellModem` OR `Cell` OR
 `RawAT` OR `ClockAnchor`); its count query and export query share the one
 predicate so they cannot disagree.
 
-On a typical EG25-G drive, roughly half of the
-`AT+QENG="neighbourcell"` rows are promoted to `Cellular` (they carried a PCI)
-and the rest stay `CellModem` (EARFCN+RAT only, no PCI), while every
-serving-cell and DIAG row is `Cellular`. The split is lossless and intentional:
-`CellModem` marks exactly the observations the PHY could not key, so flattening the
-two would destroy the accept/reject signal `cell_types_where()` relies on.
+`cellat` sends only the `AT+QENG="neighbourcell"` rows that carry a PCI. On a
+typical EG25-G drive roughly half of them list an EARFCN to search and nothing
+else; those are counted in the debug message and not logged. The split between
+the two types is intentional: `CellModem` marks exactly the observations the PHY
+could not key, so flattening the two would destroy the accept/reject signal
+`cell_types_where()` relies on.
 
 ### Why pseudo-MAC addresses
 
