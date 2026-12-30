@@ -458,6 +458,22 @@ static const char *GSTATUS_CHANNEL_0 =
     "RSRQ (dB):     -11.0\t\tCell ID:     00ABCDE1 (11259361)\r\n"
     "\r\nOK\r\n";
 
+/* --- The same cell with a channel, not the one AT!LTEINFO? names. --- */
+static const char *GSTATUS_CHANNEL_200 =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "LTE Rx chan:   200\t\tLTE Tx chan: 18200\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
+    "RSRQ (dB):     -11.0\t\tCell ID:     00ABCDE1 (11259361)\r\n"
+    "\r\nOK\r\n";
+
+/* --- AT!LTEINFO? sent after GSTATUS_CHANNEL_0: the same cell, and another. --- */
+#define LTEINFO_SERVING(cid) \
+    "!LTEINFO:\r\n" \
+    "Serving:   EARFCN MCC MNC   TAC      CID Bd D U SNR PCI  RSRQ   RSRP   RSSI RXLV\r\n" \
+    "              100 001  01  4660 " cid "  1 5 5   9   1 -11.0  -97.0  -68.0 25\r\n" \
+    "\r\nOK\r\n"
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
@@ -738,6 +754,18 @@ int main(void) {
         check_has(obs[0], "\"tac\":4660", "tac still read");
         check_has(obs[0], "\"band\":1", "band still read");
     }
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_0, LTEINFO_SERVING("00ABCDE1"), obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"earfcn\":100", "earfcn from AT!LTEINFO? of the same cell");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_0, LTEINFO_SERVING("00ABCDE2"), obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"earfcn\"", "no earfcn from AT!LTEINFO? of another cell");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_200, LTEINFO_SERVING("00ABCDE1"), obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"earfcn\":200", "a channel !GSTATUS prints is kept");
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;

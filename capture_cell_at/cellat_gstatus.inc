@@ -255,7 +255,7 @@ static const char *gstatus_rat(const char *response) {
 /*
  * Decode a !GSTATUS reply into one serving-cell observation. `follow` is the
  * reply to AT!NRPCI? (NR) or AT!LTEINFO? (LTE), or NULL; it supplies the PCI
- * and, for LTE, the MCC/MNC when !GSTATUS has none. A reply with no PCI, cell
+ * and, for LTE, the MCC/MNC and the channel when !GSTATUS has none. A reply with no PCI, cell
  * ID or TAC names no cell and yields nothing, whatever else it prints: with no
  * service a module still writes "1.4 MHz", channel 0 or a leftover signal
  * value. Returns the number of observations written (0 or 1).
@@ -439,6 +439,12 @@ static int parse_gstatus_serving(const char *response, const char *follow,
                         mnc = mnc_buf;
                     }
                     h_pci = parse_int(fields[9], &pci);
+                    /* The channel, if both replies name the same cell: the
+                     * module may have moved between the two commands */
+                    uint64_t srv_cid;
+                    if (!h_earfcn && h_cell_id && parse_u64(fields[4], 16, &srv_cid) &&
+                        srv_cid == cell_id)
+                        h_earfcn = parse_int(fields[0], &earfcn) && earfcn > 0;
                 }
             }
         }
