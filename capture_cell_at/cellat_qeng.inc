@@ -336,6 +336,7 @@ static int nr_bw_enum_to_mhz(long idx, long *mhz) {
 static const char *normalize_rat(const char *raw) {
     if (!raw) return NULL;
     if (strcmp(raw, "LTE") == 0)       return "LTE";
+    if (strcmp(raw, "eMTC") == 0)      return "LTE";  /* LTE Cat-M (BG95) */
     if (strcmp(raw, "NR5G-SA") == 0)   return "NR";
     if (strcmp(raw, "NR5G-NSA") == 0)  return "NR";
     if (strcmp(raw, "NR5G") == 0)      return "NR";   /* +QSCAN row RAT token */
@@ -804,8 +805,30 @@ static void inject_prov_x(char *json, size_t json_sz, const char *imei,
 }
 
 /*
+ * Whether an LTE or NR row names a cell. A modem that has lost its cell fills
+ * the columns with -1, 65535 and all-ones, and an all-ones NR cell id is still
+ * in range, so a cell id counts only beside a usable PCI or channel.
+ */
+static int qeng_have_cell(const char *rat, uint64_t cell_id, int h_cell_id,
+                          long pci, int h_pci, int h_earfcn) {
+    int pci_ok = h_pci && cell_pci_ok(rat, pci);
+    int cid_ok = h_cell_id && cell_id > 0 && cell_id <= cell_id_max(rat);
+    return cid_ok ? (pci_ok || h_earfcn) : (pci_ok && h_earfcn);
+}
+
+/* An NR5G-NSA level. Idle firmware prints -32768 or -3276 for "none". */
+static int qeng_nsa_level(const char *s, long *out) {
+    long v = 0;
+    if (!parse_int(s, &v) || v < -200 || v > 200)
+        return 0;
+    *out = v;
+    return 1;
+}
+
+/*
  * Parse AT+QENG="servingcell" response.
- * Handles LTE, NR5G-SA, and NR5G-NSA secondary.
+ * Handles LTE, LTE Cat-M, NR5G-SA, the two lines of EN-DC (LTE anchor and
+ * NR5G-NSA secondary), and the identity of a GSM or WCDMA cell.
  *
  * Quectel RM500Q/RG502Q (5G):
  *   "RG50xQ&RM5xxQ Series AT Commands Manual" V1.2, 2021-08-09, §5
@@ -824,6 +847,13 @@ static void inject_prov_x(char *json, size_t json_sz, const char *imei,
  * so fields[17] is CQI only in the 20-field form; elsewhere it is srxlev.
  * CQI is only measured in RRC-connected state; an idle reply still fills
  * the column (often with 0), so it is read only when the state is CONNECT.
+ *
+ * GSM and WCDMA rows (EC2x manual) have no duplex column:
+ *   +QENG: "servingcell","state","GSM"|"WCDMA",MCC,MNC,LAC(hex),cellID(hex),...
+ *
+ * EN-DC (RM5xxQ manual) prints three lines: "servingcell","state", then the
+ * LTE anchor from its RAT on (the 20-field row without its first two), then
+ * the NR5G-NSA line below.
  *
  * NR5G-SA field order (RM5xxQ manual only):
  *   +QENG: "servingcell","state","NR5G-SA","FDD/TDD",
@@ -865,8 +895,20 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
 
         char *header = fields[0];
 
-        if (strcmp(header, "servingcell") == 0 && nf >= 3) {
-            const char *rat_raw = fields[2];
+        /* f[0] is the RAT. An EN-DC reply prints the state on a line of its
+         * own and the LTE anchor on the next, starting at the RAT. */
+        char **f = NULL;
+        const char *state = NULL;
+        if (strcmp(header, "servingcell") == 0) {
+            f = fields + 2;
+            state = fields[1];
+        } else if (strcmp(header, "LTE") == 0) {
+            f = fields;
+        }
+
+        if (f) {
+            const int n = nf - (int) (f - fields);
+            const char *rat_raw = f[0];
             const char *rat = normalize_rat(rat_raw);
             if (!rat) {
                 line = strtok_r(NULL, "\n", &saveptr);
@@ -874,6 +916,7 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
             }
 
             const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
+            const char *duplex = NULL;
             long pci = 0, earfcn = 0, band = 0, bw = 0;
             /* rssi is declared out here, not in the LTE branch, because the
              * build_cell_json call below is shared with NR5G-SA -- whose field
@@ -887,53 +930,74 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
             int h_pci = 0, h_earfcn = 0, h_band = 0, h_bw = 0;
             int h_rsrp = 0, h_rsrq = 0, h_sinr = 0, h_cell_id = 0, h_tac = 0;
             int h_rssi = 0, h_cqi = 0;
-            const char *duplex = (nf > 3) ? fields[3] : NULL;
+            int have_cell = 0;
 
-            if (strcmp(rat_raw, "LTE") == 0) {
-                /* +QENG: "servingcell","state","LTE","FDD/TDD",
-                 *   MCC,MNC,cellID,PCID,EARFCN,band,UL_BW,DL_BW,
-                 *   TAC,RSRP,RSRQ,RSSI,SINR,CQI */
-                if (nf > 4)  mcc = plmn_field(fields[4]);
-                if (nf > 5)  mnc = plmn_field(fields[5]);
-                if (nf > 6)  h_cell_id = parse_u64(fields[6], 16, &cell_id);
-                if (nf > 7)  h_pci = parse_int(fields[7], &pci);
-                if (nf > 8)  h_earfcn = parse_int(fields[8], &earfcn);
-                if (nf > 9)  h_band = parse_int(fields[9], &band);
+            if (strcmp(rat, "LTE") == 0) {
+                /* "LTE"|"eMTC","FDD/TDD",MCC,MNC,cellID,PCID,EARFCN,band,
+                 *   UL_BW,DL_BW,TAC,RSRP,RSRQ,RSSI,SINR,CQI */
+                if (n > 1)  duplex = f[1];
+                if (n > 2)  mcc = plmn_field(f[2]);
+                if (n > 3)  mnc = plmn_field(f[3]);
+                if (n > 4)  h_cell_id = parse_u64(f[4], 16, &cell_id);
+                if (n > 5)  h_pci = parse_int(f[5], &pci);
+                if (n > 6)  h_earfcn = parse_int(f[6], &earfcn) && earfcn >= 0;
+                if (n > 7)  h_band = parse_int(f[7], &band);
                 /* DL_BW is an ENUM index, not MHz: 5 means 20 MHz. */
-                if (nf > 11) {
+                if (n > 9) {
                     long idx = 0;
-                    h_bw = parse_int(fields[11], &idx) && lte_bw_enum_to_mhz(idx, &bw);
+                    h_bw = parse_int(f[9], &idx) && lte_bw_enum_to_mhz(idx, &bw);
                 }
-                if (nf > 12) h_tac = parse_hex(fields[12], &tac);
-                if (nf > 13) h_rsrp = parse_int(fields[13], &rsrp);
-                if (nf > 14) h_rsrq = parse_int(fields[14], &rsrq);
-                if (nf > 15) h_rssi = parse_int(fields[15], &rssi);
-                if (nf > 16) h_sinr = parse_int(fields[16], &sinr);
+                if (n > 10) h_tac = parse_hex(f[10], &tac);
+                if (n > 11) h_rsrp = parse_int(f[11], &rsrp);
+                if (n > 12) h_rsrq = parse_int(f[12], &rsrq);
+                if (n > 13) h_rssi = parse_int(f[13], &rssi);
+                /* The LTE Cat-M SINR changed scale between BG95 firmware
+                 * versions, and the reply does not say which it is. */
+                if (n > 14 && strcmp(rat_raw, "LTE") == 0)
+                    h_sinr = parse_int(f[14], &sinr);
                 /* CQI only from the 20-field form while connected (see
                  * above); 0 is a real CQI, and 0..15 is the whole range. */
-                if (nf == 20 && strcmp(fields[1], "CONNECT") == 0)
-                    h_cqi = parse_int(fields[17], &cqi) && cqi >= 0 && cqi <= 15;
-            } else if (strcmp(rat_raw, "NR5G-SA") == 0) {
-                /* +QENG: "servingcell","state","NR5G-SA","FDD/TDD",
-                 *   MCC,MNC,cellID,PCID,TAC,ARFCN,band,NR_DL_BW,
-                 *   RSRP,RSRQ,SINR,scs,srxlev */
-                if (nf > 4)  mcc = plmn_field(fields[4]);
-                if (nf > 5)  mnc = plmn_field(fields[5]);
-                if (nf > 6)  h_cell_id = parse_u64(fields[6], 16, &cell_id);
-                if (nf > 7)  h_pci = parse_int(fields[7], &pci);
-                if (nf > 8)  h_tac = parse_hex(fields[8], &tac);
-                if (nf > 9)  h_earfcn = parse_int(fields[9], &earfcn);
-                if (nf > 10) h_band = parse_int(fields[10], &band);
+                if (n == 18 && state && strcmp(state, "CONNECT") == 0)
+                    h_cqi = parse_int(f[15], &cqi) && cqi >= 0 && cqi <= 15;
+                have_cell = qeng_have_cell(rat, cell_id, h_cell_id, pci, h_pci, h_earfcn);
+            } else if (strcmp(rat, "NR") == 0) {
+                /* "NR5G-SA","FDD/TDD",MCC,MNC,cellID,PCID,TAC,ARFCN,band,
+                 *   NR_DL_BW,RSRP,RSRQ,SINR,scs,srxlev */
+                if (n > 1)  duplex = f[1];
+                if (n > 2)  mcc = plmn_field(f[2]);
+                if (n > 3)  mnc = plmn_field(f[3]);
+                if (n > 4)  h_cell_id = parse_u64(f[4], 16, &cell_id);
+                if (n > 5)  h_pci = parse_int(f[5], &pci);
+                if (n > 6)  h_tac = parse_hex(f[6], &tac);
+                if (n > 7)  h_earfcn = parse_int(f[7], &earfcn) && earfcn > 0;
+                if (n > 8)  h_band = parse_int(f[8], &band);
                 /* NR_DL_BW is an ENUM index, and the manuals define
                  * it ONLY in RRC-connected state -- an idle reading is not a
                  * measurement, so it is omitted rather than mapped. */
-                if (nf > 11 && strcmp(fields[1], "CONNECT") == 0) {
+                if (n > 9 && state && strcmp(state, "CONNECT") == 0) {
                     long idx = 0;
-                    h_bw = parse_int(fields[11], &idx) && nr_bw_enum_to_mhz(idx, &bw);
+                    h_bw = parse_int(f[9], &idx) && nr_bw_enum_to_mhz(idx, &bw);
                 }
-                if (nf > 12) h_rsrp = parse_int(fields[12], &rsrp);
-                if (nf > 13) h_rsrq = parse_int(fields[13], &rsrq);
-                if (nf > 14) h_sinr = parse_int(fields[14], &sinr);
+                if (n > 10) h_rsrp = parse_int(f[10], &rsrp);
+                if (n > 11) h_rsrq = parse_int(f[11], &rsrq);
+                if (n > 12) h_sinr = parse_int(f[12], &sinr);
+                have_cell = qeng_have_cell(rat, cell_id, h_cell_id, pci, h_pci, h_earfcn);
+            } else if (strcmp(rat, "GSM") == 0 || strcmp(rat, "WCDMA") == 0) {
+                /* "GSM"|"WCDMA",MCC,MNC,LAC,cellID,...
+                 * No duplex column. The rest is an ARFCN, a BSIC or PSC, and
+                 * RxLev or RSCP: none is an EARFCN, a PCI or an RSRP, so only
+                 * the identity is reported. */
+                if (n > 1) mcc = plmn_field(f[1]);
+                if (n > 2) mnc = plmn_field(f[2]);
+                if (n > 3) h_tac = parse_hex(f[3], &tac);
+                if (n > 4) h_cell_id = parse_u64(f[4], 16, &cell_id);
+                have_cell = mcc && mnc && h_cell_id && cell_id > 0 &&
+                            cell_id < cell_id_max(rat);
+            }
+
+            if (!have_cell) {
+                line = strtok_r(NULL, "\n", &saveptr);
+                continue;
             }
 
             build_cell_json(json_out[obs_count], JSON_BUF_MAX,
@@ -965,23 +1029,35 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
             const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
             long pci = 0, rsrp = 0, sinr = 0, rsrq = 0, earfcn = 0, band = 0;
             int h_pci = 0, h_rsrp = 0, h_sinr = 0, h_rsrq = 0;
-            int h_earfcn = 0, h_band = 0;
+            int h_earfcn = 0, h_band = 0, h_bw = 0;
+            long bw = 0;
 
             if (nf > 1) mcc = plmn_field(fields[1]);
             if (nf > 2) mnc = plmn_field(fields[2]);
             if (nf > 3) h_pci = parse_int(fields[3], &pci);
-            if (nf > 4) h_rsrp = parse_int(fields[4], &rsrp);
-            if (nf > 5) h_sinr = parse_int(fields[5], &sinr);
-            if (nf > 6) h_rsrq = parse_int(fields[6], &rsrq);
-            if (nf > 7) h_earfcn = parse_int(fields[7], &earfcn);
+            if (nf > 4) h_rsrp = qeng_nsa_level(fields[4], &rsrp);
+            if (nf > 5) h_sinr = qeng_nsa_level(fields[5], &sinr);
+            if (nf > 6) h_rsrq = qeng_nsa_level(fields[6], &rsrq);
+            if (nf > 7) h_earfcn = parse_int(fields[7], &earfcn) && earfcn > 0;
             if (nf > 8) h_band = parse_int(fields[8], &band);
+            /* Read in any state, unlike on NR5G-SA: modems print it here with
+             * the state NOCONN too. */
+            if (nf > 9) {
+                long idx = 0;
+                h_bw = parse_int(fields[9], &idx) && nr_bw_enum_to_mhz(idx, &bw);
+            }
+
+            if (!qeng_have_cell("NR", 0, 0, pci, h_pci, h_earfcn)) {
+                line = strtok_r(NULL, "\n", &saveptr);
+                continue;
+            }
 
             build_cell_json(json_out[obs_count], JSON_BUF_MAX,
                             "NR", NULL,
                             mcc, mnc,
                             0, 0, pci, h_pci,
                             0, 0, earfcn, h_earfcn,
-                            band, h_band, 0, 0,
+                            band, h_band, bw, h_bw,
                             rsrp, h_rsrp, rsrq, h_rsrq,
                             sinr, h_sinr, 0, 0,
                             "serving_secondary", 1, NULL);

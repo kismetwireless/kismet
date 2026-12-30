@@ -119,7 +119,7 @@ EM05-G, EM05-CE
 **Commands used:**
 | Command | Section | Purpose |
 |---------|---------|---------|
-| `AT+QENG="servingcell"` | §6 Network Service | Serving cell info (LTE only) |
+| `AT+QENG="servingcell"` | §6 Network Service | Serving cell info (LTE; for GSM and WCDMA the network, area code and cell ID) |
 | `AT+QENG="neighbourcell"` | §6 Network Service | Intra/inter-frequency LTE neighbor cells |
 
 The EG25-G LTE serving reply ends `...,RSSI,SINR,srxlev` (18 fields): it has no
