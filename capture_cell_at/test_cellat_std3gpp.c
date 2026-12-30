@@ -144,6 +144,21 @@ static void test_reg_read_form(void) {
     check(stdat_reg_decode("+CEREG: 0,1\r\n\r\nOK", "+CEREG:", "LTE", &reg) == 1 &&
           reg.n == 0 && reg.registered && !reg.have_tac && !reg.have_ci,
           "<n> 0, registered: no identity");
+    {
+        char text[64];
+        check(stdat_eps_reg_text("\r\n+CEREG: 0,5\r\n\r\nOK\r\n", text, sizeof(text)) &&
+              strcmp(text, "registered, roaming (5)") == 0,
+              "status text: the status is the last field");
+        check(stdat_eps_reg_text(CEREG_CAMPED, text, sizeof(text)) &&
+              strcmp(text, "registered, home (1)") == 0,
+              "status text: area and cell id follow the status");
+        check(stdat_eps_reg_text("+CEREG: 0,0\r\n\r\nOK", text, sizeof(text)) &&
+              strcmp(text, "not registered, not searching (0)") == 0,
+              "status text: a real 0 is still reported");
+        check(!stdat_eps_reg_text("ERROR", text, sizeof(text)) && text[0] == '\0' &&
+              !stdat_eps_reg_text("+CEREG: 0,x\r\n\r\nOK", text, sizeof(text)) && text[0] == '\0',
+              "status text: no status, no text");
+    }
     check(stdat_reg_decode(NULL, "+CEREG:", "LTE", &reg) == 0 && reg.n == -1,
           "NULL reply: no read");
     check(stdat_reg_decode("+CEREGX: 2,1\r\nOK", "+CEREG:", "LTE", &reg) == 0,
