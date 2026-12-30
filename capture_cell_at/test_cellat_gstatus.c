@@ -467,6 +467,16 @@ static const char *GSTATUS_CHANNEL_200 =
     "RSRQ (dB):     -11.0\t\tCell ID:     00ABCDE1 (11259361)\r\n"
     "\r\nOK\r\n";
 
+/* --- MDM9x15 with a cell but "No band": the channel is all-ones. --- */
+static const char *GSTATUS_CHANNEL_FFFF =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "LTE band:      No band\t\tLTE bw:      Unknown\r\n"
+    "LTE Rx chan:   65535\t\tLTE Tx chan: 65535\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
+    "RSRQ (dB):     -11\t\tCell ID:     00ABCDE1 (11259361)\r\n"
+    "\r\nOK\r\n";
+
 /* --- AT!LTEINFO? sent after GSTATUS_CHANNEL_0: the same cell, and another. --- */
 #define LTEINFO_SERVING(cid) \
     "!LTEINFO:\r\n" \
@@ -766,6 +776,12 @@ int main(void) {
     check(n == 1, "one observation parsed");
     if (n == 1)
         check_has(obs[0], "\"earfcn\":200", "a channel !GSTATUS prints is kept");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_FFFF, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"earfcn\"", "65535: no earfcn");
+        check_has(obs[0], "\"tac\":4660", "tac still read");
+    }
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;

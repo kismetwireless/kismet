@@ -237,6 +237,15 @@ static int gstatus_tac_ok(int is_nr, unsigned long tac) {
 }
 
 /*
+ * A channel number that names one. A module that does not know the channel
+ * prints 0, on which no carrier can be centred, or all-ones in 16 or 32 bits;
+ * 65535 is in no LTE or NR band. The top is the last NR-ARFCN (TS 38.104).
+ */
+static int gstatus_chan_ok(long chan) {
+    return chan > 0 && chan != 0xFFFF && chan <= 3279165;
+}
+
+/*
  * The RAT of a !GSTATUS reply: "NR" for NR5G, "LTE" for LTE or an EN-DC
  * anchor, NULL for any other mode (GSM, WCDMA, no service, ...). A reply
  * without a "System mode:" line is taken as LTE, as before.
@@ -346,9 +355,7 @@ static int parse_gstatus_serving(const char *response, const char *follow,
     /* Rx channel (EARFCN / NR-ARFCN) */
     f = extract_gstatus_field(response, is_nr ? "NR5G Rx chan:" : "LTE Rx chan:");
     if (!f && !is_nr) f = extract_gstatus_field(response, "LTE Rx chan (cell 1):");
-    /* A module that does not know the channel prints 0; no carrier can be
-     * centred on the edge of a band */
-    if (f) h_earfcn = parse_int(f, &earfcn) && earfcn > 0;
+    if (f) h_earfcn = parse_int(f, &earfcn) && gstatus_chan_ok(earfcn);
 
     /* RSRP: "NR5G RSRP (dBm):" for NR; "PCC Rx0 RSRP:" on EM919x, else the
      * strongest "RSRP (dBm):" branch on MDM9x15/9x30 for LTE */
@@ -444,7 +451,7 @@ static int parse_gstatus_serving(const char *response, const char *follow,
                     uint64_t srv_cid;
                     if (!h_earfcn && h_cell_id && parse_u64(fields[4], 16, &srv_cid) &&
                         srv_cid == cell_id)
-                        h_earfcn = parse_int(fields[0], &earfcn) && earfcn > 0;
+                        h_earfcn = parse_int(fields[0], &earfcn) && gstatus_chan_ok(earfcn);
                 }
             }
         }
