@@ -601,6 +601,9 @@ runtime setter (`POST /datasource/by-uuid/<uuid>/set_channel.cmd` with
 | `strategy=<profile>` | switch the scan profile at the next poll; the last-run stamps are cleared, so a switch to `stationary` scans at once |
 | `clock_anchor_sec=<n>` | change the ClockAnchor cadence (`0` = periodic off) |
 
+A Pantech UML290 records no clock anchors: `AT+CCLK?` resets that modem, so the
+helper never sends it one (`cellat_unsafe.h`).
+
 `atport=`, `enabled=`, `debug=` and `uuid=` are open-time only.
 Sent at runtime they are refused *with that reason*, not as unknown options.
 Change them by closing the source, updating its definition
