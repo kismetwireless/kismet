@@ -51,6 +51,10 @@
  * at the start of its line. Both spellings are read. RSRQ may carry a decimal
  * ("-8.0" on the MDM9x30).
  *
+ * Early EM919x firmware puts the frequency range in three NR5G labels:
+ * "NR5G(Sub6) band:", "NR5G(Sub6) bw:" and "NR5G(Sub6) Rx chan:". It prints
+ * neither TAC nor cell ID, so the cell is known by its AT!NRPCI? reply.
+ *
  * Netgear firmware on Sierra modules (AirCard 791L "NTG9X35C", Nighthawk
  * MR1100 "NTG9X50C") prints TAC and cell ID in decimal, with no hex form, and
  * SINR as "RSSNR". The MR1100 writes the serving cell under a "PCC:" header
@@ -335,26 +339,30 @@ static int parse_gstatus_serving(const char *response, const char *follow,
 
     /* Band: "n41" or "B66" */
     f = extract_gstatus_field(response, is_nr ? "NR5G band:" : "LTE band:");
-    if (!f && !is_nr) f = extract_gstatus_field(response, "LTE band (cell 1):");
+    if (!f)
+        f = extract_gstatus_field(response, is_nr ? "NR5G(Sub6) band:" : "LTE band (cell 1):");
     if (f) {
         const char *bp = f;
         if (*bp == 'n' || *bp == 'N' || *bp == 'B' || *bp == 'b') bp++;
-        h_band = parse_int(bp, &band);
+        h_band = parse_int(bp, &band) && band >= 1 && band <= 1024;
     }
 
     /* DL bandwidth: "LTE dl bw:" on EM919x, "LTE bw:" on MDM9x15/9x30 */
     if (is_nr) {
         f = extract_gstatus_field(response, "NR5G dl bw:");
+        if (!f) f = extract_gstatus_field(response, "NR5G(Sub6) bw:");
     } else {
         f = extract_gstatus_field(response, "LTE dl bw:");
         if (!f) f = extract_gstatus_field(response, "LTE bw:");
         if (!f) f = extract_gstatus_field(response, "LTE bw (cell 1):");
     }
-    if (f) h_bandwidth = parse_int(f, &bandwidth);
+    if (f) h_bandwidth = parse_int(f, &bandwidth) && bandwidth >= 1 && bandwidth <= 400;
 
     /* Rx channel (EARFCN / NR-ARFCN) */
     f = extract_gstatus_field(response, is_nr ? "NR5G Rx chan:" : "LTE Rx chan:");
-    if (!f && !is_nr) f = extract_gstatus_field(response, "LTE Rx chan (cell 1):");
+    if (!f)
+        f = extract_gstatus_field(response,
+                                  is_nr ? "NR5G(Sub6) Rx chan:" : "LTE Rx chan (cell 1):");
     if (f) h_earfcn = parse_int(f, &earfcn) && gstatus_chan_ok(earfcn);
 
     /* RSRP: "NR5G RSRP (dBm):" for NR; "PCC Rx0 RSRP:" on EM919x, else the
