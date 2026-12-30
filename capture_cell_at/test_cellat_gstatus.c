@@ -294,6 +294,32 @@ static const char *GSTATUS_BAD_BRANCH =
     "PCC RxD RSSI:  -66\t\tRSRP (dBm):  -97\r\n"
     "\r\nOK\r\n";
 
+/* --- MDM9x50 (EM7565, EM7511, MC7411): RSRP per receive branch, under labels of
+ *     its own. A secondary carrier's branches are not the serving cell's.
+ *     Synthetic values. --- */
+static const char *GSTATUS_MDM9x50_LTE =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "LTE band:      B1     \t\tLTE bw:      20 MHz  \r\n"
+    "LTE Rx chan:   100\t\tLTE Tx chan: 18100\r\n"
+    "PCC RxM RSSI:  -70\t\tPCC RxM RSRP:  -101\r\n"
+    "PCC RxD RSSI:  -68\t\tPCC RxD RSRP:  -97\r\n"
+    "SCC1 RxM RSSI: -50\t\tSCC1 RxM RSRP: -80\r\n"
+    "SCC1 RxD RSSI: -51\t\tSCC1 RxD RSRP: -81\r\n"
+    "Tx Power:      --\t\tTAC:         1234 (4660)\r\n"
+    "RSRQ (dB):     -11.0\t\tCell ID:     00ABCDE1 (11259361)\r\n"
+    "SINR (dB):     9.0\r\n"
+    "\r\nOK\r\n";
+
+/* --- The same labels with the diversity branch off: it prints 0. --- */
+static const char *GSTATUS_MDM9x50_ONE_BRANCH =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "PCC RxM RSSI:  -70\t\tPCC RxM RSRP:  -101\r\n"
+    "PCC RxD RSSI:  0\t\tPCC RxD RSRP:  0\r\n"
+    "Tx Power:      --\t\tTAC:         1234 (4660)\r\n"
+    "\r\nOK\r\n";
+
 /* --- No "System mode:" line: keep reading it as LTE. --- */
 static const char *GSTATUS_NO_MODE =
     "!GSTATUS: \r\n"
@@ -446,6 +472,16 @@ int main(void) {
         check_has(obs[0], "\"tac\":6699", "tac");
         check_has(obs[0], "\"cell_id\":27439874", "cell id");
     }
+
+    printf("\n[2a] MDM9x50 labels: the stronger PCC branch, not a secondary carrier's\n");
+    n = parse_gstatus_reply(GSTATUS_MDM9x50_LTE, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"rsrp\":-97", "rsrp of the stronger PCC branch");
+    n = parse_gstatus_reply(GSTATUS_MDM9x50_ONE_BRANCH, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"rsrp\":-101", "a branch that prints 0 is not a reading");
 
     printf("\n[2b] MDM9x15 labels: rsrp and bandwidth are read\n");
     n = parse_gstatus_reply(GSTATUS_9X15_LTE, NULL, obs, MAX_OBS);
