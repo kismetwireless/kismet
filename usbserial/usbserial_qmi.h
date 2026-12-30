@@ -161,9 +161,12 @@ static inline usbserial_qmi_notify_t usbserial_qmi_notify_kind(const uint8_t *bu
  * is in flight is remembered, and costs one more fetch once the drain ends,
  * in case its frame was queued after the empty reply was decided.
  *
- * A fetch made for a notification is announced, and waits as long as a reply
+ * A fetch started by a notification is announced, and waits as long as a reply
  * may take.  The fetch after a frame only asks whether more is queued, and
- * gives up after the drain timeout. */
+ * gives up after the drain timeout.  So does the one for a remembered
+ * notification: the drain has often taken its frame already, and a modem that
+ * doesn't answer an empty fetch would hold the default pipe, with the next
+ * request and its reply behind it, for the full time. */
 #define USBSERIAL_QMI_FETCH_TIMEOUT_MS  5000
 #define USBSERIAL_QMI_DRAIN_TIMEOUT_MS  100
 
@@ -194,7 +197,7 @@ static inline int usbserial_qmi_fetch_done(usbserial_qmi_fetch_t *f, int got_fra
 
     if (f->again) {
         f->again = 0;
-        f->announced = 1;
+        f->announced = 0;
         return 1;
     }
 

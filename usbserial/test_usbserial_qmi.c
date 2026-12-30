@@ -225,12 +225,12 @@ static void test_fetch_timeout(void) {
     CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_DRAIN_TIMEOUT_MS,
             "still a drain");
 
-    /* A notification during the drain: once the drain comes back empty, the
-     * fetch made for it was announced */
+    /* A notification during the drain may be for a frame the drain already
+     * took, so the fetch made for it is brief too */
     CHECK(usbserial_qmi_fetch_notify(&f) == 0, "notification during the drain waits");
     CHECK(usbserial_qmi_fetch_done(&f, 0) == 1, "the waiting notification fetches again");
-    CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_FETCH_TIMEOUT_MS,
-            "a fetch for a waiting notification waits the full time");
+    CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_DRAIN_TIMEOUT_MS,
+            "a fetch for a waiting notification is brief");
 
     CHECK(usbserial_qmi_fetch_done(&f, 0) == 0, "empty ends it");
 
@@ -238,6 +238,34 @@ static void test_fetch_timeout(void) {
     CHECK(usbserial_qmi_fetch_notify(&f) == 1, "notification after idle");
     CHECK(usbserial_qmi_fetch_timeout_ms(&f) == USBSERIAL_QMI_FETCH_TIMEOUT_MS,
             "a new announced fetch waits the full time");
+}
+
+/* Two frames were queued, so the first notification's drain takes both and the
+ * second notification finds nothing.  A reply that becomes ready while its
+ * fetch is outstanding isn't given to that fetch: the modem answers only the
+ * next one.  Add up how long the reply waits. */
+static void test_fetch_stale_notify(void) {
+    usbserial_qmi_fetch_t f;
+    unsigned int held = 0;
+
+    printf("a notification whose frame was already taken\n");
+    memset(&f, 0, sizeof(f));
+
+    CHECK(usbserial_qmi_fetch_notify(&f) == 1, "the first notification starts a fetch");
+    CHECK(usbserial_qmi_fetch_done(&f, 1) == 1, "the first queued frame");
+    CHECK(usbserial_qmi_fetch_done(&f, 1) == 1, "the second, in the same drain");
+    CHECK(usbserial_qmi_fetch_notify(&f) == 0, "the second frame's notification waits");
+
+    held += usbserial_qmi_fetch_timeout_ms(&f);
+    CHECK(usbserial_qmi_fetch_done(&f, 0) == 1, "the drain ends, one more fetch");
+
+    held += usbserial_qmi_fetch_timeout_ms(&f);
+    CHECK(usbserial_qmi_fetch_notify(&f) == 0, "a new reply is ready, its notification waits");
+    CHECK(usbserial_qmi_fetch_done(&f, 0) == 1, "the outstanding fetch gives up, the next asks");
+
+    CHECK(held <= 500, "the new reply waits well under a second");
+    CHECK(usbserial_qmi_fetch_done(&f, 1) == 1, "and is fetched");
+    CHECK(usbserial_qmi_fetch_done(&f, 0) == 0, "then idle");
 }
 
 static void test_pick(void) {
@@ -335,6 +363,7 @@ int main(void) {
     test_notify();
     test_fetch();
     test_fetch_timeout();
+    test_fetch_stale_notify();
     test_pick();
     test_open_line_state();
 
