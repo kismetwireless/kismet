@@ -252,8 +252,12 @@ TEST_NATIVE_BIN = test_diag_native_decode
 # nothing on the other. Pure libc; its selftest is in-file behind
 # -DDIAG_WWANPORT_SELFTEST and needs no such hardware attached.
 TEST_WWANPORT_BIN = test_diag_wwanport
-# ../usbserial's DIAG transfer split (-DUSBSERIAL_SELFTEST): pure, no device.
+# ../usbserial's DIAG transfer split, interface roles and role probe
+# (-DUSBSERIAL_SELFTEST): pure, no device.
 TEST_USBSERIAL_BIN = test_usbserial
+# cell_usbport's enumeration over a stand-in for ../usbserial
+# (-DCELL_USBPORT_SELFTEST): which modems it lets a scan probe. No device.
+TEST_USBPORT_BIN = test_cell_usbport
 # diag_probeclose releases an AT-scan probe fd without waiting out the tty's
 # closing_wait when the port never took its probe. Pure libc +
 # pthreads; its selftest is in-file behind -DDIAG_PROBECLOSE_SELFTEST and drives
@@ -332,7 +336,7 @@ SELFTEST_BINS = $(TEST_HDLC_BIN) \
 	$(TEST_REPLAYFIFO_BIN)
 
 ifeq ($(CELL_USBSERIAL),1)
-SELFTEST_BINS += $(TEST_USBSERIAL_BIN)
+SELFTEST_BINS += $(TEST_USBSERIAL_BIN) $(TEST_USBPORT_BIN)
 endif
 
 ifeq ($(CELL_SELFTEST),1)
@@ -341,7 +345,7 @@ endif
 
 # Every test source is empty without -DCELL_SELFTEST, so a test made by name
 # must get it here, never from make's implicit rule.
-$(SELFTEST_BINS) $(TEST_USBSERIAL_BIN): CPPFLAGS += -DCELL_SELFTEST
+$(SELFTEST_BINS) $(TEST_USBSERIAL_BIN) $(TEST_USBPORT_BIN): CPPFLAGS += -DCELL_SELFTEST
 
 # The C caller compiles with $(CC); the shim and the legs it forwards to are C++,
 # so they compile with $(CXX) and the link needs $(CXXLIBS) (-lstdc++). This is
@@ -419,6 +423,10 @@ $(TEST_USBSERIAL_BIN):	../usbserial/usbserial.c ../usbserial/usbserial.h
 		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LDFLAGS) -DUSBSERIAL_SELFTEST \
 		    -o $(TEST_USBSERIAL_BIN) ../usbserial/usbserial.c $(LIBUSBLIBS) -lpthread
 
+$(TEST_USBPORT_BIN):	cell_usbport.c cell_usbport.h ../usbserial/usbserial.h
+		$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) -DHAVE_CELL_USBSERIAL \
+		    -DCELL_USBPORT_SELFTEST -o $(TEST_USBPORT_BIN) cell_usbport.c -lpthread
+
 $(TEST_MODEMIDENT_BIN):	test_diag_modemident.c diag_modemident.c diag_modemident.h
 		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_MODEMIDENT_BIN) \
 		    test_diag_modemident.c diag_modemident.c
@@ -490,6 +498,7 @@ clean:
 	@-rm -f $(TEST_CAPTURE_BIN)
 	@-rm -f $(TEST_WWANPORT_BIN)
 	@-rm -f $(TEST_USBSERIAL_BIN)
+	@-rm -f $(TEST_USBPORT_BIN)
 	@-rm -f $(TEST_LOGSTREAM_BIN)
 	@-rm -f $(LOGSTREAM_DUMP_BIN)
 	@-rm -f $(NATIVE_OBJS_FULL)

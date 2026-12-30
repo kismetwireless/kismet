@@ -20,6 +20,8 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "usbserial.h"
 
@@ -60,8 +62,8 @@ static const usbserial_role_t fibocom_fm350_roles[] = {
 
 /* Orbic RC400L hotspot (05c6:f622, MDM9207) in its rndis,diag,serial,adb,rmnet
  * composition: if00 and if01 are RNDIS, if02 is DIAG (ff/ff/ff), if03 to if05
- * answer AT (ff/00/00), if06 is ADB and if07 is QMI / RmNet (ff/ff/ff again, so
- * the descriptors can't tell it from DIAG). Only the first AT port is claimed.
+ * answer AT (ff/00/00), if06 is ADB and if07 is QMI / RmNet (ff/ff/ff again; only
+ * its interrupt endpoint tells it from DIAG). Only the first AT port is claimed.
  * DIAG is silent while a program on the hotspot itself holds the diag channel. */
 static const usbserial_role_t orbic_rc400l_roles[] = {
     { 2, "diag" },
@@ -150,8 +152,10 @@ struct usbserial_dev {
 };
 
 /* Modem vendors whose models the table above doesn't list.  Such a model is served
- * with roles read from its interface descriptors.  The table is always consulted
- * first, so a measured map (the FM350-GL's META port) is never second-guessed.
+ * with roles read from its interface descriptors, or found by a probe where those say
+ * nothing.  The table is always consulted first, so a measured map (the FM350-GL's
+ * META port) is never second-guessed, and a listed model is never probed.
+ * Dell and Foxconn also make things that aren't modems; see probe_allowed().
  * MediaTek (0e8d) is deliberately absent: its serial functions are all ff/00/00. */
 static const usbserial_model_t vendors[] = {
     { 0x2c7c, 0, "Quectel modem", NULL },
@@ -168,7 +172,7 @@ static const usbserial_model_t vendors[] = {
 /* Interface class/subclass/protocol triples with one meaning across the modems
  * measured so far.  ff/ff/ff (DIAG, QMI / RmNet or AT, by modem) and ff/00/00 (AT,
  * a PPP modem port, or a vendor tool port) say nothing, so they get no role here;
- * such an interface is only served from a measured map. */
+ * such an interface is served from a measured map, or once a probe settles it. */
 static const struct {
     uint8_t cls, sub, prot;
     const char *role;
@@ -225,6 +229,429 @@ static const char *model_role(const usbserial_model_t *model,
             id->bInterfaceSubClass, id->bInterfaceProtocol);
 }
 
+/* What to ask an interface that has no role from the table or its class.
+ *
+ * On the modems measured, a DIAG interface has no interrupt endpoint, QMI / RmNet has
+ * an 8 byte one, and AT and NMEA ports have one of 10 bytes, or of 64 on an older LTE
+ * modem; one modem has an AT port with none. */
+enum { PROBE_NONE = 0, PROBE_AT, PROBE_DIAG_AT };
+
+#define QMI_INTR_MAXPKT 8
+
+static int port_endpoints(usbserial_port_t *port,
+        const struct libusb_interface_descriptor *id);
+static int set_line_state(libusb_device_handle *h, uint8_t ifnum, unsigned int ms);
+
+/* Whether an unlisted model may be probed at all */
+static int probe_allowed(const struct libusb_config_descriptor *cd,
+        const usbserial_model_t *model) {
+    int f, modem = model->vid != 0x413c && model->vid != 0x0489;
+
+    /* A modem in its boot loader has one interface (05c6:9008 is ff/ff/ff too), and a
+     * stray write there can spoil a firmware recovery */
+    if (cd->bNumInterfaces < 2)
+        return 0;
+
+    /* Bluetooth adapters can have an ff/ff/ff interface like a DIAG port's.  The Dell and
+     * Foxconn ids are on those and on other devices, so with them something must also say
+     * it's a modem. */
+    for (f = 0; f < cd->bNumInterfaces; f++) {
+        const struct libusb_interface_descriptor *id;
+        usbserial_port_t port;
+
+        if (cd->interface[f].num_altsetting < 1)
+            continue;
+
+        id = &cd->interface[f].altsetting[0];
+
+        if (id->bInterfaceClass == 0xe0 && id->bInterfaceSubClass == 0x01 &&
+                id->bInterfaceProtocol == 0x01)
+            return 0;
+
+        /* A role from its class, or a CDC function, MBIM among them */
+        if (model_role(model, id) != NULL || id->bInterfaceClass == 0x02)
+            modem = 1;
+
+        /* QMI, or a serial port with CDC descriptors */
+        memset(&port, 0, sizeof(port));
+        if (id->bInterfaceClass == 0xff && port_endpoints(&port, id) == 0 &&
+                (port.acm || (id->bInterfaceSubClass == 0xff &&
+                              id->bInterfaceProtocol == 0xff &&
+                              port.intr_maxpkt == QMI_INTR_MAXPKT)))
+            modem = 1;
+    }
+
+    return modem;
+}
+
+static int probe_kind(const struct libusb_config_descriptor *cd,
+        const usbserial_model_t *model, const struct libusb_interface_descriptor *id) {
+    usbserial_port_t port;
+
+    /* A measured map says all there is to say, and its other interfaces may be ones
+     * that must not be written */
+    if (model == NULL || model->roles != NULL || model_role(model, id) != NULL)
+        return PROBE_NONE;
+
+    if (!probe_allowed(cd, model))
+        return PROBE_NONE;
+
+    memset(&port, 0, sizeof(port));
+
+    if (id->bInterfaceClass != 0xff || port_endpoints(&port, id) < 0)
+        return PROBE_NONE;
+
+    if (id->bInterfaceSubClass == 0x00 && id->bInterfaceProtocol == 0x00)
+        return PROBE_AT;
+
+    if (id->bInterfaceSubClass != 0xff || id->bInterfaceProtocol != 0xff)
+        return PROBE_NONE;
+
+    if (port.ep_intr == 0)
+        return PROBE_DIAG_AT;
+
+    return port.intr_maxpkt == QMI_INTR_MAXPKT ? PROBE_NONE : PROBE_AT;
+}
+
+/* Whether len bytes, without the closing flag, are a DIAG frame other than an echo of
+ * the probe's request, whose payload is one byte; no DIAG reply is that short */
+static int diag_frame_ok(const uint8_t *p, size_t len) {
+    uint16_t crc = 0xffff;
+    size_t i, n = 0;
+    int b;
+
+    for (i = 0; i < len; i++, n++) {
+        uint8_t c = p[i];
+
+        if (c == 0x7d) {
+            if (++i == len)
+                return 0;
+            c = p[i] ^ 0x20;
+        }
+
+        crc ^= c;
+        for (b = 0; b < 8; b++)
+            crc = (crc & 1) ? (uint16_t) ((crc >> 1) ^ 0x8408) : (uint16_t) (crc >> 1);
+    }
+
+    /* Run over a frame and its own CRC, the CRC-16/X-25 register ends at 0xf0b8 */
+    return n >= 4 && crc == 0xf0b8;
+}
+
+/* Whether a DIAG frame has arrived; the modem may still be streaming what an earlier
+ * client asked for, which tells as much as a reply */
+static int reply_is_diag(const uint8_t *p, size_t len) {
+    size_t i, start = 0;
+
+    for (i = 0; i < len; i++) {
+        if (p[i] != 0x7e)
+            continue;
+        if (diag_frame_ok(p + start, i - start))
+            return 1;
+        start = i + 1;
+    }
+
+    return 0;
+}
+
+/* Whether an AT command's final result has arrived: OK or ERROR alone on a line, with
+ * the line's start and end both seen */
+static int reply_is_at(const uint8_t *p, size_t len) {
+    size_t i, start = 0;
+    int begun = 0;
+
+    for (i = 0; i < len; i++) {
+        if (p[i] != '\r' && p[i] != '\n')
+            continue;
+        if (begun && ((i - start == 2 && memcmp(p + start, "OK", 2) == 0) ||
+                    (i - start == 5 && memcmp(p + start, "ERROR", 5) == 0)))
+            return 1;
+        begun = 1;
+        start = i + 1;
+    }
+
+    return 0;
+}
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+}
+
+static int ms_left(uint64_t until) {
+    uint64_t now = mono_ms();
+
+    return until > now ? (int) (until - now) : 0;
+}
+
+/* How the probe reaches an interface: the bytes moved, or one of these */
+#define PROBE_IO_QUIET  -1      /* nothing in the time given */
+#define PROBE_IO_FAILED -2      /* the transfer failed, as when the device goes away */
+
+typedef struct {
+    int (*send)(void *aux, const uint8_t *data, int len, int ms);
+    int (*recv)(void *aux, uint8_t *data, int size, int ms);
+    void *aux;
+} probe_io_t;
+
+/* Ask an interface what it is.  Returns its role, or NULL when it answered nothing
+ * that counts; *failed is set when it couldn't be asked. */
+static const char *probe_dialog(const probe_io_t *io, int kind, int *failed) {
+    /* DIAG_VERNO_F: command 0, its CRC, and the closing flag */
+    static const uint8_t verno[] = { 0x00, 0x78, 0xf0, 0x7e };
+    static const uint8_t flag[] = { 0x7e };
+    static const uint8_t at[] = { 'A', 'T', '\r' };
+    enum { VERNO, FLAG_VERNO, AT_FIRST, AT_AGAIN, STEPS };
+    uint8_t rx[2 * 4096];
+    const int half = (int) sizeof(rx) / 2;
+    int have = 0, step, left, r;
+
+    *failed = 0;
+
+    /* The second DIAG request follows a flag, for a modem whose decoder has part of an
+     * old frame; see diag_xfer_len() for why the flag goes alone.  AT is asked twice
+     * since a USB 2.0 link with LPM can drop the first write. */
+    for (step = kind == PROBE_DIAG_AT ? VERNO : AT_FIRST; step < STEPS; step++) {
+        uint64_t until = mono_ms() + (step < AT_FIRST ? USBSERIAL_PROBE_DIAG_MS :
+                USBSERIAL_PROBE_AT_MS);
+
+        r = 0;
+        if (step == FLAG_VERNO && (left = ms_left(until)) > 0)
+            r = io->send(io->aux, flag, sizeof(flag), left);
+        if (r != PROBE_IO_FAILED && (left = ms_left(until)) > 0)
+            r = step < AT_FIRST ? io->send(io->aux, verno, sizeof(verno), left) :
+                io->send(io->aux, at, sizeof(at), left);
+
+        while (r != PROBE_IO_FAILED && (left = ms_left(until)) > 0) {
+            /* A port that never stops talking: keep the newest half */
+            if (have > half) {
+                memmove(rx, rx + have - half, (size_t) half);
+                have = half;
+            }
+
+            if ((r = io->recv(io->aux, rx + have, half, left)) < 0)
+                break;
+
+            have += r;
+
+            /* A late DIAG reply still counts while AT is being asked */
+            if (kind == PROBE_DIAG_AT && reply_is_diag(rx, (size_t) have))
+                return "diag";
+            if (step >= AT_FIRST && reply_is_at(rx, (size_t) have))
+                return "at";
+        }
+
+        if (r == PROBE_IO_FAILED) {
+            *failed = 1;
+            return NULL;
+        }
+    }
+
+    return NULL;
+}
+
+/* The longest probe_dialog, and the line state request before it, can take */
+static int probe_worst_ms(const struct libusb_interface_descriptor *id, int kind) {
+    usbserial_port_t port;
+
+    memset(&port, 0, sizeof(port));
+    port_endpoints(&port, id);
+
+    return (kind == PROBE_DIAG_AT ? 2 * USBSERIAL_PROBE_DIAG_MS : 0) +
+        2 * USBSERIAL_PROBE_AT_MS + (port.acm ? USBSERIAL_PROBE_LINE_MS : 0);
+}
+
+/* One attached device; its address changes when it enumerates again */
+typedef struct {
+    uint8_t bus;
+    uint8_t addr;
+    uint16_t vid;
+    uint16_t pid;
+} probe_key_t;
+
+static probe_key_t device_key(libusb_device *d, const struct libusb_device_descriptor *dd) {
+    probe_key_t k = { libusb_get_bus_number(d), libusb_get_device_address(d),
+        dd->idVendor, dd->idProduct };
+
+    return k;
+}
+
+/* What the probes in this process have found, a silent interface with a NULL role;
+ * the oldest entry makes room when it's full */
+static struct {
+    probe_key_t key;
+    uint8_t ifnum;
+    const char *role;
+} probed[128];
+static size_t probed_n;
+static pthread_mutex_t probed_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define PROBED_MAX  (sizeof(probed) / sizeof(probed[0]))
+
+static int probed_get(const probe_key_t *k, uint8_t ifnum, const char **role) {
+    size_t i;
+    int found = 0;
+
+    pthread_mutex_lock(&probed_lock);
+    for (i = 0; i < probed_n && i < PROBED_MAX && !found; i++) {
+        if (probed[i].key.bus == k->bus && probed[i].key.addr == k->addr &&
+                probed[i].key.vid == k->vid && probed[i].key.pid == k->pid &&
+                probed[i].ifnum == ifnum) {
+            *role = probed[i].role;
+            found = 1;
+        }
+    }
+    pthread_mutex_unlock(&probed_lock);
+
+    return found;
+}
+
+static void probed_put(const probe_key_t *k, uint8_t ifnum, const char *role) {
+    size_t i;
+
+    pthread_mutex_lock(&probed_lock);
+    i = probed_n++ % PROBED_MAX;
+    probed[i].key = *k;
+    probed[i].ifnum = ifnum;
+    probed[i].role = role;
+    pthread_mutex_unlock(&probed_lock);
+}
+
+typedef enum {
+    SETTLE_NONE = 0,    /* the table or the descriptors settle it, role or not */
+    SETTLE_DONE,        /* probed, now or earlier; a NULL role is a silent one */
+    SETTLE_OPEN,        /* not to be asked, or the transfers failed */
+    SETTLE_LATE,        /* to be asked, but there was no time left for it */
+    SETTLE_BUSY,        /* another program has it */
+    SETTLE_DRIVER,      /* a host driver has it */
+} settle_t;
+
+typedef struct {
+    const char *role;
+    settle_t state;
+    int kind;           /* what a probe asks, PROBE_NONE for no probe */
+} settled_t;
+
+/* libusb's own limit on a configuration */
+#define USBSERIAL_MAX_IFACES 32
+
+/* Probe one interface; any settle_t but SETTLE_NONE, with *role set for SETTLE_DONE */
+typedef settle_t (*probe_try_t)(void *aux, const struct libusb_interface_descriptor *id,
+        int kind, const char **role);
+
+/* A device whose interfaces are to be settled */
+typedef struct {
+    probe_key_t key;
+    struct libusb_config_descriptor *cd;
+    const usbserial_model_t *model;
+    uint32_t ifmask;    /* only these interfaces, when it isn't 0 */
+    probe_try_t ask;    /* NULL to write nothing, and add only what is known */
+    void *aux;
+    int used_ms;        /* what its probes have taken so far */
+    settled_t st[USBSERIAL_MAX_IFACES];
+} settle_dev_t;
+
+/* Go over a device's interfaces once, the busy ones alone on a retry.  Returns how
+ * many it found busy. */
+static int settle_pass(settle_dev_t *d, uint64_t until, int retry) {
+    int f, worst, busy = 0;
+
+    for (f = 0; f < d->cd->bNumInterfaces && f < USBSERIAL_MAX_IFACES; f++) {
+        const struct libusb_interface_descriptor *id;
+        settled_t *st = &d->st[f];
+        uint64_t t0;
+
+        if (d->cd->interface[f].num_altsetting < 1)
+            continue;
+
+        id = &d->cd->interface[f].altsetting[0];
+
+        if (!retry) {
+            if (d->ifmask != 0 && (id->bInterfaceNumber >= 32 ||
+                        !(d->ifmask & (1u << id->bInterfaceNumber))))
+                continue;
+
+            st->role = model_role(d->model, id);
+            st->kind = probe_kind(d->cd, d->model, id);
+            if (st->kind != PROBE_NONE)
+                st->state = SETTLE_OPEN;
+        } else if (st->state != SETTLE_BUSY) {
+            continue;
+        }
+
+        if (st->kind == PROBE_NONE)
+            continue;
+
+        if (probed_get(&d->key, id->bInterfaceNumber, &st->role)) {
+            st->state = SETTLE_DONE;
+            continue;
+        }
+
+        if (d->ask == NULL)
+            continue;
+
+        worst = probe_worst_ms(id, st->kind);
+        if (ms_left(until) < worst || USBSERIAL_PROBE_DEV_MS - d->used_ms < worst) {
+            if (!retry)
+                st->state = SETTLE_LATE;
+            continue;
+        }
+
+        t0 = mono_ms();
+        st->state = d->ask(d->aux, id, st->kind, &st->role);
+        d->used_ms += (int) (mono_ms() - t0);
+
+        if (st->state == SETTLE_DONE)
+            probed_put(&d->key, id->bInterfaceNumber, st->role);
+        else if (st->state == SETTLE_BUSY)
+            busy++;
+    }
+
+    return busy;
+}
+
+/* Fill in the role of each of the devices' interfaces, probing where the table and the
+ * descriptors say nothing.  All of it is over by until.
+ *
+ * Another capture helper may be probing the same modem, so the busy interfaces are tried
+ * again for wait_ms in all, once every device has been asked: a program that keeps a
+ * port must not use up the time of the devices after it.  A busy interface isn't
+ * remembered as having no role: it may be the DIAG port the next enumeration is for. */
+static void settle_roles(settle_dev_t *devs, size_t n, uint64_t until, int wait_ms) {
+    uint64_t wait_until;
+    size_t i;
+    int busy = 0;
+
+    for (i = 0; i < n; i++)
+        busy += settle_pass(&devs[i], until, 0);
+
+    /* One with no time left for another try isn't counted as busy, so until ends it too */
+    wait_until = mono_ms() + (uint64_t) wait_ms;
+    while (busy > 0 && ms_left(wait_until) > 0) {
+        usleep(50 * 1000);
+        for (busy = 0, i = 0; i < n; i++)
+            busy += settle_pass(&devs[i], until, 1);
+    }
+}
+
+/* Settle the one device that is being opened.  Its silent interfaces can use up its
+ * time before the last ones are asked, and the open has no next enumeration to leave
+ * those for.  Silence is kept, so another round gets to them; it ends when a round
+ * leaves as many as the one before. */
+static void settle_open(settle_dev_t *d, int wait_ms) {
+    int f, late = USBSERIAL_MAX_IFACES + 1, before;
+
+    do {
+        before = late;
+        d->used_ms = 0;
+        settle_roles(d, 1, mono_ms() + USBSERIAL_PROBE_DEV_MS, wait_ms);
+        for (late = 0, f = 0; f < USBSERIAL_MAX_IFACES; f++)
+            late += d->st[f].state == SETTLE_LATE;
+    } while (late > 0 && late < before);
+}
+
 /* How many of a device's interfaces have a role; a vendor entry's device with none
  * (a Dell keyboard, a Qualcomm part in a mode with no serial function) isn't a
  * modem this can serve, so it isn't listed */
@@ -241,9 +668,26 @@ static int config_roles(const struct libusb_config_descriptor *cd,
     return n;
 }
 
-static int device_roles(libusb_device *d, const usbserial_model_t *model) {
+/* How many of a device's interfaces only a probe can tell */
+static int config_probes(const struct libusb_config_descriptor *cd,
+        const usbserial_model_t *model) {
+    int f, n = 0;
+
+    for (f = 0; f < cd->bNumInterfaces; f++) {
+        if (cd->interface[f].num_altsetting >= 1 &&
+                probe_kind(cd, model, &cd->interface[f].altsetting[0]) != PROBE_NONE)
+            n++;
+    }
+
+    return n;
+}
+
+/* As config_roles; *probes is config_probes */
+static int device_roles(libusb_device *d, const usbserial_model_t *model, int *probes) {
     struct libusb_config_descriptor *cd = NULL;
     int n;
+
+    *probes = 0;
 
     if (model->roles != NULL)
         return 1;
@@ -252,6 +696,7 @@ static int device_roles(libusb_device *d, const usbserial_model_t *model) {
         return 0;
 
     n = config_roles(cd, model);
+    *probes = config_probes(cd, model);
     libusb_free_config_descriptor(cd);
     return n;
 }
@@ -270,17 +715,20 @@ int usbserial_list(FILE *out) {
     for (i = 0; i < n; i++) {
         struct libusb_device_descriptor dd;
         const usbserial_model_t *model;
+        int roles, probes;
 
         if (libusb_get_device_descriptor(list[i], &dd) != 0)
             continue;
 
-        if ((model = usbserial_find_model(dd.idVendor, dd.idProduct)) == NULL ||
-                device_roles(list[i], model) == 0)
+        if ((model = usbserial_find_model(dd.idVendor, dd.idProduct)) == NULL)
             continue;
 
-        fprintf(out, "%04x:%04x bus %u addr %u  %s\n", dd.idVendor, dd.idProduct,
+        if ((roles = device_roles(list[i], model, &probes)) == 0 && probes == 0)
+            continue;
+
+        fprintf(out, "%04x:%04x bus %u addr %u  %s%s\n", dd.idVendor, dd.idProduct,
                 libusb_get_bus_number(list[i]), libusb_get_device_address(list[i]),
-                model->name);
+                model->name, roles == 0 ? " (ports not known until probed)" : "");
         found++;
     }
 
@@ -312,11 +760,134 @@ static int iface_driver(libusb_device_handle *h, uint8_t ifnum) {
     return -1;
 }
 
-int usbserial_enum(usbserial_enum_cb_t cb, void *aux) {
+/* The modem at the other end of a probe */
+typedef struct {
+    libusb_device_handle *h;
+    uint8_t ep_in;
+    uint8_t ep_out;
+} probe_usb_t;
+
+static int probe_usb_xfer(libusb_device_handle *h, uint8_t ep, uint8_t *data, int len,
+        int ms) {
+    int done = 0;
+    int r = libusb_bulk_transfer(h, ep, data, len, &done, (unsigned int) ms);
+
+    if (r == 0 || (r == LIBUSB_ERROR_TIMEOUT && done > 0))
+        return done;
+
+    /* Leave a stalled endpoint usable */
+    if (r == LIBUSB_ERROR_PIPE)
+        libusb_clear_halt(h, ep);
+
+    if (r == LIBUSB_ERROR_TIMEOUT || r == LIBUSB_ERROR_PIPE)
+        return PROBE_IO_QUIET;
+
+    return PROBE_IO_FAILED;
+}
+
+static int probe_usb_send(void *aux, const uint8_t *data, int len, int ms) {
+    probe_usb_t *u = (probe_usb_t *) aux;
+    uint8_t buf[8];
+
+    memcpy(buf, data, (size_t) len);
+    return probe_usb_xfer(u->h, u->ep_out, buf, len, ms);
+}
+
+static int probe_usb_recv(void *aux, uint8_t *data, int size, int ms) {
+    probe_usb_t *u = (probe_usb_t *) aux;
+
+    return probe_usb_xfer(u->h, u->ep_in, data, size, ms);
+}
+
+/* settle_roles' probe of a real interface: claim it alone, ask, and let it go.
+ * aux is the open device, NULL when it couldn't be opened. */
+static settle_t probe_usb_iface(void *aux, const struct libusb_interface_descriptor *id,
+        int kind, const char **role) {
+    libusb_device_handle *h = (libusb_device_handle *) aux;
+    usbserial_port_t port;
+    probe_usb_t u;
+    probe_io_t io = { probe_usb_send, probe_usb_recv, &u };
+    int r, failed;
+
+    memset(&port, 0, sizeof(port));
+
+    if (h == NULL || port_endpoints(&port, id) < 0)
+        return SETTLE_OPEN;
+
+    if (iface_driver(h, id->bInterfaceNumber) == 1)
+        return SETTLE_DRIVER;
+
+    if ((r = libusb_claim_interface(h, id->bInterfaceNumber)) != 0) {
+        if (r == LIBUSB_ERROR_BUSY)
+            return SETTLE_BUSY;
+#ifdef __APPLE__
+        /* As in usbserial_open_ports */
+        if (r == LIBUSB_ERROR_ACCESS)
+            return SETTLE_BUSY;
+#endif
+        return SETTLE_OPEN;
+    }
+
+    if (port.acm)
+        set_line_state(h, id->bInterfaceNumber, USBSERIAL_PROBE_LINE_MS);
+
+    u.h = h;
+    u.ep_in = port.ep_in;
+    u.ep_out = port.ep_out;
+    *role = probe_dialog(&io, kind, &failed);
+
+    libusb_release_interface(h, id->bInterfaceNumber);
+
+    return failed ? SETTLE_OPEN : SETTLE_DONE;
+}
+
+/* Pass a settled device's interfaces to an enumeration's callback; returns how many */
+static int enum_device(const settle_dev_t *d, usbserial_enum_cb_t cb, void *aux) {
+    int f, found = 0;
+
+    for (f = 0; f < d->cd->bNumInterfaces && f < USBSERIAL_MAX_IFACES; f++) {
+        const settled_t *st = &d->st[f];
+        const struct libusb_interface_descriptor *id;
+        usbserial_portinfo_t info;
+
+        if (st->role == NULL && (st->state == SETTLE_NONE || st->state == SETTLE_DONE))
+            continue;
+
+        id = &d->cd->interface[f].altsetting[0];
+
+        memset(&info, 0, sizeof(info));
+        info.vid = d->key.vid;
+        info.pid = d->key.pid;
+        info.bus = d->key.bus;
+        info.addr = d->key.addr;
+        info.model = d->model->name;
+        info.ifnum = id->bInterfaceNumber;
+        info.role = st->role;
+        info.cls = id->bInterfaceClass;
+        info.sub = id->bInterfaceSubClass;
+        info.prot = id->bInterfaceProtocol;
+        info.driver = iface_driver((libusb_device_handle *) d->aux, id->bInterfaceNumber);
+        info.busy = st->state == SETTLE_BUSY;
+        /* A host driver's interface won't be probed next time either */
+        info.late = st->state == SETTLE_LATE && info.driver != 1;
+        info.maybe_diag = st->role == NULL && st->kind == PROBE_DIAG_AT;
+
+        if (cb != NULL)
+            cb(&info, aux);
+        found++;
+    }
+
+    return found;
+}
+
+int usbserial_enum(usbserial_probe_cb_t probe, usbserial_enum_cb_t cb, void *aux) {
     libusb_context *ctx = NULL;
     libusb_device **list = NULL;
+    settle_dev_t *devs = NULL;
+    size_t ndevs = 0, k;
     ssize_t n, i;
     int found = 0;
+    uint64_t until = mono_ms() + USBSERIAL_PROBE_ENUM_MS;
 
     if (libusb_init(&ctx) != 0)
         return -1;
@@ -326,62 +897,48 @@ int usbserial_enum(usbserial_enum_cb_t cb, void *aux) {
         return -1;
     }
 
+    if ((devs = (settle_dev_t *) calloc((size_t) n + 1, sizeof(*devs))) == NULL) {
+        libusb_free_device_list(list, 1);
+        libusb_exit(ctx);
+        return -1;
+    }
+
     for (i = 0; i < n; i++) {
         struct libusb_device_descriptor dd;
-        struct libusb_config_descriptor *cd = NULL;
+        settle_dev_t *d = &devs[ndevs];
         libusb_device_handle *h = NULL;
-        const usbserial_model_t *model;
-        int f;
 
         if (libusb_get_device_descriptor(list[i], &dd) != 0)
             continue;
 
-        if ((model = usbserial_find_model(dd.idVendor, dd.idProduct)) == NULL)
+        if ((d->model = usbserial_find_model(dd.idVendor, dd.idProduct)) == NULL)
             continue;
 
-        if (libusb_get_active_config_descriptor(list[i], &cd) != 0)
+        if (libusb_get_active_config_descriptor(list[i], &d->cd) != 0)
             continue;
 
-        /* Only to ask about host drivers; opening doesn't disturb them */
+        /* To ask about host drivers, and to probe; opening doesn't disturb them */
         if (libusb_open(list[i], &h) != 0)
             h = NULL;
 
-        for (f = 0; f < cd->bNumInterfaces; f++) {
-            const struct libusb_interface_descriptor *id;
-            usbserial_portinfo_t info;
-            const char *role;
-
-            if (cd->interface[f].num_altsetting < 1)
-                continue;
-
-            id = &cd->interface[f].altsetting[0];
-
-            if ((role = model_role(model, id)) == NULL)
-                continue;
-
-            memset(&info, 0, sizeof(info));
-            info.vid = dd.idVendor;
-            info.pid = dd.idProduct;
-            info.bus = libusb_get_bus_number(list[i]);
-            info.addr = libusb_get_device_address(list[i]);
-            info.model = model->name;
-            info.ifnum = id->bInterfaceNumber;
-            info.role = role;
-            info.cls = id->bInterfaceClass;
-            info.sub = id->bInterfaceSubClass;
-            info.prot = id->bInterfaceProtocol;
-            info.driver = iface_driver(h, id->bInterfaceNumber);
-
-            if (cb != NULL)
-                cb(&info, aux);
-            found++;
-        }
-
-        if (h != NULL)
-            libusb_close(h);
-        libusb_free_config_descriptor(cd);
+        d->key = device_key(list[i], &dd);
+        d->aux = h;
+        d->ask = probe != NULL && probe(d->key.bus, d->key.addr, aux) ?
+            probe_usb_iface : NULL;
+        ndevs++;
     }
 
+    settle_roles(devs, ndevs, until, USBSERIAL_PROBE_BUSY_MS);
+
+    for (k = 0; k < ndevs; k++) {
+        found += enum_device(&devs[k], cb, aux);
+
+        if (devs[k].aux != NULL)
+            libusb_close((libusb_device_handle *) devs[k].aux);
+        libusb_free_config_descriptor(devs[k].cd);
+    }
+
+    free(devs);
     libusb_free_device_list(list, 1);
     libusb_exit(ctx);
 
@@ -427,6 +984,14 @@ static int port_endpoints(usbserial_port_t *port,
     }
 
     return 0;
+}
+
+/* Raise DTR / RTS as a host serial driver does on open; some firmware won't answer
+ * on the AT ports until it sees DTR */
+static int set_line_state(libusb_device_handle *h, uint8_t ifnum, unsigned int ms) {
+    return libusb_control_transfer(h,
+            LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
+            CDC_SET_CONTROL_LINE_STATE, CDC_LINE_DTR | CDC_LINE_RTS, ifnum, NULL, 0, ms);
 }
 
 static int errno_of(int r) {
@@ -510,8 +1075,9 @@ usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int a
     libusb_device **list = NULL;
     libusb_device *match = NULL;
     struct libusb_config_descriptor *cd = NULL;
+    settle_dev_t sd;
     ssize_t n, i;
-    int r, f, x;
+    int r, f, x, busy = 0, driver = 0;
 
     if ((dev = (usbserial_dev_t *) calloc(1, sizeof(*dev))) == NULL) {
         snprintf(err, errlen, "out of memory");
@@ -520,6 +1086,7 @@ usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int a
     }
 
     pthread_mutex_init(&dev->lock, NULL);
+    memset(&sd, 0, sizeof(sd));
 
     if ((r = libusb_init(&dev->ctx)) != 0) {
         snprintf(err, errlen, "libusb init failed: %s", libusb_strerror(r));
@@ -536,28 +1103,35 @@ usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int a
         return NULL;
     }
 
-    for (i = 0; i < n && match == NULL; i++) {
+    /* Twice over the list: a device with a port already known is taken ahead of one
+     * that would have to be probed to tell */
+    for (i = 0; i < 2 * n && match == NULL; i++) {
+        libusb_device *d = list[i % n];
         struct libusb_device_descriptor dd;
         const usbserial_model_t *model;
+        int probes;
 
-        if (libusb_get_device_descriptor(list[i], &dd) != 0)
+        if (libusb_get_device_descriptor(d, &dd) != 0)
             continue;
 
         if (vid != 0 && (dd.idVendor != vid || dd.idProduct != pid))
             continue;
 
-        if (bus >= 0 && libusb_get_bus_number(list[i]) != bus)
+        if (bus >= 0 && libusb_get_bus_number(d) != bus)
             continue;
 
-        if (addr >= 0 && libusb_get_device_address(list[i]) != addr)
+        if (addr >= 0 && libusb_get_device_address(d) != addr)
             continue;
 
-        if ((model = usbserial_find_model(dd.idVendor, dd.idProduct)) == NULL ||
-                device_roles(list[i], model) == 0)
+        if ((model = usbserial_find_model(dd.idVendor, dd.idProduct)) == NULL)
+            continue;
+
+        if (device_roles(d, model, &probes) == 0 && (i < n || probes == 0))
             continue;
 
         dev->model = model;
-        match = list[i];
+        match = d;
+        sd.key = device_key(match, &dd);
     }
 
     if (match == NULL) {
@@ -582,34 +1156,41 @@ usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int a
         return NULL;
     }
 
+    /* Before the drivers are set to detach, since an interface with one isn't probed.
+     * A caller naming its interfaces has its own retry for a busy one. */
+    sd.cd = cd;
+    sd.model = dev->model;
+    sd.ifmask = ifmask;
+    sd.ask = probe_usb_iface;
+    sd.aux = dev->handle;
+    settle_open(&sd, ifmask != 0 ? 0 : USBSERIAL_PROBE_BUSY_MS);
+
     /* On Linux the option driver owns these interfaces; take them back from it while
      * we hold them */
     if (flags & USBSERIAL_DETACH)
         libusb_set_auto_detach_kernel_driver(dev->handle, 1);
 
-    for (f = 0; f < cd->bNumInterfaces && dev->num_ports < USBSERIAL_MAX_PORTS; f++) {
+    for (f = 0; f < cd->bNumInterfaces && f < USBSERIAL_MAX_IFACES &&
+            dev->num_ports < USBSERIAL_MAX_PORTS; f++) {
         const struct libusb_interface_descriptor *id;
         usbserial_port_t *port;
-        const char *role;
 
-        if (cd->interface[f].num_altsetting < 1)
+        if (sd.st[f].state == SETTLE_BUSY)
+            busy = 1;
+        if (sd.st[f].state == SETTLE_DRIVER)
+            driver = 1;
+
+        if (sd.st[f].role == NULL)
             continue;
 
         id = &cd->interface[f].altsetting[0];
-
-        if ((role = model_role(dev->model, id)) == NULL)
-            continue;
-
-        if (ifmask != 0 && (id->bInterfaceNumber >= 32 ||
-                    !(ifmask & (1u << id->bInterfaceNumber))))
-            continue;
 
         port = &dev->ports[dev->num_ports];
         memset(port, 0, sizeof(*port));
         port->dev = dev;
         port->ifnum = id->bInterfaceNumber;
-        port->role = role;
-        port->one_frame = strcmp(role, "diag") == 0;
+        port->role = sd.st[f].role;
+        port->one_frame = strcmp(port->role, "diag") == 0;
 
         if (port_endpoints(port, id) < 0)
             continue;
@@ -620,10 +1201,12 @@ usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int a
     libusb_free_config_descriptor(cd);
 
     if (dev->num_ports == 0) {
-        snprintf(err, errlen, "%s has none of its expected serial interfaces",
-                dev->model->name);
+        snprintf(err, errlen, busy ? "%s has serial interfaces in use by another program" :
+                driver ? "%s has serial interfaces with a host driver, which only a "
+                "probe without it can tell apart" :
+                "%s has none of its expected serial interfaces", dev->model->name);
         free_dev(dev);
-        errno = ENODEV;
+        errno = busy ? EAGAIN : driver ? ENOTSUP : ENODEV;
         return NULL;
     }
 
@@ -962,12 +1545,7 @@ int usbserial_start(usbserial_dev_t *dev, usbserial_rx_cb_t rx_cb,
         if (!port->acm)
             continue;
 
-        /* Raise DTR / RTS as a host serial driver does on open; some firmware won't
-         * answer on the AT ports until it sees DTR */
-        r = libusb_control_transfer(dev->handle,
-                LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
-                CDC_SET_CONTROL_LINE_STATE, CDC_LINE_DTR | CDC_LINE_RTS, port->ifnum,
-                NULL, 0, 1000);
+        r = set_line_state(dev->handle, port->ifnum, 1000);
 
         if (r < 0 && r != LIBUSB_ERROR_PIPE) {
             snprintf(err, errlen, "could not set the line state on interface %u: %s",
@@ -1204,7 +1782,7 @@ static void check_roles(void) {
             "at");
     check_role("RC400L if07 (QMI) has no role, though ff/ff/ff like its DIAG", 0x05c6,
             0xf622, 7, 0xff, 0xff, 0xff, NULL);
-    check_role("another 05c6 product still gets no role for ff/ff/ff", 0x05c6, 0x9999, 2,
+    check_role("another 05c6 product still gets no role from ff/ff/ff alone", 0x05c6, 0x9999, 2,
             0xff, 0xff, 0xff, NULL);
 
     /* An unlisted model of an admitted vendor: roles from the descriptor triple */
@@ -1215,7 +1793,7 @@ static void check_roles(void) {
     check_role("FX3100 if02 ff/ff/40 is at", 0x1410, 0xb023, 2, 0xff, 0xff, 0x40, "at");
     check_role("FX3100 if03 ff/ff/30 is diag", 0x1410, 0xb023, 3, 0xff, 0xff, 0x30, "diag");
 
-    /* Ambiguous triples are never guessed */
+    /* Ambiguous triples are never guessed; that takes a probe */
     check_role("unlisted Telit ff/ff/ff gets no role", 0x1bc7, 0x9999, 0, 0xff, 0xff, 0xff,
             NULL);
     check_role("unlisted Quectel ff/00/00 gets no role", 0x2c7c, 0x0122, 2, 0xff, 0x00,
@@ -1294,6 +1872,866 @@ static void check_roles(void) {
     }
 }
 
+static void check(int cond, const char *what) {
+    if (cond) {
+        printf("ok: %s\n", what);
+    } else {
+        fprintf(stderr, "FAIL: %s\n", what);
+        fail = 1;
+    }
+}
+
+/* One interface of a fixture: its class, whether it has a bulk pair, the size of its
+ * interrupt endpoint (0 for none), and whether it has CDC descriptors */
+typedef struct {
+    uint8_t cls, sub, prot;
+    int bulk;
+    int intr;
+    int acm;
+    int want;
+} fake_if_t;
+
+#define FAKE_IFS 10
+
+typedef struct {
+    struct libusb_config_descriptor cd;
+    struct libusb_interface ifs[FAKE_IFS];
+    struct libusb_interface_descriptor alt[FAKE_IFS];
+    struct libusb_endpoint_descriptor ep[FAKE_IFS][3];
+} fake_cfg_t;
+
+static void fake_cfg(fake_cfg_t *c, const fake_if_t *f, int n) {
+    static const unsigned char cdc[] = { 0x05, 0x24, 0x00, 0x10, 0x01 };
+    int k;
+
+    memset(c, 0, sizeof(*c));
+    c->cd.bNumInterfaces = (uint8_t) n;
+    c->cd.interface = c->ifs;
+
+    for (k = 0; k < n; k++) {
+        struct libusb_interface_descriptor *id = &c->alt[k];
+        int e = 0;
+
+        id->bInterfaceNumber = (uint8_t) k;
+        id->bInterfaceClass = f[k].cls;
+        id->bInterfaceSubClass = f[k].sub;
+        id->bInterfaceProtocol = f[k].prot;
+
+        if (f[k].intr) {
+            c->ep[k][e].bEndpointAddress = (uint8_t) (0x81 + e);
+            c->ep[k][e].bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT;
+            c->ep[k][e++].wMaxPacketSize = (uint16_t) f[k].intr;
+        }
+        if (f[k].bulk) {
+            c->ep[k][e].bEndpointAddress = (uint8_t) (0x81 + e);
+            c->ep[k][e].bmAttributes = LIBUSB_TRANSFER_TYPE_BULK;
+            c->ep[k][e++].wMaxPacketSize = 512;
+            c->ep[k][e].bEndpointAddress = 0x01;
+            c->ep[k][e].bmAttributes = LIBUSB_TRANSFER_TYPE_BULK;
+            c->ep[k][e++].wMaxPacketSize = 512;
+        }
+        id->endpoint = c->ep[k];
+        id->bNumEndpoints = (uint8_t) e;
+
+        if (f[k].acm) {
+            id->extra = cdc;
+            id->extra_length = sizeof(cdc);
+        }
+
+        c->ifs[k].altsetting = id;
+        c->ifs[k].num_altsetting = 1;
+    }
+}
+
+/* Orbic RC400L: RNDIS, DIAG, three AT, ADB, QMI */
+static const fake_if_t rc400l_ifs[] = {
+    { 0xe0, 0x01, 0x03, 0, 8, 0, PROBE_NONE },
+    { 0x0a, 0x00, 0x00, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+    { 0xff, 0x00, 0x00, 1, 10, 1, PROBE_AT },
+    { 0xff, 0x00, 0x00, 1, 10, 1, PROBE_AT },
+    { 0xff, 0x00, 0x00, 1, 10, 1, PROBE_AT },
+    { 0xff, 0x42, 0x01, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 8, 0, PROBE_NONE },
+};
+
+/* BandLuxe C505: AT with a 64 byte interrupt endpoint, DIAG, and AT with none */
+static const fake_if_t c505_ifs[] = {
+    { 0xff, 0xff, 0xff, 1, 64, 0, PROBE_AT },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+};
+
+/* What the rules leave alone, and one they don't */
+static const fake_if_t odd_ifs[] = {
+    { 0xff, 0xff, 0x30, 1, 0, 0, PROBE_NONE },      /* diag from its class */
+    { 0xff, 0x00, 0x40, 1, 10, 0, PROBE_NONE },     /* nmea from its class */
+    { 0xff, 0xff, 0xff, 0, 0, 0, PROBE_NONE },      /* no bulk pair */
+    { 0x03, 0x01, 0x01, 1, 0, 0, PROBE_NONE },      /* not a vendor class */
+    { 0xff, 0xff, 0x50, 1, 0, 0, PROBE_NONE },      /* a protocol never measured */
+    { 0xff, 0x00, 0x00, 1, 8, 0, PROBE_AT },        /* the 8 byte rule is ff/ff/ff's */
+    { 0x02, 0xff, 0xff, 1, 0, 0, PROBE_NONE },
+};
+
+/* A Bluetooth adapter: HCI, its isochronous half, a vendor interface shaped like a DIAG
+ * port, and firmware upgrade */
+static const fake_if_t bluetooth_ifs[] = {
+    { 0xe0, 0x01, 0x01, 1, 16, 0, PROBE_NONE },
+    { 0xe0, 0x01, 0x01, 0, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_NONE },
+    { 0xfe, 0x01, 0x01, 0, 0, 0, PROBE_NONE },
+};
+
+/* One whose HCI interfaces have a vendor's class */
+static const fake_if_t vendor_bluetooth_ifs[] = {
+    { 0xff, 0x01, 0x01, 1, 16, 0, PROBE_NONE },
+    { 0xff, 0x01, 0x01, 0, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_NONE },
+};
+
+/* A Bluetooth adapter with everything that says modem as well */
+static const fake_if_t odd_bluetooth_ifs[] = {
+    { 0xff, 0xff, 0x30, 1, 0, 0, PROBE_NONE },
+    { 0x02, 0x0e, 0x00, 0, 64, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 1, 10, 1, PROBE_NONE },
+    { 0xe0, 0x01, 0x01, 1, 16, 0, PROBE_NONE },
+};
+
+/* What says a Dell or Foxconn device is a modem, each on its own */
+static const fake_if_t role_ifs[] = {
+    { 0xff, 0xff, 0x30, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_AT },
+};
+static const fake_if_t mbim_ifs[] = {
+    { 0x02, 0x0e, 0x00, 0, 64, 0, PROBE_NONE },
+    { 0x0a, 0x00, 0x02, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+};
+static const fake_if_t qmi_ifs[] = {
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+    { 0xff, 0xff, 0xff, 1, 8, 0, PROBE_NONE },
+};
+static const fake_if_t cdc_port_ifs[] = {
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+    { 0xff, 0x00, 0x00, 1, 10, 1, PROBE_AT },
+};
+
+/* And what doesn't: a 64 byte interrupt endpoint, an 8 byte one on some other vendor
+ * interface, CDC descriptors on one that is no serial port */
+static const fake_if_t no_modem_ifs[] = {
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 1, 8, 0, PROBE_NONE },
+    { 0xff, 0xff, 0x10, 1, 8, 0, PROBE_NONE },
+    { 0xff, 0x42, 0xff, 1, 8, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 64, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 0, 10, 1, PROBE_NONE },
+    { 0x03, 0x01, 0x01, 1, 8, 1, PROBE_NONE },
+};
+
+#define NIFS(x) ((int) (sizeof(x) / sizeof((x)[0])))
+
+static void check_kinds(const char *what, const usbserial_model_t *model,
+        const fake_if_t *f, int n, int none) {
+    fake_cfg_t c;
+    int k, bad = 0;
+
+    fake_cfg(&c, f, n);
+
+    for (k = 0; k < n; k++) {
+        int want = none ? PROBE_NONE : f[k].want;
+        int got = probe_kind(&c.cd, model, &c.alt[k]);
+
+        if (got != want) {
+            fprintf(stderr, "FAIL: %s: if%02d probe %d, want %d\n", what, k, got, want);
+            fail = bad = 1;
+        }
+    }
+
+    if (!bad)
+        printf("ok: %s\n", what);
+}
+
+/* A DIAG frame around a payload: escaped, with its CRC and closing flag */
+static size_t diag_frame(uint8_t *out, const char *payload, size_t len) {
+    uint8_t raw[64];
+    uint16_t crc = 0xffff;
+    size_t i, n = 0;
+    int b;
+
+    memcpy(raw, payload, len);
+    for (i = 0; i < len; i++) {
+        for (b = 0; b < 8; b++) {
+            int bit = (crc ^ (raw[i] >> b)) & 1;
+            crc = (uint16_t) ((crc >> 1) ^ (bit ? 0x8408 : 0));
+        }
+    }
+    raw[len] = (uint8_t) (~crc & 0xff);
+    raw[len + 1] = (uint8_t) ((~crc >> 8) & 0xff);
+
+    for (i = 0; i < len + 2; i++) {
+        if (raw[i] == 0x7e || raw[i] == 0x7d) {
+            out[n++] = 0x7d;
+            out[n++] = raw[i] ^ 0x20;
+        } else {
+            out[n++] = raw[i];
+        }
+    }
+    out[n++] = 0x7e;
+
+    return n;
+}
+
+#define IS_DIAG(s)  reply_is_diag((const uint8_t *) (s), sizeof(s) - 1)
+#define IS_AT(s)    reply_is_at((const uint8_t *) (s), sizeof(s) - 1)
+
+static void check_replies(void) {
+    uint8_t buf[256];
+    size_t n;
+
+    /* CRC-16/X-25 of "123456789" is 0x906e */
+    check(IS_DIAG("123456789\x6e\x90\x7e"), "a frame with a good CRC is diag");
+    check(!IS_DIAG("123456789\x6e\x91\x7e"), "a frame with a bad CRC isn't");
+    check(!IS_DIAG("123456789\x6e\x90"), "a frame with no closing flag isn't");
+    check(!IS_DIAG("123456789\x6e\x7e"), "a frame cut short isn't");
+    check(IS_DIAG("\x7e" "123456789\x6e\x90\x7e"), "a leading flag doesn't hide a frame");
+    check(IS_DIAG("tail of another\x7e" "123456789\x6e\x90\x7e"),
+            "nor does the tail of an older frame");
+    check(!IS_DIAG("\x00\x78\xf0\x7e"), "an echo of the request isn't diag");
+    check(!IS_DIAG("\x00\x78\xf0\x7e\x7e\x00\x78\xf0\x7e"), "nor is one of both requests");
+    check(!IS_DIAG("\x00\x00\x7e"), "nor is a frame with nothing in it");
+    check(!IS_DIAG("\x7e\x7e\x7e\x7e"), "nor are flags alone");
+    check(!IS_DIAG("$GPGGA,,,,,,0,,,,,,,,*66\r\n~$GPRMC,,V,,,,,,,,,,N*53\r\n~"),
+            "nor is NMEA text");
+    check(!IS_DIAG("AT\r\r\nOK\r\n"), "nor is an AT reply");
+    n = diag_frame(buf, "\x13\x00", 2);
+    check(reply_is_diag(buf, n), "a refusal of the request (0x13) is diag");
+    n = diag_frame(buf, "\x00}~build", 8);
+    check(n == 14 && reply_is_diag(buf, n), "a frame with escapes, one in its CRC, is read");
+    /* The flag, unescaped, would complete the CRC (0x5eda) */
+    check(!IS_DIAG("\x00\x63\xda\x7d\x7e"), "a frame ending inside an escape isn't diag");
+
+    check(IS_AT("\r\nOK\r\n"), "OK on a line is at");
+    check(IS_AT("AT\r\r\nOK\r\n"), "and after the echo of the command");
+    check(IS_AT("AT\rOK\r"), "and with bare CRs");
+    check(IS_AT("\r\nERROR\r\n"), "ERROR on a line is at");
+    check(IS_AT("$GPRMC,,V,,,,,,,,,,N*53\r\nOK\r\n"), "OK after other text is at");
+    check(!IS_AT("AT\r"), "an echo of the command isn't at");
+    check(!IS_AT("\r\nOK"), "nor is OK before its line has ended");
+    check(!IS_AT("\r\nO"), "nor is half of it");
+    check(!IS_AT("OK\r\n"), "nor is OK whose line's start wasn't seen");
+    check(!IS_AT("\r\nBROKEN\r\nOKAY\r\nNOT OK\r\nOK.\r\n"), "nor is OK inside a word or line");
+    check(!IS_AT("\r\nERRORS\r\n+CME ERROR: 3\r\n"), "nor is ERROR inside a line");
+    check(!IS_AT("$GPTXT,01,01,02,ANTSTATUS=OK*3B\r\n$GPGGA,,,,,,0,,,,,,,,*66\r\n"),
+            "nor is NMEA text with an OK in it");
+    check(!IS_AT("\r\n\r\n\r\n"), "nor are empty lines");
+    check(!reply_is_at(NULL, 0) && !reply_is_diag(NULL, 0), "nothing is neither");
+}
+
+/* A modem for probe_dialog: what it does with each write, and a log of them, a '|'
+ * after each transfer */
+typedef struct {
+    enum { F_SILENT, F_DIAG, F_DIAG_FLAG, F_DIAG_LATE, F_AT, F_AT_ERROR, F_AT_SECOND,
+        F_AT_SPLIT, F_OK_EARLY, F_ECHO, F_NMEA, F_BAD_CRC, F_FLOOD, F_STALLED, F_GONE,
+        F_GONE_LATER } is;
+    char log[256];
+    size_t log_n;
+    int sends;
+    int recvs;
+    int flagged;
+    long given;         /* time offered to all the reads */
+    int max_send;
+    uint8_t out[64];
+    size_t out_n;
+} fake_modem_t;
+
+static void fake_reply(fake_modem_t *m, const void *data, size_t len) {
+    memcpy(m->out + m->out_n, data, len);
+    m->out_n += len;
+}
+
+static int fake_send(void *aux, const uint8_t *data, int len, int ms) {
+    fake_modem_t *m = (fake_modem_t *) aux;
+    int is_at = len == 3 && memcmp(data, "AT\r", 3) == 0;
+    int is_verno = len == 4 && memcmp(data, "\x00\x78\xf0\x7e", 4) == 0;
+    int k;
+
+    if (ms <= 0 || m->log_n + (size_t) len * 2 + 2 > sizeof(m->log) ||
+            m->out_n + 32 > sizeof(m->out)) {
+        fprintf(stderr, "FAIL: a write with no time limit, or too many of them\n");
+        fail = 1;
+        return PROBE_IO_FAILED;
+    }
+
+    m->sends++;
+    if (ms > m->max_send)
+        m->max_send = ms;
+    for (k = 0; k < len; k++)
+        m->log_n += (size_t) snprintf(m->log + m->log_n, 3, "%02x", data[k]);
+    m->log[m->log_n++] = '|';
+    m->log[m->log_n] = 0;
+
+    if (len == 1 && data[0] == 0x7e)
+        m->flagged = 1;
+
+    switch (m->is) {
+        case F_DIAG:
+        case F_DIAG_FLAG:
+            if (is_verno && (m->is == F_DIAG || m->flagged))
+                m->out_n += diag_frame(m->out + m->out_n, "\x00Jan 01 2000", 12);
+            break;
+        case F_DIAG_LATE:
+            /* The reply to the second request, only once AT has been asked */
+            if (is_at && m->sends == 4)
+                m->out_n += diag_frame(m->out + m->out_n, "\x00Jan 01 2000", 12);
+            break;
+        case F_BAD_CRC:
+            if (is_verno) {
+                m->out_n += diag_frame(m->out + m->out_n, "\x00Jan 01 2000", 12);
+                m->out[m->out_n - 2] ^= 0x01;
+            }
+            break;
+        case F_AT:
+            if (is_at)
+                fake_reply(m, "AT\r\r\nOK\r\n", 9);
+            break;
+        case F_AT_ERROR:
+            if (is_at)
+                fake_reply(m, "\r\nERROR\r\n", 9);
+            break;
+        case F_AT_SECOND:
+            if (is_at && strstr(m->log, "41540d|41540d|") != NULL)
+                fake_reply(m, "\r\nOK\r\n", 6);
+            break;
+        case F_AT_SPLIT:
+            /* half of the answer to each request */
+            if (is_at)
+                fake_reply(m, strstr(m->log, "41540d|41540d|") ? "K\r\n" : "\r\nO", 3);
+            break;
+        case F_OK_EARLY:
+            if (is_verno)
+                fake_reply(m, "\r\nOK\r\n", 6);
+            break;
+        case F_ECHO:
+            fake_reply(m, data, (size_t) len);
+            break;
+        case F_STALLED:
+            return PROBE_IO_QUIET;
+        case F_GONE:
+            return PROBE_IO_FAILED;
+        default:
+            break;
+    }
+
+    return len;
+}
+
+static int fake_recv(void *aux, uint8_t *data, int size, int ms) {
+    fake_modem_t *m = (fake_modem_t *) aux;
+    static const char nmea[] = "$GPTXT,01,01,02,ANTSTATUS=OK*3B\r\n";
+    int n;
+
+    if (ms <= 0 || size < 4096) {
+        fprintf(stderr, "FAIL: a read with no time limit, or a short buffer\n");
+        fail = 1;
+        return PROBE_IO_FAILED;
+    }
+
+    m->recvs++;
+
+    if (m->is == F_GONE_LATER)
+        return PROBE_IO_FAILED;
+
+    if (m->is == F_NMEA) {
+        usleep(1000);
+        memcpy(data, nmea, sizeof(nmea) - 1);
+        return (int) sizeof(nmea) - 1;
+    }
+
+    /* Old log data ahead of the reply, more than the buffer holds */
+    if (m->is == F_FLOOD && m->recvs <= 6) {
+        memset(data, 0x55, (size_t) size);
+        return size;
+    }
+    if (m->is == F_FLOOD && m->recvs == 7) {
+        m->out[0] = 0x7e;
+        m->out_n = 1 + diag_frame(m->out + 1, "\x00Jan 01 2000", 12);
+        /* in two reads */
+        memcpy(data, m->out, 6);
+        m->out_n -= 6;
+        memmove(m->out, m->out + 6, m->out_n);
+        return 6;
+    }
+
+    if (m->out_n == 0) {
+        m->given += ms;
+        return PROBE_IO_QUIET;
+    }
+
+    n = (int) m->out_n;
+    memcpy(data, m->out, m->out_n);
+    m->out_n = 0;
+    return n;
+}
+
+#define SENT_VERNO  "0078f07e|"
+#define SENT_FLAG   "7e|"
+#define SENT_AT     "41540d|"
+
+/* log is every transfer the probe may write */
+static void check_dialog(const char *what, int is, int kind, const char *want,
+        int want_failed, const char *log) {
+    fake_modem_t m;
+    probe_io_t io = { fake_send, fake_recv, &m };
+    const char *got;
+    int failed = -1;
+
+    memset(&m, 0, sizeof(m));
+    m.is = is;
+    got = probe_dialog(&io, kind, &failed);
+
+    if ((got == NULL) != (want == NULL) || (got != NULL && strcmp(got, want) != 0) ||
+            failed != want_failed || strcmp(m.log, log) != 0) {
+        fprintf(stderr, "FAIL: %s: role %s (want %s), failed %d (want %d), wrote %s "
+                "(want %s)\n", what, got ? got : "(none)", want ? want : "(none)", failed,
+                want_failed, m.log, log);
+        fail = 1;
+        return;
+    }
+
+    printf("ok: %s\n", what);
+}
+
+static void check_dialogs(void) {
+    fake_modem_t m;
+    probe_io_t io = { fake_send, fake_recv, &m };
+    fake_cfg_t c;
+    int failed;
+
+    check_dialog("a DIAG port answers the first request", F_DIAG, PROBE_DIAG_AT, "diag", 0,
+            SENT_VERNO);
+    check_dialog("a DIAG port that needs a resync gets the flag in its own transfer",
+            F_DIAG_FLAG, PROBE_DIAG_AT, "diag", 0, SENT_VERNO SENT_FLAG SENT_VERNO);
+    check_dialog("a DIAG reply that comes while AT is asked still counts", F_DIAG_LATE,
+            PROBE_DIAG_AT, "diag", 0, SENT_VERNO SENT_FLAG SENT_VERNO SENT_AT);
+    check_dialog("a DIAG reply behind a flood of old data is found", F_FLOOD, PROBE_DIAG_AT,
+            "diag", 0, SENT_VERNO);
+    check_dialog("an AT port with no interrupt endpoint is found after DIAG is asked", F_AT,
+            PROBE_DIAG_AT, "at", 0, SENT_VERNO SENT_FLAG SENT_VERNO SENT_AT);
+    check_dialog("an AT port is asked for AT alone", F_AT, PROBE_AT, "at", 0, SENT_AT);
+    check_dialog("an AT port may answer ERROR", F_AT_ERROR, PROBE_AT, "at", 0, SENT_AT);
+    check_dialog("an AT port that lost the first write answers the second", F_AT_SECOND,
+            PROBE_AT, "at", 0, SENT_AT SENT_AT);
+    check_dialog("an answer split over two reads is put together", F_AT_SPLIT, PROBE_AT,
+            "at", 0, SENT_AT SENT_AT);
+    check_dialog("an OK that came before AT was asked doesn't count", F_OK_EARLY,
+            PROBE_DIAG_AT, NULL, 0, SENT_VERNO SENT_FLAG SENT_VERNO SENT_AT SENT_AT);
+    check_dialog("a silent port has no role", F_SILENT, PROBE_DIAG_AT, NULL, 0,
+            SENT_VERNO SENT_FLAG SENT_VERNO SENT_AT SENT_AT);
+    check_dialog("a port that takes no writes has no role", F_STALLED, PROBE_DIAG_AT, NULL,
+            0, SENT_VERNO SENT_FLAG SENT_VERNO SENT_AT SENT_AT);
+    check_dialog("a port that echoes has no role", F_ECHO, PROBE_DIAG_AT, NULL, 0,
+            SENT_VERNO SENT_FLAG SENT_VERNO SENT_AT SENT_AT);
+    check_dialog("a port that answers with bad CRCs has no role", F_BAD_CRC, PROBE_DIAG_AT,
+            NULL, 0, SENT_VERNO SENT_FLAG SENT_VERNO SENT_AT SENT_AT);
+    check_dialog("a port that never stops sending NMEA has no role", F_NMEA, PROBE_AT, NULL,
+            0, SENT_AT SENT_AT);
+    check_dialog("a modem that goes away on a write isn't silent", F_GONE, PROBE_DIAG_AT,
+            NULL, 1, SENT_VERNO);
+    check_dialog("a modem that goes away on a read isn't silent", F_GONE_LATER, PROBE_AT,
+            NULL, 1, SENT_AT);
+
+    /* The time a silent interface can take */
+    fake_cfg(&c, rc400l_ifs, NIFS(rc400l_ifs));
+    check(probe_worst_ms(&c.alt[2], PROBE_DIAG_AT) == 1000 &&
+            probe_worst_ms(&c.alt[3], PROBE_AT) == 800, "the worst case is 1 s for DIAG and "
+            "AT, and 0.8 s for AT with a line state request");
+    memset(&m, 0, sizeof(m));
+    probe_dialog(&io, PROBE_DIAG_AT, &failed);
+    check(m.given > 0 && m.given <= 1000 && m.max_send <= USBSERIAL_PROBE_AT_MS,
+            "a silent port is waited on no longer than that");
+}
+
+/* A device for settle_roles: what each interface is, and how often it was asked */
+typedef struct {
+    settle_t state[FAKE_IFS];
+    const char *role[FAKE_IFS];
+    int busy_for[FAKE_IFS];     /* this many tries find it busy */
+    int asked[FAKE_IFS];
+    int total;
+    int slow_ms;                /* what a probe takes */
+} fake_dev_t;
+
+static settle_t fake_ask(void *aux, const struct libusb_interface_descriptor *id, int kind,
+        const char **role) {
+    fake_dev_t *d = (fake_dev_t *) aux;
+    int n = id->bInterfaceNumber;
+
+    (void) kind;
+    d->asked[n]++;
+    d->total++;
+    if (d->slow_ms)
+        usleep((useconds_t) d->slow_ms * 1000);
+
+    if (d->busy_for[n] > 0) {
+        d->busy_for[n]--;
+        return SETTLE_BUSY;
+    }
+
+    if (d->state[n] == SETTLE_DONE)
+        *role = d->role[n];
+    return d->state[n];
+}
+
+static int role_is(const settled_t *st, const char *want) {
+    return want == NULL ? st->role == NULL : st->role != NULL && strcmp(st->role, want) == 0;
+}
+
+static void settle_one(const probe_key_t *key, fake_cfg_t *c, const usbserial_model_t *model,
+        uint32_t ifmask, int ms, int wait_ms, probe_try_t ask, fake_dev_t *d, settled_t *st) {
+    settle_dev_t sd;
+
+    memset(&sd, 0, sizeof(sd));
+    sd.key = *key;
+    sd.cd = &c->cd;
+    sd.model = model;
+    sd.ifmask = ifmask;
+    sd.ask = ask;
+    sd.aux = d;
+    settle_roles(&sd, 1, mono_ms() + (uint64_t) ms, wait_ms);
+    memcpy(st, sd.st, sizeof(sd.st));
+}
+
+static void check_settle(void) {
+    const usbserial_model_t *qc = usbserial_find_model(0x05c6, 0x9999);
+    probe_key_t key = { 1, 10, 0x05c6, 0x9999 };
+    settled_t st[USBSERIAL_MAX_IFACES];
+    fake_cfg_t c;
+    fake_dev_t d;
+    int k;
+
+#define SETTLE(mask, ms, wait, ask) \
+    settle_one(&key, &c, qc, mask, ms, wait, ask, &d, st)
+
+    fake_cfg(&c, rc400l_ifs, NIFS(rc400l_ifs));
+    memset(&d, 0, sizeof(d));
+    for (k = 2; k < 6; k++)
+        d.state[k] = SETTLE_DONE;
+    d.role[2] = "diag";
+    d.role[3] = d.role[4] = "at";       /* if05 is silent */
+
+    SETTLE(0, 5000, 0, NULL);
+    check(d.total == 0 && st[2].role == NULL && st[2].state == SETTLE_OPEN,
+            "without probing nothing is asked, and the interface is still open");
+
+    SETTLE(1u << 3, 5000, 0, fake_ask);
+    check(d.total == 1 && d.asked[3] == 1 && role_is(&st[3], "at") &&
+            st[2].state == SETTLE_NONE, "opening a named interface asks that one only");
+
+    SETTLE(0, 5000, 0, fake_ask);
+    check(role_is(&st[2], "diag") && role_is(&st[3], "at") && role_is(&st[4], "at") &&
+            role_is(&st[5], NULL) && st[5].state == SETTLE_DONE,
+            "an unlisted modem in the RC400L's layout has diag, at, at and a silent port");
+    check(st[7].role == NULL && st[7].state == SETTLE_NONE && d.asked[7] == 0 &&
+            d.asked[6] == 0 && d.asked[1] == 0 && d.asked[0] == 0,
+            "its QMI, ADB and RNDIS interfaces are never asked");
+    check(d.asked[3] == 1, "the named interface isn't asked again");
+
+    d.total = 0;
+    SETTLE(0, 5000, 0, fake_ask);
+    check(d.total == 0 && role_is(&st[2], "diag") && st[5].state == SETTLE_DONE,
+            "a second enumeration asks nothing, not even the silent port");
+    SETTLE(0, 5000, 0, NULL);
+    check(role_is(&st[2], "diag") && role_is(&st[4], "at"),
+            "listing without probing has what an earlier probe found");
+
+    key.addr = 11;
+    SETTLE(1u << 2, 5000, 0, fake_ask);
+    check(d.total == 1, "the same model at another address is asked for itself");
+    key.addr = 10;
+    key.bus = 2;
+    SETTLE(1u << 2, 5000, 0, fake_ask);
+    check(d.total == 2, "and on another bus");
+    key.bus = 1;
+    key.pid = 0x9998;
+    SETTLE(1u << 2, 5000, 0, fake_ask);
+    check(d.total == 3, "and as another product");
+    key.vid = 0x2c7c;
+    SETTLE(1u << 2, 5000, 0, fake_ask);
+    check(d.total == 4, "or another vendor");
+    key.vid = 0x05c6;
+
+    /* A listed model, whatever its descriptors say */
+    for (k = 0; k < (int) (sizeof(models) / sizeof(models[0])); k++) {
+        probe_key_t mk = { 1, 20, models[k].vid, models[k].pid };
+        d.total = 0;
+        settle_one(&mk, &c, &models[k], 0, 5000, 0, fake_ask, &d, st);
+        if (d.total != 0) {
+            fprintf(stderr, "FAIL: %s was probed\n", models[k].name);
+            fail = 1;
+        }
+    }
+    printf("ok: no listed model is probed\n");
+
+    /* Two helpers at once: the other one is asking the DIAG interface */
+    key.addr = 30;
+    memset(d.asked, 0, sizeof(d.asked));
+    d.busy_for[2] = 1000;
+    SETTLE(0, 5000, 0, fake_ask);
+    check(st[2].state == SETTLE_BUSY && st[2].role == NULL && d.asked[2] == 1 &&
+            role_is(&st[3], "at"), "a busy interface is left open, and the rest are asked");
+    d.busy_for[2] = 2;
+    SETTLE(0, 5000, 2000, fake_ask);
+    check(role_is(&st[2], "diag") && d.asked[2] == 4 && d.asked[3] == 1,
+            "it is tried again until the other program lets go");
+
+    key.addr = 31;
+    d.busy_for[2] = 1000;
+    {
+        uint64_t t0 = mono_ms();
+        SETTLE(0, 5000, 200, fake_ask);
+        check(st[2].state == SETTLE_BUSY && mono_ms() - t0 >= 150 &&
+                mono_ms() - t0 < 2000 && d.busy_for[2] < 999,
+                "a program that keeps it is waited for only so long");
+    }
+    d.busy_for[2] = 0;
+    SETTLE(0, 5000, 0, fake_ask);
+    check(role_is(&st[2], "diag"), "and the next enumeration settles it");
+
+    key.addr = 32;
+    d.state[2] = SETTLE_OPEN;
+    d.state[3] = SETTLE_DRIVER;
+    memset(d.asked, 0, sizeof(d.asked));
+    d.busy_for[4] = 2;
+    SETTLE(0, 5000, 1000, fake_ask);
+    check(st[2].state == SETTLE_OPEN && d.asked[2] == 1 && st[3].state == SETTLE_DRIVER &&
+            d.asked[3] == 1, "one that failed, or has a host driver, is asked once");
+    d.state[2] = d.state[3] = SETTLE_DONE;
+    SETTLE(0, 5000, 0, fake_ask);
+    check(role_is(&st[2], "diag") && role_is(&st[3], "at"),
+            "and neither is remembered as silent");
+
+    /* Interfaces: 1000, 800, 800 and 800 ms at worst */
+    key.addr = 33;
+    memset(d.asked, 0, sizeof(d.asked));
+    SETTLE(0, 900, 0, fake_ask);
+    check(d.asked[2] == 0 && st[2].state == SETTLE_LATE && d.asked[3] == 1,
+            "an interface whose worst case doesn't fit in the time left waits its turn");
+    SETTLE(0, 0, 0, fake_ask);
+    check(d.asked[2] == 0 && st[2].state == SETTLE_LATE && role_is(&st[3], "at"),
+            "with no time left nothing is asked");
+    SETTLE(0, 0, 0, NULL);
+    check(st[2].state == SETTLE_OPEN, "which isn't what an interface nobody wants looks like");
+    d.busy_for[2] = 1000;
+    d.slow_ms = 600;
+    SETTLE(1u << 2, 1500, 1500, fake_ask);
+    check(d.asked[2] == 1 && st[2].state == SETTLE_BUSY,
+            "a busy one with no time for another try is still busy");
+    d.busy_for[2] = d.slow_ms = 0;
+
+    /* Three silent interfaces take 2550 of the device's 3000 ms, and the AT port behind
+     * them may need 800 */
+    {
+        settle_dev_t sd;
+        memset(&sd, 0, sizeof(sd));
+        key.addr = 35;
+        sd.key = key;
+        sd.cd = &c.cd;
+        sd.model = qc;
+        sd.ask = fake_ask;
+        sd.aux = &d;
+        d.role[2] = d.role[3] = d.role[4] = NULL;
+        d.role[5] = "at";
+        d.slow_ms = 850;
+        settle_open(&sd, 0);
+        check(role_is(&sd.st[5], "at"),
+                "opening a device gets to the port behind its silent ones");
+
+        /* Nothing is learned from a busy one, so asking again gets no further */
+        key.addr = 36;
+        sd.key = key;
+        for (k = 2; k < 5; k++)
+            d.busy_for[k] = 1000;
+        d.total = 0;
+        settle_open(&sd, 0);
+        check(d.total == 6 && sd.st[5].state == SETTLE_LATE,
+                "and gives up after a round that got no further");
+        memset(d.busy_for, 0, sizeof(d.busy_for));
+        d.slow_ms = 0;
+    }
+
+    /* C505, in a vendor's unlisted model since its own vendor isn't admitted */
+    key.addr = 34;
+    fake_cfg(&c, c505_ifs, NIFS(c505_ifs));
+    memset(&d, 0, sizeof(d));
+    d.state[0] = d.state[1] = d.state[2] = SETTLE_DONE;
+    d.role[0] = d.role[2] = "at";
+    d.role[1] = "diag";
+    SETTLE(0, 5000, 0, fake_ask);
+    check(role_is(&st[0], "at") && role_is(&st[1], "diag") && role_is(&st[2], "at"),
+            "the C505's layout is at, diag, at");
+    check(config_roles(&c.cd, qc) == 0 && config_probes(&c.cd, qc) == 3,
+            "a device with no role known yet still counts as one that can be served");
+
+    /* The oldest results make room */
+    for (k = 0; k < (int) PROBED_MAX; k++) {
+        probe_key_t mk = { 3, (uint8_t) k, 0x05c6, 0x9999 };
+        probed_put(&mk, 0, "at");
+    }
+    {
+        probe_key_t mk = { 3, 0, 0x05c6, 0x9999 };
+        const char *r = NULL;
+        check(probed_get(&mk, 0, &r) && r != NULL && !probed_get(&key, 0, &r),
+                "a full table of results drops the oldest");
+    }
+#undef SETTLE
+}
+
+#define NDEVS 5
+
+static void fake_enum_cb(const usbserial_portinfo_t *info, void *aux) {
+    ((usbserial_portinfo_t *) aux)[info->ifnum] = *info;
+}
+
+/* Several modems in one enumeration, each with a DIAG and an AT port */
+static void check_settle_many(void) {
+    static const fake_if_t ifs[] = {
+        { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+        { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_AT },
+    };
+    settle_dev_t sd[NDEVS];
+    fake_dev_t d[NDEVS];
+    usbserial_portinfo_t info[2];
+    fake_cfg_t c;
+    uint64_t t0;
+    int k, bad = 0;
+
+    fake_cfg(&c, ifs, 2);
+    memset(sd, 0, sizeof(sd));
+    memset(d, 0, sizeof(d));
+    for (k = 0; k < NDEVS; k++) {
+        probe_key_t key = { 4, (uint8_t) (10 + k), 0x05c6, 0x9999 };
+        sd[k].key = key;
+        sd[k].cd = &c.cd;
+        sd[k].model = usbserial_find_model(0x05c6, 0x9999);
+        sd[k].ask = fake_ask;
+        sd[k].aux = &d[k];
+        d[k].state[0] = d[k].state[1] = SETTLE_DONE;
+        d[k].role[0] = "diag";
+        d[k].role[1] = "at";
+        d[k].busy_for[1] = k < NDEVS - 1 ? 100000 : 0;
+    }
+
+    /* All but the last have an AT port that another program keeps */
+    t0 = mono_ms();
+    settle_roles(sd, NDEVS, t0 + USBSERIAL_PROBE_ENUM_MS, USBSERIAL_PROBE_BUSY_MS);
+    t0 = mono_ms() - t0;
+    for (k = 0; k < NDEVS; k++) {
+        if (!role_is(&sd[k].st[0], "diag") || (k < NDEVS - 1 ?
+                    sd[k].st[1].state != SETTLE_BUSY || d[k].asked[1] < 3 :
+                    !role_is(&sd[k].st[1], "at")))
+            bad = 1;
+    }
+    check(!bad, "ports kept by other programs don't keep the modems after them from being asked");
+    check(t0 < 2 * USBSERIAL_PROBE_BUSY_MS, "and are waited for together, not one after another");
+
+    /* One that is let go is settled by the same enumeration */
+    d[0].busy_for[1] = 2;
+    settle_roles(sd, NDEVS, mono_ms() + USBSERIAL_PROBE_ENUM_MS, 500);
+    check(role_is(&sd[0].st[1], "at") && sd[1].st[1].state == SETTLE_BUSY,
+            "one that's let go is settled, whichever modem it's on");
+
+    /* Slow modems first: each has had 2.5 s of its 3 */
+    for (k = 0; k < NDEVS; k++) {
+        sd[k].key.addr = (uint8_t) (20 + k);
+        sd[k].used_ms = k < NDEVS - 1 ? USBSERIAL_PROBE_DEV_MS - 500 : 0;
+        d[k].total = d[k].busy_for[1] = 0;
+        d[k].slow_ms = 20;
+    }
+    settle_roles(sd, NDEVS, mono_ms() + USBSERIAL_PROBE_ENUM_MS, 0);
+    check(d[0].total == 0 && sd[0].st[0].state == SETTLE_LATE && d[NDEVS - 1].total == 2,
+            "a modem that has used its time up leaves the others theirs");
+    check(sd[NDEVS - 1].used_ms >= 40, "the time a modem's probes take is counted");
+
+    /* What the callers are told of each; sd's aux isn't a USB handle */
+    sd[0].aux = sd[1].aux = NULL;
+    memset(info, 0, sizeof(info));
+    check(enum_device(&sd[0], fake_enum_cb, info) == 2 && info[0].role == NULL &&
+            info[0].late && !info[0].busy && info[0].maybe_diag && info[1].late &&
+            !info[1].maybe_diag, "an interface not reached is passed as late, and only one "
+            "with no interrupt endpoint as maybe DIAG");
+    sd[1].st[0].state = SETTLE_BUSY;
+    sd[1].st[1].state = SETTLE_OPEN;
+    enum_device(&sd[1], fake_enum_cb, info);
+    check(info[0].busy && !info[0].late && info[0].maybe_diag && !info[1].late &&
+            !info[1].busy, "a busy one as busy, and one not to be asked as neither");
+    sd[1].st[0].state = SETTLE_DONE;
+    sd[1].st[0].role = "at";
+    sd[1].st[1].state = SETTLE_DONE;
+    sd[1].st[1].role = NULL;
+    memset(info, 0, sizeof(info));
+    check(enum_device(&sd[1], fake_enum_cb, info) == 1 && !info[0].maybe_diag,
+            "one that answered is not maybe DIAG, and a silent one isn't passed");
+}
+
+/* Vendor ids that are on more than modems */
+static void check_mixed_vendors(void) {
+    static const uint16_t vids[] = { 0x413c, 0x0489 };
+    fake_cfg_t c;
+    size_t i;
+
+    for (i = 0; i < 2; i++) {
+        const usbserial_model_t *m = usbserial_find_model(vids[i], 0x9999);
+        char what[128];
+
+#define KINDS(text, f) \
+        snprintf(what, sizeof(what), "%s: %s", m->name, text); \
+        check_kinds(what, m, f, NIFS(f), 0)
+
+        KINDS("a Bluetooth adapter is never probed", bluetooth_ifs);
+        KINDS("nor is one with a vendor's class", vendor_bluetooth_ifs);
+        KINDS("nor is one with a modem's interfaces too", odd_bluetooth_ifs);
+        KINDS("nor is a device with nothing of a modem", no_modem_ifs);
+        KINDS("a port beside one with a role from its class is", role_ifs);
+        KINDS("a port beside MBIM is", mbim_ifs);
+        KINDS("a port beside QMI is", qmi_ifs);
+        KINDS("ports are where one has CDC descriptors", cdc_port_ifs);
+#undef KINDS
+
+        fake_cfg(&c, bluetooth_ifs, NIFS(bluetooth_ifs));
+        check(config_roles(&c.cd, m) == 0 && config_probes(&c.cd, m) == 0,
+                "and a Bluetooth adapter isn't listed as a modem");
+    }
+
+    check_kinds("no vendor's Bluetooth adapter is probed", usbserial_find_model(0x05c6, 0x9999),
+            odd_bluetooth_ifs, NIFS(odd_bluetooth_ifs), 0);
+}
+
+static void check_probe(void) {
+    const usbserial_model_t *qc = usbserial_find_model(0x05c6, 0x9999);
+    size_t i;
+
+    check_kinds("the RC400L's layout on an unlisted model", qc, rc400l_ifs,
+            NIFS(rc400l_ifs), 0);
+    check_kinds("the C505's layout", qc, c505_ifs, NIFS(c505_ifs), 0);
+    check_kinds("interfaces with a role, no bulk pair or another class", qc, odd_ifs,
+            NIFS(odd_ifs), 0);
+    check_kinds("a vendor that isn't admitted is never probed",
+            usbserial_find_model(0x1a8d, 0x100d), c505_ifs, NIFS(c505_ifs), 1);
+    check_kinds("a single interface (a boot loader) is never probed", qc, &c505_ifs[1], 1, 1);
+    for (i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        char what[128];
+        snprintf(what, sizeof(what), "the %s is never probed", models[i].name);
+        check_kinds(what, &models[i], rc400l_ifs, NIFS(rc400l_ifs), 1);
+        check_kinds(what, &models[i], c505_ifs, NIFS(c505_ifs), 1);
+    }
+
+    check_replies();
+    check_dialogs();
+    check_settle();
+    check_settle_many();
+    check_mixed_vendors();
+}
+
 int main(void) {
     /* VERNO: cmd 0x00, CRC 0xf078 little-endian, closing flag */
     static const uint8_t resync_verno[] = { 0x7e, 0x00, 0x78, 0xf0, 0x7e };
@@ -1330,6 +2768,7 @@ int main(void) {
     check_split("the split holds across the ring's wrap", ring, sizeof(ring), 8, 9, w6, 3);
 
     check_roles();
+    check_probe();
 
     if (diag_xfer_len(verno, sizeof(verno), 0, 0) != 0) {
         fprintf(stderr, "FAIL: an empty queue sends nothing\n");
