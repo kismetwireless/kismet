@@ -722,12 +722,17 @@ for the SIMCom band lists, which cellat treats the same). So:
 2. Before the first write, the settings as found go to
    `$HOME/.kismet/cellat-lock-<imei>.state`. If that file cannot be written
    (or there is no home directory), the lock is refused.
-3. `AUTO`, and every close (a graceful Kismet close, and the error exit),
-   restore the settings as found, and remove the file once the modem has
-   answered OK to every one of those writes.
-4. A helper that was killed (Kismet's hard stop sends SIGTERM, which runs no
-   teardown) leaves the file behind. The **next open restores from the file**,
-   before anything else, because the modem's own reading is the locked one.
+3. `AUTO`, and every close (a graceful Kismet close, Kismet going away, and the
+   error exit), restore the settings as found, and remove the file once the modem
+   has answered OK to every one of those writes. A network scan in flight is given
+   up for it. The modem may still be busy with that scan, so each write is then
+   sent again until its own OK has come, not the scan's.
+4. The helper has 8 s for that, or about 1.5 s when a Kismet that goes on running
+   drops the source without a graceful close, as it does after an error. A modem that ignores its AT port for longer, as
+   some do during a scan, may stay locked, and the file stays. So it does when the
+   helper is killed (Kismet's hard stop sends SIGTERM, which runs no teardown).
+   The **next open restores from the file**, before anything else, because the
+   modem's own reading is the locked one.
 5. A state file for another IMEI, or one that is malformed, is never used or
    overwritten: locking is disabled for that session and the reason is on the
    bus.
@@ -1003,6 +1008,7 @@ never. The table holds only measured interfaces:
 | Quectel RM520N-GL (USB) | `2c7c:0801` | if00 DIAG `ff/ff/30`, if01 NMEA `ff/00/40` | if02, if03 |
 | Telit LM960A18 | `1bc7:1040` | if00 DIAG `ff/ff/ff`, if03 NMEA `ff/00/00` | if04, if05, if06 |
 | BandLuxe C505 | `1a8d:100d` | if01 DIAG `ff/ff/ff` | if00, if02 (`ff/ff/ff` too) |
+| Wistron 81UMV91M21 | `05c6:90f0` | if04 DIAG `ff/ff/ff` | if05 |
 
 It is keyed by the exact VID:PID, never by vendor: on `2c7c:0700`, if00–if02 are
 all `ff/ff/ff` and if02 answers AT. The descriptor has to match as well, so a

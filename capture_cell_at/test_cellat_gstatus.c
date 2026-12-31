@@ -247,6 +247,7 @@ static const char *GSTATUS_CID_NEGATIVE =
     "!GSTATUS: \r\n"
     "System mode:   LTE\r\n"
     "RSRQ (dB):     -10\t\tCell ID:     01a2b302 (-5)\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
     "\r\nOK\r\n";
 
 /* --- Cell id widths: one past the 36-bit NCI, one past the 28-bit ECI, and a
@@ -267,6 +268,7 @@ static const char *GSTATUS_LTE_CID_OVER =
     "!GSTATUS: \r\n"
     "System mode:   LTE\r\n"
     "RSRQ (dB):     -10\t\tCell ID:     10000000 (268435456)\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
     "\r\nOK\r\n";
 
 /* --- Garbled or hostile signal values: out of range, not finite. --- */
@@ -282,6 +284,7 @@ static const char *GSTATUS_BAD_SIGNAL_INT =
     "!GSTATUS: \r\n"
     "System mode:   LTE\r\n"
     "PCC Rx0 RSRP:  99999999999999999999\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
     "RSRQ (dB):     -1e300\r\n"
     "SINR (dB):     infinity\r\n"
     "\r\nOK\r\n";
@@ -292,11 +295,39 @@ static const char *GSTATUS_BAD_BRANCH =
     "System mode:   LTE\r\n"
     "PCC RxM RSSI:  -65\t\tRSRP (dBm):  1e300\r\n"
     "PCC RxD RSSI:  -66\t\tRSRP (dBm):  -97\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
+    "\r\nOK\r\n";
+
+/* --- MDM9x50 (EM7565, EM7511, MC7411): RSRP per receive branch, under labels of
+ *     its own. A secondary carrier's branches are not the serving cell's.
+ *     Synthetic values. --- */
+static const char *GSTATUS_MDM9x50_LTE =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "LTE band:      B1     \t\tLTE bw:      20 MHz  \r\n"
+    "LTE Rx chan:   100\t\tLTE Tx chan: 18100\r\n"
+    "PCC RxM RSSI:  -70\t\tPCC RxM RSRP:  -101\r\n"
+    "PCC RxD RSSI:  -68\t\tPCC RxD RSRP:  -97\r\n"
+    "SCC1 RxM RSSI: -50\t\tSCC1 RxM RSRP: -80\r\n"
+    "SCC1 RxD RSSI: -51\t\tSCC1 RxD RSRP: -81\r\n"
+    "Tx Power:      --\t\tTAC:         1234 (4660)\r\n"
+    "RSRQ (dB):     -11.0\t\tCell ID:     00ABCDE1 (11259361)\r\n"
+    "SINR (dB):     9.0\r\n"
+    "\r\nOK\r\n";
+
+/* --- The same labels with the diversity branch off: it prints 0. --- */
+static const char *GSTATUS_MDM9x50_ONE_BRANCH =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE\r\n"
+    "PCC RxM RSSI:  -70\t\tPCC RxM RSRP:  -101\r\n"
+    "PCC RxD RSSI:  0\t\tPCC RxD RSRP:  0\r\n"
+    "Tx Power:      --\t\tTAC:         1234 (4660)\r\n"
     "\r\nOK\r\n";
 
 /* --- No "System mode:" line: keep reading it as LTE. --- */
 static const char *GSTATUS_NO_MODE =
     "!GSTATUS: \r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
     "LTE band:      B3     \t\tLTE bw:      10 MHz  \r\n"
     "PCC RxM RSSI:  -65\t\tRSRP (dBm):  -95\r\n"
     "\r\nOK\r\n";
@@ -412,6 +443,84 @@ static const char *GSTATUS_NO_VALUES =
     "SINR (dB):     0\t\tCell ID:     --- (---)\r\n"
     "\r\nOK\r\n";
 
+/* --- No service, but not every field is blank. EM919x: a bandwidth beside
+ *     "No band". MDM9x50: channel 0, an all-ones TAC and cell ID, and the signal
+ *     of a cell since lost. Or all zeros. --- */
+static const char *GSTATUS_NO_BAND =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Not attached \r\n"
+    "LTE band:      No band\t\tLTE bw:      1.4 MHz \r\n"
+    "LTE Rx chan:   ---\t\tLTE Tx chan: ---\r\n"
+    "PCC Rx0 RSSI:  --- \t\tPCC Rx0 RSRP:  --- \r\n"
+    "PCC Tx Power:  ---\t\tTAC:         ---\r\n"
+    "RSRQ (dB):     ---\t\tCell ID:     ---\r\n"
+    "SINR (dB):     0\r\n"
+    "\r\nOK\r\n";
+static const char *GSTATUS_ALL_ONES =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Not attached \r\n"
+    "LTE band:      No band\t\tLTE bw:      1.4 MHz \r\n"
+    "LTE Rx chan:   0\t\tLTE Tx chan: 4294967295\r\n"
+    "PCC RxM RSSI:  -60\t\tRSRP (dBm):  -90\r\n"
+    "Tx Power:      --\t\tTAC:         ffff (65535)\r\n"
+    "RSRQ (dB):     0.0\t\tCell ID:     ffffffff (4294967295)\r\n"
+    "SINR (dB):     17.6\r\n"
+    "\r\nOK\r\n";
+static const char *GSTATUS_ALL_ZEROS =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Not attached \r\n"
+    "LTE Rx chan:   0\t\tLTE Tx chan: 18000\r\n"
+    "Tx Power:      0\t\tTAC:         0000 (0)\r\n"
+    "RSRQ (dB):     0.0\t\tCell ID:     00000000 (0)\r\n"
+    "\r\nOK\r\n";
+
+/* --- Early EM919x firmware, NR5G SA: "(Sub6)" in three labels, no TAC and no
+ *     cell ID. The channel is made up. --- */
+static const char *GSTATUS_NR5G_SUB6 =
+    "!GSTATUS: \r\n"
+    "System mode:   NR5G        PS state:    Not attached\r\n"
+    "NR5G(Sub6) band: n41       NR5G(Sub6) bw:    20 MHz\r\n"
+    "NR5G(Sub6) Rx chan: 100  NR5G(Sub6) Tx chan: ---\r\n"
+    "NR5G RSRP (dBm):  -99      NR5G RSRQ (dB):    -12\r\n"
+    "NR5G SINR (dB):    3.0\r\n"
+    "\r\nOK\r\n";
+
+/* --- A real cell whose channel the module does not print. --- */
+static const char *GSTATUS_CHANNEL_0 =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "LTE band:      B1     \t\tLTE bw:      20 MHz  \r\n"
+    "LTE Rx chan:   0\t\tLTE Tx chan: 18100\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
+    "RSRQ (dB):     -11.0\t\tCell ID:     00ABCDE1 (11259361)\r\n"
+    "\r\nOK\r\n";
+
+/* --- The same cell with a channel, not the one AT!LTEINFO? names. --- */
+static const char *GSTATUS_CHANNEL_200 =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "LTE Rx chan:   200\t\tLTE Tx chan: 18200\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
+    "RSRQ (dB):     -11.0\t\tCell ID:     00ABCDE1 (11259361)\r\n"
+    "\r\nOK\r\n";
+
+/* --- MDM9x15 with a cell but "No band": the channel is all-ones. --- */
+static const char *GSTATUS_CHANNEL_FFFF =
+    "!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "LTE band:      No band\t\tLTE bw:      Unknown\r\n"
+    "LTE Rx chan:   65535\t\tLTE Tx chan: 65535\r\n"
+    "Tx Power:      0\t\tTAC:         1234 (4660)\r\n"
+    "RSRQ (dB):     -11\t\tCell ID:     00ABCDE1 (11259361)\r\n"
+    "\r\nOK\r\n";
+
+/* --- AT!LTEINFO? sent after GSTATUS_CHANNEL_0: the same cell, and another. --- */
+#define LTEINFO_SERVING(cid) \
+    "!LTEINFO:\r\n" \
+    "Serving:   EARFCN MCC MNC   TAC      CID Bd D U SNR PCI  RSRQ   RSRP   RSSI RXLV\r\n" \
+    "              100 001  01  4660 " cid "  1 5 5   9   1 -11.0  -97.0  -68.0 25\r\n" \
+    "\r\nOK\r\n"
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
@@ -446,6 +555,16 @@ int main(void) {
         check_has(obs[0], "\"tac\":6699", "tac");
         check_has(obs[0], "\"cell_id\":27439874", "cell id");
     }
+
+    printf("\n[2a] MDM9x50 labels: the stronger PCC branch, not a secondary carrier's\n");
+    n = parse_gstatus_reply(GSTATUS_MDM9x50_LTE, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"rsrp\":-97", "rsrp of the stronger PCC branch");
+    n = parse_gstatus_reply(GSTATUS_MDM9x50_ONE_BRANCH, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"rsrp\":-101", "a branch that prints 0 is not a reading");
 
     printf("\n[2b] MDM9x15 labels: rsrp and bandwidth are read\n");
     n = parse_gstatus_reply(GSTATUS_9X15_LTE, NULL, obs, MAX_OBS);
@@ -638,19 +757,23 @@ int main(void) {
     check(parse_gstatus_reply(GSTATUS_NO_VALUES, NULL, obs, MAX_OBS) == 0,
           "no value in any cell field -> none");
 
-    printf("\n[15] a TAC too long for its RAT is dropped, the rest is kept\n");
+    printf("\n[15] a TAC too long for its RAT or reserved is dropped, the rest is kept\n");
     {
         static const struct {
             const char *mode, *lines;
             const char *tac;        /* as reported, NULL for none */
         } t[] = {
-            { "LTE", "RSSNR (dB): 3\r\nTAC: 65535\r\n", "\"tac\":65535" },
-            { "LTE", "RSSNR (dB): 3\r\nTAC: 65536\r\n", NULL },
-            { "LTE", "RSSNR (dB): 3\r\nTAC: 4294967296\r\n", NULL },
-            { "LTE", "TAC: ffff (65535)\r\n", "\"tac\":65535" },
-            { "LTE", "TAC: 10000 (65536)\r\n", NULL },
-            { "NR5G", "NR5G TAC: ffffff\r\nNR5G Rx chan: 100\r\n", "\"tac\":16777215" },
-            { "NR5G", "NR5G TAC: 1000000\r\nNR5G Rx chan: 100\r\n", NULL },
+            { "LTE", "RSSNR (dB): 3\r\nLTE Cell ID: 11259361\r\nTAC: 65533\r\n", "\"tac\":65533" },
+            { "LTE", "RSSNR (dB): 3\r\nLTE Cell ID: 11259361\r\nTAC: 65534\r\n", NULL },
+            { "LTE", "RSSNR (dB): 3\r\nLTE Cell ID: 11259361\r\nTAC: 65535\r\n", NULL },
+            { "LTE", "RSSNR (dB): 3\r\nLTE Cell ID: 11259361\r\nTAC: 65536\r\n", NULL },
+            { "LTE", "RSSNR (dB): 3\r\nLTE Cell ID: 11259361\r\nTAC: 4294967296\r\n", NULL },
+            { "LTE", "Cell ID: 00ABCDE1 (11259361)\r\nTAC: fffd (65533)\r\n", "\"tac\":65533" },
+            { "LTE", "Cell ID: 00ABCDE1 (11259361)\r\nTAC: 10000 (65536)\r\n", NULL },
+            { "NR5G", "NR5G Cell ID: 0000000000ABCDE1 (11259361)\r\nNR5G TAC: fffffd\r\nNR5G Rx chan: 100\r\n", "\"tac\":16777213" },
+            { "NR5G", "NR5G Cell ID: 0000000000ABCDE1 (11259361)\r\nNR5G TAC: fffffe\r\nNR5G Rx chan: 100\r\n", NULL },
+            { "NR5G", "NR5G Cell ID: 0000000000ABCDE1 (11259361)\r\nNR5G TAC: ffffff\r\nNR5G Rx chan: 100\r\n", NULL },
+            { "NR5G", "NR5G Cell ID: 0000000000ABCDE1 (11259361)\r\nNR5G TAC: 1000000\r\nNR5G Rx chan: 100\r\n", NULL },
         };
         for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
             char reply[256];
@@ -666,6 +789,67 @@ int main(void) {
             else
                 check_lacks(obs[0], "\"tac\"", "no tac");
         }
+    }
+
+    printf("\n[16] no service, some fields filled in: no cell\n");
+    check(parse_gstatus_reply(GSTATUS_NO_BAND, NULL, obs, MAX_OBS) == 0,
+          "a bandwidth beside \"No band\" -> none");
+    check(parse_gstatus_reply(GSTATUS_ALL_ONES, NULL, obs, MAX_OBS) == 0,
+          "all-ones TAC and cell ID with a leftover signal -> none");
+    check(parse_gstatus_reply(GSTATUS_ALL_ZEROS, NULL, obs, MAX_OBS) == 0,
+          "TAC 0 and cell ID 0 -> none");
+    check(parse_gstatus_reply("!GSTATUS: \r\nSystem mode:   NR5G\r\n\r\nOK\r\n",
+                              "!NRPCI: 1008\r\n\r\nOK\r\n", obs, MAX_OBS) == 0,
+          "only a PCI out of range -> none");
+
+    printf("\n[17] channel 0 is not a channel, the cell stands\n");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_0, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"earfcn\"", "no earfcn");
+        check_has(obs[0], "\"cell_id\":11259361", "cell id still read");
+        check_has(obs[0], "\"tac\":4660", "tac still read");
+        check_has(obs[0], "\"band\":1", "band still read");
+    }
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_0, LTEINFO_SERVING("00ABCDE1"), obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"earfcn\":100", "earfcn from AT!LTEINFO? of the same cell");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_0, LTEINFO_SERVING("00ABCDE2"), obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_lacks(obs[0], "\"earfcn\"", "no earfcn from AT!LTEINFO? of another cell");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_200, LTEINFO_SERVING("00ABCDE1"), obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1)
+        check_has(obs[0], "\"earfcn\":200", "a channel !GSTATUS prints is kept");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_FFFF, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"earfcn\"", "65535: no earfcn");
+        check_has(obs[0], "\"tac\":4660", "tac still read");
+    }
+
+    printf("\n[18] early EM919x NR5G SA: \"(Sub6)\" labels\n");
+    n = parse_gstatus_reply(GSTATUS_NR5G_SUB6, "!NRPCI: 1\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"NR\"", "rat NR");
+        check_has(obs[0], "\"band\":41", "band");
+        check_has(obs[0], "\"bandwidth\":20", "bandwidth");
+        check_has(obs[0], "\"earfcn\":100", "channel");
+        check_has(obs[0], "\"pci\":1", "pci from AT!NRPCI?");
+    }
+    /* A line the modem broke off can leave another reply's digits after a label */
+    n = parse_gstatus_reply("!GSTATUS: \r\n"
+                            "System mode:   NR5G\r\n"
+                            "NR5G(Sub6) band: 1025      NR5G(Sub6) bw:    401 MHz\r\n"
+                            "NR5G(Sub6) Rx chan: 100\r\n"
+                            "\r\nOK\r\n", "!NRPCI: 1\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"band\"", "no NR band above 1024");
+        check_lacks(obs[0], "\"bandwidth\"", "no bandwidth above 400 MHz");
     }
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);

@@ -29,6 +29,7 @@
 #include "phy_cell_decisions.h"
 
 #include "fmt.h"
+#include "wiglecsv_field.h"
 
 #include <cstdlib>
 #include <initializer_list>
@@ -244,6 +245,37 @@ constexpr const lte_band_row *lte_band_row_for(int band) {
 static_assert(lte_band_row_for(4)->duplex == F && lte_band_row_for(41)->duplex == T &&
         lte_band_row_for(75)->duplex == S && lte_band_row_for(86) == nullptr);
 
+/* NR downlink bands: TS 38.101-1 Table 5.2-1 (FR1) and TS 38.101-2 Table 5.2-1
+ * (FR2), edges in 100 kHz units.  The uplink-only (SUL) bands have no downlink
+ * and are left out. */
+struct nr_band_row { int band; uint32_t lo; uint32_t hi; lte_duplex duplex; };
+
+constexpr nr_band_row kNrBands[] = {
+        {  1,  21100,  21700, F}, {  2,  19300,  19900, F}, {  3,  18050,  18800, F},
+        {  5,   8690,   8940, F}, {  7,  26200,  26900, F}, {  8,   9250,   9600, F},
+        { 12,   7290,   7460, F}, { 13,   7460,   7560, F}, { 14,   7580,   7680, F},
+        { 18,   8600,   8750, F}, { 20,   7910,   8210, F}, { 24,  15250,  15590, F},
+        { 25,  19300,  19950, F}, { 26,   8590,   8940, F}, { 28,   7580,   8030, F},
+        { 29,   7170,   7280, S}, { 30,  23500,  23600, F}, { 31,   4625,   4675, F},
+        { 34,  20100,  20250, T}, { 38,  25700,  26200, T}, { 39,  18800,  19200, T},
+        { 40,  23000,  24000, T}, { 41,  24960,  26900, T}, { 46,  51500,  59250, T},
+        { 47,  58550,  59250, T}, { 48,  35500,  37000, T}, { 50,  14320,  15170, T},
+        { 51,  14270,  14320, T}, { 53,  24835,  24950, T}, { 54,  16700,  16750, T},
+        { 65,  21100,  22000, F}, { 66,  21100,  22000, F}, { 67,   7380,   7580, S},
+        { 68,   7530,   7830, F}, { 70,  19950,  20200, F}, { 71,   6170,   6520, F},
+        { 72,   4610,   4660, F}, { 74,  14750,  15180, F}, { 75,  14320,  15170, S},
+        { 76,  14270,  14320, S}, { 77,  33000,  42000, T}, { 78,  33000,  38000, T},
+        { 79,  44000,  50000, T}, { 85,   7280,   7460, F}, { 87,   4200,   4250, F},
+        { 88,   4220,   4270, F}, { 90,  24960,  26900, T}, { 91,  14270,  14320, F},
+        { 92,  14320,  15170, F}, { 93,  14270,  14320, F}, { 94,  14320,  15170, F},
+        { 96,  59250,  71250, T}, {100,   9194,   9250, F}, {101,  19000,  19100, T},
+        {102,  59250,  64250, T}, {104,  64250,  71250, T}, {105,   6120,   6520, F},
+        {106,   9350,   9400, F}, {109,  14320,  15170, F}, {110,  14320,  14350, F},
+        {257, 265000, 295000, T}, {258, 242500, 275000, T}, {259, 395000, 435000, T},
+        {260, 370000, 400000, T}, {261, 275000, 283500, T}, {262, 472000, 482000, T},
+        {263, 570000, 710000, T},
+};
+
 }  // namespace
 
 int earfcn_to_band(uint32_t earfcn) {
@@ -269,14 +301,22 @@ const char *lte_duplex_name(lte_duplex d) {
     return nullptr;
 }
 
-/* A band's downlink edges in kHz, from its first and last EARFCN. */
-static bool lte_band_dl_khz(int band, uint64_t *lo, uint64_t *hi) {
+struct band_downlink { uint64_t lo_khz; uint64_t hi_khz; lte_duplex duplex; };
+
+/* A band's downlink edges and duplex mode: in LTE those of its first and last
+ * EARFCN, in NR those of the band. nullopt for a band not in the RAT's table. */
+static std::optional<band_downlink> band_dl(const std::string& rat, int band) {
+    if (rat == "NR") {
+        for (const auto& r : kNrBands)
+            if (r.band == band)
+                return band_downlink{r.lo * 100ULL, r.hi * 100ULL, r.duplex};
+        return std::nullopt;
+    }
+
     const auto r = lte_band_row_for(band);
     if (r == nullptr)
-        return false;
-    *lo = arfcn_to_khz("LTE", r->lo);
-    *hi = arfcn_to_khz("LTE", r->hi);
-    return *lo > 0 && *hi >= *lo;
+        return std::nullopt;
+    return band_downlink{arfcn_to_khz("LTE", r->lo), arfcn_to_khz("LTE", r->hi), r->duplex};
 }
 
 int label_band(const std::string& rat, int current, int incoming,
@@ -286,9 +326,9 @@ int label_band(const std::string& rat, int current, int incoming,
     if (current <= 0 || current == incoming)
         return incoming;
 
-    /* Only LTE has a band table here; for anything else the newest report
-     * names the device, as before. */
-    if (rat != "LTE")
+    /* Only LTE and NR have a band table here; for anything else the newest
+     * report names the device. */
+    if (rat != "LTE" && rat != "NR")
         return incoming;
 
     /* Without a frequency there's no telling a second name for the carrier
@@ -296,24 +336,24 @@ int label_band(const std::string& rat, int current, int incoming,
     if (freq_khz == 0)
         return current;
 
-    uint64_t c_lo, c_hi, i_lo, i_hi;
-    if (!lte_band_dl_khz(current, &c_lo, &c_hi) ||
-            !lte_band_dl_khz(incoming, &i_lo, &i_hi))
+    const auto c = band_dl(rat, current), i = band_dl(rat, incoming);
+    if (!c || !i)
         return incoming;
 
     /* Two names for this carrier only if both bands hold its frequency and
      * share a duplex mode: B41 (TDD) overlaps B7's FDD downlink and B44 (TDD)
      * the 700 MHz FDD bands, but a TDD or SDL carrier is not an FDD one. If
      * not, the cell itself moved, and the newest report is the truth. */
-    if (freq_khz < c_lo || freq_khz > c_hi || freq_khz < i_lo || freq_khz > i_hi)
+    if (freq_khz < c->lo_khz || freq_khz > c->hi_khz ||
+            freq_khz < i->lo_khz || freq_khz > i->hi_khz)
         return incoming;
-    if (lte_band_duplex(current) != lte_band_duplex(incoming))
+    if (c->duplex != i->duplex)
         return incoming;
 
-    /* The wider downlink wins (B66 over B4, B25 over B2, B85 over B12);
-     * equal widths go to the higher band number. Both rules are a total
+    /* The wider downlink wins (B66 over B4, B25 over B2, n77 over n78);
+     * equal widths go to the higher band number (n90 over n41). Both rules are a total
      * order, so the label is the same whichever observer reported first. */
-    const uint64_t c_w = c_hi - c_lo, i_w = i_hi - i_lo;
+    const uint64_t c_w = c->hi_khz - c->lo_khz, i_w = i->hi_khz - i->lo_khz;
     if (i_w != c_w)
         return i_w > c_w ? incoming : current;
     return incoming > current ? incoming : current;
@@ -351,6 +391,23 @@ static bool all_digits(const std::string& s) {
 
 bool wigle_cell_type(const std::string& rat) {
     return rat == "GSM" || rat == "WCDMA" || rat == "LTE" || rat == "NR";
+}
+
+std::string wigle_cell_row(const wigle_cell& c) {
+    std::tm tm{};
+    char seen[32];
+
+    gmtime_r(&c.seen, &tm);
+    strftime(seen, sizeof(seen), "%Y-%m-%d %H:%M:%S", &tm);
+
+    /* MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,
+     * CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type */
+    return fmt::format("{},{},{},{},,{},{},{:3.6f},{:3.6f},{:f},0,,,{}",
+            wiglecsv_munge(c.key),
+            wiglecsv_munge(c.operator_name, true),
+            wiglecsv_munge(fmt::format("{};{}", c.rat, c.plmn)),
+            seen, c.arfcn, c.rssi, c.lat, c.lon, c.alt,
+            wiglecsv_munge(c.rat));
 }
 
 bool mcc_has_three_digit_mnc(int64_t mcc) {

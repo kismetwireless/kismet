@@ -107,7 +107,11 @@
  *    read and ",," on the next, in one session. Both are optional; nothing
  *    else in the row depends on them.
  *
- * 3. SIGNALS ARE INDICES, NOT dB. Read as dBm, RSRP 50 would be a nonsense
+ * 3. THE FM101 PRINTS THE SERVING PCI IN HEX, and the neighbours' in decimal.
+ *    It also puts a title before each part, "LTE service cell:" and "LTE
+ *    neighbor cell:", which the FM350 doesn't, so the title tells the two apart.
+ *
+ * 4. SIGNALS ARE INDICES, NOT dB. Read as dBm, RSRP 50 would be a nonsense
  *    +50 dBm. 255 is the 3GPP "not known" value.
  */
 
@@ -189,6 +193,7 @@ static int parse_gtccinfo(const char *response, char json_out[][JSON_BUF_MAX],
 
     int obs_count = 0;
     int in_block = 0;
+    int hex_pci = 0;            /* the serving PCI is hex; see trap 3 */
     char *saveptr = NULL;
     char *line = strtok_r(resp_copy, "\n", &saveptr);
 
@@ -200,6 +205,7 @@ static int parse_gtccinfo(const char *response, char json_out[][JSON_BUF_MAX],
 
         if (strncmp(line, "+GTCCINFO:", 10) == 0) {
             in_block = 1;
+            hex_pci = 0;
             line = strtok_r(NULL, "\n", &saveptr);
             continue;
         }
@@ -211,6 +217,12 @@ static int parse_gtccinfo(const char *response, char json_out[][JSON_BUF_MAX],
         if (line[0] == '+' || strcmp(line, "OK") == 0 ||
             strstr(line, "ERROR") != NULL) {
             in_block = 0;
+            line = strtok_r(NULL, "\n", &saveptr);
+            continue;
+        }
+
+        if (strstr(line, "service cell:") != NULL) {
+            hex_pci = 1;
             line = strtok_r(NULL, "\n", &saveptr);
             continue;
         }
@@ -250,7 +262,14 @@ static int parse_gtccinfo(const char *response, char json_out[][JSON_BUF_MAX],
         int h_tac = parse_hex(fields[4], &tac);
         int h_cell_id = parse_u64(fields[5], 16, &cell_id);
         int h_earfcn = parse_int(fields[6], &earfcn);
-        int h_pci = parse_int(fields[7], &pci);
+        int h_pci;
+        if (hex_pci && serving == 1) {
+            unsigned long v = 0;
+            h_pci = parse_hex(fields[7], &v);
+            pci = (long) v;
+        } else {
+            h_pci = parse_int(fields[7], &pci);
+        }
         int h_band;
         if (nr) {
             h_band = f_band >= 0 && gtcc_nr_band(fields[f_band], &band);

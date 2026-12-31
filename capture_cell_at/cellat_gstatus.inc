@@ -49,7 +49,12 @@
  * "RSRP (dBm):" instead of "PCC Rx0 RSRP:". The MDM9x30 writes one per receive
  * branch, beside "PCC RxM RSSI:" and "PCC RxD RSSI:"; the MDM9x15 writes one,
  * at the start of its line. Both spellings are read. RSRQ may carry a decimal
- * ("-8.0" on the MDM9x30).
+ * ("-8.0" on the MDM9x30). The MDM9x50 modules (EM7565, EM7511, MC7411) and early
+ * EM919x firmware write it as "PCC RxM RSRP:" and "PCC RxD RSRP:".
+ *
+ * Early EM919x firmware puts the frequency range in three NR5G labels:
+ * "NR5G(Sub6) band:", "NR5G(Sub6) bw:" and "NR5G(Sub6) Rx chan:". It prints
+ * neither TAC nor cell ID, so the cell is known by its AT!NRPCI? reply.
  *
  * Netgear firmware on Sierra modules (AirCard 791L "NTG9X35C", Nighthawk
  * MR1100 "NTG9X50C") prints TAC and cell ID in decimal, with no hex form, and
@@ -167,27 +172,30 @@ static int gstatus_parse_num(const char *s, long *out) {
 }
 
 /*
- * The LTE RSRP of an MDM9x15/9x30 reply: the highest "RSRP (dBm):" outside
- * the NR5G lines. The MDM9x30 lists one per receive branch (RxM, RxD); TS
- * 36.214 5.1.1 has the reported RSRP of a UE with receiver diversity no lower
- * than that of any single branch. On an EM7455 the !LTEINFO serving RSRP
- * matched the stronger branch. Returns 1 if one was found.
+ * The LTE RSRP of a reply that lists one per receive branch: the highest of
+ * "RSRP (dBm):" (MDM9x15/9x30) outside the NR5G lines, "PCC RxM RSRP:" and
+ * "PCC RxD RSRP:" (MDM9x50, early EM919x). TS 36.214 5.1.1 has the reported RSRP
+ * of a UE with receiver diversity no lower than that of any single branch. On
+ * an EM7455 the !LTEINFO serving RSRP matched the stronger branch. A branch
+ * with no measurement prints 0, which is not a reading. Returns 1 if one was
+ * found.
  */
 static int gstatus_lte_branch_rsrp(const char *response, long *out) {
-    const char *label = "RSRP (dBm):";
-    size_t label_len = strlen(label);
-    const char *p = response;
+    static const char *const labels[] = { "RSRP (dBm):", "PCC RxM RSRP:", "PCC RxD RSRP:" };
     int have = 0;
-    while ((p = strstr(p, label)) != NULL) {
-        if (!(p - response >= 5 && strncmp(p - 5, "NR5G ", 5) == 0)) {
-            const char *f = extract_gstatus_field(p, label);
-            long v;
-            if (f && gstatus_parse_num(f, &v) && (!have || v > *out)) {
-                *out = v;
-                have = 1;
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        const char *p = response;
+        while ((p = strstr(p, labels[i])) != NULL) {
+            if (!(p - response >= 5 && strncmp(p - 5, "NR5G ", 5) == 0)) {
+                const char *f = extract_gstatus_field(p, labels[i]);
+                long v;
+                if (f && gstatus_parse_num(f, &v) && v < 0 && (!have || v > *out)) {
+                    *out = v;
+                    have = 1;
+                }
             }
+            p += strlen(labels[i]);
         }
-        p += label_len;
     }
     return have;
 }
@@ -228,28 +236,21 @@ static int gstatus_cell_id(const char *response, int is_nr, uint64_t *out) {
 }
 
 /*
- * Does the reply print a value for any serving-cell field? A module with no
- * service writes "---" (or "No band") after each label, and a Netgear module
- * with no camped cell leaves the labels out. A value that is printed but not
- * usable still counts: there is a cell, and its field is dropped on its own.
+ * A tracking area code that names one. TS 23.003 19.4.2.3 and 28.6 reserve
+ * all-zeros and the last-but-one value for "no valid TAC"; a module without a
+ * cell also prints all-ones. A longer value (16 bits in LTE, 24 in NR) is no TAC.
  */
-static int gstatus_has_cell(const char *response) {
-    static const char *const labels[] = { "Cell ID", "TAC", "Rx chan", "band", "RSRP" };
-    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
-        const char *p = response;
-        while ((p = strstr(p, labels[i])) != NULL) {
-            p += strlen(labels[i]);
-            p += strcspn(p, ":\r\n");
-            if (*p != ':')
-                continue;
-            p++;
-            p += strspn(p, " \t");
-            size_t len = strcspn(p, " \t\r\n");
-            if (strcspn(p, "0123456789") < len)
-                return 1;
-        }
-    }
-    return 0;
+static int gstatus_tac_ok(int is_nr, unsigned long tac) {
+    return tac > 0 && tac < (is_nr ? 0xFFFFFEUL : 0xFFFEUL);
+}
+
+/*
+ * A channel number that names one. A module that does not know the channel
+ * prints 0, on which no carrier can be centred, or all-ones in 16 or 32 bits;
+ * 65535 is in no LTE or NR band. The top is the last NR-ARFCN (TS 38.104).
+ */
+static int gstatus_chan_ok(long chan) {
+    return chan > 0 && chan != 0xFFFF && chan <= 3279165;
 }
 
 /*
@@ -271,9 +272,10 @@ static const char *gstatus_rat(const char *response) {
 /*
  * Decode a !GSTATUS reply into one serving-cell observation. `follow` is the
  * reply to AT!NRPCI? (NR) or AT!LTEINFO? (LTE), or NULL; it supplies the PCI
- * and, for LTE, the MCC/MNC when !GSTATUS has none. A reply that names no cell
- * at all (no service, or a Netgear reply without its PCC block) yields
- * nothing. Returns the number of observations written (0 or 1).
+ * and, for LTE, the MCC/MNC and the channel when !GSTATUS has none. A reply with no PCI, cell
+ * ID or TAC names no cell and yields nothing, whatever else it prints: with no
+ * service a module still writes "1.4 MHz", channel 0 or a leftover signal
+ * value. Returns the number of observations written (0 or 1).
  *
  * parse_gstatus_reply() below cuts a Netgear reply at its first SCC header
  * and hands the rest to this function.
@@ -338,36 +340,37 @@ static int parse_gstatus_serving(const char *response, const char *follow,
     } else if (f) {
         h_tac = parse_hex(f, &tac);
     }
-    /* 16 bits in LTE, 24 in NR; a longer value isn't a TAC */
-    if (tac > (is_nr ? 0xFFFFFFUL : 0xFFFFUL))
-        h_tac = 0;
 
     /* Band: "n41" or "B66" */
     f = extract_gstatus_field(response, is_nr ? "NR5G band:" : "LTE band:");
-    if (!f && !is_nr) f = extract_gstatus_field(response, "LTE band (cell 1):");
+    if (!f)
+        f = extract_gstatus_field(response, is_nr ? "NR5G(Sub6) band:" : "LTE band (cell 1):");
     if (f) {
         const char *bp = f;
         if (*bp == 'n' || *bp == 'N' || *bp == 'B' || *bp == 'b') bp++;
-        h_band = parse_int(bp, &band);
+        h_band = parse_int(bp, &band) && band >= 1 && band <= 1024;
     }
 
     /* DL bandwidth: "LTE dl bw:" on EM919x, "LTE bw:" on MDM9x15/9x30 */
     if (is_nr) {
         f = extract_gstatus_field(response, "NR5G dl bw:");
+        if (!f) f = extract_gstatus_field(response, "NR5G(Sub6) bw:");
     } else {
         f = extract_gstatus_field(response, "LTE dl bw:");
         if (!f) f = extract_gstatus_field(response, "LTE bw:");
         if (!f) f = extract_gstatus_field(response, "LTE bw (cell 1):");
     }
-    if (f) h_bandwidth = parse_int(f, &bandwidth);
+    if (f) h_bandwidth = parse_int(f, &bandwidth) && bandwidth >= 1 && bandwidth <= 400;
 
     /* Rx channel (EARFCN / NR-ARFCN) */
     f = extract_gstatus_field(response, is_nr ? "NR5G Rx chan:" : "LTE Rx chan:");
-    if (!f && !is_nr) f = extract_gstatus_field(response, "LTE Rx chan (cell 1):");
-    if (f) h_earfcn = parse_int(f, &earfcn);
+    if (!f)
+        f = extract_gstatus_field(response,
+                                  is_nr ? "NR5G(Sub6) Rx chan:" : "LTE Rx chan (cell 1):");
+    if (f) h_earfcn = parse_int(f, &earfcn) && gstatus_chan_ok(earfcn);
 
     /* RSRP: "NR5G RSRP (dBm):" for NR; "PCC Rx0 RSRP:" on EM919x, else the
-     * strongest "RSRP (dBm):" branch on MDM9x15/9x30 for LTE */
+     * strongest receive branch on the older modules for LTE */
     if (is_nr) {
         f = extract_gstatus_field(response, "NR5G RSRP (dBm):");
         if (f) h_rsrp = gstatus_parse_num(f, &rsrp);
@@ -455,6 +458,12 @@ static int parse_gstatus_serving(const char *response, const char *follow,
                         mnc = mnc_buf;
                     }
                     h_pci = parse_int(fields[9], &pci);
+                    /* The channel, if both replies name the same cell: the
+                     * module may have moved between the two commands */
+                    uint64_t srv_cid;
+                    if (!h_earfcn && h_cell_id && parse_u64(fields[4], 16, &srv_cid) &&
+                        srv_cid == cell_id)
+                        h_earfcn = parse_int(fields[0], &earfcn) && gstatus_chan_ok(earfcn);
                 }
             }
         }
@@ -467,7 +476,10 @@ static int parse_gstatus_serving(const char *response, const char *follow,
         if (f) h_pci = parse_int(f, &pci);
     }
 
-    if (!h_pci && !gstatus_has_cell(response))
+    h_pci = h_pci && cell_pci_ok(rat, pci);
+    h_cell_id = h_cell_id && cell_id > 0 && cell_id <= cell_id_max(rat);
+    h_tac = h_tac && gstatus_tac_ok(is_nr, tac);
+    if (!h_pci && !h_cell_id && !h_tac)
         return 0;
 
     build_cell_json(json_out[0], JSON_BUF_MAX,

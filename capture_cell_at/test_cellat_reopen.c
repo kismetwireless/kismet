@@ -73,9 +73,15 @@ typedef struct {
     int silent_reg;         /* stop answering at the first registration verb */
     volatile int stop;
     int cgmm;               /* AT+CGMM requests seen */
+    const char *make, *model;       /* NULL: TESTMAKE, TESTMODEL */
+    int no_model;           /* AT+CGMM gets ERROR (1) or no answer (2) */
+    int qcrsrp;             /* answers AT$QCRSRP? with a cell */
+    int cereg;              /* has AT+CEREG */
+    char log[2048];         /* the commands seen, each ending in '|' */
 } refuser_t;
 
-/* A modem that names itself and refuses every survey and registration verb */
+/* A modem that names itself and refuses every survey and registration verb it
+ * isn't told to have */
 static void *refuser(void *arg) {
     refuser_t *f = (refuser_t *)arg;
     char line[256], r[128];
@@ -106,18 +112,24 @@ static void *refuser(void *arg) {
         if (strcmp(line, "AT") == 0)
             v = "";
         else if (strcmp(line, "AT+CGMI") == 0)
-            v = "TESTMAKE\r\n\r\n";
+            v = f->make ? f->make : "TESTMAKE\r\n\r\n";
         else if (strcmp(line, "AT+CGMM") == 0)
-            v = "TESTMODEL\r\n\r\n";
+            v = f->no_model ? NULL : f->model ? f->model : "TESTMODEL\r\n\r\n";
         else if (strcmp(line, "AT+CGMR") == 0)
             v = "TESTFW01\r\n\r\n";
         else if (strcmp(line, "AT+CGSN") == 0)
             v = IMEI_A "\r\n\r\n";
+        else if (f->qcrsrp && strcmp(line, "AT$QCRSRP?") == 0)
+            v = "$QCRSRP: 1,100,\"-098.00\"\r\n\r\n";
+        else if (f->cereg && strcmp(line, "AT+CEREG=?") == 0)
+            v = "+CEREG: (0-2)\r\n\r\n";
+        size_t l = strlen(f->log);
+        snprintf(f->log + l, sizeof(f->log) - l, "%s|", line);
         if (strcmp(line, "AT+CGMM") == 0)
             f->cgmm++;
         if (f->silent_reg && strcmp(line, STDAT_GENERIC_TEST[0]) == 0)
             silent = 1;
-        if (silent)
+        if (silent || (f->no_model == 2 && strcmp(line, "AT+CGMM") == 0))
             continue;
 
         snprintf(r, sizeof(r), "\r\n%s%s\r\n", v ? v : "", v ? "OK" : "ERROR");
@@ -152,6 +164,27 @@ static int open_refuser(kis_capture_handler_t *caph, refuser_t *f, char *msg) {
         cf_params_interface_free(iface);
     return r;
 }
+
+static void close_source(local_cell_t *local) {
+    if (local->device_path != NULL)
+        identvouch_withdraw(local->device_path);
+    serial_close(&local->serial_fd);
+}
+
+/* The other survey commands an open tries on a modem of unknown vendor */
+static int other_probes(const refuser_t *f) {
+    static const char *const cmds[] = {
+        "AT+QENG=\"servingcell\"|", "AT#RFSTS|", "AT!GSTATUS?|", "AT+CPSI?|",
+        "AT^SCELLINFO|", "AT+GTCCINFO?|", "AT+XMCI=1|",
+    };
+    int n = 0;
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
+        n += strstr(f->log, cmds[i]) != NULL;
+    return n;
+}
+
+#define MW513U_MAKE  "QUALCOMM INCORPORATED\r\n\r\n"
+#define MW513U_MODEL "334\r\n\r\n"
 
 int main(int argc, char **argv) {
     local_cell_t local = {
@@ -195,6 +228,74 @@ int main(int argc, char **argv) {
         check(strstr(msg, "model not reported") != NULL, "the message says so");
         check(strstr(msg, "stopped answering") != NULL && strstr(msg, "refuse") == NULL &&
               strstr(msg, "SIM") == NULL, "silence is not called a refusal");
+    }
+
+    printf("\n[known] a TCL MW513U is only sent the survey command it has\n");
+    {
+        static refuser_t f = { .make = MW513U_MAKE, .model = MW513U_MODEL, .qcrsrp = 1 };
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == 1, "opens");
+        check(local.has_qcrsrp && local.vendor == VENDOR_ORBIC, "on AT$QCRSRP?");
+        check(other_probes(&f) == 0, "no other survey command is sent");
+        check(strcmp(local.ident.model, "334") == 0 && f.cgmm == 1, "its model is asked for once");
+        check((local.generic.skip & local.generic.settled) == 1u << STDAT_G_CESQ,
+              "the generic poll neither probes nor sends AT+CESQ, and has the rest");
+        close_source(&local);
+    }
+    {
+        static refuser_t f = { .make = MW513U_MAKE, .model = MW513U_MODEL, .cereg = 1 };
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == 1 && !local.has_qcrsrp,
+              "with no cell in sight it opens on the generic poll");
+        check(other_probes(&f) == 0, "and still gets no other survey command");
+        close_source(&local);
+    }
+    {
+        static refuser_t f = { .make = MW513U_MAKE, .model = MW513U_MODEL };
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == -1, "refusing that too, it is refused");
+        check(strstr(msg, "Probed: AT$QCRSRP?, AT+C5GREG=?") != NULL,
+              "the message names only what was sent");
+        check(f.cgmm == 1, "its model is asked for once");
+    }
+
+    printf("\n[known] another modem of that make gets every probe\n");
+    {
+        static refuser_t f = { .make = MW513U_MAKE, .model = "335\r\n\r\n", .cereg = 1 };
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == 1, "opens on the generic poll");
+        check(other_probes(&f) == 7 && strstr(f.log, "AT$QCRSRP?|") != NULL, "all eight are sent");
+        check(strcmp(local.ident.model, "335") == 0 && f.cgmm == 1, "its model is asked for once");
+        check(local.generic.skip == 0, "AT+CESQ is left to the poll's own probe");
+        close_source(&local);
+    }
+
+    printf("\n[known] so does one that doesn't give its model\n");
+    for (int how = 1; how <= 2; how++) {
+        refuser_t f = { .make = MW513U_MAKE, .no_model = how, .cereg = 1 };
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == 1, "opens on the generic poll");
+        check(other_probes(&f) == 7 && strstr(f.log, "AT$QCRSRP?|") != NULL, "all eight are sent");
+        /* Before the survey commands once only, as they need the time */
+        check(f.cgmm == (how == 1 ? 2 : 3) && !local.ident.model[0], "its model is asked for again later");
+        check(local.generic.skip == 0, "AT+CESQ is left to the poll's own probe");
+        close_source(&local);
+    }
+
+    printf("\n[known] so does another make's modem of that name\n");
+    {
+        static refuser_t f = { .model = MW513U_MODEL, .qcrsrp = 1 };
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == 1 && local.has_qcrsrp, "opens on AT$QCRSRP?");
+        check(other_probes(&f) == 5, "after the five before it");
+        check(f.cgmm == 1 && strcmp(local.ident.model, "334") == 0, "its model is asked for once");
+        close_source(&local);
     }
 
     printf("\n[reopen] the second open's strings replace the first's\n");

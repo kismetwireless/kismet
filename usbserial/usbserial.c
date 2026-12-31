@@ -17,7 +17,11 @@
 */
 
 #include <errno.h>
+#ifdef __linux__
+#include <fcntl.h>
+#endif
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -82,9 +86,22 @@ static const usbserial_role_t bandluxe_c505_roles[] = {
     { 0, NULL },
 };
 
+/* Qualcomm's 05c6:90f0 composition, measured on a Wistron 81UMV91M21 (MDM9150): if00
+ * and if01 are RNDIS, if02 is QMI / RmNet, and if03 is the IPC router, which has the
+ * class DIAG has on other modems (ff/ff/30) and never answers DIAG. if04 is DIAG
+ * (ff/ff/ff), if05 answers AT, if06 is a second serial port, left alone, and if07 is
+ * ADB. Other makers' firmware with this composition has its functions in the same
+ * order. */
+static const usbserial_role_t qc_90f0_roles[] = {
+    { 4, "diag" },
+    { 5, "at" },
+    { 0, NULL },
+};
+
 static const usbserial_model_t models[] = {
     { 0x1bc7, 0x1040, "Telit LM960A18", telit_lm960_roles },
     { 0x05c6, 0xf622, "Orbic RC400L", orbic_rc400l_roles },
+    { 0x05c6, 0x90f0, "Qualcomm modem (90f0)", qc_90f0_roles },
     { 0x0e8d, 0x7127, "Fibocom FM350-GL", fibocom_fm350_roles },
     { 0x1a8d, 0x100d, "BandLuxe C505", bandluxe_c505_roles },
     { 0x2c7c, 0x0121, "Quectel EC21", quectel_roles },
@@ -630,6 +647,8 @@ typedef struct {
     probe_try_t ask;    /* NULL to write nothing, and add only what is known */
     void *aux;
     int used_ms;        /* what its probes have taken so far */
+    int drivers_known;  /* driver[] is filled in, and the device wasn't opened */
+    int driver[USBSERIAL_MAX_IFACES];   /* as iface_driver */
     settled_t st[USBSERIAL_MAX_IFACES];
 } settle_dev_t;
 
@@ -843,6 +862,82 @@ static int iface_driver(libusb_device_handle *h, uint8_t ifnum) {
     return -1;
 }
 
+#ifdef __linux__
+/* iface_driver for each interface of the device `name` under `sysfs`, without opening it:
+ * opening wakes a suspended device.  As when it can't be opened, -1 for an interface with
+ * no driver when `node` isn't ours to open.  0 when sysfs doesn't have an interface, and
+ * nothing is known. */
+static int sysfs_drivers(const char *sysfs, const char *name, const char *node,
+        const struct libusb_config_descriptor *cd, int *driver) {
+    int f, usable = faccessat(AT_FDCWD, node, R_OK | W_OK, AT_EACCESS) == 0;
+
+    for (f = 0; f < cd->bNumInterfaces && f < USBSERIAL_MAX_IFACES; f++) {
+        char path[256], link[256];
+        const char *drv;
+        ssize_t n;
+        int len;
+
+        if (cd->interface[f].num_altsetting < 1)
+            continue;
+
+        len = snprintf(path, sizeof(path), "%s/%s:%u.%u", sysfs, name,
+                cd->bConfigurationValue, cd->interface[f].altsetting[0].bInterfaceNumber);
+        if (len < 0 || (size_t) len >= sizeof(path) - sizeof("/driver") ||
+                access(path, F_OK) != 0)
+            return 0;
+
+        strcpy(path + len, "/driver");
+        if ((n = readlink(path, link, sizeof(link) - 1)) < 0) {
+            if (errno != ENOENT)
+                return 0;
+            driver[f] = usable ? 0 : -1;
+            continue;
+        }
+
+        /* usbfs is a program that has claimed it, not a driver */
+        link[n] = '\0';
+        drv = strrchr(link, '/');
+        driver[f] = strcmp(drv != NULL ? drv + 1 : link, "usbfs") != 0 ? 1 : usable ? 0 : -1;
+    }
+
+    return 1;
+}
+
+/* A device's name in sysfs: its bus and the ports it is behind */
+static int sysfs_name(uint8_t bus, const uint8_t *ports, int n, char *name, size_t size) {
+    size_t len;
+    int i;
+
+    if (n < 1)
+        return 0;
+
+    len = (size_t) snprintf(name, size, "%u", bus);
+    for (i = 0; i < n && len < size; i++)
+        len += (size_t) snprintf(name + len, size - len, "%c%u", i == 0 ? '-' : '.', ports[i]);
+
+    return len < size;
+}
+#endif
+
+/* Whether the drivers of a device's interfaces were found without opening it */
+static int find_drivers(settle_dev_t *d, libusb_device *dev) {
+#ifdef __linux__
+    uint8_t ports[8];
+    char name[64], node[64];
+
+    if (!sysfs_name(d->key.bus, ports, libusb_get_port_numbers(dev, ports, sizeof(ports)),
+                name, sizeof(name)))
+        return 0;
+
+    snprintf(node, sizeof(node), "/dev/bus/usb/%03u/%03u", d->key.bus, d->key.addr);
+    return sysfs_drivers("/sys/bus/usb/devices", name, node, d->cd, d->driver);
+#else
+    (void) d;
+    (void) dev;
+    return 0;
+#endif
+}
+
 /* The modem at the other end of a probe */
 typedef struct {
     libusb_device_handle *h;
@@ -949,7 +1044,8 @@ static int enum_device(const settle_dev_t *d, usbserial_enum_cb_t cb, void *aux)
         info.cls = id->bInterfaceClass;
         info.sub = id->bInterfaceSubClass;
         info.prot = id->bInterfaceProtocol;
-        info.driver = iface_driver((libusb_device_handle *) d->aux, id->bInterfaceNumber);
+        info.driver = d->drivers_known ? d->driver[f] :
+            iface_driver((libusb_device_handle *) d->aux, id->bInterfaceNumber);
         info.busy = st->state == SETTLE_BUSY;
         /* A host driver's interface won't be probed next time either */
         info.late = st->state == SETTLE_LATE && info.driver != 1;
@@ -1000,14 +1096,16 @@ int usbserial_enum(usbserial_probe_cb_t probe, usbserial_enum_cb_t cb, void *aux
         if (libusb_get_active_config_descriptor(list[i], &d->cd) != 0)
             continue;
 
-        /* To ask about host drivers, and to probe; opening doesn't disturb them */
-        if (libusb_open(list[i], &h) != 0)
-            h = NULL;
-
         d->key = device_key(list[i], &dd);
-        d->aux = h;
         d->ask = probe != NULL && probe(d->key.bus, d->key.addr, aux) ?
             probe_usb_iface : NULL;
+
+        /* Opened to probe it, or when only that tells which interfaces have a host
+         * driver; the other modems are left alone */
+        d->drivers_known = d->ask == NULL && find_drivers(d, list[i]);
+        if (!d->drivers_known && libusb_open(list[i], &h) != 0)
+            h = NULL;
+        d->aux = h;
         ndevs++;
     }
 
@@ -1936,7 +2034,7 @@ size_t usbserial_tx_space(usbserial_port_t *port) {
 }
 
 #if defined(CELL_SELFTEST) && defined(USBSERIAL_SELFTEST)
-#include <stdio.h>
+#include <sys/stat.h>
 
 static int fail;
 
@@ -2284,6 +2382,19 @@ static const fake_if_t c505_ifs[] = {
     { 0xff, 0xff, 0xff, 1, 64, 0, PROBE_AT },
     { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
     { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+};
+
+/* Qualcomm's 90f0: RNDIS, RmNet, the IPC router with the class DIAG has elsewhere, DIAG,
+ * two serial ports and ADB */
+static const fake_if_t qc_90f0_ifs[] = {
+    { 0x02, 0x02, 0xff, 0, 8, 0, PROBE_NONE },
+    { 0x0a, 0x00, 0x00, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 8, 0, PROBE_NONE },
+    { 0xff, 0xff, 0x30, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_NONE },
+    { 0xff, 0x42, 0x01, 1, 0, 0, PROBE_NONE },
 };
 
 /* What the rules leave alone, and one they don't */
@@ -2883,6 +2994,21 @@ static void check_settle(void) {
         d.slow_ms = 0;
     }
 
+    /* 90f0 from its map: nothing for the IPC router, and QMI from its endpoints */
+    {
+        const usbserial_model_t *m = usbserial_find_model(0x05c6, 0x90f0);
+        static const char *const want[] = { NULL, NULL, "qmi", NULL, "diag", "at", NULL, NULL };
+        int qmi_if, ok = 1;
+
+        fake_cfg(&c, qc_90f0_ifs, NIFS(qc_90f0_ifs));
+        qmi_if = qmi_ifnum(m, &c.cd);
+        for (k = 0; k < NIFS(qc_90f0_ifs); k++) {
+            const char *r = port_role(m, &c.alt[k], qmi_if);
+            ok = ok && (want[k] == NULL ? r == NULL : r != NULL && strcmp(r, want[k]) == 0);
+        }
+        check(ok, "a 90f0 modem's DIAG is if04, not the IPC router on if03");
+    }
+
     /* C505, in a vendor's unlisted model since its own vendor isn't admitted */
     key.addr = 34;
     fake_cfg(&c, c505_ifs, NIFS(c505_ifs));
@@ -2909,6 +3035,71 @@ static void check_settle(void) {
     }
 #undef SETTLE
 }
+
+#ifdef __linux__
+/* sysfs in a folder: an interface with a driver, one with none, one a program has */
+static void check_sysfs_drivers(void) {
+    static const fake_if_t ifs[] = {
+        { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
+        { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_AT },
+        { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_AT },
+    };
+    static const char *const links[] = { "../../bus/usb/drivers/option", NULL,
+        "../../bus/usb/drivers/usbfs" };
+    static const uint8_t ports[] = { 7, 2, 12 };
+    char root[] = "/tmp/usbserial-test-XXXXXX";
+    char path[320], name[64], node[320];
+    int driver[USBSERIAL_MAX_IFACES] = { 7, 7, 7 };
+    fake_cfg_t c;
+    int i, ok;
+
+    check(sysfs_name(3, ports, 3, name, sizeof(name)) && strcmp(name, "3-7.2.12") == 0,
+            "a device behind hubs has each port in its sysfs name");
+    check(!sysfs_name(3, ports, 0, name, sizeof(name)) &&
+            !sysfs_name(3, ports, LIBUSB_ERROR_OVERFLOW, name, sizeof(name)) &&
+            !sysfs_name(3, ports, 3, name, 8), "a root hub has none, nor one that doesn't fit");
+
+    fake_cfg(&c, ifs, 3);
+    c.cd.bConfigurationValue = 2;
+    if (mkdtemp(root) == NULL) {
+        check(0, "a folder for sysfs");
+        return;
+    }
+    snprintf(node, sizeof(node), "%s/node", root);
+    for (i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/3-7:2.%d", root, i);
+        ok = mkdir(path, 0700) == 0;
+        strcat(path, "/driver");
+        if (links[i] != NULL)
+            ok = ok && symlink(links[i], path) == 0;
+        if (!ok)
+            check(0, "an interface in it");
+    }
+
+    check(sysfs_drivers(root, "3-7", node, &c.cd, driver) && driver[0] == 1 &&
+            driver[1] == -1 && driver[2] == -1,
+            "a device that can't be opened has only its host drivers known");
+    if ((i = open(node, O_CREAT | O_WRONLY, 0600)) >= 0)
+        close(i);
+    check(sysfs_drivers(root, "3-7", node, &c.cd, driver) && driver[0] == 1 &&
+            driver[1] == 0 && driver[2] == 0,
+            "a host driver counts, and a program that has the interface doesn't");
+    check(!sysfs_drivers(root, "3-8", node, &c.cd, driver),
+            "a device sysfs doesn't have is opened to tell");
+    c.cd.bConfigurationValue = 1;
+    check(!sysfs_drivers(root, "3-7", node, &c.cd, driver),
+            "and so is one in another configuration");
+
+    unlink(node);
+    for (i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/3-7:2.%d/driver", root, i);
+        unlink(path);
+        *strrchr(path, '/') = '\0';
+        rmdir(path);
+    }
+    rmdir(root);
+}
+#endif
 
 #define NDEVS 5
 
@@ -2995,6 +3186,13 @@ static void check_settle_many(void) {
     memset(info, 0, sizeof(info));
     check(enum_device(&sd[1], fake_enum_cb, info) == 1 && !info[0].maybe_diag,
             "one that answered is not maybe DIAG, and a silent one isn't passed");
+    sd[1].st[1].role = "at";
+    sd[1].drivers_known = 1;
+    sd[1].driver[0] = 1;
+    sd[1].driver[1] = 0;
+    memset(info, 0, sizeof(info));
+    check(enum_device(&sd[1], fake_enum_cb, info) == 2 && info[0].driver == 1 &&
+            info[1].driver == 0, "drivers found without opening the modem are passed on");
 }
 
 /* Vendor ids that are on more than modems */
@@ -3041,6 +3239,8 @@ static void check_probe(void) {
             NIFS(odd_ifs), 0);
     check_kinds("a vendor that isn't admitted is never probed",
             usbserial_find_model(0x1a8d, 0x100d), c505_ifs, NIFS(c505_ifs), 1);
+    check_kinds("a 90f0 modem is never probed", usbserial_find_model(0x05c6, 0x90f0),
+            qc_90f0_ifs, NIFS(qc_90f0_ifs), 1);
     check_kinds("a single interface (a boot loader) is never probed", qc, &c505_ifs[1], 1, 1);
     for (i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
         char what[128];
@@ -3052,6 +3252,9 @@ static void check_probe(void) {
     check_replies();
     check_dialogs();
     check_settle();
+#ifdef __linux__
+    check_sysfs_drivers();
+#endif
     check_settle_many();
     check_mixed_vendors();
 }

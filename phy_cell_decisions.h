@@ -62,6 +62,7 @@
 #define __PHY_CELL_DECISIONS_H__
 
 #include <cstdint>
+#include <ctime>
 #include <optional>
 #include <string>
 #include <vector>
@@ -182,6 +183,25 @@ plmn_t plmn_from_json(const nlohmann::json& j);
  * WiGLE keys a CDMA cell SID_NID_BID, which no cell source carries, so CDMA is left
  * out rather than written under an MCC+MNC key WiGLE would read as a different cell. */
 bool wigle_cell_type(const std::string& rat);
+
+/* What a cell's WiGLE row is made of */
+struct wigle_cell {
+    std::string key;            /* derive_key()'s, of a full identity */
+    std::string operator_name;  /* as the modem gave it, may be empty */
+    std::string rat;
+    std::string plmn;           /* as broadcast, plmn_t::joined() */
+    std::time_t seen = 0;
+    uint32_t arfcn = 0;
+    int rssi = 0;
+    double lat = 0, lon = 0, alt = 0;
+};
+
+/* The WiGLE v1.6 CSV row of a cell, without the line end. The wiglecsv log and
+ * kismetdb_to_wiglecsv both write this one, so a cell looks the same in either:
+ * AuthMode is RAT;MCCMNC with the MNC as broadcast (WiGLE's importer keys on
+ * it, and a padded MNC is a different operator), Channel is blank, and the
+ * ARFCN is the frequency. */
+std::string wigle_cell_row(const wigle_cell& c);
 
 /* True for the MCC blocks that broadcast 3-digit MNCs (North America and a
  * documented handful of others). Exposed for the test and for AT-side callers
@@ -311,14 +331,15 @@ const char *lte_duplex_name(lte_duplex d);
  * at downlink `freq_khz`.
  *
  * Modems disagree on the band of one carrier: a 2110 MHz LTE carrier is B4
- * (EARFCN 1950) to one and B66 (EARFCN 66436) to another, and the cell key
- * fuses both into one device. Taking the newest report made the label
+ * (EARFCN 1950) to one and B66 (EARFCN 66436) to another, a 2600 MHz NR
+ * carrier n38 to one and n41 to another, and the cell key fuses both into one
+ * device. Taking the newest report made the label
  * depend on which observer spoke last. When both bands hold the carrier's
  * frequency and have the same duplex mode, the one with the wider downlink
  * wins, then the higher number, so the label depends only on which bands were
- * seen. An LTE report with no frequency keeps `current`. Otherwise (a TDD or
- * SDL band overlapping an FDD downlink is a different carrier) and for
- * non-LTE RATs, `incoming` wins as before.
+ * seen. A report with no frequency keeps `current`. Otherwise (a TDD or
+ * SDL band overlapping an FDD downlink is a different carrier) and for RATs
+ * other than LTE and NR, `incoming` wins.
  *
  * Only the band is chosen this way: the cell's ARFCN stays the newest
  * report's, as WiGLE logs it, so a B4 label can sit beside a B66 EARFCN

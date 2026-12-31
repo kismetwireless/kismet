@@ -254,6 +254,28 @@ int main(void) {
     n = parse_gtccinfo(GTCC_UNKNOWN_RAT, obs, MAX_OBS);
     check(n == 0, "zero observations");
 
+    printf("\n[9] FM101: titles, and the serving pci in hex\n");
+#define GTCC_FM101(pci) "+GTCCINFO:\nLTE service cell:\n" \
+        "1,4,001,001,1234,ABCDE1,100," pci ",101,50,30,41,41,24\n" \
+        "LTE neighbor cell:\n2,4,,,,,100,7,,30,30,4\nOK\n"
+    n = parse_gtccinfo(GTCC_FM101("5"), obs, MAX_OBS);
+    check(n == 2, "two observations, none for a title");
+    if (n == 2) {
+        check_has(obs[0], "\"pci\":5", "serving pci 5");
+        check_has(obs[0], "\"cell_id\":11259361", "cell id");
+        check_has(obs[1], "\"pci\":7", "neighbour pci is decimal");
+    }
+    n = parse_gtccinfo(GTCC_FM101("10"), obs, MAX_OBS);
+    check(n == 2 && json_has(obs[0], "\"pci\":16"), "digits only are hex too");
+    n = parse_gtccinfo(GTCC_FM101("1F7"), obs, MAX_OBS);
+    check(n == 2 && json_has(obs[0], "\"pci\":503"), "serving pci 1F7");
+    n = parse_gtccinfo(GTCC_FM101("FFFFFFFFFFFFFFFF"), obs, MAX_OBS);
+    check(n == 2, "wide pci parsed");
+    check_lacks(obs[0], "\"pci\"", "a wide pci is no pci");
+    n = parse_gtccinfo("+GTCCINFO:\nLTE service cell:\nOK\n"
+                       "+GTCCINFO: \n1,4,001,001,1234,ABCDE1,100,10,101,50,30,41,41,24\nOK\n", obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":10"), "a reply without a title is decimal");
+
     printf("\n[10] NR serving and neighbour rows\n");
     n = parse_gtccinfo(GTCC_NR, obs, MAX_OBS);
     check(n == 2, "two observations");

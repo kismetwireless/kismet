@@ -1,6 +1,6 @@
 /* Tests for the cell phy decision layer (phy_cell_decisions.cc): the LTE band and
- * frequency tables, band labelling, and validation of helper JSON.  Synthetic
- * values only.
+ * frequency tables, LTE and NR band labelling, validation of helper JSON and the
+ * WiGLE row.  Synthetic values only.
  *
  *   make test/cell_decisions/decisions_test && test/cell_decisions/decisions_test
  */
@@ -243,6 +243,56 @@ static void test_label_band_band_edges() {
     CHECK(bad == 0);
 }
 
+/* TS 38.101-1 and 38.101-2 Table 5.2-1 downlinks, taken from the documents
+ * separately from the server's table: band, edges in kHz, duplex */
+struct nr_spec_row { int band; uint64_t lo_khz; uint64_t hi_khz; const char *duplex; };
+static const nr_spec_row kNrSpec[] = {
+    {1,2110000,2170000,"FDD"},{2,1930000,1990000,"FDD"},{3,1805000,1880000,"FDD"},{5,869000,894000,"FDD"},
+    {7,2620000,2690000,"FDD"},{8,925000,960000,"FDD"},{12,729000,746000,"FDD"},{13,746000,756000,"FDD"},
+    {14,758000,768000,"FDD"},{18,860000,875000,"FDD"},{20,791000,821000,"FDD"},{24,1525000,1559000,"FDD"},
+    {25,1930000,1995000,"FDD"},{26,859000,894000,"FDD"},{28,758000,803000,"FDD"},{29,717000,728000,"SDL"},
+    {30,2350000,2360000,"FDD"},{31,462500,467500,"FDD"},{34,2010000,2025000,"TDD"},{38,2570000,2620000,"TDD"},
+    {39,1880000,1920000,"TDD"},{40,2300000,2400000,"TDD"},{41,2496000,2690000,"TDD"},{46,5150000,5925000,"TDD"},
+    {47,5855000,5925000,"TDD"},{48,3550000,3700000,"TDD"},{50,1432000,1517000,"TDD"},{51,1427000,1432000,"TDD"},
+    {53,2483500,2495000,"TDD"},{54,1670000,1675000,"TDD"},{65,2110000,2200000,"FDD"},{66,2110000,2200000,"FDD"},
+    {67,738000,758000,"SDL"},{68,753000,783000,"FDD"},{70,1995000,2020000,"FDD"},{71,617000,652000,"FDD"},
+    {72,461000,466000,"FDD"},{74,1475000,1518000,"FDD"},{75,1432000,1517000,"SDL"},{76,1427000,1432000,"SDL"},
+    {77,3300000,4200000,"TDD"},{78,3300000,3800000,"TDD"},{79,4400000,5000000,"TDD"},{85,728000,746000,"FDD"},
+    {87,420000,425000,"FDD"},{88,422000,427000,"FDD"},{90,2496000,2690000,"TDD"},{91,1427000,1432000,"FDD"},
+    {92,1432000,1517000,"FDD"},{93,1427000,1432000,"FDD"},{94,1432000,1517000,"FDD"},{96,5925000,7125000,"TDD"},
+    {100,919400,925000,"FDD"},{101,1900000,1910000,"TDD"},{102,5925000,6425000,"TDD"},{104,6425000,7125000,"TDD"},
+    {105,612000,652000,"FDD"},{106,935000,940000,"FDD"},{109,1432000,1517000,"FDD"},{110,1432000,1435000,"FDD"},
+    {257,26500000,29500000,"TDD"},{258,24250000,27500000,"TDD"},{259,39500000,43500000,"TDD"},{260,37000000,40000000,"TDD"},
+    {261,27500000,28350000,"TDD"},{262,47200000,48200000,"TDD"},{263,57000000,71000000,"TDD"},
+};
+
+/* Every pair of NR bands, either order, at the edges of both and just outside */
+static void test_label_band_nr_table() {
+    long bad = 0, settled = 0;
+    for (const auto& a : kNrSpec)
+        for (const auto& b : kNrSpec) {
+            if (a.band == b.band)
+                continue;
+            for (uint64_t f : {a.lo_khz - 1, a.lo_khz, a.hi_khz, a.hi_khz + 1,
+                    b.lo_khz - 1, b.lo_khz, b.hi_khz, b.hi_khz + 1}) {
+                const bool both = f >= a.lo_khz && f <= a.hi_khz && f >= b.lo_khz && f <= b.hi_khz;
+                const uint64_t wa = a.hi_khz - a.lo_khz, wb = b.hi_khz - b.lo_khz;
+                int want = a.band;
+                if (both && std::string(a.duplex) == b.duplex) {
+                    settled++;
+                    want = wa != wb ? (wa > wb ? a.band : b.band) : std::max(a.band, b.band);
+                }
+                const int got = label_band("NR", b.band, a.band, f);
+                CHECK_N(got == want, bad, "%llu kHz: current n%d, incoming n%d gave n%d, want n%d",
+                        (unsigned long long) f, b.band, a.band, got, want);
+            }
+        }
+    CHECK(bad == 0);
+    CHECK(settled > 0);
+    printf("label_band: %zu NR bands, %ld pairs settled by the rule\n",
+            sizeof(kNrSpec) / sizeof(kNrSpec[0]), settled);
+}
+
 static void test_label_band_cases() {
     /* Same carrier, same duplex: the wider band, either order */
     CHECK(label_band("LTE", 4, 66, 2145000) == 66);
@@ -296,10 +346,26 @@ static void test_label_band_cases() {
     CHECK(label_band("LTE", 66, 200, 2145000) == 200);
     CHECK(label_band("LTE", 200, 66, 2145000) == 66);
 
-    /* Only LTE has a table: any other RAT takes the newest band */
-    CHECK(label_band("NR", 66, 4, 2145000) == 4);
-    CHECK(label_band("NR", 66, 4, 0) == 4);
-    CHECK(label_band("NR", 77, 78, 3500000) == 78);
+    /* NR has its own table: the same rule, on NR's bands */
+    CHECK(label_band("NR", 77, 78, 3500010) == 77);
+    CHECK(label_band("NR", 78, 77, 3500010) == 77);
+    CHECK(label_band("NR", 2, 25, 1950000) == 25);
+    CHECK(label_band("NR", 25, 2, 1950000) == 25);
+    CHECK(label_band("NR", 41, 38, 2600010) == 41);
+    CHECK(label_band("NR", 38, 41, 2600010) == 41);
+    CHECK(label_band("NR", 41, 90, 2600010) == 90);     /* equal widths */
+    CHECK(label_band("NR", 90, 41, 2600010) == 90);
+    CHECK(label_band("NR", 41, 7, 2650000) == 7);       /* TDD, then FDD */
+    CHECK(label_band("NR", 7, 41, 2650000) == 41);
+    CHECK(label_band("NR", 41, 77, 3500010) == 77);     /* the cell moved */
+    CHECK(label_band("NR", 77, 78, 0) == 77);           /* no frequency */
+    CHECK(label_band("NR", 78, 77, 0) == 78);
+    CHECK(label_band("NR", 0, 78, 0) == 78);
+    CHECK(label_band("NR", 66, 4, 2145000) == 4);       /* there is no n4 */
+    CHECK(label_band("NR", 4, 66, 2145000) == 66);
+    CHECK(label_band("NR", 77, 84, 3500010) == 84);     /* uplink only */
+
+    /* Any other RAT has no table and takes the newest band */
     CHECK(label_band("WCDMA", 1, 4, 2140000) == 4);
     CHECK(label_band("", 4, 66, 2145000) == 66);
 }
@@ -406,6 +472,30 @@ static void test_json_validation() {
         CHECK(!plmn_from_json(json::parse(s)).present);
 }
 
+static void test_wigle_cell_row() {
+    wigle_cell c;
+    c.key = "00101_4660_11259361";
+    c.operator_name = "Test, \\Net";
+    c.rat = "LTE";
+    c.plmn = "00101";
+    c.seen = 86400 + 3661;
+    c.arfcn = 100;
+    c.rssi = -95;
+    c.lat = 1.5;
+    c.lon = -2.25;
+    c.alt = 10;
+
+    /* Channel is blank, the ARFCN is the frequency, a two-digit MNC stays one */
+    CHECK(wigle_cell_row(c) == "00101_4660_11259361,Test\\054 \\\\Net,LTE;00101,"
+            "1970-01-02 01:01:01,,100,-95,1.500000,-2.250000,10.000000,0,,,LTE");
+
+    /* No name leaves the column empty; a name can't start a formula */
+    c.operator_name = "";
+    CHECK(wigle_cell_row(c).find("11259361,,LTE;00101,") != std::string::npos);
+    c.operator_name = "=1";
+    CHECK(wigle_cell_row(c).find(",\\0751,") != std::string::npos);
+}
+
 static void test_fold_signal() {
     // The first reading sets both ends, whatever its value: 0 included
     auto r = fold_signal(false, 0, 0, 0);
@@ -449,9 +539,11 @@ int main() {
     test_nr_and_wcdma_frequencies();
     test_label_band_order_independence();
     test_label_band_band_edges();
+    test_label_band_nr_table();
     test_label_band_cases();
     test_key_strings();
     test_json_validation();
+    test_wigle_cell_row();
     test_fold_signal();
 
     if (failures) {

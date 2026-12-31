@@ -931,30 +931,82 @@ static bool check_gnss_routing_contract(void) {
     return ok;
 }
 
-/* Which declines the census gates rather than counts silent: the engine-on,
- * no-current-fix ones, including a frozen re-serve of the last fix. */
+/* Which declines the census gates rather than counts silent: the ones of a
+ * receiver without a current fix, including a frozen re-serve of the last one,
+ * and a stored position without a time. */
 static bool check_gnss_decline_gated(void) {
-    static const struct { diag_native_gps_decline_t r; int gated; } k[] = {
-        {DIAG_NATIVE_GPS_DECLINE_NONE, 0},
-        {DIAG_NATIVE_GPS_DECLINE_UNPARSEABLE, 0},
-        {DIAG_NATIVE_GPS_DECLINE_NO_POSITION, 1},
-        {DIAG_NATIVE_GPS_DECLINE_PLACEHOLDER, 1},
-        {DIAG_NATIVE_GPS_DECLINE_NO_TIME, 0},
-        {DIAG_NATIVE_GPS_DECLINE_STALE, 0},
-        {DIAG_NATIVE_GPS_DECLINE_ALTITUDE, 0},
-        {DIAG_NATIVE_GPS_DECLINE_JUMP, 0},
-        {DIAG_NATIVE_GPS_DECLINE_FROZEN, 1},
+    static const struct { diag_native_gps_decline_t r; bool stored; int gated; } k[] = {
+        {DIAG_NATIVE_GPS_DECLINE_NONE, false, 0},
+        {DIAG_NATIVE_GPS_DECLINE_UNPARSEABLE, false, 0},
+        {DIAG_NATIVE_GPS_DECLINE_NO_POSITION, false, 1},
+        {DIAG_NATIVE_GPS_DECLINE_PLACEHOLDER, false, 1},
+        {DIAG_NATIVE_GPS_DECLINE_NO_TIME, false, 0},
+        {DIAG_NATIVE_GPS_DECLINE_NO_TIME, true, 1},
+        {DIAG_NATIVE_GPS_DECLINE_STALE, false, 0},
+        {DIAG_NATIVE_GPS_DECLINE_ALTITUDE, false, 0},
+        {DIAG_NATIVE_GPS_DECLINE_JUMP, false, 0},
+        {DIAG_NATIVE_GPS_DECLINE_FROZEN, false, 1},
     };
     bool ok = true;
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
-        if (diag_native_gps_decline_gated(k[i].r) != k[i].gated) {
-            printf("  FAIL decline gated: reason %d gated=%d, want %d\n",
-                   (int) k[i].r, diag_native_gps_decline_gated(k[i].r), k[i].gated);
+        diag_native_gps_fix_t fix;
+        memset(&fix, 0, sizeof(fix));
+        fix.decline_reason = k[i].r;
+        fix.stored_position = k[i].stored;
+        if (diag_native_gps_fix_gated(&fix) != k[i].gated) {
+            printf("  FAIL decline gated: reason %d stored=%d gated=%d, want %d\n",
+                   (int) k[i].r, (int) k[i].stored, diag_native_gps_fix_gated(&fix),
+                   k[i].gated);
             ok = false;
         }
     }
+    if (diag_native_gps_fix_gated(NULL) != 0) {
+        printf("  FAIL decline gated: NULL is gated\n");
+        ok = false;
+    }
+
+    /* From the record: a receiver that was never started sends its stored
+     * position (source 4) with week 0xFFFF, in every layout. A computed one
+     * (1, 2, 8) without a time is not a state a receiver has, so it stays a
+     * silence: a misread week looks like that. */
+    static const struct { uint8_t version; size_t size, lat, lon; } rec[] = {
+        {2, 797, 36, 44},  {0, 777, 36, 44},   {7, 291, 40, 48},  {8, 2229, 40, 48},
+        {4, 1151, 36, 44}, {11, 2244, 40, 48}, {12, 1895, 41, 49}, {13, 2477, 49, 57},
+        {21, 647, 49, 57}, {24, 1575, 49, 57}, {26, 1245, 49, 57}, {30, 1245, 49, 57},
+    };
+    static const uint8_t src[] = {0, 1, 2, 3, 4, 8};
+    for (size_t i = 0; i < sizeof(rec) / sizeof(rec[0]); i++) {
+        for (size_t s = 0; s < sizeof(src); s++) {
+            uint8_t *b = (uint8_t *) calloc(1, rec[i].size);
+            if (b == NULL) { printf("  FAIL decline gated: calloc\n"); return false; }
+            put_u8(b, 0, rec[i].version);
+            b[5] = src[s];
+            /* The week is 17 bytes before the latitude in every layout */
+            b[rec[i].lat - 17] = b[rec[i].lat - 16] = 0xFF;
+            put_f64(b, rec[i].lat, 0.75);
+            put_f64(b, rec[i].lon, -1.25);
+            for (int timed = 0; timed < 2; timed++) {
+                if (timed) {            /* the same record with a time: a fix */
+                    b[rec[i].lat - 17] = 0x7E;
+                    b[rec[i].lat - 16] = 0x09;
+                }
+                diag_native_gps_fix_t fix;
+                int rc = diag_native_decode_gps_fix(NULL, 0x1476, b, rec[i].size, &fix);
+                const int want = !timed && src[s] == 4;
+                if (rc != timed || diag_native_gps_fix_gated(&fix) != want ||
+                        fix.decline_reason != (timed ? DIAG_NATIVE_GPS_DECLINE_NONE
+                                                     : DIAG_NATIVE_GPS_DECLINE_NO_TIME)) {
+                    printf("  FAIL decline gated: v%u source %u timed=%d: rc=%d reason=%d "
+                           "gated=%d, want %d\n", rec[i].version, src[s], timed, rc,
+                           (int) fix.decline_reason, diag_native_gps_fix_gated(&fix), want);
+                    ok = false;
+                }
+            }
+            free(b);
+        }
+    }
     if (ok)
-        printf("  ok   gnss census gating (no_position, placeholder, frozen)\n");
+        printf("  ok   gnss census gating (no_position, placeholder, frozen, stored)\n");
     return ok;
 }
 
