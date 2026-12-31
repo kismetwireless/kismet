@@ -323,8 +323,8 @@ static constexpr std::string_view option_names[] = {
     "info_antenna_gain", "info_antenna_orientation", "info_antenna_type", "interval", "mapping", "mask", "metagps",
     "mode", "name", "nas", "nativedecode", "nomask", "open", "pass_invalid", "password", "phy", "plcpfail", "port",
     "ppm", "ppm_error", "pps", "probe", "probe_interval", "profiles", "promisc", "protocols", "qsh", "rawlog",
-    "rawpackets", "realtime", "region", "replay", "retry", "sample", "scan", "script", "sierracnd", "snaplen", "spc",
-    "spectrum_interval", "split_same_sources", "statistics", "stats_interval", "strategy", "timestamp", "tls",
+    "rawpackets", "realtime", "region", "replay", "replaygps", "retry", "sample", "scan", "script", "sierracnd",
+    "snaplen", "spc", "spectrum_interval", "split_same_sources", "statistics", "stats_interval", "strategy", "timestamp", "tls",
     "tls_ca_dir", "tls_ca_file", "tls_certfile", "tls_keyfile", "tls_keyfile_pw", "tls_psk", "topic",
     "truncate_data", "type", "usb", "user", "uuid", "verbose", "vht_channels", "vif", "widths",
 };

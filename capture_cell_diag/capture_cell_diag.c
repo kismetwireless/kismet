@@ -60,6 +60,8 @@
                          the default). Any other value is refused at open.
       replay=<file>      decode a raw-HDLC capture file instead of a live modem
                          (offline test hook; no modem opened, no mask sent)
+      replaygps=<file>   with replay=, a rayhunter <id>-gps.ndjson that places
+                         the replayed rows, ahead of the modem's own fixes
       enabled=true|false per-source lifecycle switch. false leaves the
                          source defined-but-idle: registered and visible, but no
                          DIAG port opened, no mask/F3 handshake, no decoder
@@ -228,6 +230,7 @@
 #include "diag_probeclose.h"
 #include "diag_portadmit.h"
 #include "diag_replayfifo.h"
+#include "diag_replaygps.h"
 
 /* Compiled-in default dir holding the capture_cell_at/profiles/<model>.json
  * files, overridable via the profiles= source option or $CELLDIAG_PROFILES.
@@ -260,6 +263,10 @@
 typedef struct {
     char *diag_path;        /* DIAG /dev/tty node (NULL in replay mode) */
     char *replay_path;      /* replay= file, or NULL for a live modem */
+    char *replaygps_path;   /* replaygps= file, or NULL */
+    diag_replaygps_t *replaygps;    /* its fixes, once the capture has read them */
+    uint64_t replaygps_placed;      /* rows and events it placed */
+    uint64_t replaygps_missed;      /* ones it had no fix near enough for */
     char *modem_imei;      /* 15-digit IMEI, stamped into prov.imei; NULL until
                               a simple name's bring-up resolves it */
     cell_name_kind_t name_kind;  /* the source name's form (cell_discover.h) */
@@ -2607,10 +2614,26 @@ static void announce_ring_drops(kis_capture_handler_t *caph, local_diag_t *local
  * Returns 0 on success, -1 if the send failed (the caller's contract). */
 /* The last DIAG GNSS fix, if fresh, so Kismet geo-tags what is sent with it.
  * A stale or absent fix -> NULL (ungeotagged). The native GNSS leg in
- * native_tap_cb feeds `last_gps`. */
+ * native_tap_cb feeds `last_gps`. A replaygps= position for that time comes
+ * first: the operator named it, and it can place a row between two fixes. */
 static struct cf_params_gps *last_gps_params(local_diag_t *local,
                                              const struct timeval *tv,
                                              struct cf_params_gps *gps) {
+    if (local->replaygps != NULL) {
+        double lat, lon, at;
+        if (diag_replaygps_at(local->replaygps, tv->tv_sec + tv->tv_usec / 1e6,
+                              &lat, &lon, &at)) {
+            local->replaygps_placed++;
+            memset(gps, 0, sizeof(*gps));
+            gps->lat = round(lat * 1e6) / 1e6;
+            gps->lon = round(lon * 1e6) / 1e6;
+            gps->fix = 2;   /* 2D: the file has no altitude */
+            gps->ts_sec = at > 0 ? (uint64_t)at : 0;
+            gps->gps_type = (char *)"replaygps";
+            return gps;
+        }
+        local->replaygps_missed++;
+    }
     /* A fix stamped after the row (a replay's out-of-order records, or a
      * wall-clock fallback stamp) is not a position for it either. */
     time_t age = tv->tv_sec - local->last_gps.ts;
@@ -4891,6 +4914,12 @@ static void diag_open_release(local_diag_t *local) {
     local->diag_path = NULL;
     free(local->replay_path);
     local->replay_path = NULL;
+    free(local->replaygps_path);
+    local->replaygps_path = NULL;
+    diag_replaygps_free(local->replaygps);
+    local->replaygps = NULL;
+    local->replaygps_placed = 0;
+    local->replaygps_missed = 0;
     free(local->modem_imei);
     local->modem_imei = NULL;
     free(local->modem_firmware);
@@ -4978,6 +5007,15 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     if ((placeholder_len = cf_find_flag(&placeholder, "replay", definition)) > 0)
         local->replay_path = strndup(placeholder, placeholder_len);
+    if ((placeholder_len = cf_find_flag(&placeholder, "replaygps", definition)) > 0) {
+        local->replaygps_path = strndup(placeholder, placeholder_len);
+        /* A live row has the time of this host, not of the recording */
+        if (local->replay_path == NULL) {
+            snprintf(msg, STATUS_MAX, "celldiag: replaygps= places the rows of a "
+                     "replay, so it needs replay=<file>");
+            return -1;
+        }
+    }
 
     /* usb=auto|force|off: modems over libusb (cell_usbport.h), as for cellat */
     if ((placeholder_len = cf_find_flag(&placeholder, "usb", definition)) > 0) {
@@ -5004,7 +5042,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                  "being IGNORED: the raw DIAG file tee was removed. The raw "
                  "stream is logged to the kismetdb instead (rawpackets=on; "
                  "kismetdb_to_hdlc extracts it). Known options: diagport=, "
-                 "atport=, usb=, nativedecode=, census=, replay=, enabled=, "
+                 "atport=, usb=, nativedecode=, census=, replay=, replaygps=, enabled=, "
                  "nomask=, mask=, profiles=, spc=, f3=, qsh=, stats_interval=, "
                  "clock_anchor_sec=, rawpackets=, gsmtap=, defer=, debug=");
         cf_send_warning(caph, wbuf);
@@ -5919,6 +5957,12 @@ static void send_session_log(kis_capture_handler_t *caph, local_diag_t *local) {
 static void replay_hold_at_eof(kis_capture_handler_t *caph, local_diag_t *local) {
     char m[STATUS_MAX];
     const char *name = local->name ? local->name : "celldiag";
+    if (local->replaygps != NULL) {
+        snprintf(m, sizeof(m), "%s replaygps=: placed %llu row(s); for %llu the file "
+                 "has no position within %.0f s", name, (unsigned long long)local->replaygps_placed,
+                 (unsigned long long)local->replaygps_missed, DIAG_REPLAYGPS_MAX_GAP_S);
+        ring_send_message(caph, local, m, MSGFLAG_INFO);
+    }
     const diag_rawpkt_t *rs = local->rawpkt.s;
     uint64_t raw_dropped = rs != NULL ? rs->dropped_slices : 0;
     int end_lost = rs != NULL && rs->end_sent != 1;
@@ -5973,6 +6017,35 @@ static void replay_hold_at_eof(kis_capture_handler_t *caph, local_diag_t *local)
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000 };
         nanosleep(&ts, NULL);
     }
+}
+
+/* Read the replaygps= file: 0, or -1 with the error reported. A file with no
+ * usable fix is a warning, not an error: a recording made indoors has none. */
+static int replaygps_open(kis_capture_handler_t *caph, local_diag_t *local) {
+    char m[ERRBUF_MAX];
+    size_t skipped = 0;
+    int fd = cell_safe_op(CELL_SAFE_OPEN, local->replaygps_path, NULL, O_RDONLY, 0, 0);
+    FILE *f = fd >= 0 ? fdopen(fd, "r") : NULL;
+    if (f != NULL)
+        local->replaygps = diag_replaygps_read(f, &skipped);
+    if (local->replaygps == NULL) {
+        snprintf(m, sizeof(m), "%s cannot read replaygps= file %s: %s", local->name,
+                 local->replaygps_path, strerror(errno));
+        diag_report_error(caph, m);
+    } else {
+        size_t n = diag_replaygps_count(local->replaygps);
+        snprintf(m, sizeof(m), "%s replaygps=: %zu position(s) from %s, %zu line(s) "
+                 "without a usable one", local->name, n, local->replaygps_path, skipped);
+        if (n > 0)
+            cf_send_message(caph, m, MSGFLAG_INFO);
+        else
+            cf_send_warning(caph, m);
+    }
+    if (f != NULL)
+        fclose(f);
+    else if (fd >= 0)
+        close(fd);
+    return local->replaygps != NULL ? 0 : -1;
 }
 
 /* Whether an open replay fd is a FIFO: 1 or 0, or -1 with the error reported
@@ -6145,6 +6218,8 @@ static void capture_thread_run(kis_capture_handler_t *caph) {
     send_session_log(caph, local);
 
     src_fd = local->diag_fd;
+    if (local->replaygps_path != NULL && replaygps_open(caph, local) != 0)
+        goto done;
     if (local->replay_path) {
         replay_fd = cell_safe_op(CELL_SAFE_OPEN, local->replay_path, NULL, O_RDONLY, 0,
                                   CELL_SAFE_FIFO_OK);
@@ -6659,6 +6734,8 @@ int main(int argc, char *argv[]) {
         close(local.diag_fd);
     free(local.diag_path);
     free(local.replay_path);
+    free(local.replaygps_path);
+    diag_replaygps_free(local.replaygps);
     free(local.modem_imei);
     free(local.modem_firmware);
     free(local.modem_model);

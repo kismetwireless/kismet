@@ -28,6 +28,7 @@ MONITOR_OBJS = \
 	diag_identvouch.c.o \
 	diag_inventory.c.o \
 	diag_gpsfix.c.o \
+	diag_replaygps.c.o \
 	diag_gsmtap_sink.c.o \
 	diag_replayfifo.c.o
 
@@ -299,6 +300,9 @@ TEST_INVENTORY_BIN = test_diag_inventory
 # The gps_fix status line: pinned goldens, and a --format driver a differential
 # test can feed. libc.
 TEST_GPSFIX_BIN = test_diag_gpsfix
+# The replaygps= track: reading a rayhunter GPS file and joining it by time.
+# libc + libm.
+TEST_REPLAYGPS_BIN = test_diag_replaygps
 # The native live GSMTAP UDP sink, against a real loopback receiver. libc.
 TEST_GSMTAP_SINK_BIN = test_diag_gsmtap_sink
 # Replay FIFO writer-close detection, on a real FIFO, with a frame split
@@ -345,6 +349,7 @@ SELFTEST_BINS = $(TEST_HDLC_BIN) \
 	$(TEST_OPTSET_BIN) \
 	$(TEST_INVENTORY_BIN) \
 	$(TEST_GPSFIX_BIN) \
+	$(TEST_REPLAYGPS_BIN) \
 	$(TEST_GSMTAP_SINK_BIN) \
 	$(TEST_REPLAYFIFO_BIN)
 
@@ -463,6 +468,10 @@ $(TEST_GPSFIX_BIN):	test_diag_gpsfix.c diag_gpsfix.c diag_gpsfix.h
 		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_GPSFIX_BIN) \
 		    test_diag_gpsfix.c diag_gpsfix.c
 
+$(TEST_REPLAYGPS_BIN):	test_diag_replaygps.c diag_replaygps.c diag_replaygps.h
+		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_REPLAYGPS_BIN) \
+		    test_diag_replaygps.c diag_replaygps.c -lm
+
 $(TEST_GSMTAP_SINK_BIN):	test_diag_gsmtap_sink.c diag_gsmtap_sink.c diag_gsmtap_sink.h
 		$(CC) $(CFLAGS) $(CPPFLAGS) -o $(TEST_GSMTAP_SINK_BIN) \
 		    test_diag_gsmtap_sink.c diag_gsmtap_sink.c
@@ -494,6 +503,7 @@ clean:
 	@-rm -f $(TEST_OPTSET_BIN)
 	@-rm -f $(TEST_INVENTORY_BIN)
 	@-rm -f $(TEST_GPSFIX_BIN)
+	@-rm -f $(TEST_REPLAYGPS_BIN)
 	@-rm -f $(TEST_GSMTAP_SINK_BIN)
 	@-rm -f $(TEST_REPLAYFIFO_BIN)
 	@-rm -f $(TEST_STATS_BIN)
