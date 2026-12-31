@@ -136,6 +136,19 @@ static long earfcn_to_freq_khz(long earfcn) {
  *   CGI:001001
  *   TX_PWR:0
  *   PCI:1
+ *
+ * RSSI is printed without its minus sign.
+ *
+ * Without service it is shorter:
+ *   ^SCELLINFO:
+ *   MCC:0, MNC:00
+ *   CELL_ID:11259361
+ *   LAC_ID:65535
+ *   BAND:1
+ *   CHANNEL:100
+ *   RSCP:0
+ * It names a cell the modem isn't registered on, so that is no serving cell,
+ * and its LAC_ID is no TAC. TS 23.003 reserves TAC 0000 and FFFE too.
  */
 static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
                            int max_obs) {
@@ -150,13 +163,14 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
     char *resp_copy = strdup(response);
     if (!resp_copy) return 0;
 
-    long pci = 0, earfcn = 0, band = 0, rsrp = 0, rsrq = 0, sinr = 0;
+    long pci = 0, earfcn = 0, band = 0, rsrp = 0, rsrq = 0, sinr = 0, rssi = 0;
     uint64_t cell_id = 0;
     unsigned long tac = 0;
     const char *mcc = NULL, *mnc = NULL;   /* as-broadcast digit strings */
     char mcc_buf[8] = "", mnc_buf[8] = "";
     int h_pci = 0, h_earfcn = 0, h_band = 0, h_rsrp = 0, h_rsrq = 0, h_sinr = 0;
-    int h_cell_id = 0, h_tac = 0;
+    int h_cell_id = 0, h_tac = 0, h_rssi = 0;
+    int serving = 1;
 
     char *saveptr = NULL;
     char *line = strtok_r(resp_copy, "\n", &saveptr);
@@ -183,12 +197,19 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
         else if (strcmp(key, "CHANNEL") == 0)
             h_earfcn = parse_int(val, &earfcn);
         else if (strcmp(key, "BAND") == 0)
-            h_band = parse_int(val, &band);
+            h_band = parse_int(val, &band) && band > 0 && band <= 255;
         else if (strcmp(key, "RSRP") == 0)
             h_rsrp = parse_int(val, &rsrp);
         else if (strcmp(key, "RSRQ") == 0)
             h_rsrq = parse_int(val, &rsrq);
-        else if (strcmp(key, "SINR") == 0) {
+        else if (strcmp(key, "RSSI") == 0) {
+            h_rssi = parse_int(val, &rssi) && rssi != 0 && rssi >= -150 && rssi <= 150;
+            if (rssi > 0)
+                rssi = -rssi;
+        } else if (strcmp(key, "MCC") == 0) {
+            /* "MCC:0, MNC:00" */
+            serving = atoi(val) != 0;
+        } else if (strcmp(key, "SINR") == 0) {
             /* SINR may be fractional (e.g. "1.0") — truncate */
             char *dot = strchr(val, '.');
             if (dot) *dot = '\0';
@@ -196,11 +217,11 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
         } else if (strcmp(key, "CELL_ID") == 0) {
             const char *v = val;
             while (*v == ' ' || *v == '\t') v++;
-            h_cell_id = parse_u64(v, 10, &cell_id);
+            h_cell_id = parse_u64(v, 10, &cell_id) && cell_id != 0;
         } else if (strcmp(key, "LAC_ID") == 0) {
             /* Decimal TAC, 16 bits (TS 24.301 9.9.3.32) */
             long lac = 0;
-            h_tac = parse_int(val, &lac) && lac >= 0 && lac <= 0xFFFF;
+            h_tac = parse_int(val, &lac) && lac > 0 && lac < 0xFFFE;
             tac = h_tac ? (unsigned long) lac : 0;
         } else if (strcmp(key, "CGI") == 0) {
             /* CGI is PLMN as concatenated MCC+MNC, e.g. "001001";
@@ -219,6 +240,9 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
 
     if (!h_pci && !h_earfcn)
         return 0;
+    /* Without service and without a cell, CHANNEL is 0 too */
+    if (!serving && !h_cell_id && earfcn == 0)
+        return 0;
 
     /* Derive band from EARFCN if not reported */
     if (!h_band && h_earfcn) {
@@ -233,8 +257,8 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
                               tac, h_tac, earfcn, h_earfcn,
                               band, h_band, 0, 0,
                               rsrp, h_rsrp, rsrq, h_rsrq,
-                              sinr, h_sinr, 0, 0,
-                              "serving", 1, NULL);
+                              sinr, h_sinr, rssi, h_rssi,
+                              serving ? "serving" : "observation", serving, NULL);
 
     /* Append DL frequency derived from EARFCN */
     if (len > 0 && h_earfcn) {
