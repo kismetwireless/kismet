@@ -17,17 +17,16 @@
 
     Selftest for the SIMCom AT+CPSI? decode core.
 
-    Every response string below is VERBATIM -- from a capture of real
-    hardware, or from the vendor manual's worked example. Do not "tidy"
-    them: the `0x` prefixes, the mixed decimal/hex identity columns and the
-    inconsistent signal scaling ARE the thing under test, and normalising them
-    here would make the suite agree with the parser about a format neither has
-    seen.
+    Every response string below has the layout of a real reply, or is the worked
+    example of an AT manual. Those marked SYNTHETIC, and the lines with a
+    band column in [4b] and [4c], name a made-up cell. Do not "tidy" them: the
+    `0x` prefixes, the mixed decimal/hex identity columns and the inconsistent
+    signal scaling ARE the thing under test, and normalising them here would
+    make the suite agree with the parser about a format neither has seen.
 
     Provenance of each fixture is named at its declaration, because the two
-    classes are not equally strong: the LTE line is measured, the NR lines are
-    manual-grounded only (the SIM8202G-M2 these were checked against was never
-    registered, so every +CPSI? on it reads NO SERVICE).
+    classes are not equally strong: the LTE line and the NR5G_SA line with a
+    band column follow recorded replies, the other NR lines the manuals only.
 */
 
 #ifdef CELL_SELFTEST
@@ -268,6 +267,52 @@ int main(void) {
         check_long(obs[0], "snr", 15, "rssnr is the THIRD, as snr");
         check_lacks(obs[0], "\"sinr\"", "SA rssnr is an SNR: no sinr key");
     }
+
+    printf("\n[4b] NR5G_SA with a band column\n");
+    n = parse_cpsi("+CPSI: NR5G_SA,Online,001-01,0x001234,11259361,2,NR5G_BAND1,100,-930,-120,95\n"
+                   "OK\n", obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"NR\"", "rat");
+        check_long(obs[0], "tac", 4660, "tac");
+        check_long(obs[0], "cell_id", 11259361, "decimal cell_id");
+        check_long(obs[0], "pci", 2, "pci");
+        check_long(obs[0], "band", 1, "band");
+        check_long(obs[0], "earfcn", 100, "channel, after the band");
+        check_long(obs[0], "rsrp", -93, "rsrp in tenths, not the channel");
+        check_long(obs[0], "rsrq", -12, "rsrq in tenths");
+        check_long(obs[0], "snr", 9, "snr in tenths");
+        check_has(obs[0], "\"observation_type\":\"serving\"", "serving");
+    }
+    n = parse_cpsi("+CPSI: NR5G_SA,Online,001-01,0x001234,11259361,2,NR5G_BAND1,100,-930,-120,35\n"
+                   "OK\n", obs, MAX_OBS);
+    check(n == 1, "low snr parsed");
+    check_long(obs[0], "snr", 3, "snr 35 beside tenths is 3.5 dB");
+    n = parse_cpsi("+CPSI: NR5G_SA,Online,001-01,0x001234,11259361,2,NR5G_BAND1,100,-930,-120\n"
+                   "OK\n", obs, MAX_OBS);
+    check(n == 1, "no snr column parsed");
+    check_lacks(obs[0], "\"snr\"", "no snr");
+    check_long(obs[0], "rsrq", -12, "rsrq still read");
+
+    printf("\n[4c] NR5G_NSA with a band column\n");
+    n = parse_cpsi("+CPSI: NR5G_NSA,2,NR5G_BAND1,100,-960,-120,95,1,12\nOK\n", obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_long(obs[0], "pci", 2, "pci");
+        check_long(obs[0], "band", 1, "band");
+        check_long(obs[0], "earfcn", 100, "channel, after the band");
+        check_long(obs[0], "rsrp", -96, "rsrp comes first here");
+        check_long(obs[0], "rsrq", -12, "rsrq second");
+        check_long(obs[0], "snr", 9, "snr in tenths");
+        check_has(obs[0], "\"observation_type\":\"serving_secondary\"", "secondary");
+    }
+    n = parse_cpsi("+CPSI: NR5G_NSA,2,NR5G_BAND1,100,-960,-120\nOK\n", obs, MAX_OBS);
+    check(n == 1, "short NSA line parsed");
+    check_lacks(obs[0], "\"snr\"", "no snr on a short line");
+    n = parse_cpsi("+CPSI: NR5G_NSA,2,NR5G_BAND1,100,-96,-12,95\nOK\n", obs, MAX_OBS);
+    check(n == 1, "NSA line in whole units parsed");
+    check_long(obs[0], "rsrp", -96, "rsrp in whole units");
+    check_long(obs[0], "snr", 9, "an snr of 95 is still in tenths");
 
     printf("\n[5] NO SERVICE -- a valid reply with nothing to report\n");
     n = parse_cpsi(CPSI_NO_SERVICE, obs, MAX_OBS);
