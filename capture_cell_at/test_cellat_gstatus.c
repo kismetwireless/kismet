@@ -638,6 +638,36 @@ int main(void) {
     check(parse_gstatus_reply(GSTATUS_NO_VALUES, NULL, obs, MAX_OBS) == 0,
           "no value in any cell field -> none");
 
+    printf("\n[15] a TAC too long for its RAT is dropped, the rest is kept\n");
+    {
+        static const struct {
+            const char *mode, *lines;
+            const char *tac;        /* as reported, NULL for none */
+        } t[] = {
+            { "LTE", "RSSNR (dB): 3\r\nTAC: 65535\r\n", "\"tac\":65535" },
+            { "LTE", "RSSNR (dB): 3\r\nTAC: 65536\r\n", NULL },
+            { "LTE", "RSSNR (dB): 3\r\nTAC: 4294967296\r\n", NULL },
+            { "LTE", "TAC: ffff (65535)\r\n", "\"tac\":65535" },
+            { "LTE", "TAC: 10000 (65536)\r\n", NULL },
+            { "NR5G", "NR5G TAC: ffffff\r\nNR5G Rx chan: 100\r\n", "\"tac\":16777215" },
+            { "NR5G", "NR5G TAC: 1000000\r\nNR5G Rx chan: 100\r\n", NULL },
+        };
+        for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+            char reply[256];
+            snprintf(reply, sizeof(reply), "!GSTATUS:\r\nSystem mode: %s\r\n"
+                     "LTE Rx chan: 100\r\n%s", t[i].mode, t[i].lines);
+            n = parse_gstatus_reply(reply, NULL, obs, MAX_OBS);
+            check(n == 1, t[i].lines);
+            if (n != 1)
+                continue;
+            check_has(obs[0], "\"earfcn\":100", "earfcn still read");
+            if (t[i].tac != NULL)
+                check_has(obs[0], t[i].tac, "the largest TAC is kept");
+            else
+                check_lacks(obs[0], "\"tac\"", "no tac");
+        }
+    }
+
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;
 }

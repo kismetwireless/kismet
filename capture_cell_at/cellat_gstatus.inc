@@ -338,6 +338,9 @@ static int parse_gstatus_serving(const char *response, const char *follow,
     } else if (f) {
         h_tac = parse_hex(f, &tac);
     }
+    /* 16 bits in LTE, 24 in NR; a longer value isn't a TAC */
+    if (tac > (is_nr ? 0xFFFFFFUL : 0xFFFFUL))
+        h_tac = 0;
 
     /* Band: "n41" or "B66" */
     f = extract_gstatus_field(response, is_nr ? "NR5G band:" : "LTE band:");
