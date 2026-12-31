@@ -24,6 +24,7 @@
 #include "config.h"
 
 #include <map>
+#include <optional>
 #include <iomanip>
 #include <ctime>
 #include <iostream>
@@ -1114,7 +1115,8 @@ int main(int argc, char *argv[]) {
     //
     // Two passes:
     //   1. Build a PCI+EARFCN → cell identity lookup from full-identity
-    //      observations (serving cells that include PCI).
+    //      observations (serving cells that include PCI), and note each
+    //      cell's operator name and ARFCN, which not every source reports.
     //   2. Export all observations: full-identity directly, PCI-only via
     //      the lookup table when a match exists.
     // -----------------------------------------------------------------------
@@ -1143,11 +1145,19 @@ int main(int argc, char *argv[]) {
             uint64_t tac, cell_id;
             std::string rat;
             std::string cell_key;
+        };
+
+        // What some observation of a cell told; the live PHY keeps the same on
+        // the device. By RAT and key: an NR cell may have the key of an LTE one,
+        // and its ARFCN is on another scale
+        struct cell_known {
             std::string cell_operator;
+            std::optional<uint32_t> earfcn;
         };
 
         // Pass 1: build PCI+EARFCN → identity map from full-identity observations
         std::map<std::string, cell_identity> pci_identity_map;
+        std::map<std::pair<std::string, std::string>, cell_known> known_map;
 
         // A string field, or "" -- a wrong type is absent, as in the live PHY,
         // rather than a throw that drops the whole row
@@ -1180,7 +1190,24 @@ int main(int argc, char *argv[]) {
 
                 const auto rat = str_field(j, "rat");
 
-                if (plmn.present && cell_id > 0 && f.pci && f.earfcn && !rat.empty()) {
+                if (!plmn.present || cell_id <= 0 || rat.empty())
+                    continue;
+
+                const uint64_t tac = f.tac.value_or(0);
+
+                // Built by cell_decisions::derive_key, the SAME function the
+                // live PHY keys on, so the live and offline writers cannot
+                // disagree on a cell's key (MNC padding included).
+                const auto cell_key = cell_decisions::derive_key(rat, plmn,
+                        (int64_t) tac, (int64_t) cell_id, -1, false, 0).key;
+
+                auto& known = known_map[{rat, cell_key}];
+                if (known.cell_operator.empty())
+                    known.cell_operator = str_field(j, "operator_name");
+                if (!known.earfcn && f.earfcn)
+                    known.earfcn = (uint32_t) *f.earfcn;
+
+                if (f.pci && f.earfcn) {
                     // Keyed by cell_decisions::promotion_map_key -- the SAME
                     // "{rat}_{pci}_{carrier_token}" the live PHY registers a
                     // promotion under.  A local "{pci}_{earfcn}" key (raw
@@ -1189,20 +1216,8 @@ int main(int argc, char *argv[]) {
                     // NR PCI/NR-ARFCN over the overlapping ranges.
                     auto key = cell_decisions::promotion_map_key(rat,
                             *f.pci, (uint32_t) *f.earfcn);
-                    if (pci_identity_map.find(key) == pci_identity_map.end()) {
-                        const uint64_t tac = f.tac.value_or(0);
-
-                        // Built by cell_decisions::derive_key, the SAME
-                        // function the live PHY keys on, so the live and
-                        // offline writers cannot disagree on a cell's key (MNC
-                        // padding included).
-                        auto cell_key = cell_decisions::derive_key(rat, plmn,
-                                (int64_t) tac, (int64_t) cell_id, -1, false, 0).key;
-                        auto oper = str_field(j, "operator_name");
-
-                        pci_identity_map[key] = {plmn, tac, (uint64_t) cell_id, rat,
-                            cell_key, oper};
-                    }
+                    pci_identity_map.try_emplace(key, cell_identity{plmn, tac,
+                            (uint64_t) cell_id, rat, cell_key});
                 }
             } catch (const std::exception& e) {
                 // Skip unparseable JSON
@@ -1248,7 +1263,7 @@ int main(int argc, char *argv[]) {
                 const auto f = cell_decisions::cell_fields(j);
                 uint64_t cell_id = f.cell_id.value_or(0);
                 uint64_t tac = f.tac.value_or(0);
-                const uint32_t earfcn = (uint32_t) f.earfcn.value_or(0);
+                uint32_t earfcn = (uint32_t) f.earfcn.value_or(0);
                 auto rat = str_field(j, "rat");
                 const int64_t rsrp = f.rsrp.value_or(0);
                 auto oper = str_field(j, "operator_name");
@@ -1275,8 +1290,6 @@ int main(int argc, char *argv[]) {
                         cell_key = it->second.cell_key;
                         if (rat.empty())
                             rat = it->second.rat;
-                        if (oper.empty())
-                            oper = it->second.cell_operator;
                         resolved = true;
                     } else {
                         n_cell_skipped_identity++;
@@ -1298,33 +1311,27 @@ int main(int argc, char *argv[]) {
                 if (signal == 0 && rsrp != 0)
                     signal = (int) rsrp;
 
-                // Timestamp
-                std::time_t timet(ts);
-                std::tm tm;
-                gmtime_r(&timet, &tm);
-                char tmstr[256];
-                strftime(tmstr, 255, "%Y-%m-%d %H:%M:%S", &tm);
+                // What this observation left out, from the cell's others
+                if (const auto k = known_map.find({rat, cell_key}); k != known_map.end()) {
+                    if (oper.empty())
+                        oper = k->second.cell_operator;
+                    if (!f.earfcn)
+                        earfcn = k->second.earfcn.value_or(0);
+                }
 
-                // AuthMode: RAT;MCCMNC -- no brackets, matching the live writer
-                // (kis_wiglecsvlogfile.cc) and the WiGLE app's "<TYPE>;<MCCMNC>"
-                // form.  A bracketed spelling would match neither.
-                std::string authmode = fmt::format("{};{}",
-                        rat, plmn.joined());
+                cell_decisions::wigle_cell out;
+                out.key = cell_key;
+                out.operator_name = oper;
+                out.rat = rat;
+                out.plmn = plmn.joined();
+                out.seen = static_cast<std::time_t>(ts);
+                out.arfcn = earfcn;
+                out.rssi = signal;
+                out.lat = lat;
+                out.lon = lon;
+                out.alt = alt;
 
-                // WiGLE v1.6 CSV row
-                fmt::print(ofile, "{},{},{},{},{},{},{},{:3.6f},{:3.6f},{:f},{},{},{},{}\n",
-                        cell_key,
-                        wiglecsv_munge(oper, true),
-                        authmode,
-                        tmstr,
-                        "",  // channel: blank for cells, the ARFCN is the frequency
-                        earfcn,
-                        signal,
-                        lat, lon, alt,
-                        0,  // accuracy
-                        "", // rcoi
-                        "", // mfgr id
-                        rat);
+                fmt::print(ofile, "{}\n", cell_decisions::wigle_cell_row(out));
 
                 n_cell_saved++;
                 if (resolved)

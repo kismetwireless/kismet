@@ -1,6 +1,6 @@
 /* Tests for the cell phy decision layer (phy_cell_decisions.cc): the LTE band and
- * frequency tables, band labelling, and validation of helper JSON.  Synthetic
- * values only.
+ * frequency tables, band labelling, validation of helper JSON and the WiGLE row.
+ * Synthetic values only.
  *
  *   make test/cell_decisions/decisions_test && test/cell_decisions/decisions_test
  */
@@ -406,6 +406,30 @@ static void test_json_validation() {
         CHECK(!plmn_from_json(json::parse(s)).present);
 }
 
+static void test_wigle_cell_row() {
+    wigle_cell c;
+    c.key = "00101_4660_11259361";
+    c.operator_name = "Test, \\Net";
+    c.rat = "LTE";
+    c.plmn = "00101";
+    c.seen = 86400 + 3661;
+    c.arfcn = 100;
+    c.rssi = -95;
+    c.lat = 1.5;
+    c.lon = -2.25;
+    c.alt = 10;
+
+    /* Channel is blank, the ARFCN is the frequency, a two-digit MNC stays one */
+    CHECK(wigle_cell_row(c) == "00101_4660_11259361,Test\\054 \\\\Net,LTE;00101,"
+            "1970-01-02 01:01:01,,100,-95,1.500000,-2.250000,10.000000,0,,,LTE");
+
+    /* No name leaves the column empty; a name can't start a formula */
+    c.operator_name = "";
+    CHECK(wigle_cell_row(c).find("11259361,,LTE;00101,") != std::string::npos);
+    c.operator_name = "=1";
+    CHECK(wigle_cell_row(c).find(",\\0751,") != std::string::npos);
+}
+
 static void test_fold_signal() {
     // The first reading sets both ends, whatever its value: 0 included
     auto r = fold_signal(false, 0, 0, 0);
@@ -452,6 +476,7 @@ int main() {
     test_label_band_cases();
     test_key_strings();
     test_json_validation();
+    test_wigle_cell_row();
     test_fold_signal();
 
     if (failures) {

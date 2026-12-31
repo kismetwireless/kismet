@@ -432,56 +432,20 @@ int kis_wiglecsv_logfile::packet_handler(CHAINCALL_PARMS) {
         if (!cell_decisions::wigle_cell_type(cell->get_cell_rat()))
             return 1;
 
-        std::string emit_key = is_resolved ?
-            cell->get_cell_resolved_key() : cell->get_cell_key();
-        std::string emit_operator = is_resolved ?
+        cell_decisions::wigle_cell row;
+        row.key = is_resolved ? cell->get_cell_resolved_key() : cell->get_cell_key();
+        row.operator_name = is_resolved ?
             cell->get_cell_resolved_operator() : cell->get_cell_operator();
-        std::string emit_plmn = is_resolved ?
-            cell->get_cell_resolved_plmn() : cell->get_cell_plmn();
+        row.plmn = is_resolved ? cell->get_cell_resolved_plmn() : cell->get_cell_plmn();
+        row.rat = cell->get_cell_rat();
+        row.seen = dev->get_last_time();
+        row.arfcn = static_cast<uint32_t>(cell->get_cell_arfcn());
+        row.rssi = cell->get_cell_rsrp();
+        row.lat = in_pack->gps_info.lat;
+        row.lon = in_pack->gps_info.lon;
+        row.alt = in_pack->gps_info.alt;
 
-        auto timestamp = dev->get_last_time();
-
-        std::time_t timet(timestamp);
-        std::tm tm;
-        std::stringstream ts;
-
-        gmtime_r(&timet, &tm);
-
-        char tmstr[256];
-        strftime(tmstr, 255, "%Y-%m-%d %H:%M:%S", &tm);
-        ts << tmstr;
-
-        // AuthMode: RAT;MCCMNC
-        //
-        // The operator token is the PLMN AS BROADCAST -- read off the device,
-        // never re-assembled here.  Formatting "{:03d}{:03d}" over two uint16
-        // fields would zero-pad every MNC to three digits and so write
-        // `234015` for the network WiGLE calls `23415`.  WiGLE's importer keys
-        // on this string; a padded one is a different operator to it, for
-        // every 2-digit-MNC PLMN.
-        std::string authmode = fmt::format("{};{}",
-                cell->get_cell_rat(), emit_plmn);
-
-        int signal = cell->get_cell_rsrp();
-
-        // WiGLE v1.6:
-        // [MAC],[SSID],[AuthMode],[FirstSeen],[Channel],[Frequency],[RSSI],
-        //   [CurrentLatitude],[CurrentLongitude],[AltitudeMeters],[AccuracyMeters],
-        //   [RCOIs],[MfgrId],[Type]
-        // Cells leave Channel blank and give the ARFCN as the frequency
-        fmt::print(wigle->csvfile, "{},{},{},{},{},{},{},{:3.6f},{:3.6f},{:f},{},{},{},{}\n",
-                wiglecsv_munge(emit_key),
-                wiglecsv_munge(emit_operator, true),
-                wiglecsv_munge(authmode),
-                ts.str(),
-                "",
-                (uint32_t) cell->get_cell_arfcn(),
-                signal,
-                in_pack->gps_info.lat, in_pack->gps_info.lon, in_pack->gps_info.alt,
-                0,
-                "",
-                "",
-                wiglecsv_munge(cell->get_cell_rat()));
+        fmt::print(wigle->csvfile, "{}\n", cell_decisions::wigle_cell_row(row));
     } else {
         // No WiGLE record type for this phy
         return 1;
