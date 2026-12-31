@@ -24,9 +24,10 @@
 #include <unistd.h>
 
 #include "usbserial.h"
+#include "usbserial_qmi.h"
 
-/* Quectel's usual layout for its Qualcomm modules; interface 4 is QMI / RmNet and
- * isn't a serial port */
+/* Quectel's usual layout for its Qualcomm modules.  Interface 4 is QMI / RmNet
+ * and isn't a serial port; it is found from its descriptors, as on every model. */
 static const usbserial_role_t quectel_roles[] = {
     { 0, "diag" },
     { 1, "nmea" },
@@ -81,6 +82,11 @@ static const usbserial_role_t bandluxe_c505_roles[] = {
     { 0, NULL },
 };
 
+/* Models known here only for their QMI interface */
+static const usbserial_role_t qmi_only_roles[] = {
+    { 0, NULL },
+};
+
 static const usbserial_model_t models[] = {
     { 0x1bc7, 0x1040, "Telit LM960A18", telit_lm960_roles },
     { 0x05c6, 0xf622, "Orbic RC400L", orbic_rc400l_roles },
@@ -95,11 +101,17 @@ static const usbserial_model_t models[] = {
     { 0x2c7c, 0x0512, "Quectel EG12 / EM12 / EG18", quectel_roles },
     { 0x2c7c, 0x0800, "Quectel RM500Q / RM502Q", quectel_roles },
     { 0x2c7c, 0x0801, "Quectel RM520N", quectel_roles },
+    { 0x1e0e, 0x9001, "SIMCom SIM8200 / SIM8202", qmi_only_roles },
+    { 0x2cb7, 0x0104, "Fibocom FM101-GL", qmi_only_roles },
+    { 0x1199, 0x9091, "Sierra Wireless EM7511", qmi_only_roles },
 };
 
 #define CDC_SET_CONTROL_LINE_STATE  0x22
-#define CDC_LINE_DTR                0x01
-#define CDC_LINE_RTS                0x02
+
+/* QMI: the largest frame one request carries, and the largest reply fetched */
+#define USBSERIAL_QMI_TX_MAX        USBSERIAL_TX_XFER_SIZE
+#define USBSERIAL_QMI_RX_MAX        4096
+#define USBSERIAL_QMI_TIMEOUT_MS    5000
 
 struct usbserial_port {
     usbserial_dev_t *dev;
@@ -119,10 +131,18 @@ struct usbserial_port {
     /* Qualcomm DIAG: one HDLC frame per transfer; the modem drops the rest of a
      * transfer after its first frame */
     int one_frame;
+    /* QMI control channel: requests and replies are control transfers, one
+     * QMUX frame each, and the bulk pipes aren't used */
+    int qmi;
 
     struct libusb_transfer *rx[USBSERIAL_RX_XFERS];
     struct libusb_transfer *intr;
     struct libusb_transfer *tx;
+
+    /* QMI: GET_ENCAPSULATED_RESPONSE, and whether it's in flight */
+    struct libusb_transfer *fetch;
+    usbserial_qmi_fetch_t fetch_state;
+    int fetch_busy;
 
     /* Send queue; a ring, protected by the device lock */
     uint8_t *txq;
@@ -240,6 +260,59 @@ static const char *model_role(const usbserial_model_t *model,
             id->bInterfaceSubClass, id->bInterfaceProtocol);
 }
 
+/* The QMI interface's number in the active configuration, or -1 */
+static int qmi_ifnum(const usbserial_model_t *model,
+        const struct libusb_config_descriptor *cd) {
+    usbserial_qmi_iface_t ifs[32];
+    size_t n = 0;
+    int f, e;
+
+    for (f = 0; f < cd->bNumInterfaces && n < sizeof(ifs) / sizeof(ifs[0]); f++) {
+        const struct libusb_interface_descriptor *id;
+        usbserial_qmi_iface_t *q;
+
+        if (cd->interface[f].num_altsetting < 1)
+            continue;
+
+        id = &cd->interface[f].altsetting[0];
+        q = &ifs[n++];
+        memset(q, 0, sizeof(*q));
+        q->ifnum = id->bInterfaceNumber;
+        q->cls = id->bInterfaceClass;
+        q->sub = id->bInterfaceSubClass;
+        q->prot = id->bInterfaceProtocol;
+        /* ff/00/00 is AT, PPP or a tool port, never QMI (see descriptor_roles) */
+        q->serial = model_role(model, id) != NULL ||
+            (id->bInterfaceSubClass == 0x00 && id->bInterfaceProtocol == 0x00);
+
+        for (e = 0; e < id->bNumEndpoints; e++) {
+            const struct libusb_endpoint_descriptor *ed = &id->endpoint[e];
+            int type = ed->bmAttributes & LIBUSB_TRANSFER_TYPE_MASK;
+            int in = (ed->bEndpointAddress & LIBUSB_ENDPOINT_DIR_MASK) == LIBUSB_ENDPOINT_IN;
+
+            if (type == LIBUSB_TRANSFER_TYPE_INTERRUPT && in && q->intr_mps == 0)
+                q->intr_mps = ed->wMaxPacketSize & 0x7ff;
+            else if (type == LIBUSB_TRANSFER_TYPE_BULK && in)
+                q->bulk_in = 1;
+            else if (type == LIBUSB_TRANSFER_TYPE_BULK && !in)
+                q->bulk_out = 1;
+        }
+    }
+
+    return usbserial_qmi_pick(ifs, n);
+}
+
+/* A serial port's role from the model, "qmi" for the QMI interface, or NULL */
+static const char *port_role(const usbserial_model_t *model,
+        const struct libusb_interface_descriptor *id, int qmi_if) {
+    const char *role = model_role(model, id);
+
+    if (role == NULL && qmi_if >= 0 && id->bInterfaceNumber == qmi_if)
+        role = "qmi";
+
+    return role;
+}
+
 /* What to ask an interface that has no role from the table or its class.
  *
  * On the modems measured, a DIAG interface has no interrupt endpoint, QMI / RmNet has
@@ -302,6 +375,10 @@ static int probe_kind(const struct libusb_config_descriptor *cd,
     /* A measured map says all there is to say, and its other interfaces may be ones
      * that must not be written */
     if (model == NULL || model->roles != NULL || model_role(model, id) != NULL)
+        return PROBE_NONE;
+
+    /* The QMI control channel has a role, and its bulk pipes carry network data */
+    if (qmi_ifnum(model, cd) == id->bInterfaceNumber)
         return PROBE_NONE;
 
     if (!probe_allowed(cd, model))
@@ -568,6 +645,7 @@ typedef struct {
  * many it found busy. */
 static int settle_pass(settle_dev_t *d, uint64_t until, int retry) {
     int f, worst, busy = 0;
+    int qmi_if = qmi_ifnum(d->model, d->cd);
 
     for (f = 0; f < d->cd->bNumInterfaces && f < USBSERIAL_MAX_IFACES; f++) {
         const struct libusb_interface_descriptor *id;
@@ -584,7 +662,7 @@ static int settle_pass(settle_dev_t *d, uint64_t until, int retry) {
                         !(d->ifmask & (1u << id->bInterfaceNumber))))
                 continue;
 
-            st->role = model_role(d->model, id);
+            st->role = port_role(d->model, id, qmi_if);
             st->kind = probe_kind(d->cd, d->model, id);
             if (st->kind != PROBE_NONE)
                 st->state = SETTLE_OPEN;
@@ -663,16 +741,18 @@ static void settle_open(settle_dev_t *d, int wait_ms) {
     } while (late > 0 && late < before);
 }
 
-/* How many of a device's interfaces have a role; a vendor entry's device with none
- * (a Dell keyboard, a Qualcomm part in a mode with no serial function) isn't a
- * modem this can serve, so it isn't listed */
+/* How many of a device's interfaces have a role, counted with the same rule the
+ * scan and the open use (port_role), so a QMI control channel counts. A
+ * vendor entry's device with none (a Dell keyboard, a Qualcomm part in a mode with
+ * no serial or control function) isn't a modem this can serve, so it isn't listed */
 static int config_roles(const struct libusb_config_descriptor *cd,
         const usbserial_model_t *model) {
     int f, n = 0;
+    int qmi_if = qmi_ifnum(model, cd);
 
     for (f = 0; f < cd->bNumInterfaces; f++) {
         if (cd->interface[f].num_altsetting >= 1 &&
-                model_role(model, &cd->interface[f].altsetting[0]) != NULL)
+                port_role(model, &cd->interface[f].altsetting[0], qmi_if) != NULL)
             n++;
     }
 
@@ -1002,7 +1082,7 @@ static int port_endpoints(usbserial_port_t *port,
 static int set_line_state(libusb_device_handle *h, uint8_t ifnum, unsigned int ms) {
     return libusb_control_transfer(h,
             LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
-            CDC_SET_CONTROL_LINE_STATE, CDC_LINE_DTR | CDC_LINE_RTS, ifnum, NULL, 0, ms);
+            CDC_SET_CONTROL_LINE_STATE, usbserial_open_line_state(0), ifnum, NULL, 0, ms);
 }
 
 static int errno_of(int r) {
@@ -1043,6 +1123,11 @@ static void free_dev(usbserial_dev_t *dev) {
         if (port->tx != NULL) {
             free(port->tx->buffer);
             libusb_free_transfer(port->tx);
+        }
+
+        if (port->fetch != NULL) {
+            free(port->fetch->buffer);
+            libusb_free_transfer(port->fetch);
         }
 
         free(port->txq);
@@ -1196,14 +1281,24 @@ usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int a
 
         id = &cd->interface[f].altsetting[0];
 
+        /* The QMI interface only when asked for by number: opening every port
+         * means every serial port */
+        if (ifmask == 0 && strcmp(sd.st[f].role, "qmi") == 0)
+            continue;
+
         port = &dev->ports[dev->num_ports];
         memset(port, 0, sizeof(*port));
         port->dev = dev;
         port->ifnum = id->bInterfaceNumber;
         port->role = sd.st[f].role;
         port->one_frame = strcmp(port->role, "diag") == 0;
+        port->qmi = strcmp(port->role, "qmi") == 0;
 
         if (port_endpoints(port, id) < 0)
+            continue;
+
+        /* Replies are announced on the interrupt endpoint */
+        if (port->qmi && (port->ep_intr == 0 || port->intr_maxpkt == 0))
             continue;
 
         dev->num_ports++;
@@ -1249,18 +1344,27 @@ usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int a
 
         port->claimed = 1;
 
-        for (x = 0; x < USBSERIAL_RX_XFERS; x++) {
-            if ((port->rx[x] = alloc_transfer(USBSERIAL_RX_XFER_SIZE)) == NULL)
-                break;
+        if (port->qmi) {
+            /* Control transfers, each with its setup packet ahead of the data */
+            x = USBSERIAL_RX_XFERS;
+            port->tx = alloc_transfer(LIBUSB_CONTROL_SETUP_SIZE + USBSERIAL_QMI_TX_MAX);
+            port->fetch = alloc_transfer(LIBUSB_CONTROL_SETUP_SIZE + USBSERIAL_QMI_RX_MAX);
+        } else {
+            for (x = 0; x < USBSERIAL_RX_XFERS; x++) {
+                if ((port->rx[x] = alloc_transfer(USBSERIAL_RX_XFER_SIZE)) == NULL)
+                    break;
+            }
+
+            port->tx = alloc_transfer(USBSERIAL_TX_XFER_SIZE);
         }
 
-        port->tx = alloc_transfer(USBSERIAL_TX_XFER_SIZE);
         port->txq = (uint8_t *) malloc(USBSERIAL_TXQ_SIZE);
 
         if (port->ep_intr != 0 && port->intr_maxpkt != 0)
             port->intr = alloc_transfer(port->intr_maxpkt);
 
         if (x < USBSERIAL_RX_XFERS || port->tx == NULL || port->txq == NULL ||
+                (port->qmi && port->fetch == NULL) ||
                 (port->ep_intr != 0 && port->intr_maxpkt != 0 && port->intr == NULL)) {
             snprintf(err, errlen, "out of memory");
             free_dev(dev);
@@ -1324,9 +1428,63 @@ static size_t diag_xfer_len(const uint8_t *q, size_t qsize, size_t head, size_t 
     return len;
 }
 
+/* Lock held; drop n bytes from the front of the send queue */
+static void txq_consume_locked(usbserial_port_t *port, size_t n) {
+    if (n > port->txq_len)
+        n = port->txq_len;
+
+    port->txq_head = (port->txq_head + n) % USBSERIAL_TXQ_SIZE;
+    port->txq_len -= n;
+}
+
+/* Lock held; QMI sends the next whole frame at the front of the queue as one
+ * SEND_ENCAPSULATED_COMMAND.  Bytes that aren't a frame are dropped, and a
+ * partial frame waits for the rest. */
+static void qmi_tx_next_locked(usbserial_port_t *port) {
+    uint8_t *data = port->tx->buffer + LIBUSB_CONTROL_SETUP_SIZE;
+
+    while (!port->tx_busy && port->txq_len > 0) {
+        size_t len = port->txq_len, first, n = 0;
+
+        if (len > USBSERIAL_QMI_TX_MAX)
+            len = USBSERIAL_QMI_TX_MAX;
+
+        first = USBSERIAL_TXQ_SIZE - port->txq_head;
+        if (first > len)
+            first = len;
+
+        memcpy(data, port->txq + port->txq_head, first);
+        memcpy(data + first, port->txq, len - first);
+
+        switch (usbserial_qmux_tx_next(data, len, USBSERIAL_QMI_TX_MAX, &n)) {
+            case USBSERIAL_QMUX_WAIT:
+                return;
+            case USBSERIAL_QMUX_DROP:
+                txq_consume_locked(port, n);
+                continue;
+            case USBSERIAL_QMUX_SEND:
+                libusb_fill_control_setup(port->tx->buffer,
+                        LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE |
+                        LIBUSB_ENDPOINT_OUT,
+                        USBSERIAL_CDC_SEND_ENCAPSULATED, 0, port->ifnum, (uint16_t) n);
+                port->tx->length = (int) (LIBUSB_CONTROL_SETUP_SIZE + n);
+                port->tx_zlp = 0;
+
+                if (submit_locked(port->dev, port->tx) == 0)
+                    port->tx_busy = 1;
+                return;
+        }
+    }
+}
+
 /* Lock held; start the next send if there's queued data and nothing in flight */
 static void tx_next_locked(usbserial_port_t *port) {
     size_t len, first;
+
+    if (port->qmi) {
+        qmi_tx_next_locked(port);
+        return;
+    }
 
     if (port->tx_busy || port->txq_len == 0)
         return;
@@ -1394,16 +1552,74 @@ static void LIBUSB_CALL rx_complete(struct libusb_transfer *t) {
     pthread_mutex_unlock(&dev->lock);
 }
 
-/* CDC serial state notifications; nothing here needs them, but the endpoint is kept
- * drained like a host driver would */
+static void LIBUSB_CALL qmi_fetch_complete(struct libusb_transfer *t);
+
+/* Lock held; ask the modem for its next waiting QMI reply */
+static void qmi_fetch_locked(usbserial_port_t *port) {
+    libusb_fill_control_setup(port->fetch->buffer,
+            LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_IN,
+            USBSERIAL_CDC_GET_ENCAPSULATED, 0, port->ifnum, USBSERIAL_QMI_RX_MAX);
+    libusb_fill_control_transfer(port->fetch, port->dev->handle, port->fetch->buffer,
+            qmi_fetch_complete, port, usbserial_qmi_fetch_timeout_ms(&port->fetch_state));
+
+    if (submit_locked(port->dev, port->fetch) == 0)
+        port->fetch_busy = 1;
+}
+
+/* A QMI reply, or the modem saying it has none left */
+static void LIBUSB_CALL qmi_fetch_complete(struct libusb_transfer *t) {
+    usbserial_port_t *port = (usbserial_port_t *) t->user_data;
+    usbserial_dev_t *dev = port->dev;
+    int got = 0, ok;
+
+    pthread_mutex_lock(&dev->lock);
+    dev->inflight--;
+    port->fetch_busy = 0;
+
+    /* Nothing pending is a stall of the request, not an error; the default
+     * pipe takes the next request as usual.  A fetch that times out is taken
+     * the same way rather than leaving the drain stuck. */
+    if (t->status == LIBUSB_TRANSFER_STALL || t->status == LIBUSB_TRANSFER_TIMED_OUT) {
+        ok = !dev->stopping && !dev->failed;
+    } else {
+        ok = transfer_status_ok(dev, t) && !dev->stopping;
+        got = ok && t->actual_length > 0;
+    }
+    pthread_mutex_unlock(&dev->lock);
+
+    if (!ok)
+        return;
+
+    /* Deliver without the lock, so the callback can queue writes; the buffer
+     * isn't reused until the next fetch is submitted below */
+    if (got && dev->rx_cb != NULL)
+        dev->rx_cb(port, libusb_control_transfer_get_data(t), (size_t) t->actual_length,
+                dev->aux);
+
+    pthread_mutex_lock(&dev->lock);
+    if (usbserial_qmi_fetch_done(&port->fetch_state, got))
+        qmi_fetch_locked(port);
+    pthread_mutex_unlock(&dev->lock);
+}
+
+/* CDC notifications.  On a serial port nothing here needs them, but the endpoint
+ * is kept drained like a host driver would; on the QMI interface a
+ * RESPONSE_AVAILABLE starts fetching replies. */
 static void LIBUSB_CALL intr_complete(struct libusb_transfer *t) {
     usbserial_port_t *port = (usbserial_port_t *) t->user_data;
     usbserial_dev_t *dev = port->dev;
 
     pthread_mutex_lock(&dev->lock);
     dev->inflight--;
-    if (transfer_status_ok(dev, t))
+    if (transfer_status_ok(dev, t)) {
+        if (port->qmi && t->status == LIBUSB_TRANSFER_COMPLETED &&
+                usbserial_qmi_notify_kind(t->buffer, (size_t) t->actual_length,
+                    port->ifnum) == USBSERIAL_QMI_NOTIFY_RESPONSE &&
+                usbserial_qmi_fetch_notify(&port->fetch_state))
+            qmi_fetch_locked(port);
+
         submit_locked(dev, t);
+    }
     pthread_mutex_unlock(&dev->lock);
 }
 
@@ -1417,6 +1633,15 @@ static void LIBUSB_CALL tx_complete(struct libusb_transfer *t) {
     port->tx_busy = 0;
 
     if (!transfer_status_ok(dev, t)) {
+        pthread_mutex_unlock(&dev->lock);
+        return;
+    }
+
+    /* The frame went as one request; a timed out one is given up on, as a
+     * modem that lost it would never answer anyway */
+    if (port->qmi) {
+        txq_consume_locked(port, (size_t) t->length - LIBUSB_CONTROL_SETUP_SIZE);
+        tx_next_locked(port);
         pthread_mutex_unlock(&dev->lock);
         return;
     }
@@ -1462,12 +1687,16 @@ static void cancel_all_locked(usbserial_dev_t *dev) {
     for (i = 0; i < dev->num_ports; i++) {
         usbserial_port_t *port = &dev->ports[i];
 
-        for (x = 0; x < USBSERIAL_RX_XFERS; x++)
-            libusb_cancel_transfer(port->rx[x]);
+        for (x = 0; x < USBSERIAL_RX_XFERS; x++) {
+            if (port->rx[x] != NULL)
+                libusb_cancel_transfer(port->rx[x]);
+        }
         if (port->intr != NULL)
             libusb_cancel_transfer(port->intr);
         if (port->tx_busy)
             libusb_cancel_transfer(port->tx);
+        if (port->fetch_busy)
+            libusb_cancel_transfer(port->fetch);
     }
 }
 
@@ -1553,6 +1782,16 @@ int usbserial_start(usbserial_dev_t *dev, usbserial_rx_cb_t rx_cb,
     for (i = 0; i < dev->num_ports; i++) {
         usbserial_port_t *port = &dev->ports[i];
 
+        /* DTR alone (see usbserial_open_line_state).  Some modems refuse the
+         * request, which doesn't stop the port */
+        if (port->qmi) {
+            libusb_control_transfer(dev->handle,
+                    LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
+                    CDC_SET_CONTROL_LINE_STATE, usbserial_open_line_state(1), port->ifnum,
+                    NULL, 0, 1000);
+            continue;
+        }
+
         if (!port->acm)
             continue;
 
@@ -1570,14 +1809,21 @@ int usbserial_start(usbserial_dev_t *dev, usbserial_rx_cb_t rx_cb,
     for (i = 0; i < dev->num_ports; i++) {
         usbserial_port_t *port = &dev->ports[i];
 
-        for (x = 0; x < USBSERIAL_RX_XFERS; x++) {
-            libusb_fill_bulk_transfer(port->rx[x], dev->handle, port->ep_in,
-                    port->rx[x]->buffer, USBSERIAL_RX_XFER_SIZE, rx_complete, port, 0);
-            submit_locked(dev, port->rx[x]);
-        }
+        if (port->qmi) {
+            /* Requests are control transfers; the setup is filled per frame */
+            memset(port->tx->buffer, 0, LIBUSB_CONTROL_SETUP_SIZE);
+            libusb_fill_control_transfer(port->tx, dev->handle, port->tx->buffer,
+                    tx_complete, port, USBSERIAL_QMI_TIMEOUT_MS);
+        } else {
+            for (x = 0; x < USBSERIAL_RX_XFERS; x++) {
+                libusb_fill_bulk_transfer(port->rx[x], dev->handle, port->ep_in,
+                        port->rx[x]->buffer, USBSERIAL_RX_XFER_SIZE, rx_complete, port, 0);
+                submit_locked(dev, port->rx[x]);
+            }
 
-        libusb_fill_bulk_transfer(port->tx, dev->handle, port->ep_out, port->tx->buffer,
-                0, tx_complete, port, 5000);
+            libusb_fill_bulk_transfer(port->tx, dev->handle, port->ep_out, port->tx->buffer,
+                    0, tx_complete, port, 5000);
+        }
 
         if (port->intr != NULL) {
             libusb_fill_interrupt_transfer(port->intr, dev->handle, port->ep_intr,
@@ -1872,6 +2118,74 @@ static void check_roles(void) {
             fail = 1;
         } else {
             printf("ok: an interface with no altsetting is skipped\n");
+        }
+    }
+
+    /* A vendor entry's device with only a control channel is served: the count
+     * uses the same rule as the scan, which offers its qmi port */
+    {
+        struct libusb_endpoint_descriptor intr8, bin, bout;
+        struct libusb_endpoint_descriptor qmi_eps[3], edl_eps[2];
+        struct libusb_interface_descriptor alt[2];
+        struct libusb_interface ifs[2];
+        struct libusb_config_descriptor cd;
+        int k;
+
+        memset(&intr8, 0, sizeof(intr8));
+        intr8.bEndpointAddress = 0x81;
+        intr8.bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT;
+        intr8.wMaxPacketSize = 8;
+        memset(&bin, 0, sizeof(bin));
+        bin.bEndpointAddress = 0x82;
+        bin.bmAttributes = LIBUSB_TRANSFER_TYPE_BULK;
+        bin.wMaxPacketSize = 512;
+        bout = bin;
+        bout.bEndpointAddress = 0x02;
+        qmi_eps[0] = intr8;
+        qmi_eps[1] = bin;
+        qmi_eps[2] = bout;
+        edl_eps[0] = bin;
+        edl_eps[1] = bout;
+
+        memset(alt, 0, sizeof(alt));
+        memset(ifs, 0, sizeof(ifs));
+        memset(&cd, 0, sizeof(cd));
+        for (k = 0; k < 2; k++) {
+            alt[k].bInterfaceNumber = (uint8_t) k;
+            ifs[k].altsetting = &alt[k];
+            ifs[k].num_altsetting = 1;
+        }
+        cd.interface = ifs;
+
+        /* An unlisted Telit with only a QMI interface: ff/ff/ff, 8-byte
+         * interrupt-IN and a bulk pair, found by the fallback rule */
+        memset(alt, 0, sizeof(alt));
+        alt[0].bInterfaceClass = 0xff;
+        alt[0].bInterfaceSubClass = 0xff;
+        alt[0].bInterfaceProtocol = 0xff;
+        alt[0].bNumEndpoints = 3;
+        alt[0].endpoint = qmi_eps;
+        cd.bNumInterfaces = 1;
+        k = config_roles(&cd, usbserial_find_model(0x1bc7, 0x9999));
+        if (k != 1) {
+            fprintf(stderr, "FAIL: an unlisted QMI-only Telit has %d served interfaces, "
+                    "want 1\n", k);
+            fail = 1;
+        } else {
+            printf("ok: an unlisted QMI-only device is served, as the scan offers it\n");
+        }
+
+        /* The same triple with only a bulk pair (a Qualcomm part in its download
+         * mode) is still not a modem */
+        alt[0].bNumEndpoints = 2;
+        alt[0].endpoint = edl_eps;
+        k = config_roles(&cd, usbserial_find_model(0x05c6, 0x9008));
+        if (k != 0) {
+            fprintf(stderr, "FAIL: a bulk-only ff/ff/ff part has %d served interfaces, "
+                    "want 0\n", k);
+            fail = 1;
+        } else {
+            printf("ok: a bulk-only ff/ff/ff part is not served\n");
         }
     }
 
@@ -2449,7 +2763,7 @@ static void check_settle(void) {
     check(role_is(&st[2], "diag") && role_is(&st[3], "at") && role_is(&st[4], "at") &&
             role_is(&st[5], NULL) && st[5].state == SETTLE_DONE,
             "an unlisted modem in the RC400L's layout has diag, at, at and a silent port");
-    check(st[7].role == NULL && st[7].state == SETTLE_NONE && d.asked[7] == 0 &&
+    check(role_is(&st[7], "qmi") && st[7].state == SETTLE_NONE && d.asked[7] == 0 &&
             d.asked[6] == 0 && d.asked[1] == 0 && d.asked[0] == 0,
             "its QMI, ADB and RNDIS interfaces are never asked");
     check(d.asked[3] == 1, "the named interface isn't asked again");

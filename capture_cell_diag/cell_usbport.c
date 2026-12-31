@@ -106,6 +106,9 @@ typedef struct usbport_bridge {
     char spec[CELL_USBPORT_SPEC_MAX];
     int bus, addr, ifnum;
     int closing;
+    /* QMI: the modem's data is whole frames, and a reader behind loses whole
+     * frames, never part of one, so the stream stays split on frame lengths */
+    int whole;
 
     int bfd;
     int wake[2];
@@ -336,6 +339,12 @@ static void bridge_rx(usbserial_port_t *port, const uint8_t *data, size_t len,
     pthread_mutex_lock(&b->lock);
     space = USBPORT_RING - b->len;
     if (len > space) {
+        if (b->whole) {
+            b->dropped += len;
+            pthread_mutex_unlock(&b->lock);
+            bridge_wake(b);
+            return;
+        }
         b->dropped += len - space;
         len = space;
     }
@@ -635,6 +644,7 @@ int cell_usbport_open(const char *spec, cell_usbport_kind_t kind) {
         e = ENODEV;
         goto fail;
     }
+    b->whole = strcmp(usbserial_port_role(b->port), "qmi") == 0;
 
     /* The scan may have listed it before its role was known, and opening it has
      * found that out; the bridge writes nothing until it's started */

@@ -18,6 +18,19 @@
  * The address in the name changes when the modem re-enumerates, so a name is
  * also the identity of one enumeration of the device.
  *
+ * A modem's QMI control interface is listed with the role "qmi" and opens the
+ * same way, where Linux would give a /dev/cdc-wdm node. Its fd is a stream of
+ * whole QMUX frames in both directions: split what is read on each frame's
+ * length field, as a read may hold part of a frame or several. What is written
+ * is split the same way and each frame goes to the modem as one request, so
+ * frames may be written in pieces; bytes that aren't a frame are dropped. Every
+ * frame the modem sends is passed on unchanged, unsolicited ones (a CTL sync on
+ * first contact, indications) included, so match replies on their transaction
+ * id. A reader too far behind loses whole frames, never part of one. (A stream
+ * rather than one frame per read, because macOS has no AF_UNIX SOCK_SEQPACKET,
+ * and a SOCK_DGRAM pair there doesn't wake a reader when the other end closes,
+ * which would hide a modem going away.)
+ *
  * Without HAVE_CELL_USBSERIAL (configure --disable-usbserial, or a tool that
  * does not link libusb) the names are still recognised, and opening one fails
  * with ENODEV.
@@ -47,7 +60,7 @@ typedef struct {
     char spec[CELL_USBPORT_SPEC_MAX];   /* usb:BUS-ADDR:IF */
     char dev[CELL_USBPORT_SPEC_MAX];    /* usb:BUS-ADDR, one physical modem */
     char model[64];
-    char role[16];                      /* at, modem, diag, nmea; "" when only a
+    char role[16];                      /* at, modem, diag, nmea, qmi; "" when only a
                                          * probe can tell and none has */
     int ifnum;
     int cls, sub, prot;
