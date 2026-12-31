@@ -102,7 +102,11 @@ static const char *const kCellAcmVendors[] = {
  *                        factory port is the harm this rule exists to prevent.
  *                        if03 is NOT listed: it answers ATI, AT+CGSN and
  *                        AT+GTCCINFO? when a line ends in LF. if06 is the AT
- *                        port. */
+ *                        port.
+ *   C505      1a8d:100d  (BandLuxe, MDM9200) if00-if02 are all ff/ff/ff. if01
+ *                        answers DIAG_VERNO and LOG_CONFIG and ignored "AT";
+ *                        if00 and if02 answer AT and ignored DIAG. So DIAG is
+ *                        not the lowest interface here. */
 typedef struct {
     const char *vidpid;
     int ifnum, cls, sub, prot;
@@ -120,6 +124,7 @@ static const portadmit_nonat_t kKnownNonAt[] = {
     { "1bc7:1040", 3, 0xff, 0x00, 0x00, "NMEA" },
     { "0e8d:7127", 2, 0xff, 0x00, 0x00, "LOG" },    /* Fibocom FM350-GL */
     { "0e8d:7127", 4, 0xff, 0x00, 0x00, "META" },
+    { "1a8d:100d", 1, 0xff, 0xff, 0xff, "DIAG" },   /* BandLuxe C505 */
 };
 
 /* How many parent directories above the tty's `device` to search for the USB
@@ -325,7 +330,11 @@ int diag_portadmit_find_role(const char *sysfs_root, const char *dev_path,
     if (out == NULL || outsz == 0 || role == NULL)
         return 0;
     out[0] = '\0';
-    diag_port_admit(sysfs_root, dev_path, &self);
+    /* atport= may be a /dev/serial/by-id link, whose own name is no sysfs entry */
+    char node[NAME_MAX + 1];
+    if (diag_tty_node_name(dev_path, node, sizeof(node)) < 0)
+        return 0;
+    diag_port_admit(sysfs_root, node, &self);
     if (self.usbdev[0] == '\0')
         return 0;
     if ((size_t)snprintf(dir, sizeof(dir), "%s/class/tty", sysfs_root) >= sizeof(dir))
@@ -657,6 +666,10 @@ static void build_tree(void) {
     fake_modem_port("ttyUSB64", "1-25", 4, 0xff, 0x00, 0x00);   /* META */
     fake_modem_port("ttyUSB65", "1-25", 6, 0xff, 0x00, 0x00);   /* AT */
     fake_modem_port("ttyUSB66", "1-25", 7, 0xff, 0x00, 0x00);   /* modem COM */
+    fake_usb_device("1-26", "1a8d\n", "100d\n");       /* BandLuxe C505 */
+    fake_modem_port("ttyUSB67", "1-26", 0, 0xff, 0xff, 0xff);   /* AT */
+    fake_modem_port("ttyUSB68", "1-26", 1, 0xff, 0xff, 0xff);   /* DIAG */
+    fake_modem_port("ttyUSB69", "1-26", 2, 0xff, 0xff, 0xff);   /* AT */
     /* 2c7c:0700 -- why the table is per VID:PID, never per vendor: if00-if02
      * are ALL ff/ff/ff and if02 answers AT+CGSN (diag_ifclass.c). */
     fake_usb_device("1-22", "2c7c\n", "0700\n");
@@ -820,6 +833,12 @@ static void test_known_nonat_refused(void) {
               strcmp(nmea, "/dev/ttyUSB53") == 0, "LM960A18 -> its NMEA if03");
         check(diag_portadmit_find_role(g_root, "/dev/ttyUSB42", "DIAG", nmea, sizeof(nmea)) &&
               strcmp(nmea, "/dev/ttyUSB40") == 0, "EG25-G AT -> its DIAG if00");
+        check(diag_portadmit_find_role(g_root, "/dev/ttyUSB67", "DIAG", nmea, sizeof(nmea)) &&
+              strcmp(nmea, "/dev/ttyUSB68") == 0, "C505 AT if00 -> its DIAG if01");
+        check(diag_portadmit_find_role(g_root, "/dev/ttyUSB69", "DIAG", nmea, sizeof(nmea)) &&
+              strcmp(nmea, "/dev/ttyUSB68") == 0, "C505 AT if02 -> its DIAG if01");
+        check(!diag_portadmit_find_role(g_root, "/dev/ttyUSB57", "DIAG", nmea, sizeof(nmea)),
+              "an unmeasured modem names no DIAG port");
         check(!diag_portadmit_find_role(g_root, "/dev/ttyUSB42", "NMEA", nmea, 8) &&
               nmea[0] == '\0', "a too-small buffer finds nothing");
         check(!diag_portadmit_find_role(g_root, "/dev/ttyNOPE", "NMEA", nmea, sizeof(nmea)),
@@ -827,6 +846,10 @@ static void test_known_nonat_refused(void) {
     }
     check(admits("/dev/ttyUSB54") && admits("/dev/ttyUSB55") && admits("/dev/ttyUSB56"),
           "LM960A18 if04, if05 and if06 (AT) are admitted");
+
+    check(!admits("/dev/ttyUSB68"), "C505 if01 (DIAG) is refused");
+    check(admits("/dev/ttyUSB67") && admits("/dev/ttyUSB69"),
+          "C505 if00 and if02 (AT, ff/ff/ff) are admitted");
 
     check(!admits("/dev/ttyUSB62"), "FM350-GL if02 (AP log agent) is refused");
     check(!admits("/dev/ttyUSB64"), "FM350-GL if04 (META factory port) is refused");
@@ -967,6 +990,16 @@ static void test_tty_node_name(void) {
     check(diag_tty_node_name(node, name, sizeof(name)) == 1 &&
           strcmp(name, "ttyUSB2") == 0,
           "node name: a node is its own name");
+
+    /* The role lookup follows the link too: an operator's atport= */
+    char diag[64];
+    snprintf(node, sizeof(node), "%s/dev/ttyUSB67", g_root);
+    write_file(node, "");
+    snprintf(link, sizeof(link), "%s/dev/usb-BandLuxe_C505-if00-port0", g_root);
+    link_to(node, link);
+    check(diag_portadmit_find_role(g_root, link, "DIAG", diag, sizeof(diag)) &&
+          strcmp(diag, "/dev/ttyUSB68") == 0,
+          "C505 by-id link to if00 -> its DIAG if01");
 
     snprintf(link, sizeof(link), "%s/dev/usb-gone-if02-port0", g_root);
     link_to("/nonexistent/ttyUSB9", link);

@@ -964,6 +964,7 @@ never. The table holds only measured interfaces:
 | Quectel RM500Q-AE | `2c7c:0800` | if00 DIAG `ff/ff/30`, if01 NMEA `ff/00/00` | if02, if03 |
 | Quectel RM520N-GL (USB) | `2c7c:0801` | if00 DIAG `ff/ff/30`, if01 NMEA `ff/00/40` | if02, if03 |
 | Telit LM960A18 | `1bc7:1040` | if00 DIAG `ff/ff/ff`, if03 NMEA `ff/00/00` | if04, if05, if06 |
+| BandLuxe C505 | `1a8d:100d` | if01 DIAG `ff/ff/ff` | if00, if02 (`ff/ff/ff` too) |
 
 It is keyed by the exact VID:PID, never by vendor: on `2c7c:0700`, if00–if02 are
 all `ff/ff/ff` and if02 answers AT. The descriptor has to match as well, so a
