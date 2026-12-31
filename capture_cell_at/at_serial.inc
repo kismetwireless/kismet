@@ -256,7 +256,7 @@ static int serial_open(const char *path, int baudrate) {
  * the budget, the result is -1 with errno EWOULDBLOCK.
  *
  * For an open the caller has already decided on -- the port a scan found. A
- * SCAN must not use it: a scan skips a busy port and rescans, and
+ * SCAN must not use it: a scan skips a busy port and asks it again later, and
  * waiting on each busy port in turn would stack the waits. */
 #define SERIAL_CLAIM_WAIT_MS 3000
 #define SERIAL_CLAIM_STEP_MS 100

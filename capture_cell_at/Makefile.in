@@ -45,6 +45,8 @@ TEST_UNSAFE_BIN = test_cellat_unsafe
 TEST_SLOWAT_BIN = test_cellat_slowat
 # The same link, driving the band/RAT lock's AT I/O against a fake SIMCom modem
 TEST_LOCK_IO_BIN = test_cellat_lock_io
+# The same, against PTY fake modems whose port another process holds
+TEST_SCANWAIT_BIN = test_cellat_scanwait
 
 CELL_USBSERIAL = @CELL_USBSERIAL@
 
@@ -54,7 +56,7 @@ MONITOR_OBJS += cell_usbport.c.o
 ifeq ($(CELL_USBSERIAL),1)
 MONITOR_OBJS += usbserial.c.o
 MONITOR_LIBS = $(LIBUSBLIBS)
-capture_cell_at.c.o cell_usbport.c.o $(TEST_REOPEN_BIN) $(TEST_UNSAFE_BIN) $(TEST_SLOWAT_BIN) $(TEST_LOCK_IO_BIN): CPPFLAGS += -DHAVE_CELL_USBSERIAL
+capture_cell_at.c.o cell_usbport.c.o $(TEST_REOPEN_BIN) $(TEST_UNSAFE_BIN) $(TEST_SLOWAT_BIN) $(TEST_LOCK_IO_BIN) $(TEST_SCANWAIT_BIN): CPPFLAGS += -DHAVE_CELL_USBSERIAL
 cell_usbport.c.o usbserial.c.o: CPPFLAGS += $(LIBUSBCFLAGS)
 endif
 
@@ -252,7 +254,8 @@ SELFTEST_BINS = $(TEST_SERIAL_BIN) \
 	$(TEST_REOPEN_BIN) \
 	$(TEST_UNSAFE_BIN) \
 	$(TEST_SLOWAT_BIN) \
-	$(TEST_LOCK_IO_BIN)
+	$(TEST_LOCK_IO_BIN) \
+	$(TEST_SCANWAIT_BIN)
 
 all: $(SELFTEST_BINS)
 
@@ -372,6 +375,10 @@ $(TEST_SLOWAT_BIN):	test_cellat_slowat.c capture_cell_at.c capture_cell_at.c.o $
 $(TEST_LOCK_IO_BIN):	test_cellat_lock_io.c capture_cell_at.c capture_cell_at.c.o $(TEST_REOPEN_OBJS) ../libkismetdatasource.a
 		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TEST_LOCK_IO_BIN) test_cellat_lock_io.c \
 		    $(TEST_REOPEN_OBJS) ../libkismetdatasource.a $(DATASOURCE_LIBS) $(MONITOR_LIBS)
+
+$(TEST_SCANWAIT_BIN):	test_cellat_scanwait.c capture_cell_at.c capture_cell_at.c.o $(TEST_REOPEN_OBJS) ../libkismetdatasource.a
+		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TEST_SCANWAIT_BIN) test_cellat_scanwait.c \
+		    $(TEST_REOPEN_OBJS) ../libkismetdatasource.a $(DATASOURCE_LIBS) $(MONITOR_LIBS)
 endif
 
 # AT!GSTATUS? decode-core fuzz harness, built only on request, never by all.
@@ -432,6 +439,7 @@ clean:
 	@-rm -f $(TEST_UNSAFE_BIN)
 	@-rm -f $(TEST_SLOWAT_BIN)
 	@-rm -f $(TEST_LOCK_IO_BIN)
+	@-rm -f $(TEST_SCANWAIT_BIN)
 	@-rm -f *.o
 	@-rm -f *.d
 

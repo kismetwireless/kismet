@@ -821,8 +821,13 @@ static diag_probeclose_how_t g_probe_close_how = DIAG_PROBECLOSE_PLAIN;
 static char g_scan_stuck[256];
 /* Ports the last scan skipped because another process held their claim at that
  * instant (serial_open -> EWOULDBLOCK) -- usually a sibling source's scan
- * mid-probe. Counted so open_callback can tell "busy" from "absent". */
+ * mid-probe. Counted so the scan can tell "busy" from "absent". */
 static int g_scan_busy;
+/* The ports still held when the last scan's pass ended without what it was
+ * after, and how long it then went on asking, a last probe included. 0 ports =
+ * nothing to wait for. */
+static int g_scan_held;
+static long g_scan_waited_ms;
 
 /* A lister's wait for the ports another process held during its pass.
  * The server runs the cellat and celldiag listers at once; each skips a
@@ -831,11 +836,38 @@ static int g_scan_busy;
  * sub-second, so the held ports are re-tried until they are free or
  * this one shared deadline passes -- shared, because a port an open capture
  * holds is held for good and must cost a list the deadline once, not
- * once per port. 0 = off: only list_callback sets it; an open's scan already
- * rescans once. */
+ * once per port. */
 #define CELL_LIST_BUSY_WAIT_MS 1500
-#define CELL_LIST_BUSY_STEP_MS 100
-static int g_scan_list_wait;
+
+/* An open's wait for the same, longer: with several sources in one config
+ * every helper scans every port at once, and the modem's only AT port can be
+ * passed from one sibling's probe to the next.
+ *
+ * Long enough for several ordinary probes in turn, each well under a second,
+ * or for one that had to ask an info read again after 3 s of silence (about
+ * 3.2 s). A sibling whose read stays silent both times holds the port longer
+ * (about 6.2 s), but it learned nothing there, and neither would we.
+ *
+ * No probe starts after this limit, but one already started runs to its end.
+ * On a port that answers AT and then stays silent that is about 6.2 s more, so
+ * the wait then takes about 11.2 s.
+ *
+ * Kismet gives a local open 60 s, but a remote capture's open must finish
+ * within the 15 s ping timeout, since the helper answers no ping while it runs.
+ * The 11.2 s leave 3.8 s for the first pass. An open that finds its modem in a
+ * last probe of 3.2 s, and then waits all of SERIAL_CLAIM_WAIT_MS, has used the
+ * same 11.2 s, and 3.8 s are left for the first pass and its own AT commands.
+ *
+ * That allows for one slow probe. Two, one of them in the first pass, do not
+ * fit the 15 s, and neither does a port slow in every read, whose probe alone
+ * can take about 16 s. */
+#define CELL_OPEN_BUSY_WAIT_MS 5000
+
+/* Between two tries, plus 0-70 ms by pid so siblings do not stay in step */
+#define CELL_BUSY_STEP_MS 100
+static int scan_busy_step_ms(pid_t pid) {
+    return CELL_BUSY_STEP_MS + (int)(pid % 8) * 10;
+}
 
 /* Per-port cost of the last scan, for ports costing >= CELLAT_SCAN_SLOW_MS --
  * the cellat twin of celldiag's slow-port detail. Without it an open that
@@ -847,6 +879,10 @@ static char g_scan_slow[512];
  * after a sibling's probe. Set per identify_modem() by the flag below. */
 static char g_scan_openstuck[256];
 static int g_probe_open_timed_out;
+/* Set by identify_modem() when the port did not answer its one "AT". Not for a
+ * port that never took the "AT" at all: that is no AT port, and its next open()
+ * would block (diag_probeclose.h). */
+static int g_probe_at_missed;
 /* Set by identify_modem() on the --list path: the modem's make names no vendor
  * this source knows, and it refused every cell survey command the open would
  * try. Such a modem can never open as a cellat source, so --list leaves it
@@ -966,10 +1002,11 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
 
     g_probe_close_how = DIAG_PROBECLOSE_PLAIN;
     g_probe_open_timed_out = 0;
+    g_probe_at_missed = 0;
     g_probe_no_survey = 0;
     int fd = serial_open(path, 115200);
     if (fd < 0) {
-        /* Busy is worth a rescan; an open that timed out is not -- it
+        /* Busy is worth another try; an open that timed out is not -- it
          * is a tty mid-close, and never an AT port. */
         if (errno == EWOULDBLOCK)
             g_scan_busy++;
@@ -983,6 +1020,7 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
     int n = at_command(fd, "AT", resp, sizeof(resp), g_first_at_ms);
     if (n < 0 || strstr(resp, "OK") == NULL) {
         probe_release(fd, path);
+        g_probe_at_missed = g_probe_close_how == DIAG_PROBECLOSE_PLAIN;
         return 0;
     }
 
@@ -1721,7 +1759,7 @@ static int find_modem_ports(char ports[][CELLAT_PORT_PATH_MAX], int max_ports) {
      *   - an operator keeping the scan off a port it must not AT-probe (a
      *     non-target modem's NMEA tty) while still addressing by IMEI;
      *   - the offline harness, which drives the real scan -- its busy-port skip,
-     *     the busy rescan, the open deadline, the claim wait --
+     *     the wait for held ports, the open deadline, the claim wait --
      *     against PTY fake modems. CELLAT_EXTRA_PORTS adds, so a test built on
      *     it would write "AT" into every real modem on the host.
      * An operator naming one AT node wants atport=, which skips the scan. */
@@ -1807,6 +1845,32 @@ static int get_usb_interface_num(const char *port_path) {
     return cell_tty_usb_location(port_path, usb_dev, sizeof(usb_dev), &ifnum) ? ifnum : -1;
 }
 
+/* identify_modem() on one scanned port, noting what is worth reporting */
+static int scan_port(const char *port, char *fw_buf, size_t fw_sz,
+                     char *imei_buf, size_t imei_sz, modemident_t *id) {
+    struct timespec p0;
+    clock_gettime(CLOCK_MONOTONIC, &p0);
+    int ident = identify_modem(port, fw_buf, fw_sz, imei_buf, imei_sz, id);
+    long port_ms = scan_elapsed_ms(&p0);
+    if (port_ms >= CELLAT_SCAN_SLOW_MS)
+        scan_slow_note(port, port_ms);
+    if (g_probe_close_how != DIAG_PROBECLOSE_PLAIN)
+        diag_probeclose_note(g_scan_stuck, sizeof(g_scan_stuck), port,
+                             g_probe_close_how);
+    if (g_probe_open_timed_out)
+        diag_probeclose_note_label(g_scan_openstuck, sizeof(g_scan_openstuck),
+                                   port, "open-timeout");
+    return ident;
+}
+
+/* 1 when the held `port` is another modem's by its holder's word
+ * (diag_identvouch.h): a running source, so no wait will free it. */
+static int scan_vouched_other(const char *port, const char *want_imei) {
+    modemident_t id;
+    return want_imei != NULL && identvouch_lookup(port, &id, NULL) &&
+           strcmp(id.imei, want_imei) != 0;
+}
+
 /*
  * Scan serial ports for modems, probing only one AT-responding port per
  * physical USB device.  Uses sysfs to group ports by parent USB device,
@@ -1814,16 +1878,26 @@ static int get_usb_interface_num(const char *port_path) {
  * Once a port responds for a device, remaining ports in that group are
  * skipped.  Falls back to probing all ports if sysfs is unavailable.
  *
- * Calls the callback for each identified modem.  If the callback returns
- * non-zero, scanning stops immediately (early exit for find-by-IMEI).
+ * Ports another process holds are asked again until they are free or wait_ms
+ * has passed. A port that ignored its "AT" is asked once more as far as that
+ * time allows (one such port a round), and never when no port was held. No probe starts after wait_ms, but one already
+ * started runs to its end.
+ *
+ * Calls the callback for each identified modem, which says how to go on:
+ * SCAN_STOP ends the scan at once (find-by-IMEI), SCAN_NO_WAIT finishes the
+ * pass but waits for no held port.
  */
+enum { SCAN_MORE = 0, SCAN_STOP, SCAN_NO_WAIT };
+
 typedef int (*modem_scan_cb)(const char *port, const char *fw,
                              const char *imei, const modemident_t *id,
                              void *ctx);
 
 /* want_ident: also read each modem's make + model and hand them to the
- * callback; otherwise the callback's `id` is NULL. */
-static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
+ * callback; otherwise the callback's `id` is NULL.
+ * want_imei: the one modem looked for, or NULL for any. */
+static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident,
+                       const char *want_imei, long wait_ms) {
     char all_ports[64][CELLAT_PORT_PATH_MAX];
     char usb_devs[64][64];
     int if_nums[64];
@@ -1834,6 +1908,8 @@ static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
     g_scan_slow[0] = '\0';
     g_scan_openstuck[0] = '\0';
     g_scan_busy = 0;
+    g_scan_held = 0;
+    g_scan_waited_ms = 0;
 
     /* Resolve USB device IDs and interface numbers for grouping/sorting */
     for (int i = 0; i < n_all; i++) {
@@ -1871,8 +1947,9 @@ static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
     char done_devs[64][64];
     _Static_assert(sizeof(done_devs[0]) == sizeof(usb_devs[0]), "usb dev id rows");
     int n_done = 0;
-    int busy_idx[64];
-    int n_busy = 0;
+    int again_idx[64];      /* held, or ignored their AT: asked again below */
+    int missed[64] = {0};   /* ... how many ATs each ignored */
+    int n_again = 0;
 
     for (int i = 0; i < n_all; i++) {
         if (g_scan_usbdev[0] && !cell_usb_matches(usb_devs[i], g_scan_usbdev))
@@ -1890,25 +1967,14 @@ static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
 
         char fw_buf[256], imei_buf[64];
         modemident_t port_ident;
-        struct timespec p0;
-        clock_gettime(CLOCK_MONOTONIC, &p0);
         int busy_before = g_scan_busy;
-        int ident = identify_modem(all_ports[i], fw_buf, sizeof(fw_buf),
-                                   imei_buf, sizeof(imei_buf),
-                                   want_ident ? &port_ident : NULL);
-        long port_ms = scan_elapsed_ms(&p0);
-        if (port_ms >= CELLAT_SCAN_SLOW_MS)
-            scan_slow_note(all_ports[i], port_ms);
-        if (g_probe_close_how != DIAG_PROBECLOSE_PLAIN)
-            diag_probeclose_note(g_scan_stuck, sizeof(g_scan_stuck),
-                                 all_ports[i], g_probe_close_how);
-        if (g_probe_open_timed_out)
-            diag_probeclose_note_label(g_scan_openstuck,
-                                       sizeof(g_scan_openstuck), all_ports[i],
-                                       "open-timeout");
+        int ident = scan_port(all_ports[i], fw_buf, sizeof(fw_buf),
+                              imei_buf, sizeof(imei_buf),
+                              want_ident ? &port_ident : NULL);
         if (!ident) {
-            if (g_scan_busy > busy_before && n_busy < 64)
-                busy_idx[n_busy++] = i;   /* re-tried below by a lister */
+            missed[i] = g_probe_at_missed;
+            if (g_scan_busy > busy_before || missed[i])
+                again_idx[n_again++] = i;
             continue;
         }
 
@@ -1920,50 +1986,84 @@ static int scan_modems(modem_scan_cb cb, void *ctx, int want_ident) {
         }
 
         found++;
-        if (cb && cb(all_ports[i], fw_buf, imei_buf,
-                     want_ident ? &port_ident : NULL, ctx))
+        int next = cb ? cb(all_ports[i], fw_buf, imei_buf,
+                           want_ident ? &port_ident : NULL, ctx) : SCAN_MORE;
+        if (next == SCAN_STOP)
             return found;  /* Early exit requested by callback */
+        if (next == SCAN_NO_WAIT)
+            wait_ms = 0;
     }
 
-    /* A lister re-tries the ports it found held (see
-     * CELL_LIST_BUSY_WAIT_MS). A port whose device another port has since
-     * identified is settled and dropped; one still held at the deadline is
-     * skipped. */
-    if (g_scan_list_wait && n_busy > 0) {
-        struct timespec w0;
-        clock_gettime(CLOCK_MONOTONIC, &w0);
-        while (n_busy > 0 && scan_elapsed_ms(&w0) < CELL_LIST_BUSY_WAIT_MS) {
-            usleep(CELL_LIST_BUSY_STEP_MS * 1000);
-            int kept = 0;
-            for (int k = 0; k < n_busy; k++) {
-                int i = busy_idx[k];
-                int settled = 0;
-                for (int j = 0; usb_devs[i][0] && j < n_done; j++)
-                    if (strcmp(done_devs[j], usb_devs[i]) == 0) { settled = 1; break; }
-                if (settled)
-                    continue;
-                char fw_buf[256], imei_buf[64];
-                modemident_t port_ident;
-                int busy_before = g_scan_busy;
-                int ident = identify_modem(all_ports[i], fw_buf, sizeof(fw_buf),
-                                           imei_buf, sizeof(imei_buf),
-                                           want_ident ? &port_ident : NULL);
-                if (!ident) {
-                    if (g_scan_busy > busy_before)
-                        busy_idx[kept++] = i;
-                    continue;
-                }
-                if (usb_devs[i][0] && n_done < 64) {
-                    memcpy(done_devs[n_done], usb_devs[i], sizeof(done_devs[n_done]));
-                    done_devs[n_done][63] = '\0';
-                    n_done++;
-                }
-                found++;
-                if (cb && cb(all_ports[i], fw_buf, imei_buf, want_ident ? &port_ident : NULL, ctx))
-                    return found;
-            }
-            n_busy = kept;
+    /* Re-try the ports found held (see CELL_LIST_BUSY_WAIT_MS and
+     * CELL_OPEN_BUSY_WAIT_MS), and once more those that ignored their AT: a
+     * modem can miss one. A port whose device another port has since
+     * identified, or whose holder vouches for another modem, is settled and
+     * dropped; one still held at the deadline is skipped. */
+    struct timespec w0;
+    clock_gettime(CLOCK_MONOTONIC, &w0);
+    int step_ms = scan_busy_step_ms(getpid());
+    int n_held = g_scan_busy;
+    if (wait_ms > 0)
+        g_scan_held = n_held;
+    while (n_held > 0 && n_again > 0) {
+        int kept = 0;
+        for (int k = 0; k < n_again; k++) {
+            int i = again_idx[k];
+            int settled = scan_vouched_other(all_ports[i], want_imei);
+            for (int j = 0; usb_devs[i][0] && j < n_done; j++)
+                if (strcmp(done_devs[j], usb_devs[i]) == 0) { settled = 1; break; }
+            if (!settled)
+                again_idx[kept++] = i;
         }
+        n_again = kept;
+        /* The last try is inside the deadline, not a step past it */
+        if (n_again == 0 || scan_elapsed_ms(&w0) + step_ms > wait_ms)
+            break;
+        usleep((useconds_t)step_ms * 1000);
+
+        kept = 0;
+        int asked_missed = 0;
+        for (int k = 0; k < n_again; k++) {
+            int i = again_idx[k];
+            /* One of these a round: each can cost its whole AT timeout, and
+             * the held ports must not wait for them all */
+            if (missed[i] && asked_missed) {
+                again_idx[kept++] = i;
+                continue;
+            }
+            /* The probes before this one may have used up the wait */
+            if (scan_elapsed_ms(&w0) > wait_ms)
+                return found;
+            char fw_buf[256], imei_buf[64];
+            modemident_t port_ident;
+            int busy_before = g_scan_busy;
+            int ident = scan_port(all_ports[i], fw_buf, sizeof(fw_buf),
+                                  imei_buf, sizeof(imei_buf),
+                                  want_ident ? &port_ident : NULL);
+            g_scan_waited_ms = scan_elapsed_ms(&w0);
+            if (missed[i] && g_scan_busy == busy_before)
+                asked_missed = 1;
+            if (!ident) {
+                missed[i] += g_probe_at_missed;
+                if (g_scan_busy > busy_before ||
+                    (g_probe_at_missed && missed[i] < 2))
+                    again_idx[kept++] = i;
+                continue;
+            }
+            if (usb_devs[i][0] && n_done < 64) {
+                memcpy(done_devs[n_done], usb_devs[i], sizeof(done_devs[n_done]));
+                done_devs[n_done][63] = '\0';
+                n_done++;
+            }
+            found++;
+            int next = cb ? cb(all_ports[i], fw_buf, imei_buf,
+                               want_ident ? &port_ident : NULL, ctx) : SCAN_MORE;
+            if (next == SCAN_STOP)
+                return found;
+            if (next == SCAN_NO_WAIT)
+                n_held = 0;     /* finish this round only */
+        }
+        n_again = kept;
     }
 
     return found;
@@ -1986,7 +2086,7 @@ static int find_imei_cb(const char *port, const char *fw,
     (void)id;
     find_imei_ctx_t *c = (find_imei_ctx_t *)ctx;
     if (strcmp(imei, c->target_imei) != 0)
-        return 0;  /* Not a match, keep scanning */
+        return SCAN_MORE;  /* Not a match, keep scanning */
 
     strncpy(c->path_out, port, c->path_sz - 1);
     c->path_out[c->path_sz - 1] = '\0';
@@ -1998,7 +2098,7 @@ static int find_imei_cb(const char *port, const char *fw,
         strncpy(c->imei_out, imei, c->imei_sz - 1);
         c->imei_out[c->imei_sz - 1] = '\0';
     }
-    return 1;  /* Found — stop scanning */
+    return SCAN_STOP;  /* Found */
 }
 
 /*
@@ -2021,11 +2121,10 @@ static int find_port_by_imei(const char *imei, char *path_out, size_t path_sz,
      * caller's buffer is an uninitialized stack array. Without this, a scan
      * that matched nothing would return "found" with whatever the stack held:
      * the source fails "Failed to open <garbage>: No such file or directory"
-     * instead of "not found", and the busy-port rescan -- gated on "not
-     * found" -- never runs. */
+     * instead of "not found". */
     if (path_sz > 0)
         path_out[0] = '\0';
-    scan_modems(find_imei_cb, &ctx, 0);
+    scan_modems(find_imei_cb, &ctx, 0, imei, CELL_OPEN_BUSY_WAIT_MS);
     return path_out[0] != '\0' ? 1 : 0;
 }
 
@@ -2034,11 +2133,11 @@ static int pick_modem_cb(const char *port, const char *fw,
     (void)id;
     char usb_dev[64];
     if (!modemident_imei_ok(imei))
-        return 0;   /* not addressable, as in --list */
+        return SCAN_MORE;   /* not addressable, as in --list */
     if (!get_usb_device_id(port, usb_dev, sizeof(usb_dev)))
         usb_dev[0] = '\0';
     cell_pick_add((cell_pick_t *)ctx, port, fw, imei, usb_dev);
-    return 0;
+    return SCAN_NO_WAIT;
 }
 
 /* Every modem a bare cellat, or a cellat-usb<port>, could mean. */
@@ -2046,7 +2145,7 @@ static int pick_modems(cell_name_kind_t kind, const char *usbdev, cell_pick_t *p
     cell_pick_reset(pick);
     snprintf(g_scan_usbdev, sizeof(g_scan_usbdev), "%s",
              kind == CELL_NAME_USB ? usbdev : "");
-    scan_modems(pick_modem_cb, pick, 0);
+    scan_modems(pick_modem_cb, pick, 0, NULL, CELL_OPEN_BUSY_WAIT_MS);
     g_scan_usbdev[0] = '\0';
     return pick->total;
 }
@@ -2069,9 +2168,9 @@ static int list_modem_cb(const char *port, const char *fw,
 
     /* Skip modems that don't report an IMEI — they can't be addressed */
     if (!imei[0])
-        return 0;
+        return SCAN_MORE;
     if (c->n_found >= CELLAT_LIST_MAX)
-        return 1;
+        return SCAN_STOP;
 
     /* A modem the open would refuse is not offered as a source: offering it
      * leaves a source that fails every open and is re-opened forever. */
@@ -2091,13 +2190,13 @@ static int list_modem_cb(const char *port, const char *fw,
         cf_fputs_printable(stderr, note, sizeof(note));
         fputc('\n', stderr);
         funlockfile(stderr);
-        return 0;
+        return SCAN_MORE;
     }
 
     cf_params_list_interface_t *li = (cf_params_list_interface_t *)
         calloc(1, sizeof(cf_params_list_interface_t));
     if (li == NULL)
-        return 1;
+        return SCAN_STOP;
     c->interfaces[c->n_found] = li;
 
     char iface_name[512];
@@ -2120,7 +2219,7 @@ static int list_modem_cb(const char *port, const char *fw,
     li->hardware = strdup(hw_desc);
 
     c->n_found++;
-    return 0;  /* Keep scanning */
+    return SCAN_MORE;
 }
 
 int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
@@ -2131,9 +2230,7 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg,
         return 0;
 
     list_ctx_t ctx = { .interfaces = *interfaces, .n_found = 0 };
-    g_scan_list_wait = 1;          /* wait out a sibling lister */
-    scan_modems(list_modem_cb, &ctx, 1);
-    g_scan_list_wait = 0;
+    scan_modems(list_modem_cb, &ctx, 1, NULL, CELL_LIST_BUSY_WAIT_MS);
 
     return ctx.n_found;
 }
@@ -2913,13 +3010,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         cell_pick_t pick;
         pick_modems(name_kind, name_val, &pick);
         report_scan_detail(caph);
-        if (pick.total == 0 && g_scan_busy > 0) {
-            int skipped = g_scan_busy;
-            usleep((useconds_t)(250 + (getpid() % 8) * 75) * 1000);
-            pick_modems(name_kind, name_val, &pick);
+        if (g_scan_held > 0) {
             snprintf(buf, STATUS_MAX, "cellat AT scan: no modem found while %d "
-                     "port(s) were held by another process; rescanned: %s",
-                     skipped, pick.total ? "found" : "still not found");
+                     "port(s) were held by another process; waited %ld ms: %s",
+                     g_scan_held, g_scan_waited_ms,
+                     pick.total ? "found" : "still not found");
             cf_send_message(caph, buf, MSGFLAG_INFO);
         }
         if (pick.total == 0) {
@@ -2958,33 +3053,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
          * taken, and sharing it would split the reply bytes. A USB modem
          * survives that by answering on a sibling AT port; a modem with one AT
          * node (/dev/mhi_DUN on a PCIe RM520N-GL) does not: its only port is
-         * the busy one, and the source would fail "not found" and wait out a
-         * 5-12 s Kismet retry. So when -- and only
-         * when -- the pass skipped a busy port, rescan once after a short
-         * pause, jittered by pid so siblings that collided do not collide
-         * again. One rescan bounds the worst case well inside Kismet's 30 s
-         * command timeout. */
-        if (!found_port && g_scan_busy > 0) {
-            int skipped = g_scan_busy;
-            usleep((useconds_t)(250 + (getpid() % 8) * 75) * 1000);
-            found_port = find_port_by_imei(imei_def, device_path, sizeof(device_path),
-                                           fw_buf, sizeof(fw_buf),
-                                           imei_buf, sizeof(imei_buf));
+         * the busy one, so the scan waits for it (CELL_OPEN_BUSY_WAIT_MS). */
+        if (g_scan_held > 0) {
             snprintf(buf, STATUS_MAX, "cellat AT scan: IMEI %s not found while "
-                     "%d port(s) were held by another process; rescanned: %s",
-                     imei_def, skipped, found_port ? device_path : "still not found");
+                     "%d port(s) were held by another process; waited %ld ms: %s",
+                     imei_def, g_scan_held, g_scan_waited_ms,
+                     found_port ? device_path : "still not found");
             cf_send_message(caph, buf, MSGFLAG_INFO);
-            if (g_scan_slow[0]) {
-                snprintf(buf, STATUS_MAX, "cellat AT rescan slow ports: %s", g_scan_slow);
-                cf_send_message(caph, buf, MSGFLAG_INFO);
-            }
-            if (g_scan_openstuck[0]) {
-                snprintf(buf, STATUS_MAX, "cellat AT rescan: port(s) still "
-                         "closing after another probe, open() gave up at %d ms "
-                         "and skipped them: %s", DIAG_PROBE_OPEN_DEADLINE_MS,
-                         g_scan_openstuck);
-                cf_send_message(caph, buf, MSGFLAG_INFO);
-            }
         }
         if (!found_port) {
             snprintf(msg, STATUS_MAX, "Modem IMEI %s not found on any serial port", imei_def);

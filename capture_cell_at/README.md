@@ -941,7 +941,7 @@ Three lines report it:
 
 | line | meaning |
 |---|---|
-| `cellat AT scan: IMEI … not found while N port(s) were held by another process; rescanned: …` | the scan came back empty with busy ports; one rescan followed after 250–775 ms |
+| `cellat AT scan: IMEI … not found while N port(s) were held by another process; waited N ms: …` | the scan came back empty with busy ports, so it kept asking those ports, and asked once more, as far as the time allowed, each port that had not answered `AT`. It starts no probe after 5 s, but one already started runs to its end: about 6 s more on a port that answers `AT` and then stays silent. N ms includes that probe. A port whose holder vouches for another modem is not waited for |
 | `cellat: /dev/ttyUSB5 was held by another process when the capture opened it (a sibling source's probe); took it after N ms` | the scan found the port, then a sibling's probe took its claim before the capture's own open; the open waited it out |
 | `Failed to open …: Resource temporarily unavailable (held by another process for the whole N ms wait)` | the claim was held past the 3 s wait: a real conflict, such as a second source on the same modem |
 

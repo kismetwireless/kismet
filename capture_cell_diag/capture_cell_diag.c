@@ -4117,8 +4117,10 @@ static void bringup_phase_format(const struct diag_bringup_phases *p,
  * 250-775 ms -- jittered by pid so siblings that collided do not collide again
  * -- and scan once more. Once bounds the cost: the bring-up is off Kismet's
  * open deadline by default, and even inline (defer=false) it adds under
- * a second. Mirrors cellat's open_callback rescan, same pause. Returns
- * 1 when the rescan found the IMEI (at_port / fw / imei filled), else 0. */
+ * a second. cellat waits longer for a held port (CELL_OPEN_BUSY_WAIT_MS):
+ * without its AT port it cannot open, while DIAG capture on an explicit
+ * diagport= can start without one. Returns 1 when the rescan found the IMEI
+ * (at_port / fw / imei filled), else 0. */
 static int diag_at_rescan(kis_capture_handler_t *caph, local_diag_t *local,
                           const char *imei_def,
                           char *at_port, size_t at_port_sz,
