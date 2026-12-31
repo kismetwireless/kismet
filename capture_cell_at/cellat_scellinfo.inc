@@ -16,8 +16,8 @@
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
-/* Orbic RC400L / Qualcomm MDM9607 AT^SCELLINFO decode core, and the EARFCN
- * table that capture_cell_at.c's AT$QCRSRP? parser shares.
+/* Orbic RC400L / Qualcomm MDM9607 AT^SCELLINFO and AT$QCRSRP? decode cores,
+ * and the EARFCN table they share.
  *
  * Same contract as cellat_qeng.inc: pure string -> string, no globals, no I/O,
  * #included by capture_cell_at.c and by test_cellat_scellinfo.c. Requires
@@ -247,4 +247,100 @@ static int parse_scellinfo(const char *response, char json_out[][JSON_BUF_MAX],
     }
 
     return 1;
+}
+
+/*
+ * Parse AT$QCRSRP? response (Orbic RC400L, passive multi-cell scan).
+ *
+ * Response format — comma-separated PCI,EARFCN,"RSRP" triplets:
+ *   $QCRSRP: 001,100,"-115.80",002,100,"-118.80",003,100,"-125.00"
+ *
+ * In COPS=2 (deregistered) mode, returns ALL visible cells across ALL bands.
+ * In registered mode, returns only the serving cell.
+ */
+static int parse_qcrsrp(const char *response, char json_out[][JSON_BUF_MAX],
+                        int max_obs) {
+    if (!response || max_obs < 1)
+        return 0;
+
+    /* Find the data payload after "$QCRSRP:" */
+    const char *marker = strstr(response, "$QCRSRP:");
+    if (!marker)
+        return 0;
+    marker += 8; /* skip "$QCRSRP:" */
+    while (*marker == ' ') marker++;
+
+    /* Copy payload for destructive parsing */
+    char *data = strdup(marker);
+    if (!data) return 0;
+
+    /* Strip newlines and quotes */
+    char *wp = data, *rp = data;
+    while (*rp) {
+        if (*rp != '"' && *rp != '\n' && *rp != '\r')
+            *wp++ = *rp;
+        rp++;
+    }
+    *wp = '\0';
+
+    /* Split on commas and process in groups of 3 */
+    int obs_count = 0;
+    char *fields[256];
+    int nf = 0;
+    char *p = data;
+    while (p && nf < 256) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        fields[nf++] = p;
+        char *comma = strchr(p, ',');
+        if (comma) {
+            *comma = '\0';
+            p = comma + 1;
+        } else {
+            break;
+        }
+    }
+
+    for (int i = 0; i + 2 < nf && obs_count < max_obs; i += 3) {
+        long pci = 0, earfcn = 0, rsrp = 0;
+        int h_pci = 0, h_earfcn = 0, h_rsrp = 0;
+
+        h_pci = parse_int(fields[i], &pci);
+        h_earfcn = parse_int(fields[i + 1], &earfcn);
+
+        /* RSRP is a float string like "-115.80" — truncate to integer */
+        if (fields[i + 2] && *fields[i + 2]) {
+            char *dot = strchr(fields[i + 2], '.');
+            if (dot) *dot = '\0';
+            h_rsrp = parse_int(fields[i + 2], &rsrp);
+        }
+
+        if (!h_pci && !h_earfcn)
+            continue;
+
+        long band = earfcn_to_band(earfcn);
+        long freq = earfcn_to_freq_khz(earfcn);
+
+        int len = build_cell_json(json_out[obs_count], JSON_BUF_MAX,
+                                  "LTE", NULL,
+                                  NULL, NULL,   /* neighbour: PLMN not in this line */
+                                  0, 0, pci, h_pci,
+                                  0, 0, earfcn, h_earfcn,
+                                  band, (band > 0), 0, 0,
+                                  rsrp, h_rsrp, 0, 0,
+                                  0, 0, 0, 0,
+                                  "observation", 0, NULL);
+
+        /* Append DL frequency derived from EARFCN */
+        if (len > 0 && freq > 0 && json_out[obs_count][len - 1] == '}') {
+            json_out[obs_count][len - 1] = '\0';
+            snprintf(json_out[obs_count] + len - 1, JSON_BUF_MAX - len,
+                     ",\"freq_khz\":%ld}", freq);
+        }
+
+        obs_count++;
+    }
+
+    free(data);
+    return obs_count;
 }

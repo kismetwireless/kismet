@@ -15,7 +15,7 @@
     along with Kismet; if not, write to the Free Software
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
-    Selftest for the Orbic AT^SCELLINFO decode core.
+    Selftest for the Orbic AT^SCELLINFO and AT$QCRSRP? decode cores.
 
     The fixture keeps the reply's key:value-per-line shape with synthetic
     identities (PLMN 001/001, PCI 1, placeholder cell id and TAC). The trap
@@ -129,6 +129,18 @@ int main(void) {
     check_has(obs[0], "\"earfcn\":1950", "rest of the PCI 504 reply still decoded");
     n = scell(SCELL_HEAD "LAC_ID:1\r\nRSRP:-105\r\nPCI:504\r\n\r\nOK\r\n");
     check(n == 0, "PCI 504 and no CHANNEL places nothing");
+
+    printf("\n[QCRSRP] PCI, EARFCN, RSRP triplets\n");
+    n = parse_qcrsrp("$QCRSRP: 001,100,\"-115.80\",002,100,\"-118.20\"\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 2, "two cells");
+    if (n == 2) {
+        check_has(obs[0], "\"rat\":\"LTE\",\"pci\":1,\"earfcn\":100,\"band\":1,\"rsrp\":-115", "first cell");
+        check_has(obs[0], "\"freq_khz\":2120000", "its downlink frequency");
+        check_has(obs[1], "\"pci\":2,\"earfcn\":100,\"band\":1,\"rsrp\":-118", "second cell");
+    }
+    check(parse_qcrsrp("\r\n+CME ERROR: no network service\r\n", obs, MAX_OBS) == 0, "an error gives nothing");
+    check(parse_qcrsrp("$QCRSRP: 001,100,\"-115.80\",002,100,\"-118.20\"\r\nOK", obs, 1) == 1,
+          "no more than the caller's limit");
 
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
     return g_fails ? 1 : 0;
