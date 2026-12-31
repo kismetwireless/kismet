@@ -318,6 +318,11 @@ static int parse_qcrsrp(const char *response, char json_out[][JSON_BUF_MAX],
         if (!h_pci && !h_earfcn)
             continue;
 
+        /* A slot with no cell in it: PCI 000 at 000.00 on most, a PCI past
+         * 503 at a positive level on the Quectel BG95. PCI 0 alone is valid. */
+        if ((h_rsrp && rsrp >= 0) || (h_pci && !cell_pci_ok("LTE", pci)))
+            continue;
+
         long band = earfcn_to_band(earfcn);
         long freq = earfcn_to_freq_khz(earfcn);
 

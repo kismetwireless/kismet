@@ -138,6 +138,14 @@ int main(void) {
         check_has(obs[0], "\"freq_khz\":2120000", "its downlink frequency");
         check_has(obs[1], "\"pci\":2,\"earfcn\":100,\"band\":1,\"rsrp\":-118", "second cell");
     }
+    n = parse_qcrsrp("$QCRSRP: 000,100,\"000.00\",001,100,\"-115.80\",000,100,\"000.00\"\r\nOK", obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":1"), "slots at 000.00 are no cell, the one between is");
+    n = parse_qcrsrp("$QCRSRP: 000,100,\"-115.80\"\r\nOK", obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":0"), "PCI 0 with a level is a cell");
+    check(parse_qcrsrp("$QCRSRP: 001,100,\"000.00\"\r\nOK", obs, MAX_OBS) == 0, "0 dBm is no level");
+    check(parse_qcrsrp("$QCRSRP: 001,100,\"32.70\"\r\nOK", obs, MAX_OBS) == 0, "nor is a positive one");
+    n = parse_qcrsrp("$QCRSRP: 503,100,\"-115.80\",504,100,\"-115.80\"\r\nOK", obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":503"), "PCI 503 is the last");
     check(parse_qcrsrp("\r\n+CME ERROR: no network service\r\n", obs, MAX_OBS) == 0, "an error gives nothing");
     check(parse_qcrsrp("$QCRSRP: 001,100,\"-115.80\",002,100,\"-118.20\"\r\nOK", obs, 1) == 1,
           "no more than the caller's limit");
