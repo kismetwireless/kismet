@@ -445,6 +445,9 @@ int kis_wiglecsv_logfile::packet_handler(CHAINCALL_PARMS) {
         row.lon = in_pack->gps_info.lon;
         row.alt = in_pack->gps_info.alt;
 
+        if (!cell_decisions::wigle_cell_measured(row))
+            return 1;
+
         fmt::print(wigle->csvfile, "{}\n", cell_decisions::wigle_cell_row(row));
     } else {
         // No WiGLE record type for this phy

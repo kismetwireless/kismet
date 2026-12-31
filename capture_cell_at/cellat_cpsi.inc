@@ -26,6 +26,8 @@
  * Sources:
  *   SIM82XX&SIM83XX Series AT Command Manual (SIM8200_Series_AT_Command_Manual
  *     _V1.00.01_0515) §4.2.14 -- the LTE, NR5G-SA and EN-DC forms below
+ *   SIM82XX_SIM83XX Series AT Command Manual V1.03 §4.2.12 -- the NR5G_SA and
+ *     NR5G_NSA forms below
  *   SIM7070_SIM7080_SIM7090 Series AT Command Manual V1.08 §4.2.14
  *   SIM7500_SIM7600 Series FOTA Application Note V3.00
  *
@@ -37,7 +39,10 @@
  *      NR5G-SA ..... ,<RSRP>,<RSRQ>,<RSSNR>             RSRP first
  *      NR5G (EN-DC)  ,<RSRQ>,<RSRP>,<RSSNR>             RSRQ first, and no
  *                                                       PLMN/TAC/CellID at all
- *    So it is NOT enough to branch on "is this line LTE or NR" -- the two NR
+ *      NR5G_SA, NR5G_NSA  ,<Frequency Band>,<earfcn>,<RSRP>,<RSRQ>,<SNR>
+ *                                                       newer firmware: a band
+ *                                                       column, RSRP first in both
+ *    So it is NOT enough to branch on "is this line LTE or NR" -- the NR
  *    forms must be told apart from each other too. See rat_form_of() below.
  *
  * 2. THE SIGNAL UNITS ARE NOT CONSTANT ACROSS THE FAMILY -- OR EVEN ACROSS ONE
@@ -59,10 +64,10 @@
  *    1351406146.
  *
  * Hardware status: the LTE form is decoded against a verbatim line captured
- * from a SIM7600NA (firmware LE20B01SIM7600NA_210506). The two NR forms are
- * decoded against the SIM8200 manual's documented layouts and its worked
- * example only; no registered NR +CPSI? line has been captured yet. Treat the
- * NR branches as manual-grounded, not measured.
+ * from a SIM7600NA (firmware LE20B01SIM7600NA_210506). The two `NR5G,`
+ * forms are decoded against the SIM8200 manual's documented layouts and its
+ * worked example only. The NR5G_SA form is what a registered SIM8202G-M2
+ * (LE13B04SIM8202M44A-M2) prints; NR5G_NSA is from the manual only.
  *
  * 4. <RSSNR> IS AN SNR, NOT A SINR. It is the reference-signal SNR and counts
  *    no interference, so it is emitted as "snr" and never as "sinr": the two
@@ -84,8 +89,8 @@ enum cpsi_form {
 
 /* Classify a split +CPSI: body.
  *
- * The NR discriminator is field[1], NOT the field count. Both NR forms start
- * `NR5G,` and only the SA form carries an <Operation Mode> word there
+ * The NR discriminator is field[1], NOT the field count. The NR forms start with
+ * `NR5G,`, `NR5G_SA,` or `NR5G_NSA,`, and only the SA form carries an <Operation Mode> word there
  * ("Online", "Low Power Mode", ...); the EN-DC form puts <PCellID> in that slot,
  * a bare number. Counting fields would work today and break the first time a
  * firmware appends a column -- and the failure would be a silent field-order
@@ -218,6 +223,7 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
         int h_pci = 0, h_earfcn = 0, h_band = 0, h_bw = 0;
         int h_rsrp = 0, h_rsrq = 0, h_snr = 0, h_cell_id = 0, h_tac = 0;
         int h_rssi = 0;
+        int b = 0;              /* 1: an NR line with a band column */
         const char *rat = NULL;
         const char *obs_type = "serving";
 
@@ -259,8 +265,9 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
 
         case CPSI_FORM_NR_SA:
             /* <mode>,<op>,<MCC>-<MNC>,<TAC>,<SCellID>,<PCellID>,
-             *   <earfcn>,<RSRP>,<RSRQ>,<RSSNR>
+             *   [<Frequency Band>,]<earfcn>,<RSRP>,<RSRQ>,<RSSNR>
              * NOTE: RSRP precedes RSRQ -- the opposite of the LTE form above. */
+            b = h_band = parse_band_label(fields[6], &band);
             rat = "NR";
             if (plmn_split_dash(fields[2], mcc_buf, sizeof mcc_buf,
                                 mnc_buf, sizeof mnc_buf)) {
@@ -270,10 +277,11 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
             h_tac = parse_hex(fields[3], &tac);
             h_cell_id = parse_u64(fields[4], 10, &cell_id);
             h_pci = parse_int(fields[5], &pci);
-            h_earfcn = parse_int(fields[6], &earfcn);
-            h_rsrp = parse_int(fields[7], &rsrp);
-            h_rsrq = parse_int(fields[8], &rsrq);
-            h_snr = parse_int(fields[9], &snr);
+            h_earfcn = parse_int(fields[6 + b], &earfcn);
+            h_rsrp = parse_int(fields[7 + b], &rsrp);
+            h_rsrq = parse_int(fields[8 + b], &rsrq);
+            if (nf > 9 + b)
+                h_snr = parse_int(fields[9 + b], &snr);
             break;
 
         case CPSI_FORM_NR_ENDC:
@@ -284,6 +292,16 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
             rat = "NR";
             obs_type = "serving_secondary";
             h_pci = parse_int(fields[1], &pci);
+            /* <mode>,<PCellID>,<Frequency Band>,<earfcn/ssb>,<RSRP>,<RSRQ>,<SNR>,... */
+            b = h_band = parse_band_label(fields[2], &band);
+            if (b) {
+                h_earfcn = parse_int(fields[3], &earfcn);
+                h_rsrp = parse_int(fields[4], &rsrp);
+                h_rsrq = parse_int(fields[5], &rsrq);
+                if (nf > 6)
+                    h_snr = parse_int(fields[6], &snr);
+                break;
+            }
             h_earfcn = parse_int(fields[2], &earfcn);
             h_rsrq = parse_int(fields[3], &rsrq);
             h_rsrp = parse_int(fields[4], &rsrp);
@@ -305,7 +323,9 @@ static int parse_cpsi(const char *response, char json_out[][JSON_BUF_MAX],
             if (h_rsrq) rsrq /= pscale;
             if (h_rssi) rssi /= pscale;
         }
-        long sscale = snr_scale_of(snr, h_snr);
+        /* With a band column, an SNR beside an RSRP in tenths is in tenths too:
+         * 35 is 3.5 dB */
+        long sscale = b && pscale == 10 ? 10 : snr_scale_of(snr, h_snr);
         if (sscale != 1)
             snr /= sscale;
 

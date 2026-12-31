@@ -52,6 +52,31 @@ static int qscan_probe_supported(int n, const char *resp) {
 }
 
 /*
+ * NR bandwidth as a resource-block count -> MHz (TS 38.101-1 Table 5.3.2-1).
+ * The count means nothing without the subcarrier spacing: 106 blocks are
+ * 20 MHz at 15 kHz and 40 MHz at 30 kHz. `scs` is +QSCAN's code, 0 = 15 kHz
+ * and 1 = 30 kHz. A count that spacing does not have gives no bandwidth.
+ */
+static int nr_bw_rb_to_mhz(long scs, long rb, long *mhz) {
+    static const struct { short rb, mhz; } map[2][15] = {
+        { {25, 5}, {52, 10}, {79, 15}, {106, 20}, {133, 25}, {160, 30},
+          {188, 35}, {216, 40}, {242, 45}, {270, 50} },
+        { {11, 5}, {24, 10}, {38, 15}, {51, 20}, {65, 25}, {78, 30},
+          {92, 35}, {106, 40}, {119, 45}, {133, 50}, {162, 60}, {189, 70},
+          {217, 80}, {245, 90}, {273, 100} },
+    };
+    if ((scs != 0 && scs != 1) || rb <= 0)
+        return 0;
+    for (int i = 0; i < 15; i++) {
+        if (map[scs][i].rb == rb) {
+            *mhz = map[scs][i].mhz;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
  * Parse AT+QSCAN=3,1 response (full band scan).
  *
  * Quectel RM500Q/RG502Q (5G modules only):
@@ -120,13 +145,16 @@ static int parse_qscan(const char *response, char json_out[][JSON_BUF_MAX],
         /* fields[7] = srxlev, fields[8] = squal (LTE) / scs (NR5G) */
         if (nf > 9) h_cell_id = parse_u64(fields[9], 16, &cell_id);
         if (nf > 10) h_tac = parse_hex(fields[10], &tac);
-        /* LTE <bandwidth> is a RESOURCE-BLOCK count (25/50/100), not MHz
-         * (see the cross-check in cellat_qeng.inc). The NR5G row's value
-         * has no documented unit and no capture evidence for one -- n41 cells read 14,
-         * which is 400 MHz under the QENG NR enum -- so it is omitted. */
-        if (nf > 11 && strcmp(rat, "LTE") == 0) {
-            long rb = 0;
-            h_bw = parse_int(fields[11], &rb) && lte_bw_rb_to_mhz(rb, &bw);
+        /* <bandwidth> is a RESOURCE-BLOCK count, not MHz (see the
+         * cross-check in cellat_qeng.inc, and <carrierBandwidth> in Quectel's
+         * "5G Network Status Judgement Introduction"). */
+        if (nf > 11) {
+            long rb = 0, scs = 0;
+            if (strcmp(rat, "LTE") == 0)
+                h_bw = parse_int(fields[11], &rb) && lte_bw_rb_to_mhz(rb, &bw);
+            else if (strcmp(rat, "NR") == 0)
+                h_bw = parse_int(fields[8], &scs) && parse_int(fields[11], &rb) &&
+                       nr_bw_rb_to_mhz(scs, rb, &bw);
         }
         if (nf > 12) h_band = parse_int(fields[12], &band);
 

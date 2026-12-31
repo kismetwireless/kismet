@@ -199,6 +199,39 @@ static void test_area_and_cgreg(void) {
     }
 }
 
+/* The read with a <rac> between the TAC and the cell id */
+static void test_reg_rac(void) {
+    static const struct { const char *line; int have_ci; uint64_t ci; const char *rat, *what; } c[] = {
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "RAC, then the cell id" },
+        { "+CEREG: 2,1,\"1234\",\"5\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "one-digit RAC" },
+        { "+CEREG: 2,1,\"1234\",\"\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "empty RAC" },
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"ABCDE1\",7,0,0", 1, 0xABCDE1, "LTE", "RAC and a reject cause" },
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"ABCDE1\"", 1, 0xABCDE1, "LTE", "RAC, no <AcT>" },
+        { "+CEREG: 2,1, 1234, 5A ,ABCDE1 ,7", 1, 0xABCDE1, "LTE", "RAC, unquoted and padded" },
+        { "+CEREG: 2,1, 1234,ABCDE1 ,7 ", 1, 0xABCDE1, "LTE", "no RAC, unquoted and padded" },
+        { "+CEREG: 2,1,\"1234\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "no RAC" },
+        { "+CGREG: 2,1,\"1234\",\"5A\",\"ABCDE1\",2", 1, 0xABCDE1, "WCDMA", "the <AcT> after the cell id" },
+        { "+CEREG: 2,1,\"1234\",\"ABC\",\"ABCDE1\",7", 1, 0xABC, "LTE", "three digits are no RAC" },
+        { "+CEREG: 2,1,\"1234\",\"1A\",7,0,0", 1, 0x1A, "LTE", "a two-digit cell id is not a RAC" },
+        { "+CGREG: 2,1,\"1234\",\"5AB\",2,\"5A\"", 1, 0x5AB, "WCDMA", "RAC after the <AcT>" },
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"XYZ\",7", 1, 0x5A, "LTE", "no hex after it: not a RAC" },
+        { "+CEREG: 2,1,\"1234\",\"ZZ\",\"ABCDE1\",7", 0, 0, "LTE", "a field that is not hex is no RAC" },
+        { "+C5GREG: 2,1,\"1234\",\"ABCDE1\",11,2,\"01\"", 1, 0xABCDE1, "NR", "+C5GREG with an S-NSSAI" },
+    };
+
+    printf("== registration read with a RAC ==\n");
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        stdat_reg_t reg;
+        char prefix[16];
+        size_t pl = strcspn(c[i].line, ":") + 1;
+
+        snprintf(prefix, sizeof(prefix), "%.*s", (int) pl, c[i].line);
+        check(stdat_reg_decode(c[i].line, prefix, "LTE", &reg) && reg.have_tac &&
+              reg.tac == 0x1234 && reg.have_ci == c[i].have_ci && reg.ci == c[i].ci &&
+              streq(reg.rat, c[i].rat), c[i].what);
+    }
+}
+
 static void test_cops_numeric(void) {
     stdat_cops_t cops;
     char obs[MAX_OBS][JSON_BUF_MAX];
@@ -230,6 +263,125 @@ static void test_cops_numeric(void) {
           "scan form is not a read");
 }
 
+static void test_cops_names(void) {
+    static const struct { const char *oper, *mcc, *mnc, *name, *rat, *what; } c[] = {
+        { "\"001 010\",7", "001", "010", NULL, "LTE", "PLMN digits as the name" },
+        { "\"001 01\",7", "001", "01", NULL, "LTE", "PLMN digits, two-digit MNC" },
+        { "\"001 010 ABCD LTE+\",7", "001", "010", NULL, "LTE", "PLMN digits with text after them" },
+        { "\"001 0101\",7", NULL, NULL, "001 0101", "LTE", "four digits are no MNC" },
+        { "\"001 01x\",7", NULL, NULL, "001 01x", "LTE", "digits run into text: a name" },
+        { "\"001-010\",7", NULL, NULL, "001-010", "LTE", "only a space parts the PLMN digits" },
+        { "\"001 1\",7", NULL, NULL, "001 1", "LTE", "one digit is no MNC" },
+        { "\"01 010\",7", NULL, NULL, "01 010", "LTE", "two digits are no MCC" },
+        { "\"A\",7", NULL, NULL, "A", "LTE", "a one-letter name" },
+        { "\"001 01010101\",7", NULL, NULL, "001 01010101", "LTE", "a long number is no PLMN" },
+        { "\"Operator A \",7", NULL, NULL, "Operator A", "LTE", "spaces after a name dropped" },
+        { "\" \",0", NULL, NULL, NULL, NULL, "blank name: no operator, no RAT" },
+        { "\"\",0", NULL, NULL, NULL, NULL, "empty name: no operator, no RAT" },
+        { "\"Limited Service\",7", NULL, NULL, NULL, NULL, "service state: no operator" },
+        { "\"Limited Service ABCD LTE+\",7", NULL, NULL, NULL, NULL, "service state with text after it" },
+    };
+    char obs[MAX_OBS][JSON_BUF_MAX];
+
+    printf("== COPS? names that are no name ==\n");
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        stdat_cops_t cops;
+        char r[96];
+
+        snprintf(r, sizeof(r), "+COPS: 0,0,%s\r\n\r\nOK", c[i].oper);
+        check(stdat_cops_decode(r, &cops) && cops.fmt == 0 &&
+              cops.have_plmn == (c[i].mcc != NULL) && cops.have_name == (c[i].name != NULL) &&
+              (!cops.have_plmn || (streq(cops.mcc, c[i].mcc) && streq(cops.mnc, c[i].mnc))) &&
+              (!cops.have_name || streq(cops.name, c[i].name)) &&
+              streq(cops.rat, c[i].rat), c[i].what);
+        check(parse_cops_query(r, obs, MAX_OBS) == (c[i].mcc != NULL || c[i].name != NULL),
+              "  and a record only with an operator");
+    }
+}
+
+/* A scan with each operator, and each closing parenthesis, on its own line */
+static void test_cops_scan_lines(void) {
+    static const char *scan =
+        "+COPS: (2,\"Operator A\",\"Operator A\",\"001001\",7\r\n),"
+        "(1,\"Operator B\",\"Operator B\",\"001002\",12\r\n),"
+        "(3,\"Operator C\",\"Operator C\",\"001003\",7)\r\n,,(0,1,2,3,4),(0,1,2)\r\n\r\nOK";
+    static const char *lines =
+        "AT+COPS=?\r\n+COPS: (2,\"Operator A\",\"Operator A\",\"001001\",7)\r\n"
+        "),(1,\"Operator B\",\"Operator B\",\"001002\",12)\r\n"
+        "),(3,\"Operator C\",\"Operator C\",\"001003\",7)\r\n),,(0-4),(0-2)\r\n\r\nOK";
+    char obs[MAX_OBS][JSON_BUF_MAX];
+
+    printf("== COPS=? over several lines ==\n");
+    for (int i = 0; i < 2; i++) {
+        int n = parse_cops_scan(i ? lines : scan, obs, MAX_OBS);
+        check(n == 3, "three operators");
+        if (n != 3)
+            continue;
+        check_has(obs[0], "\"rat\":\"LTE\",\"mcc\":\"001\",\"mnc\":\"001\"", "first: LTE, 001/001");
+        check_has(obs[0], "\"is_serving\":true", "first is the current one");
+        check_has(obs[1], "\"rat\":\"NR\",\"mcc\":\"001\",\"mnc\":\"002\"", "second: NR, 001/002");
+        check_has(obs[2], "\"rat\":\"LTE\",\"mcc\":\"001\",\"mnc\":\"003\"", "third: LTE, 001/003");
+    }
+    check(parse_cops_scan("+COPS: (2,\"Operator A\",\"Operator A\",\"001001\"", obs, MAX_OBS) == 0,
+          "a tuple cut short is not read");
+    check(parse_cops_scan(scan, obs, 2) == 2, "no more than the caller's limit");
+}
+
+/* The nine-field CESQ, whose last three are the NR cell's */
+static void test_cesq_nr(void) {
+    enum { NONE = 999 };        /* no value */
+    static const struct { const char *cesq, *rat; int nr; long rsrp, rsrq, sinr; const char *what; } c[] = {
+        { "255,255,66,76,56", "NR", 1, -80, -10, 5, "NR: -156+76, (66-86)/2, (56-46)/2" },
+        { "255,255,66,76,56", NULL, 1, -80, -10, 5, "no RAT, no LTE reading: NR" },
+        { "255,255,66,76,56", "LTE", 0, NONE, NONE, NONE, "LTE cell: the NR three are not its" },
+        { "30,60,66,76,56", "LTE", 0, -80, -5, NONE, "both sets, LTE cell: LTE" },
+        { "30,60,66,76,56", "NR", 1, -80, -10, 5, "both sets, NR cell: NR" },
+        { "30,60,255,76,255", "NR", 1, -80, NONE, NONE, "NR cell: a missing value is not filled from LTE" },
+        { "30,60,66,76,56", NULL, 0, -80, -5, NONE, "both sets, no RAT: LTE" },
+        { "255,255,87,126,47", "NR", 0, NONE, NONE, NONE, "ss_rsrp 126: not measured" },
+        { "255,255,87,255,47", "NR", 0, NONE, NONE, NONE, "ss_rsrp 255: not known" },
+        { "255,255,255,76,255", "NR", 1, -80, NONE, NONE, "ss_rsrp alone" },
+        { "255,255,0,0,0", "NR", 1, -156, -43, -23, "lowest indexes" },
+        { "255,255,126,125,127", "NR", 1, -31, 20, 40, "highest indexes" },
+        { "255,255,127,76,128", "NR", 1, -80, NONE, NONE, "ss_rsrq 127 and ss_sinr 128 are out of range" },
+        { "30,60", "NR", 0, -80, -5, NONE, "six fields on an NR cell: as before" },
+        { "30,60,66,76", "NR", 0, -80, -5, NONE, "eight fields: not the NR form" },
+    };
+
+    printf("== CESQ with NR fields ==\n");
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        stdat_signal_t s;
+        char r[96];
+
+        memset(&s, 0, sizeof(s));
+        snprintf(r, sizeof(r), "+CESQ: 99,99,255,255,%s\r\n\r\nOK", c[i].cesq);
+        stdat_cesq_decode(r, c[i].rat, &s);
+        check(s.nr == c[i].nr && !s.have_rssi &&
+              (s.have_rsrp ? s.rsrp : NONE) == c[i].rsrp &&
+              (s.have_rsrq ? s.rsrq : NONE) == c[i].rsrq &&
+              (s.have_sinr ? s.sinr : NONE) == c[i].sinr, c[i].what);
+    }
+
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    const char *cesq = "+CESQ:  99, 99, 255, 255, 255, 255, 66, 76, 56\r\n\r\nOK";
+    int n = parse_cesq(cesq, obs, MAX_OBS);
+    check(n == 1, "CESQ, NR only -> 1 record");
+    if (n == 1)
+        check_has(obs[0], "\"rat\":\"NR\",\"rsrp\":-80,\"rsrq\":-10,\"sinr\":5", "CESQ NR values, as NR");
+
+    const char *reads[STDAT_GENERIC_N] = { C5GREG_RM520N, "", "", "", "", cesq, "" };
+    n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge, NR cell -> 1 record");
+    if (n == 1)
+        check_has(obs[0], "\"rsrp\":-80,\"rsrq\":-10,\"sinr\":5", "merge takes the NR values");
+    reads[STDAT_G_C5GREG] = "";
+    reads[STDAT_G_CEREG] = CEREG_CAMPED;
+    n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge, LTE cell -> 1 record");
+    if (n == 1)
+        check_lacks(obs[0], "\"rsrp\"", "merge: an LTE cell does not get the NR values");
+}
+
 static void test_merge_numeric_plmn(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     const char *reads[STDAT_GENERIC_N] = { "", "", "", "", "", "", "" };
@@ -249,6 +401,17 @@ static void test_merge_numeric_plmn(void) {
         check_has(obs[0], "\"rssi\":-73", "merge rssi from CSQ 20");
         check_has(obs[0], "\"is_serving\":true", "merge is serving");
     }
+
+    /* No RAT from either registration read or a COPS? without an operator */
+    reads[STDAT_G_CEREG] = "";
+    reads[STDAT_G_CREG] = "+CREG: 2,1,\"0001\",\"00ABCDE1\"\r\n\r\nOK";
+    reads[STDAT_G_COPS] = "+COPS: 0,0,\" \",0\r\n\r\nOK";
+    n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge with a blank operator -> 1 record");
+    if (n == 1)
+        check_lacks(obs[0], "\"rat\"", "merge: a blank operator's <AcT> 0 is not GSM");
+    reads[STDAT_G_CREG] = "";
+    reads[STDAT_G_COPS] = COPS_NUMERIC;
 
     /* CGREG camps when CEREG does not */
     reads[STDAT_G_CEREG] = CEREG_SEARCHING;
@@ -856,6 +1019,13 @@ int main(void) {
     check(streq(stdat_act_to_rat(4), "WCDMA"), "AcT 4 (HSDPA) -> WCDMA");
     check(streq(stdat_act_to_rat(0), "GSM"),  "AcT 0 -> GSM");
     check(stdat_act_to_rat(99) == NULL,       "AcT 99 -> unmodelled (NULL)");
+    check(stdat_act_to_rat(8) == NULL,        "AcT 8 -> two meanings (NULL)");
+    {
+        stdat_reg_t reg;
+        check(stdat_reg_decode("+CEREG: 2,1,\"1234\",\"ABCDE1\",8", "+CEREG:", "LTE", &reg) &&
+              streq(reg.rat, "LTE") && reg.have_ci && reg.ci == 0xABCDE1,
+              "CEREG AcT 8 -> LTE, and the cell id fits");
+    }
 
     printf("== CSQ ==\n");
     n = parse_csq(CSQ_EG25, obs, MAX_OBS);
@@ -1228,7 +1398,11 @@ int main(void) {
 
     test_reg_read_form();
     test_area_and_cgreg();
+    test_reg_rac();
     test_cops_numeric();
+    test_cops_names();
+    test_cops_scan_lines();
+    test_cesq_nr();
     test_merge_numeric_plmn();
     test_settings();
     test_fallback_state();

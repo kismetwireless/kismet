@@ -393,6 +393,10 @@ bool wigle_cell_type(const std::string& rat) {
     return rat == "GSM" || rat == "WCDMA" || rat == "LTE" || rat == "NR";
 }
 
+bool wigle_cell_measured(const wigle_cell& c) {
+    return c.arfcn != 0 || c.rssi != 0;
+}
+
 std::string wigle_cell_row(const wigle_cell& c) {
     std::tm tm{};
     char seen[32];

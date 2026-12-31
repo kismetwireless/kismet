@@ -17,25 +17,20 @@
 
     Selftest for the AT+QSCAN=3,1 decode core.
 
-    parse_qscan maps the LTE <bandwidth> field from a resource-block count to
-    MHz and deliberately omits the NR5G row's value. This harness includes
-    cellat_qscan.inc -- the exact text the shipping binary compiles -- and
-    drives it over recorded QSCAN responses, so both the strcmp(rat,"LTE")
-    gate and the fields[11] index are pinned.
+    parse_qscan maps <bandwidth>, a resource-block count, to MHz: on an LTE
+    row by itself, on an NR5G row together with the subcarrier spacing. This
+    harness includes cellat_qscan.inc -- the exact text the shipping binary
+    compiles -- and drives it over QSCAN responses, so the choice of
+    table and the field indexes are pinned.
 
     Every +QSCAN line below marked "corpus" keeps the SHAPE of an AT+QSCAN=3,1
     transcript captured on an RM520N-GL (RM520NGLAAR03A04M4G), with synthetic
     identifiers. Do not "tidy" them: the "-" placeholders, the extra NR5G
     trailing fields, and the two-PLMN rows are the parser's actual input.
 
-    The free oracle for the LTE-only gate: the SAME numeric field[11]=100 is an
-    RB count on an LTE row (-> 20 MHz) and NOT a bandwidth on an NR5G row (its
-    field[11] is some other, unmapped quantity). So a real LTE row and a matched
-    NR5G row that differ ONLY in the RAT string must disagree on whether a
-    "bandwidth" key appears. That contrast isolates the gate, so it kills both
-    "invert the gate" and "delete the gate" mutations -- which corpus NR5G rows
-    alone cannot, because their field[11] (52/79/106/162/217/245/273 across
-    all recorded captures) never coincides with a valid LTE RB count.
+    The free oracle for the choice of table: 100 is an RB count on an LTE row
+    (-> 20 MHz) and not one on an NR5G row, whatever its spacing, so two rows
+    that differ only in the RAT must disagree on the "bandwidth" key.
 */
 
 #ifdef CELL_SELFTEST
@@ -95,10 +90,10 @@ static const char *QSCAN_CORPUS =
     "+QSCAN: \"LTE\",001,002,5180,1,-99,-22,29,107,BBB202,BBB,50,13\n"
     "\nOK\n";
 
-/* The gate free-oracle: same field[11]=100, LTE vs NR5G, differ only in RAT. */
+/* The free oracle: same field[11]=100, LTE vs NR5G, differ only in RAT. */
 static const char *QSCAN_GATE =
     "+QSCAN: \"LTE\",001,001,66436,8,-106,-17,18,17,1A2D601,1A2B,100,4\n"   /* corpus */
-    "+QSCAN: \"NR5G\",001,001,499200,1,-95,-11,16,1,1A2B97138,1A2B00,100,41\n"; /* field[11] forced to a valid RB */
+    "+QSCAN: \"NR5G\",001,001,499200,1,-95,-11,16,1,000ABCDE1,001234,100,41\n"; /* field[11] forced to an LTE RB */
 
 int main(void) {
     char json[MAX_OBS][JSON_BUF_MAX];
@@ -143,24 +138,51 @@ int main(void) {
     if (nr41) {
         check(strstr(nr41, "\"rat\":\"NR\"") != NULL,   "  499200 rat=NR (normalize_rat folds NR5G -> NR)");
         check(json_has(nr41, "\"band\":41"),       "  499200 band=41 (field[12], not field[11])");
-        check(strstr(nr41, "\"bandwidth\"") == NULL,     "  499200 emits NO bandwidth key (NR5G value unmapped)");
+        check(json_has(nr41, "\"bandwidth\":90"),   "  499200 245 RB at 30 kHz -> bandwidth=90 MHz");
     }
 
     const char *nr77 = obs_with(json, n, "\"earfcn\":620000");
     check(nr77 && json_has(nr77, "\"band\":77"),       "NR5G 620000 band=77");
-    check(nr77 && strstr(nr77, "\"bandwidth\"") == NULL, "NR5G 620000 emits no bandwidth key");
+    check(nr77 && json_has(nr77, "\"bandwidth\":100"), "NR5G 620000 273 RB at 30 kHz -> bandwidth=100 MHz");
 
-    printf("== parse_qscan: LTE-only gate isolation (free oracle) ==\n");
+    const char *nr5 = obs_with(json, n, "\"earfcn\":173800");
+    check(nr5 && json_has(nr5, "\"bandwidth\":10"),  "NR5G 173800 52 RB at 15 kHz -> bandwidth=10 MHz");
+
+    /* Every pair of TS 38.101-1 Table 5.3.2-1, written out again here. */
+    printf("== nr_bw_rb_to_mhz: 15 and 30 kHz ==\n");
+    {
+        static const struct { long scs, rb, mhz; } ok[] = {
+            {0, 25, 5}, {0, 52, 10}, {0, 79, 15}, {0, 106, 20}, {0, 133, 25},
+            {0, 160, 30}, {0, 188, 35}, {0, 216, 40}, {0, 242, 45}, {0, 270, 50},
+            {1, 11, 5}, {1, 24, 10}, {1, 38, 15}, {1, 51, 20}, {1, 65, 25},
+            {1, 78, 30}, {1, 92, 35}, {1, 106, 40}, {1, 119, 45}, {1, 133, 50},
+            {1, 162, 60}, {1, 189, 70}, {1, 217, 80}, {1, 245, 90}, {1, 273, 100},
+        };
+        for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+            long mhz = -1;
+            char what[64];
+            snprintf(what, sizeof(what), "scs %ld, %ld RB -> %ld MHz", ok[i].scs, ok[i].rb, ok[i].mhz);
+            check(nr_bw_rb_to_mhz(ok[i].scs, ok[i].rb, &mhz) == 1 && mhz == ok[i].mhz, what);
+        }
+        long mhz = -1;
+        check(!nr_bw_rb_to_mhz(0, 273, &mhz) && mhz == -1, "273 RB does not exist at 15 kHz");
+        check(!nr_bw_rb_to_mhz(1, 52, &mhz), "52 RB does not exist at 30 kHz");
+        check(!nr_bw_rb_to_mhz(1, 0, &mhz) && !nr_bw_rb_to_mhz(0, 0, &mhz), "0 RB is no bandwidth");
+        check(!nr_bw_rb_to_mhz(2, 106, &mhz) && !nr_bw_rb_to_mhz(-1, 106, &mhz),
+              "a spacing with no table gives no bandwidth");
+    }
+
+    printf("== parse_qscan: LTE and NR use different tables (free oracle) ==\n");
     int g = parse_qscan(QSCAN_GATE, json, MAX_OBS);
     check(g == 2, "gate response decodes to two observations");
     const char *g_lte = obs_with(json, g, "\"rat\":\"LTE\"");
     const char *g_nr  = obs_with(json, g, "\"rat\":\"NR\"");
     check(g_lte && json_has(g_lte, "\"bandwidth\":20"),
-          "field[11]=100 on an LTE row -> bandwidth=20 (gate lets it through)");
+          "field[11]=100 on an LTE row -> bandwidth=20");
     check(g_nr && strstr(g_nr, "\"bandwidth\"") == NULL,
-          "field[11]=100 on an NR5G row -> NO bandwidth (gate blocks it)");
+          "field[11]=100 on an NR5G row -> no bandwidth");
     check(g_nr && json_has(g_nr, "\"band\":41"),
-          "NR5G row still reads band=41 from field[12] regardless of the gate");
+          "NR5G row still reads band=41 from field[12]");
 
     /* The capability is PROBED with the test form, not asserted from a
      * firmware prefix. The two supported answers are verbatim from real
