@@ -74,6 +74,7 @@ typedef struct {
     volatile int stop;
     int cgmm;               /* AT+CGMM requests seen */
     const char *make, *model;       /* NULL: TESTMAKE, TESTMODEL */
+    int no_model;           /* AT+CGMM gets ERROR (1) or no answer (2) */
     int qcrsrp;             /* answers AT$QCRSRP? with a cell */
     int cereg;              /* has AT+CEREG */
     char log[2048];         /* the commands seen, each ending in '|' */
@@ -113,7 +114,7 @@ static void *refuser(void *arg) {
         else if (strcmp(line, "AT+CGMI") == 0)
             v = f->make ? f->make : "TESTMAKE\r\n\r\n";
         else if (strcmp(line, "AT+CGMM") == 0)
-            v = f->model ? f->model : "TESTMODEL\r\n\r\n";
+            v = f->no_model ? NULL : f->model ? f->model : "TESTMODEL\r\n\r\n";
         else if (strcmp(line, "AT+CGMR") == 0)
             v = "TESTFW01\r\n\r\n";
         else if (strcmp(line, "AT+CGSN") == 0)
@@ -128,7 +129,7 @@ static void *refuser(void *arg) {
             f->cgmm++;
         if (f->silent_reg && strcmp(line, STDAT_GENERIC_TEST[0]) == 0)
             silent = 1;
-        if (silent)
+        if (silent || (f->no_model == 2 && strcmp(line, "AT+CGMM") == 0))
             continue;
 
         snprintf(r, sizeof(r), "\r\n%s%s\r\n", v ? v : "", v ? "OK" : "ERROR");
@@ -269,6 +270,19 @@ int main(int argc, char **argv) {
         check(open_refuser(caph, &f, msg) == 1, "opens on the generic poll");
         check(other_probes(&f) == 7 && strstr(f.log, "AT$QCRSRP?|") != NULL, "all eight are sent");
         check(strcmp(local.ident.model, "335") == 0 && f.cgmm == 1, "its model is asked for once");
+        check(local.generic.skip == 0, "AT+CESQ is left to the poll's own probe");
+        close_source(&local);
+    }
+
+    printf("\n[known] so does one that doesn't give its model\n");
+    for (int how = 1; how <= 2; how++) {
+        refuser_t f = { .make = MW513U_MAKE, .no_model = how, .cereg = 1 };
+        char msg[STATUS_MAX] = "";
+
+        check(open_refuser(caph, &f, msg) == 1, "opens on the generic poll");
+        check(other_probes(&f) == 7 && strstr(f.log, "AT$QCRSRP?|") != NULL, "all eight are sent");
+        /* Before the survey commands once only, as they need the time */
+        check(f.cgmm == (how == 1 ? 2 : 3) && !local.ident.model[0], "its model is asked for again later");
         check(local.generic.skip == 0, "AT+CESQ is left to the poll's own probe");
         close_source(&local);
     }

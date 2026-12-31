@@ -769,9 +769,15 @@ typedef struct {
 } stdat_known_modem_t;
 
 static const stdat_known_modem_t STDAT_KNOWN_MODEMS[] = {
-    /* TCL MW513U */
+    /* Qualcomm's reference identity, which some modems keep: the TCL MW513U, the
+     * Wistron LV55 and the Foxconn FSNO21VA. All three have been seen to refuse
+     * AT+CESQ */
     { "QUALCOMM INCORPORATED", "334", "AT$QCRSRP?", 1u << STDAT_G_CESQ },
 };
+
+/* How long the open waits for the model before it tries every command: once, as
+ * those already take most of the time the server gives it */
+#define STDAT_KNOWN_MODEL_MS 1000
 
 /* The entry for `make` and `model`; with a NULL model, any entry for the make,
  * which says the model is worth asking for. NULL when there is none. */

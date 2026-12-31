@@ -3380,8 +3380,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         int n;
 
         if (stdat_known_modem(local->ident.make, NULL) != NULL &&
-            at_info_command_t_reask(local, "AT+CGMM", resp, sizeof(resp),
-                                    (int)modemident_followup_ms(cgmi_ms, 1)) > 0) {
+            at_info_command_t(local, "AT+CGMM", resp, sizeof(resp),
+                              STDAT_KNOWN_MODEL_MS) > 0) {
             modemident_value(resp, local->ident.model, sizeof(local->ident.model));
             known = stdat_known_modem(local->ident.make, local->ident.model);
         }
@@ -3508,7 +3508,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
              * ModemIdentity record, so the make and model go in the message;
              * the IMEI stays out of it. A port that answered none of the
              * registration verbs is not asked, and has refused nothing: with
-             * an unknown vendor the probes can take 52 s to time out, and the
+             * an unknown vendor the probes can take 53 s to time out, and the
              * server gives up on an open after 60 s. */
             if (answering && !local->ident.model[0] &&
                 at_info_command_t_reask(local, "AT+CGMM", resp, sizeof(resp), 3000) > 0)
