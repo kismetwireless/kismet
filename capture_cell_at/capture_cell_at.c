@@ -947,6 +947,13 @@ static int survey_all_refused(int fd) {
     return !generic_reg_kept(fd);
 }
 
+/* The first "AT" of an identify. A scan tries many ports, most of them silent,
+ * so it waits briefly. A port the operator named is the only one tried, and some
+ * modems (SIM8202G-M2 on Linux) take 280-430 ms to answer after an open. */
+#define FIRST_AT_SCAN_MS   150
+#define FIRST_AT_NAMED_MS 1000
+static int g_first_at_ms = FIRST_AT_SCAN_MS;
+
 /*
  * Probe a serial port: send AT, then read firmware and IMEI.
  * Returns 1 on success (populates fw_buf, imei_buf), 0 on failure.
@@ -971,10 +978,9 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
         return 0;
     }
 
-    /* Basic AT check — very short timeout since responding modems reply
-     * in milliseconds.  Non-AT ports (DM, NMEA, etc.) will time out here
-     * quickly, which is critical when scanning many ports at startup. */
-    int n = at_command(fd, "AT", resp, sizeof(resp), 150);
+    /* Basic AT check — non-AT ports (DM, NMEA, etc.) time out here, so a
+     * scan of many ports keeps this short. See g_first_at_ms. */
+    int n = at_command(fd, "AT", resp, sizeof(resp), g_first_at_ms);
     if (n < 0 || strstr(resp, "OK") == NULL) {
         probe_release(fd, path);
         return 0;
@@ -1077,6 +1083,15 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
 
     probe_release(fd, path);
     return 1;
+}
+
+/* identify_modem() for a port the operator named: wait longer for the first OK */
+static int identify_named_port(const char *path, char *fw_buf, size_t fw_sz,
+                               char *imei_buf, size_t imei_sz, modemident_t *id) {
+    g_first_at_ms = FIRST_AT_NAMED_MS;
+    int ok = identify_modem(path, fw_buf, fw_sz, imei_buf, imei_sz, id);
+    g_first_at_ms = FIRST_AT_SCAN_MS;
+    return ok;
 }
 
 /* Detect modem vendor from firmware string.
@@ -2817,8 +2832,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             free(interface);
             return -1;
         }
-        if (!identify_modem(atport_override, fw_buf, sizeof(fw_buf),
-                            imei_buf, sizeof(imei_buf), NULL)) {
+        if (!identify_named_port(atport_override, fw_buf, sizeof(fw_buf),
+                                 imei_buf, sizeof(imei_buf), NULL)) {
             snprintf(msg, STATUS_MAX,
                      "atport=%s did not respond to AT identification — it is "
                      "probably not this modem's AT port (celldiag's DIAG port "

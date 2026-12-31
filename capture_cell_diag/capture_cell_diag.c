@@ -1083,6 +1083,13 @@ static void probe_release(int fd, const char *path) {
  * long each source holds each shared tty, which otherwise causes EBUSY storms
  * with many sources. want_imei==NULL keeps the list/enumerate behavior
  * (firmware required, IMEI best-effort). */
+/* The first "AT" of an identify. A scan tries many ports, most of them silent,
+ * so it waits briefly. A port the operator named is the only one tried, and some
+ * modems (SIM8202G-M2 on Linux) take 280-430 ms to answer after an open. */
+#define FIRST_AT_SCAN_MS   150
+#define FIRST_AT_NAMED_MS 1000
+static int g_first_at_ms = FIRST_AT_SCAN_MS;
+
 /* want_imei "" (a simple name's scan) takes any well-formed IMEI. */
 static int imei_wanted(const char *want_imei, const char *imei) {
     if (want_imei[0] == '\0')
@@ -1141,7 +1148,7 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
         return 0;
     }
 
-    int n = at_command(fd, "AT", resp, sizeof(resp), 150);
+    int n = at_command(fd, "AT", resp, sizeof(resp), g_first_at_ms);
     if (n < 0 || strstr(resp, "OK") == NULL) {
         probe_release(fd, path);
         return 0;
@@ -1255,6 +1262,18 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
 
     probe_release(fd, path);
     return 1;
+}
+
+/* identify_modem() for a port the operator named: wait longer for the first OK */
+static int identify_named_port(const char *path, char *fw_buf, size_t fw_sz,
+                               char *imei_buf, size_t imei_sz,
+                               const char *want_imei, int *imei_mismatch,
+                               modemident_t *id) {
+    g_first_at_ms = FIRST_AT_NAMED_MS;
+    int ok = identify_modem(path, fw_buf, fw_sz, imei_buf, imei_sz, want_imei,
+                            imei_mismatch, id);
+    g_first_at_ms = FIRST_AT_SCAN_MS;
+    return ok;
 }
 
 /* -----------------------------------------------------------------------
@@ -4230,8 +4249,8 @@ static int diag_resolve_name(kis_capture_handler_t *caph, local_diag_t *local,
     if (atport[0]) {
         char fw[256];
         modemident_t id;
-        if (!identify_modem(atport, fw, sizeof(fw), imei, sizeof(imei), "",
-                            NULL, &id)) {
+        if (!identify_named_port(atport, fw, sizeof(fw), imei, sizeof(imei), "",
+                                 NULL, &id)) {
             snprintf(msg, msg_sz, "atport=%s did not AT-identify with an IMEI, "
                      "which %s needs to name the modem", atport, local->src_name);
             return 0;
@@ -4348,9 +4367,9 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
          * exercises serial_open()'s non-tty path for /dev/mhi_DUN. Use it for a
          * celldiag-only MHI capture, where mhi_DUN is free to be AT-probed. */
         int mismatch = 0;
-        if (!identify_modem(atport_override, fw_buf, sizeof(fw_buf),
-                            imei_buf, sizeof(imei_buf), imei_def, &mismatch,
-                            &ident)) {
+        if (!identify_named_port(atport_override, fw_buf, sizeof(fw_buf),
+                                 imei_buf, sizeof(imei_buf), imei_def, &mismatch,
+                                 &ident)) {
             if (local->name_kind == CELL_NAME_IMEI)
                 snprintf(msg, msg_sz, mismatch ?
                          "atport=%s answered AT but reported a different IMEI than %s" :

@@ -42,6 +42,7 @@ MONITOR_BIN = kismet_cap_cell_at
 # helper does, to drive the real open_callback
 TEST_REOPEN_BIN = test_cellat_reopen
 TEST_UNSAFE_BIN = test_cellat_unsafe
+TEST_SLOWAT_BIN = test_cellat_slowat
 
 CELL_USBSERIAL = @CELL_USBSERIAL@
 
@@ -51,7 +52,7 @@ MONITOR_OBJS += cell_usbport.c.o
 ifeq ($(CELL_USBSERIAL),1)
 MONITOR_OBJS += usbserial.c.o
 MONITOR_LIBS = $(LIBUSBLIBS)
-capture_cell_at.c.o cell_usbport.c.o $(TEST_REOPEN_BIN) $(TEST_UNSAFE_BIN): CPPFLAGS += -DHAVE_CELL_USBSERIAL
+capture_cell_at.c.o cell_usbport.c.o $(TEST_REOPEN_BIN) $(TEST_UNSAFE_BIN) $(TEST_SLOWAT_BIN): CPPFLAGS += -DHAVE_CELL_USBSERIAL
 cell_usbport.c.o usbserial.c.o: CPPFLAGS += $(LIBUSBCFLAGS)
 endif
 
@@ -247,7 +248,8 @@ SELFTEST_BINS = $(TEST_SERIAL_BIN) \
 	$(TEST_LOCK_BIN) \
 	$(TEST_TACFIX_BIN) \
 	$(TEST_REOPEN_BIN) \
-	$(TEST_UNSAFE_BIN)
+	$(TEST_UNSAFE_BIN) \
+	$(TEST_SLOWAT_BIN)
 
 all: $(SELFTEST_BINS)
 
@@ -359,6 +361,10 @@ $(TEST_REOPEN_BIN):	test_cellat_reopen.c capture_cell_at.c capture_cell_at.c.o $
 $(TEST_UNSAFE_BIN):	test_cellat_unsafe.c capture_cell_at.c capture_cell_at.c.o $(TEST_REOPEN_OBJS) ../libkismetdatasource.a
 		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TEST_UNSAFE_BIN) test_cellat_unsafe.c \
 		    $(TEST_REOPEN_OBJS) ../libkismetdatasource.a $(DATASOURCE_LIBS) $(MONITOR_LIBS)
+
+$(TEST_SLOWAT_BIN):	test_cellat_slowat.c capture_cell_at.c capture_cell_at.c.o $(TEST_REOPEN_OBJS) ../libkismetdatasource.a
+		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TEST_SLOWAT_BIN) test_cellat_slowat.c \
+		    $(TEST_REOPEN_OBJS) ../libkismetdatasource.a $(DATASOURCE_LIBS) $(MONITOR_LIBS)
 endif
 
 # AT!GSTATUS? decode-core fuzz harness, built only on request, never by all.
@@ -417,6 +423,7 @@ clean:
 	@-rm -f $(TEST_LOCK_BIN)
 	@-rm -f $(TEST_REOPEN_BIN)
 	@-rm -f $(TEST_UNSAFE_BIN)
+	@-rm -f $(TEST_SLOWAT_BIN)
 	@-rm -f *.o
 	@-rm -f *.d
 
