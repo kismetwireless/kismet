@@ -79,6 +79,7 @@ dot11_ids_unprot_data single dot11.ids.unprot_data
 dot11_infer_clients single dot11.infer_clients.enabled
 dot11_infer_min_frames single dot11.infer_clients.min_frames
 dot11_infer_min_seconds single dot11.infer_clients.min_seconds
+dot11_its_alert_unsigned single dot11.its.alert_unsigned
 dot11_its_decode single dot11.its.decode
 dot11_its_hazards_max single dot11.its.hazards_max
 dot11_its_reported_location single dot11.its.reported_location
