@@ -18,6 +18,11 @@ MONITOR_BIN = kismet_cap_cell_qmi
 
 TEST_BIN = test_cellqmi
 
+# Selftest that #includes capture_cell_qmi.c and links every other object the
+# helper does, to run its real main() and capture thread
+TEST_SERVER_BIN = test_cellqmi_server
+TEST_SERVER_OBJS = $(filter-out capture_cell_qmi.c.o,$(MONITOR_OBJS))
+
 all: $(MONITOR_BIN)
 
 $(MONITOR_BIN):	$(MONITOR_OBJS) $(patsubst %c.o,%c.d,$(MONITOR_OBJS)) ../libkismetdatasource.a
@@ -39,7 +44,7 @@ cell_discover.c.d:	../capture_cell_diag/cell_discover.c
 # ./configure --enable-cell-selftest; run it directly, it exits non-zero on a
 # failure.
 ifeq ($(CELL_SELFTEST),1)
-all: $(TEST_BIN)
+all: $(TEST_BIN) $(TEST_SERVER_BIN)
 
 $(TEST_BIN):	test_cellqmi.c qmi_wire.c qmi_wire.h qmi_obs.c qmi_obs.h qmi_node.c \
 		qmi_node.h qmi_transport.c qmi_transport.h mbim_wire.c mbim_wire.h \
@@ -49,10 +54,18 @@ $(TEST_BIN):	test_cellqmi.c qmi_wire.c qmi_wire.h qmi_obs.c qmi_obs.h qmi_node.c
 		    -DQMI_TRANSPORT_SELFTEST -o $(TEST_BIN) \
 		    test_cellqmi.c qmi_wire.c qmi_obs.c qmi_node.c qmi_transport.c \
 		    mbim_wire.c mbim_obs.c ../capture_cell_diag/cell_discover.c
+
+# capture_cell_qmi.c.o is not linked: its depfile names every header
+# capture_cell_qmi.c includes, so an edit to one rebuilds it and relinks this.
+$(TEST_SERVER_BIN):	test_cellqmi_server.c capture_cell_qmi.c capture_cell_qmi.c.o \
+		$(TEST_SERVER_OBJS) ../libkismetdatasource.a
+		$(CCLD) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TEST_SERVER_BIN) \
+		    test_cellqmi_server.c $(TEST_SERVER_OBJS) ../libkismetdatasource.a \
+		    $(DATASOURCE_LIBS)
 endif
 
 clean:
-	@-rm -f $(MONITOR_BIN) $(TEST_BIN)
+	@-rm -f $(MONITOR_BIN) $(TEST_BIN) $(TEST_SERVER_BIN)
 	@-rm -f *.o
 	@-rm -f *.d
 
