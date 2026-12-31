@@ -74,6 +74,71 @@ static int at_late_ok_take(int fd) {
     return gap_ms;
 }
 
+/* A command given up on before its final line leaves it owed: it may still come,
+ * and would read as the reply to a later command.  They come in the order of the
+ * commands, so a final line read pays off the oldest.  One that was lost, or
+ * dropped before a write, is never paid, so the count can only be too high; it is
+ * forgotten once AT_FINALS_RUN commands in a row have been answered.  Same table
+ * size and fd rule as above. */
+#define AT_FINALS_MAX 8
+#define AT_FINALS_RUN 10
+static struct {
+    unsigned char unanswered;   /* the last command has had no final line */
+    unsigned char owed;         /* final lines that may still come, its own included */
+    unsigned char run;          /* commands answered in a row */
+} at_finals[AT_LATE_OK_FDS];
+
+static int at_finals_has(int fd) {
+    return fd >= 0 && fd < AT_LATE_OK_FDS;
+}
+
+static void at_finals_clear(int fd) {
+    if (at_finals_has(fd))
+        memset(&at_finals[fd], 0, sizeof(at_finals[fd]));
+}
+
+/* A command has been written */
+static void at_finals_sent(int fd) {
+    if (!at_finals_has(fd))
+        return;
+    if (at_finals[fd].unanswered)
+        at_finals[fd].run = 0;
+    at_finals[fd].unanswered = 1;
+    if (at_finals[fd].owed < AT_FINALS_MAX)
+        at_finals[fd].owed++;
+}
+
+/* A final line has been read, and has ended the last command's exchange */
+static void at_finals_got(int fd) {
+    if (!at_finals_has(fd))
+        return;
+    at_finals[fd].unanswered = 0;
+    if (at_finals[fd].owed > 0)
+        at_finals[fd].owed--;
+    if (at_finals[fd].run < AT_FINALS_RUN)
+        at_finals[fd].run++;
+    if (at_finals[fd].run == AT_FINALS_RUN)
+        at_finals[fd].owed = 0;
+}
+
+static int at_unanswered_get(int fd) {
+    return at_finals_has(fd) && at_finals[fd].unanswered;
+}
+
+static int at_finals_owed(int fd) {
+    return at_finals_has(fd) ? at_finals[fd].owed : 0;
+}
+
+/* Set while something can end an exchange before its own timeout: the ms the
+ * exchange may still take, give or take one 250 ms wait, 0 to give it up now, or -1 for no limit.  `sent` is 0
+ * when asked before the command goes out; a 0 then keeps it from being sent. */
+static int (*at_left_fn)(void *arg, int timeout_ms, int sent);
+static void *at_left_arg;
+
+static int at_left_ms(int timeout_ms, int sent) {
+    return at_left_fn != NULL ? at_left_fn(at_left_arg, timeout_ms, sent) : -1;
+}
+
 /* -----------------------------------------------------------------------
  * Serial I/O via POSIX termios
  * ----------------------------------------------------------------------- */
@@ -96,6 +161,7 @@ static int serial_open_kind(const char *path, int baudrate, cell_usbport_kind_t 
         if (fd < 0)
             return -1;
         at_late_ok_take(fd);
+        at_finals_clear(fd);
         diag_probe_termios_forget(fd);
         return fd;
     }
@@ -159,6 +225,7 @@ static int serial_open_kind(const char *path, int baudrate, cell_usbport_kind_t 
      * not tty VTIME, so a non-tty port still times out correctly. (Mirrors
      * the DIAG side.) */
     at_late_ok_take(fd);   /* a new port on this fd number owes nothing */
+    at_finals_clear(fd);
     if (!isatty(fd)) {
         diag_probe_termios_forget(fd);   /* no line settings to put back */
         return fd;
@@ -389,6 +456,9 @@ static uint64_t at_mono_ns(void) {
  * reply after all -- an echo-off modem answers ATE0 with nothing else -- and it
  * is returned, stamped with the read that delivered it. Either way the cost is
  * at most one gap, once; with nothing owed the ordinary form is unchanged.
+ *
+ * An exchange at_left_fn gives up returns 0 and an empty resp_buf, whatever had
+ * arrived: part of a reply can read as a whole one.
  */
 static int at_command_log_ex(int fd, const char *cmd, char *resp_buf,
                              size_t resp_max, int timeout_ms,
@@ -412,6 +482,11 @@ static int at_command_log_ex(int fd, const char *cmd, char *resp_buf,
 
     if (fd < 0)
         return -1;
+
+    if (at_left_ms(timeout_ms, 0) == 0) {
+        resp_buf[0] = '\0';
+        return 0;
+    }
 
     /* What the fd owes is paid by THIS exchange, whatever its form. The
      * info form has its own rule for an early OK, so only the ordinary form
@@ -458,6 +533,7 @@ static int at_command_log_ex(int fd, const char *cmd, char *resp_buf,
         return -1;
     if (timing)
         timing->tx_done_ns = at_mono_ns();
+    at_finals_sent(fd);
 
     /* Calculate deadline */
     gettimeofday(&deadline, NULL);
@@ -477,16 +553,23 @@ static int at_command_log_ex(int fd, const char *cmd, char *resp_buf,
              now_tv.tv_usec >= deadline.tv_usec))
             break;
 
-        /* Set read timeout to remaining time, max 1s */
+        /* Set read timeout to remaining time, max 250ms: how soon at_left_fn
+         * is asked again */
         long remaining_ms = (deadline.tv_sec - now_tv.tv_sec) * 1000 +
                             (deadline.tv_usec - now_tv.tv_usec) / 1000;
         if (remaining_ms <= 0)
             break;
 
+        int left_ms = at_left_ms(timeout_ms, 1);
+        if (left_ms == 0) {
+            resp_buf[0] = '\0';
+            return 0;
+        }
+
         /* Per-read timeout is provided by poll() for both tty and non-tty
          * transports (VTIME is only a backstop, set once above). */
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int wait_ms = remaining_ms > 1000 ? 1000 : (int)remaining_ms;
+        int wait_ms = remaining_ms > 250 ? 250 : (int)remaining_ms;
         /* Info form: after a value (or a bare early OK), wait only the
          * idle gap -- a poll() that finds nothing in it is the end of the reply. */
         int idle_armed = info_idle_ms > 0 && (have_value || early_ok);
@@ -607,6 +690,7 @@ static int at_command_log_ex(int fd, const char *cmd, char *resp_buf,
                                       timing->trail_len : sizeof(timing->trail);
                         memcpy(timing->trail, rbuf + i + 1, keep);
                     }
+                    at_finals_got(fd);
                     done = 1;
                     break;
                 }
@@ -629,6 +713,7 @@ static int at_command_log_ex(int fd, const char *cmd, char *resp_buf,
     /* Nothing followed the held OK, so it was this reply. It is the
      * first and the terminal line, read when the read that delivered it ran. */
     if (held) {
+        at_finals_got(fd);
         if (resp_len + 2 + 2 < resp_max) {
             memcpy(resp_buf + resp_len, "OK", 2);
             resp_len += 2;
