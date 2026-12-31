@@ -29,6 +29,7 @@
 #include "phy_cell_decisions.h"
 
 #include "fmt.h"
+#include "wiglecsv_field.h"
 
 #include <cstdlib>
 #include <initializer_list>
@@ -351,6 +352,23 @@ static bool all_digits(const std::string& s) {
 
 bool wigle_cell_type(const std::string& rat) {
     return rat == "GSM" || rat == "WCDMA" || rat == "LTE" || rat == "NR";
+}
+
+std::string wigle_cell_row(const wigle_cell& c) {
+    std::tm tm{};
+    char seen[32];
+
+    gmtime_r(&c.seen, &tm);
+    strftime(seen, sizeof(seen), "%Y-%m-%d %H:%M:%S", &tm);
+
+    /* MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,
+     * CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type */
+    return fmt::format("{},{},{},{},,{},{},{:3.6f},{:3.6f},{:f},0,,,{}",
+            wiglecsv_munge(c.key),
+            wiglecsv_munge(c.operator_name, true),
+            wiglecsv_munge(fmt::format("{};{}", c.rat, c.plmn)),
+            seen, c.arfcn, c.rssi, c.lat, c.lon, c.alt,
+            wiglecsv_munge(c.rat));
 }
 
 bool mcc_has_three_digit_mnc(int64_t mcc) {
