@@ -834,6 +834,35 @@ int main(void) {
               "QENG neighbour pci 504 is no pci");
     }
 
+    printf("\n== values no cell has ==\n");
+    {
+        char o[JSON_BUF_MAX];
+        const long big = 1010000000000L;    /* a 15-digit number, 001010000000000 */
+
+        build_cell_json(o, sizeof o, "LTE", "001010000000000", "001", "01",
+                        0xABCDE1, 1, 1, 1, 0x1010000000000UL, 1, big, 1, big, 1, big, 1,
+                        big, 1, big, 1, big, 1, big, 1, "serving", 1, "Op A001010000000000");
+        check(strcmp(o, "{\"rat\":\"LTE\",\"mcc\":\"001\",\"mnc\":\"01\",\"cell_id\":11259361,"
+                        "\"pci\":1,\"observation_type\":\"serving\",\"is_serving\":true}") == 0,
+              "a 15-digit number in the other columns is left out");
+        build_cell_json(o, sizeof o, "NR", "TDD", "0015550100", "5550100",
+                        0, 0, 1, 1, 0xFFFFFF, 1, 3279165, 1, 1024, 1, 400, 1,
+                        -156, 1, -43, 1, 40, 1, -110, 1, "serving", 1, "Op 123456");
+        check(strcmp(o, "{\"rat\":\"NR\",\"duplex\":\"TDD\",\"pci\":1,\"tac\":16777215,"
+                        "\"earfcn\":3279165,\"band\":1024,\"bandwidth\":400,\"rsrp\":-156,"
+                        "\"rsrq\":-43,\"sinr\":40,\"rssi\":-110,\"observation_type\":\"serving\","
+                        "\"is_serving\":true,\"operator_name\":\"Op 123456\"}") == 0,
+              "the highest real values are kept, a 7-digit network code is not");
+        n = parse_qeng_serving("+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",001,01,ABCDE1,1,"
+                               "100,2,5,5,001010000000000\nOK\n", obs, MAX_OBS);
+        check(n == 1 && !strstr(obs[0], "\"tac\"") && json_has(obs[0], "\"earfcn\":100"),
+              "a row cut off at the TAC and joined to a number has no TAC");
+        strcpy(o, "{\"mnc\":1}");
+        check(cell_json_add_long(o, sizeof o, "snr", 101000000000L) == -1 &&
+              cell_json_add_long(o, sizeof o, "mnc", 999) == 0 &&
+              strcmp(o, "{\"mnc\":1,\"mnc\":999}") == 0, "add_long refuses one as well");
+    }
+
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
     return g_fails ? 1 : 0;
 }

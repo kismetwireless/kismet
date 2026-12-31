@@ -601,6 +601,24 @@ static void cell_json_append(char *buf, size_t buf_sz, size_t *pos,
         *pos += (size_t) n;
 }
 
+/* A level in dB or dBm, on any RAT */
+static int cell_level_ok(long v) {
+    return v >= -200 && v <= 200;
+}
+
+/* `s`, or NULL if it has 7 digits in a row. No network name, network code or
+ * duplex mode has: it is a number from somewhere else. */
+static const char *cell_text_ok(const char *s) {
+    size_t n = 0;
+
+    for (const char *p = s; p != NULL && *p != '\0'; p++) {
+        n = *p >= '0' && *p <= '9' ? n + 1 : 0;
+        if (n >= 7)
+            return NULL;
+    }
+    return s;
+}
+
 static int build_cell_json(char *buf, size_t buf_sz,
                            const char *rat, const char *duplex,
                            const char *mcc,
@@ -631,6 +649,20 @@ static int build_cell_json(char *buf, size_t buf_sz,
     /* Likewise a PCI; the rest of the record stands */
     if (have_pci && !cell_pci_ok(rat, pci))
         have_pci = 0;
+    /* And any other value no cell has. A reply that was cut off, or that has a
+     * column missing, can put an unrelated number there. */
+    have_tac = have_tac && tac <= 0xFFFFFF;
+    have_earfcn = have_earfcn && earfcn >= 0 && earfcn <= 3279165;
+    have_band = have_band && band >= 0 && band <= 1024;
+    have_bandwidth = have_bandwidth && bandwidth >= 0 && bandwidth <= 2000;
+    have_rsrp = have_rsrp && cell_level_ok(rsrp);
+    have_rsrq = have_rsrq && cell_level_ok(rsrq);
+    have_sinr = have_sinr && cell_level_ok(sinr);
+    have_rssi = have_rssi && cell_level_ok(rssi);
+    duplex = cell_text_ok(duplex);
+    mcc = cell_text_ok(mcc);
+    mnc = cell_text_ok(mnc);
+    operator_name = cell_text_ok(operator_name);
 
 #define JSON_START() cell_json_append(buf, buf_sz, &pos, "{")
 #define JSON_STR(key, val) do { \
@@ -707,9 +739,11 @@ static int build_cell_json(char *buf, size_t buf_sz,
 
 /* Append one integer key to an observation build_cell_json wrote, for the
  * few parsers that read a metric the shared builder has no parameter for.
- * Returns -1, leaving `buf` untouched, if it is not an object or the key
- * does not fit. */
+ * Returns -1, leaving `buf` untouched, if it is not an object, the key does
+ * not fit, or no such key has the value. */
 static int cell_json_add_long(char *buf, size_t buf_sz, const char *key, long val) {
+    if (val < -200 || val > 999)    /* a level, a CQI or an MNC */
+        return -1;
     size_t len = strnlen(buf, buf_sz);
     if (len < 2 || len >= buf_sz || buf[len - 1] != '}')
         return -1;
