@@ -327,6 +327,61 @@ static void test_cops_scan_lines(void) {
     check(parse_cops_scan(scan, obs, 2) == 2, "no more than the caller's limit");
 }
 
+/* The nine-field CESQ, whose last three are the NR cell's */
+static void test_cesq_nr(void) {
+    enum { NONE = 999 };        /* no value */
+    static const struct { const char *cesq, *rat; int nr; long rsrp, rsrq, sinr; const char *what; } c[] = {
+        { "255,255,66,76,56", "NR", 1, -80, -10, 5, "NR: -156+76, (66-86)/2, (56-46)/2" },
+        { "255,255,66,76,56", NULL, 1, -80, -10, 5, "no RAT, no LTE reading: NR" },
+        { "255,255,66,76,56", "LTE", 0, NONE, NONE, NONE, "LTE cell: the NR three are not its" },
+        { "30,60,66,76,56", "LTE", 0, -80, -5, NONE, "both sets, LTE cell: LTE" },
+        { "30,60,66,76,56", "NR", 1, -80, -10, 5, "both sets, NR cell: NR" },
+        { "30,60,255,76,255", "NR", 1, -80, NONE, NONE, "NR cell: a missing value is not filled from LTE" },
+        { "30,60,66,76,56", NULL, 0, -80, -5, NONE, "both sets, no RAT: LTE" },
+        { "255,255,87,126,47", "NR", 0, NONE, NONE, NONE, "ss_rsrp 126: not measured" },
+        { "255,255,87,255,47", "NR", 0, NONE, NONE, NONE, "ss_rsrp 255: not known" },
+        { "255,255,255,76,255", "NR", 1, -80, NONE, NONE, "ss_rsrp alone" },
+        { "255,255,0,0,0", "NR", 1, -156, -43, -23, "lowest indexes" },
+        { "255,255,126,125,127", "NR", 1, -31, 20, 40, "highest indexes" },
+        { "255,255,127,76,128", "NR", 1, -80, NONE, NONE, "ss_rsrq 127 and ss_sinr 128 are out of range" },
+        { "30,60", "NR", 0, -80, -5, NONE, "six fields on an NR cell: as before" },
+        { "30,60,66,76", "NR", 0, -80, -5, NONE, "eight fields: not the NR form" },
+    };
+
+    printf("== CESQ with NR fields ==\n");
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        stdat_signal_t s;
+        char r[96];
+
+        memset(&s, 0, sizeof(s));
+        snprintf(r, sizeof(r), "+CESQ: 99,99,255,255,%s\r\n\r\nOK", c[i].cesq);
+        stdat_cesq_decode(r, c[i].rat, &s);
+        check(s.nr == c[i].nr && !s.have_rssi &&
+              (s.have_rsrp ? s.rsrp : NONE) == c[i].rsrp &&
+              (s.have_rsrq ? s.rsrq : NONE) == c[i].rsrq &&
+              (s.have_sinr ? s.sinr : NONE) == c[i].sinr, c[i].what);
+    }
+
+    char obs[MAX_OBS][JSON_BUF_MAX];
+    const char *cesq = "+CESQ:  99, 99, 255, 255, 255, 255, 66, 76, 56\r\n\r\nOK";
+    int n = parse_cesq(cesq, obs, MAX_OBS);
+    check(n == 1, "CESQ, NR only -> 1 record");
+    if (n == 1)
+        check_has(obs[0], "\"rat\":\"NR\",\"rsrp\":-80,\"rsrq\":-10,\"sinr\":5", "CESQ NR values, as NR");
+
+    const char *reads[STDAT_GENERIC_N] = { C5GREG_RM520N, "", "", "", "", cesq, "" };
+    n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge, NR cell -> 1 record");
+    if (n == 1)
+        check_has(obs[0], "\"rsrp\":-80,\"rsrq\":-10,\"sinr\":5", "merge takes the NR values");
+    reads[STDAT_G_C5GREG] = "";
+    reads[STDAT_G_CEREG] = CEREG_CAMPED;
+    n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge, LTE cell -> 1 record");
+    if (n == 1)
+        check_lacks(obs[0], "\"rsrp\"", "merge: an LTE cell does not get the NR values");
+}
+
 static void test_merge_numeric_plmn(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     const char *reads[STDAT_GENERIC_N] = { "", "", "", "", "", "", "" };
@@ -1347,6 +1402,7 @@ int main(void) {
     test_cops_numeric();
     test_cops_names();
     test_cops_scan_lines();
+    test_cesq_nr();
     test_merge_numeric_plmn();
     test_settings();
     test_fallback_state();

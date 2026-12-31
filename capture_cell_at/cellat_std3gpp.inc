@@ -99,6 +99,25 @@ static int stdat_cesq_rsrq_db(long idx, long *db) {
     return 1;
 }
 
+/* CESQ <ss_rsrp> index (TS 38.133): 1 dB steps, 0 -> < -156 dBm. 126 (>= -31
+ * dBm) is above anything a modem receives, and is what some print for an NR
+ * cell they have not measured; 255 = not known. Neither is a reading. */
+static int stdat_cesq_ss_rsrp_dbm(long idx, long *dbm) {
+    if (idx < 0 || idx > 125)
+        return 0;
+    *dbm = -156 + idx;
+    return 1;
+}
+
+/* CESQ <ss_rsrq> (0 -> < -43 dB, 0..126) and <ss_sinr> (0 -> < -23 dB, 0..127)
+ * indexes (TS 38.133), both in 0.5 dB steps and truncated as <rsrq> is */
+static int stdat_cesq_ss_db(long idx, long max, long zero, long *db) {
+    if (idx < 0 || idx > max)
+        return 0;
+    *db = (idx - zero) / 2;
+    return 1;
+}
+
 /* CESQ <rxlev> index (TS 45.008 RXLEV): 0 -> < -110 dBm, step 1 dB,
  * 63 -> >= -48 dBm. Reported as an RSSI dBm. 99 = unknown. GSM-centric; on an
  * LTE/NR modem this field is almost always 99. */
@@ -405,19 +424,24 @@ static int stdat_cops_decode(const char *response, stdat_cops_t *out) {
 
 /* --- Signal: CESQ and CSQ --- */
 typedef struct {
-    long rsrp, rsrq, rssi;
-    int  have_rsrp, have_rsrq, have_rssi;
+    long rsrp, rsrq, sinr, rssi;
+    int  have_rsrp, have_rsrq, have_sinr, have_rssi;
+    int  nr;                    /* rsrp, rsrq and sinr are of the NR cell */
 } stdat_signal_t;
 
-/* +CESQ: <rxlev>,<ber>,<rscp>,<ecno>,<rsrq>,<rsrp>. Fills rsrp (LTE, clean
- * integer dBm), rsrq (LTE), and rssi (from rxlev). rscp and ecno (UMTS) are
- * intentionally not decoded: build_cell_json has no field whose semantics
- * they match (ecno != sinr), and the target modems are LTE/NR. Unknown
- * fields (99/255) stay unset. */
-static void stdat_cesq_decode(const char *response, stdat_signal_t *sig) {
+/* +CESQ: <rxlev>,<ber>,<rscp>,<ecno>,<rsrq>,<rsrp>[,<ss_rsrq>,<ss_rsrp>,
+ * <ss_sinr>]. Fills rsrp (LTE, clean integer dBm), rsrq (LTE), and rssi (from
+ * rxlev). The NR three are taken instead, with the sinr, when the cell is NR
+ * (`rat`), or when `rat` is NULL and the LTE two are unknown; a modem on LTE
+ * and NR at once prints both sets, and the record is one cell. They count
+ * only with an <ss_rsrp>: without one the other two are fillers. rscp and ecno
+ * (UMTS) are intentionally not decoded: build_cell_json has no field whose
+ * semantics they match (ecno != sinr), and the target modems are LTE/NR.
+ * Unknown fields (99/255) stay unset. */
+static void stdat_cesq_decode(const char *response, const char *rat, stdat_signal_t *sig) {
     char *heap = NULL;
-    char *f[8];
-    long v;
+    char *f[10];
+    long v, dbm;
 
     if (response == NULL || *response == '\0')
         return;
@@ -425,13 +449,23 @@ static void stdat_cesq_decode(const char *response, stdat_signal_t *sig) {
     if (!body)
         return;
 
-    int nf = split_fields(body, f, 8);
+    int nf = split_fields(body, f, 10);
     if (nf >= 1 && parse_int(f[0], &v))
         sig->have_rssi = stdat_cesq_rxlev_dbm(v, &sig->rssi);
     if (nf >= 5 && parse_int(f[4], &v))
         sig->have_rsrq = stdat_cesq_rsrq_db(v, &sig->rsrq);
     if (nf >= 6 && parse_int(f[5], &v))
         sig->have_rsrp = stdat_cesq_rsrp_dbm(v, &sig->rsrp);
+
+    const int want_nr = rat != NULL ? strcmp(rat, "NR") == 0
+                                    : !sig->have_rsrp && !sig->have_rsrq;
+    if (want_nr && nf >= 9 && parse_int(f[7], &v) && stdat_cesq_ss_rsrp_dbm(v, &dbm)) {
+        sig->nr = 1;
+        sig->rsrp = dbm;
+        sig->have_rsrp = 1;
+        sig->have_rsrq = parse_int(f[6], &v) && stdat_cesq_ss_db(v, 126, 86, &sig->rsrq);
+        sig->have_sinr = parse_int(f[8], &v) && stdat_cesq_ss_db(v, 127, 46, &sig->sinr);
+    }
     free(heap);
 }
 
@@ -485,12 +519,12 @@ static int parse_cesq(const char *response, char json_out[][JSON_BUF_MAX],
     if (max_obs < 1) return 0;
     stdat_signal_t sig;
     memset(&sig, 0, sizeof(sig));
-    stdat_cesq_decode(response, &sig);
+    stdat_cesq_decode(response, NULL, &sig);
     if (!sig.have_rssi && !sig.have_rsrq && !sig.have_rsrp)
         return 0;   /* all fields 99/255 (unknown) -> no observable */
 
     int r = build_cell_json(json_out[0], JSON_BUF_MAX,
-                            NULL, NULL, NULL, NULL,
+                            sig.nr ? "NR" : NULL, NULL, NULL, NULL,
                             0, 0,                        /* cell_id */
                             0, 0,                        /* pci */
                             0, 0,                        /* tac */
@@ -499,7 +533,7 @@ static int parse_cesq(const char *response, char json_out[][JSON_BUF_MAX],
                             0, 0,                        /* bandwidth */
                             sig.rsrp, sig.have_rsrp,     /* rsrp */
                             sig.rsrq, sig.have_rsrq,     /* rsrq */
-                            0, 0,                        /* sinr */
+                            sig.sinr, sig.have_sinr,     /* sinr */
                             sig.rssi, sig.have_rssi,     /* rssi */
                             "cesq", 1, NULL);
     return (r > 0) ? 1 : 0;
@@ -1051,8 +1085,8 @@ static int stdat_fallback_note(stdat_generic_t *g, int n, int obs, const char *r
  * from the first registration read that camped (C5GREG->NR, else CEREG->LTE,
  * else CGREG, else CREG), the PLMN (numeric format) or operator name and a
  * RAT fallback from COPS?, and signal merged per-field from CESQ (rsrp/rsrq,
- * and rssi from its rxlev) with CSQ filling rssi when CESQ's rxlev is
- * unknown. A record is emitted ONLY when a cell identity (TAC/CI) was
+ * sinr on NR, and rssi from its rxlev) with CSQ filling rssi when CESQ's rxlev
+ * is unknown. A record is emitted ONLY when a cell identity (TAC/CI) was
  * obtained -- without it there is no tower to place.
  *
  * reads[i] is the raw reply to STDAT_GENERIC_READ[i], or NULL / "" when that
@@ -1093,7 +1127,7 @@ static int parse_generic_serving(const char *const reads[STDAT_GENERIC_N],
     /* 3. signal: CESQ preferred (rsrp/rsrq/rssi), CSQ fills rssi. */
     stdat_signal_t sig;
     memset(&sig, 0, sizeof(sig));
-    stdat_cesq_decode(reads[STDAT_G_CESQ], &sig);
+    stdat_cesq_decode(reads[STDAT_G_CESQ], rat, &sig);
     stdat_csq_decode(reads[STDAT_G_CSQ], &sig);
 
     int r = build_cell_json(json_out[0], JSON_BUF_MAX,
@@ -1106,7 +1140,7 @@ static int parse_generic_serving(const char *const reads[STDAT_GENERIC_N],
                             0, 0,                        /* bandwidth */
                             sig.rsrp, sig.have_rsrp,     /* rsrp */
                             sig.rsrq, sig.have_rsrq,     /* rsrq */
-                            0, 0,                        /* sinr */
+                            sig.sinr, sig.have_sinr,     /* sinr */
                             sig.rssi, sig.have_rssi,     /* rssi */
                             "generic", 1, opname);
     return (r > 0) ? 1 : 0;
