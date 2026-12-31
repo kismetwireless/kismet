@@ -82,11 +82,6 @@ static const usbserial_role_t bandluxe_c505_roles[] = {
     { 0, NULL },
 };
 
-/* Models known here only for their QMI interface */
-static const usbserial_role_t qmi_only_roles[] = {
-    { 0, NULL },
-};
-
 static const usbserial_model_t models[] = {
     { 0x1bc7, 0x1040, "Telit LM960A18", telit_lm960_roles },
     { 0x05c6, 0xf622, "Orbic RC400L", orbic_rc400l_roles },
@@ -101,9 +96,6 @@ static const usbserial_model_t models[] = {
     { 0x2c7c, 0x0512, "Quectel EG12 / EM12 / EG18", quectel_roles },
     { 0x2c7c, 0x0800, "Quectel RM500Q / RM502Q", quectel_roles },
     { 0x2c7c, 0x0801, "Quectel RM520N", quectel_roles },
-    { 0x1e0e, 0x9001, "SIMCom SIM8200 / SIM8202", qmi_only_roles },
-    { 0x2cb7, 0x0104, "Fibocom FM101-GL", qmi_only_roles },
-    { 0x1199, 0x9091, "Sierra Wireless EM7511", qmi_only_roles },
 };
 
 #define CDC_SET_CONTROL_LINE_STATE  0x22
