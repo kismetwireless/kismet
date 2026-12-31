@@ -323,11 +323,28 @@ static int stdat_eps_reg_text(const char *response, char *out, size_t out_sz) {
     return 1;
 }
 
+/* The PLMN in an operator name that is only its digits, "001 010" with or
+ * without text after a further space, which a modem prints when it has no name
+ * for the network. Returns 1 when it is one. */
+static int stdat_name_plmn(const char *name, char *mcc, size_t mcc_sz,
+                           char *mnc, size_t mnc_sz) {
+    char digits[8];
+    size_t n;
+
+    if (strspn(name, "0123456789") != 3 || name[3] != ' ')
+        return 0;
+    n = strspn(name + 4, "0123456789");
+    if (name[4 + n] != '\0' && name[4 + n] != ' ')
+        return 0;
+    snprintf(digits, sizeof(digits), "%.3s%.*s", name, (int) n, name + 4);
+    return plmn_split_mccmnc(digits, mcc, mcc_sz, mnc, mnc_sz);
+}
+
 /* --- COPS? current operator: +COPS: <mode>[,<format>,"<oper>"[,<AcT>]] --- */
 typedef struct {
     long        mode;           /* -1 when absent */
     long        fmt;            /* -1 when absent (not registered) */
-    const char *rat;            /* from <AcT>, NULL when absent */
+    const char *rat;            /* from <AcT>, NULL when absent or with no operator */
     char        name[64];       /* <oper> in an alphanumeric format */
     int         have_name;
     char        mcc[4];         /* <oper> in the numeric format, as broadcast */
@@ -336,8 +353,9 @@ typedef struct {
 } stdat_cops_t;
 
 /* Decode the COPS? read in `response`. The scan form (+COPS: (...)) is not a
- * read and is refused. A numeric <oper> that is not 5 or 6 digits is no PLMN.
- * Returns 1 when a read was found. */
+ * read and is refused. A numeric <oper> that is not 5 or 6 digits is no PLMN;
+ * a blank name, or the service state some Sierra modems put there, is no
+ * operator. Returns 1 when a read was found. */
 static int stdat_cops_decode(const char *response, stdat_cops_t *out) {
     char *heap = NULL;
     char *f[6];
@@ -362,17 +380,24 @@ static int stdat_cops_decode(const char *response, stdat_cops_t *out) {
         out->mode = -1;
     if (nf >= 2 && !parse_int(f[1], &out->fmt))
         out->fmt = -1;
-    if (nf >= 4 && parse_int(f[3], &act))
-        out->rat = stdat_act_to_rat(act);
-    if (nf >= 3 && *f[2]) {
+    if (nf >= 3) {
+        static const char no_service[] = "Limited Service";
+
+        stdat_trim_right(f[2]);
         if (out->fmt == 2) {
             out->have_plmn = plmn_split_mccmnc(f[2], out->mcc, sizeof(out->mcc),
                                                out->mnc, sizeof(out->mnc));
-        } else {
+        } else if (stdat_name_plmn(f[2], out->mcc, sizeof(out->mcc),
+                                   out->mnc, sizeof(out->mnc))) {
+            out->have_plmn = 1;
+        } else if (*f[2] && strncmp(f[2], no_service, sizeof(no_service) - 1) != 0) {
             snprintf(out->name, sizeof(out->name), "%s", f[2]);
             out->have_name = 1;
         }
     }
+    /* With no operator the <AcT> is a filler 0, which would read as GSM */
+    if ((out->have_plmn || out->have_name) && nf >= 4 && parse_int(f[3], &act))
+        out->rat = stdat_act_to_rat(act);
 
     free(heap);
     return 1;
@@ -533,22 +558,22 @@ static int parse_cops_query(const char *response, char json_out[][JSON_BUF_MAX],
 
 /* --- COPS=? PLMN scan: +COPS: (<stat>,"<long>","<short>","<num>",<AcT>),
  * (…),,(<supported modes>),(<supported formats>) ---
- * One record per operator tuple. A `(…)` group is an operator IFF it contains a
- * double quote -- the trailing capability lists `(0-4),(0-2)` have none and are
- * skipped. <stat>: 0 unknown, 1 available, 2 current, 3 forbidden; is_serving
- * is set only for the current operator (stat 2). */
+ * One record per operator tuple. Some modems put each on a line of its own, so
+ * the whole reply after the prefix is read, not its first line. A `(…)` group is
+ * an operator IFF it contains a double quote -- the trailing capability lists
+ * `(0-4),(0-2)` have none and are skipped. <stat>: 0 unknown, 1 available,
+ * 2 current, 3 forbidden; is_serving is set only for the current operator
+ * (stat 2). */
 static int parse_cops_scan(const char *response, char json_out[][JSON_BUF_MAX],
                            int max_obs) {
-    char *heap = NULL;
-    char *body = stdat_find_prefix_body(response, "+COPS:", &heap);
-    if (!body) return 0;
+    const char *p = strstr(response, "+COPS:");
+    if (!p) return 0;
 
     int count = 0;
-    char *p = body;
     while (count < max_obs) {
-        char *open = strchr(p, '(');
+        const char *open = strchr(p, '(');
         if (!open) break;
-        char *close = strchr(open, ')');
+        const char *close = strchr(open, ')');
         if (!close) break;
 
         size_t glen = (size_t)(close - open - 1);
@@ -556,6 +581,7 @@ static int parse_cops_scan(const char *response, char json_out[][JSON_BUF_MAX],
         if (glen >= sizeof(group)) glen = sizeof(group) - 1;
         memcpy(group, open + 1, glen);
         group[glen] = '\0';
+        group[strcspn(group, "\r\n")] = '\0';   /* the ')' may be on the next line */
         p = close + 1;
 
         /* operator groups contain quoted names; capability lists do not */
@@ -588,7 +614,6 @@ static int parse_cops_scan(const char *response, char json_out[][JSON_BUF_MAX],
             count++;
     }
 
-    free(heap);
     return count;
 }
 

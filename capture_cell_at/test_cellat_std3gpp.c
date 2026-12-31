@@ -263,6 +263,70 @@ static void test_cops_numeric(void) {
           "scan form is not a read");
 }
 
+static void test_cops_names(void) {
+    static const struct { const char *oper, *mcc, *mnc, *name, *rat, *what; } c[] = {
+        { "\"001 010\",7", "001", "010", NULL, "LTE", "PLMN digits as the name" },
+        { "\"001 01\",7", "001", "01", NULL, "LTE", "PLMN digits, two-digit MNC" },
+        { "\"001 010 ABCD LTE+\",7", "001", "010", NULL, "LTE", "PLMN digits with text after them" },
+        { "\"001 0101\",7", NULL, NULL, "001 0101", "LTE", "four digits are no MNC" },
+        { "\"001 01x\",7", NULL, NULL, "001 01x", "LTE", "digits run into text: a name" },
+        { "\"001-010\",7", NULL, NULL, "001-010", "LTE", "only a space parts the PLMN digits" },
+        { "\"001 1\",7", NULL, NULL, "001 1", "LTE", "one digit is no MNC" },
+        { "\"01 010\",7", NULL, NULL, "01 010", "LTE", "two digits are no MCC" },
+        { "\"A\",7", NULL, NULL, "A", "LTE", "a one-letter name" },
+        { "\"001 01010101\",7", NULL, NULL, "001 01010101", "LTE", "a long number is no PLMN" },
+        { "\"Operator A \",7", NULL, NULL, "Operator A", "LTE", "spaces after a name dropped" },
+        { "\" \",0", NULL, NULL, NULL, NULL, "blank name: no operator, no RAT" },
+        { "\"\",0", NULL, NULL, NULL, NULL, "empty name: no operator, no RAT" },
+        { "\"Limited Service\",7", NULL, NULL, NULL, NULL, "service state: no operator" },
+        { "\"Limited Service ABCD LTE+\",7", NULL, NULL, NULL, NULL, "service state with text after it" },
+    };
+    char obs[MAX_OBS][JSON_BUF_MAX];
+
+    printf("== COPS? names that are no name ==\n");
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        stdat_cops_t cops;
+        char r[96];
+
+        snprintf(r, sizeof(r), "+COPS: 0,0,%s\r\n\r\nOK", c[i].oper);
+        check(stdat_cops_decode(r, &cops) && cops.fmt == 0 &&
+              cops.have_plmn == (c[i].mcc != NULL) && cops.have_name == (c[i].name != NULL) &&
+              (!cops.have_plmn || (streq(cops.mcc, c[i].mcc) && streq(cops.mnc, c[i].mnc))) &&
+              (!cops.have_name || streq(cops.name, c[i].name)) &&
+              streq(cops.rat, c[i].rat), c[i].what);
+        check(parse_cops_query(r, obs, MAX_OBS) == (c[i].mcc != NULL || c[i].name != NULL),
+              "  and a record only with an operator");
+    }
+}
+
+/* A scan with each operator, and each closing parenthesis, on its own line */
+static void test_cops_scan_lines(void) {
+    static const char *scan =
+        "+COPS: (2,\"Operator A\",\"Operator A\",\"001001\",7\r\n),"
+        "(1,\"Operator B\",\"Operator B\",\"001002\",12\r\n),"
+        "(3,\"Operator C\",\"Operator C\",\"001003\",7)\r\n,,(0,1,2,3,4),(0,1,2)\r\n\r\nOK";
+    static const char *lines =
+        "AT+COPS=?\r\n+COPS: (2,\"Operator A\",\"Operator A\",\"001001\",7)\r\n"
+        "),(1,\"Operator B\",\"Operator B\",\"001002\",12)\r\n"
+        "),(3,\"Operator C\",\"Operator C\",\"001003\",7)\r\n),,(0-4),(0-2)\r\n\r\nOK";
+    char obs[MAX_OBS][JSON_BUF_MAX];
+
+    printf("== COPS=? over several lines ==\n");
+    for (int i = 0; i < 2; i++) {
+        int n = parse_cops_scan(i ? lines : scan, obs, MAX_OBS);
+        check(n == 3, "three operators");
+        if (n != 3)
+            continue;
+        check_has(obs[0], "\"rat\":\"LTE\",\"mcc\":\"001\",\"mnc\":\"001\"", "first: LTE, 001/001");
+        check_has(obs[0], "\"is_serving\":true", "first is the current one");
+        check_has(obs[1], "\"rat\":\"NR\",\"mcc\":\"001\",\"mnc\":\"002\"", "second: NR, 001/002");
+        check_has(obs[2], "\"rat\":\"LTE\",\"mcc\":\"001\",\"mnc\":\"003\"", "third: LTE, 001/003");
+    }
+    check(parse_cops_scan("+COPS: (2,\"Operator A\",\"Operator A\",\"001001\"", obs, MAX_OBS) == 0,
+          "a tuple cut short is not read");
+    check(parse_cops_scan(scan, obs, 2) == 2, "no more than the caller's limit");
+}
+
 static void test_merge_numeric_plmn(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     const char *reads[STDAT_GENERIC_N] = { "", "", "", "", "", "", "" };
@@ -282,6 +346,17 @@ static void test_merge_numeric_plmn(void) {
         check_has(obs[0], "\"rssi\":-73", "merge rssi from CSQ 20");
         check_has(obs[0], "\"is_serving\":true", "merge is serving");
     }
+
+    /* No RAT from either registration read or a COPS? without an operator */
+    reads[STDAT_G_CEREG] = "";
+    reads[STDAT_G_CREG] = "+CREG: 2,1,\"0001\",\"00ABCDE1\"\r\n\r\nOK";
+    reads[STDAT_G_COPS] = "+COPS: 0,0,\" \",0\r\n\r\nOK";
+    n = parse_generic_serving(reads, obs, MAX_OBS);
+    check(n == 1, "merge with a blank operator -> 1 record");
+    if (n == 1)
+        check_lacks(obs[0], "\"rat\"", "merge: a blank operator's <AcT> 0 is not GSM");
+    reads[STDAT_G_CREG] = "";
+    reads[STDAT_G_COPS] = COPS_NUMERIC;
 
     /* CGREG camps when CEREG does not */
     reads[STDAT_G_CEREG] = CEREG_SEARCHING;
@@ -1270,6 +1345,8 @@ int main(void) {
     test_area_and_cgreg();
     test_reg_rac();
     test_cops_numeric();
+    test_cops_names();
+    test_cops_scan_lines();
     test_merge_numeric_plmn();
     test_settings();
     test_fallback_state();
