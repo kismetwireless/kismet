@@ -331,14 +331,15 @@ const char *lte_duplex_name(lte_duplex d);
  * at downlink `freq_khz`.
  *
  * Modems disagree on the band of one carrier: a 2110 MHz LTE carrier is B4
- * (EARFCN 1950) to one and B66 (EARFCN 66436) to another, and the cell key
- * fuses both into one device. Taking the newest report made the label
+ * (EARFCN 1950) to one and B66 (EARFCN 66436) to another, a 2600 MHz NR
+ * carrier n38 to one and n41 to another, and the cell key fuses both into one
+ * device. Taking the newest report made the label
  * depend on which observer spoke last. When both bands hold the carrier's
  * frequency and have the same duplex mode, the one with the wider downlink
  * wins, then the higher number, so the label depends only on which bands were
- * seen. An LTE report with no frequency keeps `current`. Otherwise (a TDD or
- * SDL band overlapping an FDD downlink is a different carrier) and for
- * non-LTE RATs, `incoming` wins as before.
+ * seen. A report with no frequency keeps `current`. Otherwise (a TDD or
+ * SDL band overlapping an FDD downlink is a different carrier) and for RATs
+ * other than LTE and NR, `incoming` wins.
  *
  * Only the band is chosen this way: the cell's ARFCN stays the newest
  * report's, as WiGLE logs it, so a B4 label can sit beside a B66 EARFCN

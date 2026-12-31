@@ -586,7 +586,7 @@ bool kis_cellular_phy::json_to_cell(nlohmann::json& json,
     if (pci >= 0)
         celldev->set_cell_pci(pci);
 
-    // One carrier can arrive under two bands (B4 and B66) from two modems.
+    // One carrier can arrive under two bands (B4 and B66, n38 and n41) from two modems.
     // Name and label it by a band that does not depend on which modem
     // reported last; update_common_device above took this observation's
     // channel as is, so put the label's back when they differ.
