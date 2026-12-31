@@ -3333,10 +3333,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
          * probes' replies of the moment: an unregistered or NR-SA-only modem
          * whose AT$QCRSRP? answers only while it sees LTE cells was refused,
          * re-opened every 5 s, and re-sent every vendor probe each time. */
-        int generic_reg = 0;
+        int generic_reg = 0, answering = 0;
         for (int i = 0; i < STDAT_GENERIC_REG_N && !generic_reg; i++) {
             int n = at_command_t(local, STDAT_GENERIC_TEST[i], resp,
                                  sizeof(resp), 3000);
+            if (n > 0)
+                answering = 1;
             generic_reg = stdat_reg_test_kept(n, resp);
         }
         if (!generic_reg) {
@@ -3344,13 +3346,27 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
              * open and sit at zero observations forever, open_callback fails
              * here with a named message. It names the vendor the modem gave
              * and the probes that were tried, so the operator has a next step
-             * rather than a bare "no known commands". */
+             * rather than a bare "no known commands". A refused open writes no
+             * ModemIdentity record, so the make and model go in the message;
+             * the IMEI stays out of it. A port that answered none of the
+             * registration verbs is not asked, and has refused nothing: with
+             * an unknown vendor the probes can take 52 s to time out, and the
+             * server gives up on an open after 60 s. */
+            if (answering &&
+                at_info_command_t_reask(local, "AT+CGMM", resp, sizeof(resp), 3000) > 0)
+                modemident_value(resp, local->ident.model, sizeof(local->ident.model));
             snprintf(msg, STATUS_MAX,
-                     "Modem on %s does not support any known cell survey command. "
-                     "Vendor detected: %s. Probed: %s, %s — all refused. "
+                     "Modem on %s (%s %s) answered no known cell survey "
+                     "command. Vendor detected: %s. Probed: %s, %s — %s. "
                      "Firmware string: '%s'",
-                     device_path, vendor_name(local->vendor),
-                     vendor_probed_cmds(local->vendor), GENERIC_REG_TESTS, fw_buf);
+                     device_path,
+                     local->ident.make[0] ? local->ident.make : "make not reported",
+                     local->ident.model[0] ? local->ident.model : "model not reported",
+                     vendor_name(local->vendor),
+                     vendor_probed_cmds(local->vendor), GENERIC_REG_TESTS,
+                     answering ? "all refused; some modems refuse them all until a SIM "
+                                 "is fitted"
+                               : "the modem stopped answering", fw_buf);
             identvouch_withdraw(device_path);   /* no longer held */
             serial_close(&local->serial_fd);
             return -1;
