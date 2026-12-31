@@ -49,7 +49,8 @@
  * "RSRP (dBm):" instead of "PCC Rx0 RSRP:". The MDM9x30 writes one per receive
  * branch, beside "PCC RxM RSSI:" and "PCC RxD RSSI:"; the MDM9x15 writes one,
  * at the start of its line. Both spellings are read. RSRQ may carry a decimal
- * ("-8.0" on the MDM9x30).
+ * ("-8.0" on the MDM9x30). The MDM9x50 modules (EM7565, EM7511, MC7411) and early
+ * EM919x firmware write it as "PCC RxM RSRP:" and "PCC RxD RSRP:".
  *
  * Netgear firmware on Sierra modules (AirCard 791L "NTG9X35C", Nighthawk
  * MR1100 "NTG9X50C") prints TAC and cell ID in decimal, with no hex form, and
@@ -167,27 +168,30 @@ static int gstatus_parse_num(const char *s, long *out) {
 }
 
 /*
- * The LTE RSRP of an MDM9x15/9x30 reply: the highest "RSRP (dBm):" outside
- * the NR5G lines. The MDM9x30 lists one per receive branch (RxM, RxD); TS
- * 36.214 5.1.1 has the reported RSRP of a UE with receiver diversity no lower
- * than that of any single branch. On an EM7455 the !LTEINFO serving RSRP
- * matched the stronger branch. Returns 1 if one was found.
+ * The LTE RSRP of a reply that lists one per receive branch: the highest of
+ * "RSRP (dBm):" (MDM9x15/9x30) outside the NR5G lines, "PCC RxM RSRP:" and
+ * "PCC RxD RSRP:" (MDM9x50, early EM919x). TS 36.214 5.1.1 has the reported RSRP
+ * of a UE with receiver diversity no lower than that of any single branch. On
+ * an EM7455 the !LTEINFO serving RSRP matched the stronger branch. A branch
+ * with no measurement prints 0, which is not a reading. Returns 1 if one was
+ * found.
  */
 static int gstatus_lte_branch_rsrp(const char *response, long *out) {
-    const char *label = "RSRP (dBm):";
-    size_t label_len = strlen(label);
-    const char *p = response;
+    static const char *const labels[] = { "RSRP (dBm):", "PCC RxM RSRP:", "PCC RxD RSRP:" };
     int have = 0;
-    while ((p = strstr(p, label)) != NULL) {
-        if (!(p - response >= 5 && strncmp(p - 5, "NR5G ", 5) == 0)) {
-            const char *f = extract_gstatus_field(p, label);
-            long v;
-            if (f && gstatus_parse_num(f, &v) && (!have || v > *out)) {
-                *out = v;
-                have = 1;
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        const char *p = response;
+        while ((p = strstr(p, labels[i])) != NULL) {
+            if (!(p - response >= 5 && strncmp(p - 5, "NR5G ", 5) == 0)) {
+                const char *f = extract_gstatus_field(p, labels[i]);
+                long v;
+                if (f && gstatus_parse_num(f, &v) && v < 0 && (!have || v > *out)) {
+                    *out = v;
+                    have = 1;
+                }
             }
+            p += strlen(labels[i]);
         }
-        p += label_len;
     }
     return have;
 }
@@ -367,7 +371,7 @@ static int parse_gstatus_serving(const char *response, const char *follow,
     if (f) h_earfcn = parse_int(f, &earfcn);
 
     /* RSRP: "NR5G RSRP (dBm):" for NR; "PCC Rx0 RSRP:" on EM919x, else the
-     * strongest "RSRP (dBm):" branch on MDM9x15/9x30 for LTE */
+     * strongest receive branch on the older modules for LTE */
     if (is_nr) {
         f = extract_gstatus_field(response, "NR5G RSRP (dBm):");
         if (f) h_rsrp = gstatus_parse_num(f, &rsrp);
