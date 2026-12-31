@@ -36,7 +36,11 @@
 /* --- <AcT> / COPS access-technology code -> canonical RAT string (TS 27.007
  * §7.3 <AcT>). Returns a string normalize_rat() also returns, or NULL for a
  * code we do not model. 11 (NR connected to 5GCN) is the value a real
- * RM520N-GL reports for 5G-SA. */
+ * RM520N-GL reports for 5G-SA.
+ *
+ * 8 is not modelled because it has two meanings: EC-GSM-IoT in the standard,
+ * and LTE Cat-M on the Quectel BG95. The command it comes from can still tell:
+ * a +CEREG read is always about an LTE cell. */
 static const char *stdat_act_to_rat(long act) {
     switch (act) {
         case 0:  return "GSM";    /* GSM */
@@ -47,7 +51,6 @@ static const char *stdat_act_to_rat(long act) {
         case 5:  return "WCDMA";  /* UTRAN w/HSUPA */
         case 6:  return "WCDMA";  /* UTRAN w/HSDPA and HSUPA */
         case 7:  return "LTE";    /* E-UTRAN */
-        case 8:  return "GSM";    /* EC-GSM-IoT (A/Gb mode) */
         case 9:  return "LTE";    /* E-UTRAN (NB-S1 mode) */
         case 10: return "LTE";    /* E-UTRA connected to a 5GCN */
         case 11: return "NR";     /* NR connected to a 5GCN */
@@ -93,6 +96,25 @@ static int stdat_cesq_rsrq_db(long idx, long *db) {
     if (idx < 0 || idx > 34)
         return 0;
     *db = (idx - 40) / 2;
+    return 1;
+}
+
+/* CESQ <ss_rsrp> index (TS 38.133): 1 dB steps, 0 -> < -156 dBm. 126 (>= -31
+ * dBm) is above anything a modem receives, and is what some print for an NR
+ * cell they have not measured; 255 = not known. Neither is a reading. */
+static int stdat_cesq_ss_rsrp_dbm(long idx, long *dbm) {
+    if (idx < 0 || idx > 125)
+        return 0;
+    *dbm = -156 + idx;
+    return 1;
+}
+
+/* CESQ <ss_rsrq> (0 -> < -43 dB, 0..126) and <ss_sinr> (0 -> < -23 dB, 0..127)
+ * indexes (TS 38.133), both in 0.5 dB steps and truncated as <rsrq> is */
+static int stdat_cesq_ss_db(long idx, long max, long zero, long *db) {
+    if (idx < 0 || idx > max)
+        return 0;
+    *db = (idx - zero) / 2;
     return 1;
 }
 
@@ -222,7 +244,27 @@ static int stdat_reg_body(const char *response, const char *prefix,
     return 0;
 }
 
-/* --- Registration read: +C(E|G|5G)REG: <n>,<stat>[,"<tac/lac>","<ci>"[,<AcT>...]] --- */
+/* Drop the spaces after a field: some modems pad each one, unquoted */
+static void stdat_trim_right(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == ' ')
+        s[--n] = '\0';
+}
+
+/* 1 when the cell id is the fifth field and not the fourth. Some releases of
+ * TS 27.007 have a <rac> in the +CEREG read: <tac>,<rac>,<ci>,<AcT>. A RAC is
+ * one octet, two hex digits, or empty; and an <AcT> never has three digits, so
+ * three or more hex digits after such a field are the cell id. */
+static int stdat_reg_has_rac(char *const *f, int nf) {
+    uint64_t v;
+
+    if (nf < 5 || strlen(f[3]) > 2 || strlen(f[4]) < 3)
+        return 0;
+    return (f[3][0] == '\0' || parse_u64(f[3], 16, &v)) && parse_u64(f[4], 16, &v);
+}
+
+/* --- Registration read:
+ * +C(E|G|5G)REG: <n>,<stat>[,"<tac/lac>"[,"<rac>"],"<ci>"[,<AcT>...]] --- */
 typedef struct {
     long          n;            /* -1 when absent */
     long          stat;         /* -1 when absent */
@@ -254,13 +296,16 @@ static int stdat_reg_decode(const char *response, const char *prefix,
         return 0;
 
     int nf = split_fields(line, f, 10);
+    for (int i = 0; i < nf; i++)
+        stdat_trim_right(f[i]);
+    const int ci = stdat_reg_has_rac(f, nf) ? 4 : 3;
     if (!parse_int(f[0], &out->n))
         out->n = -1;
     if (nf >= 2 && !parse_int(f[1], &out->stat))
         out->stat = -1;
     if (nf >= 3) out->have_tac = parse_hex(f[2], &out->tac);
-    if (nf >= 4) out->have_ci  = parse_u64(f[3], 16, &out->ci);
-    if (nf >= 5 && parse_int(f[4], &act)) {
+    if (nf > ci) out->have_ci  = parse_u64(f[ci], 16, &out->ci);
+    if (nf > ci + 1 && parse_int(f[ci + 1], &act)) {
         const char *m = stdat_act_to_rat(act);
         if (m) out->rat = m;
     }
@@ -297,11 +342,28 @@ static int stdat_eps_reg_text(const char *response, char *out, size_t out_sz) {
     return 1;
 }
 
+/* The PLMN in an operator name that is only its digits, "001 010" with or
+ * without text after a further space, which a modem prints when it has no name
+ * for the network. Returns 1 when it is one. */
+static int stdat_name_plmn(const char *name, char *mcc, size_t mcc_sz,
+                           char *mnc, size_t mnc_sz) {
+    char digits[8];
+    size_t n;
+
+    if (strspn(name, "0123456789") != 3 || name[3] != ' ')
+        return 0;
+    n = strspn(name + 4, "0123456789");
+    if (name[4 + n] != '\0' && name[4 + n] != ' ')
+        return 0;
+    snprintf(digits, sizeof(digits), "%.3s%.*s", name, (int) n, name + 4);
+    return plmn_split_mccmnc(digits, mcc, mcc_sz, mnc, mnc_sz);
+}
+
 /* --- COPS? current operator: +COPS: <mode>[,<format>,"<oper>"[,<AcT>]] --- */
 typedef struct {
     long        mode;           /* -1 when absent */
     long        fmt;            /* -1 when absent (not registered) */
-    const char *rat;            /* from <AcT>, NULL when absent */
+    const char *rat;            /* from <AcT>, NULL when absent or with no operator */
     char        name[64];       /* <oper> in an alphanumeric format */
     int         have_name;
     char        mcc[4];         /* <oper> in the numeric format, as broadcast */
@@ -310,8 +372,9 @@ typedef struct {
 } stdat_cops_t;
 
 /* Decode the COPS? read in `response`. The scan form (+COPS: (...)) is not a
- * read and is refused. A numeric <oper> that is not 5 or 6 digits is no PLMN.
- * Returns 1 when a read was found. */
+ * read and is refused. A numeric <oper> that is not 5 or 6 digits is no PLMN;
+ * a blank name, or the service state some Sierra modems put there, is no
+ * operator. Returns 1 when a read was found. */
 static int stdat_cops_decode(const char *response, stdat_cops_t *out) {
     char *heap = NULL;
     char *f[6];
@@ -336,17 +399,24 @@ static int stdat_cops_decode(const char *response, stdat_cops_t *out) {
         out->mode = -1;
     if (nf >= 2 && !parse_int(f[1], &out->fmt))
         out->fmt = -1;
-    if (nf >= 4 && parse_int(f[3], &act))
-        out->rat = stdat_act_to_rat(act);
-    if (nf >= 3 && *f[2]) {
+    if (nf >= 3) {
+        static const char no_service[] = "Limited Service";
+
+        stdat_trim_right(f[2]);
         if (out->fmt == 2) {
             out->have_plmn = plmn_split_mccmnc(f[2], out->mcc, sizeof(out->mcc),
                                                out->mnc, sizeof(out->mnc));
-        } else {
+        } else if (stdat_name_plmn(f[2], out->mcc, sizeof(out->mcc),
+                                   out->mnc, sizeof(out->mnc))) {
+            out->have_plmn = 1;
+        } else if (*f[2] && strncmp(f[2], no_service, sizeof(no_service) - 1) != 0) {
             snprintf(out->name, sizeof(out->name), "%s", f[2]);
             out->have_name = 1;
         }
     }
+    /* With no operator the <AcT> is a filler 0, which would read as GSM */
+    if ((out->have_plmn || out->have_name) && nf >= 4 && parse_int(f[3], &act))
+        out->rat = stdat_act_to_rat(act);
 
     free(heap);
     return 1;
@@ -354,19 +424,24 @@ static int stdat_cops_decode(const char *response, stdat_cops_t *out) {
 
 /* --- Signal: CESQ and CSQ --- */
 typedef struct {
-    long rsrp, rsrq, rssi;
-    int  have_rsrp, have_rsrq, have_rssi;
+    long rsrp, rsrq, sinr, rssi;
+    int  have_rsrp, have_rsrq, have_sinr, have_rssi;
+    int  nr;                    /* rsrp, rsrq and sinr are of the NR cell */
 } stdat_signal_t;
 
-/* +CESQ: <rxlev>,<ber>,<rscp>,<ecno>,<rsrq>,<rsrp>. Fills rsrp (LTE, clean
- * integer dBm), rsrq (LTE), and rssi (from rxlev). rscp and ecno (UMTS) are
- * intentionally not decoded: build_cell_json has no field whose semantics
- * they match (ecno != sinr), and the target modems are LTE/NR. Unknown
- * fields (99/255) stay unset. */
-static void stdat_cesq_decode(const char *response, stdat_signal_t *sig) {
+/* +CESQ: <rxlev>,<ber>,<rscp>,<ecno>,<rsrq>,<rsrp>[,<ss_rsrq>,<ss_rsrp>,
+ * <ss_sinr>]. Fills rsrp (LTE, clean integer dBm), rsrq (LTE), and rssi (from
+ * rxlev). The NR three are taken instead, with the sinr, when the cell is NR
+ * (`rat`), or when `rat` is NULL and the LTE two are unknown; a modem on LTE
+ * and NR at once prints both sets, and the record is one cell. They count
+ * only with an <ss_rsrp>: without one the other two are fillers. rscp and ecno
+ * (UMTS) are intentionally not decoded: build_cell_json has no field whose
+ * semantics they match (ecno != sinr), and the target modems are LTE/NR.
+ * Unknown fields (99/255) stay unset. */
+static void stdat_cesq_decode(const char *response, const char *rat, stdat_signal_t *sig) {
     char *heap = NULL;
-    char *f[8];
-    long v;
+    char *f[10];
+    long v, dbm;
 
     if (response == NULL || *response == '\0')
         return;
@@ -374,13 +449,23 @@ static void stdat_cesq_decode(const char *response, stdat_signal_t *sig) {
     if (!body)
         return;
 
-    int nf = split_fields(body, f, 8);
+    int nf = split_fields(body, f, 10);
     if (nf >= 1 && parse_int(f[0], &v))
         sig->have_rssi = stdat_cesq_rxlev_dbm(v, &sig->rssi);
     if (nf >= 5 && parse_int(f[4], &v))
         sig->have_rsrq = stdat_cesq_rsrq_db(v, &sig->rsrq);
     if (nf >= 6 && parse_int(f[5], &v))
         sig->have_rsrp = stdat_cesq_rsrp_dbm(v, &sig->rsrp);
+
+    const int want_nr = rat != NULL ? strcmp(rat, "NR") == 0
+                                    : !sig->have_rsrp && !sig->have_rsrq;
+    if (want_nr && nf >= 9 && parse_int(f[7], &v) && stdat_cesq_ss_rsrp_dbm(v, &dbm)) {
+        sig->nr = 1;
+        sig->rsrp = dbm;
+        sig->have_rsrp = 1;
+        sig->have_rsrq = parse_int(f[6], &v) && stdat_cesq_ss_db(v, 126, 86, &sig->rsrq);
+        sig->have_sinr = parse_int(f[8], &v) && stdat_cesq_ss_db(v, 127, 46, &sig->sinr);
+    }
     free(heap);
 }
 
@@ -434,12 +519,12 @@ static int parse_cesq(const char *response, char json_out[][JSON_BUF_MAX],
     if (max_obs < 1) return 0;
     stdat_signal_t sig;
     memset(&sig, 0, sizeof(sig));
-    stdat_cesq_decode(response, &sig);
+    stdat_cesq_decode(response, NULL, &sig);
     if (!sig.have_rssi && !sig.have_rsrq && !sig.have_rsrp)
         return 0;   /* all fields 99/255 (unknown) -> no observable */
 
     int r = build_cell_json(json_out[0], JSON_BUF_MAX,
-                            NULL, NULL, NULL, NULL,
+                            sig.nr ? "NR" : NULL, NULL, NULL, NULL,
                             0, 0,                        /* cell_id */
                             0, 0,                        /* pci */
                             0, 0,                        /* tac */
@@ -448,7 +533,7 @@ static int parse_cesq(const char *response, char json_out[][JSON_BUF_MAX],
                             0, 0,                        /* bandwidth */
                             sig.rsrp, sig.have_rsrp,     /* rsrp */
                             sig.rsrq, sig.have_rsrq,     /* rsrq */
-                            0, 0,                        /* sinr */
+                            sig.sinr, sig.have_sinr,     /* sinr */
                             sig.rssi, sig.have_rssi,     /* rssi */
                             "cesq", 1, NULL);
     return (r > 0) ? 1 : 0;
@@ -507,22 +592,22 @@ static int parse_cops_query(const char *response, char json_out[][JSON_BUF_MAX],
 
 /* --- COPS=? PLMN scan: +COPS: (<stat>,"<long>","<short>","<num>",<AcT>),
  * (…),,(<supported modes>),(<supported formats>) ---
- * One record per operator tuple. A `(…)` group is an operator IFF it contains a
- * double quote -- the trailing capability lists `(0-4),(0-2)` have none and are
- * skipped. <stat>: 0 unknown, 1 available, 2 current, 3 forbidden; is_serving
- * is set only for the current operator (stat 2). */
+ * One record per operator tuple. Some modems put each on a line of its own, so
+ * the whole reply after the prefix is read, not its first line. A `(…)` group is
+ * an operator IFF it contains a double quote -- the trailing capability lists
+ * `(0-4),(0-2)` have none and are skipped. <stat>: 0 unknown, 1 available,
+ * 2 current, 3 forbidden; is_serving is set only for the current operator
+ * (stat 2). */
 static int parse_cops_scan(const char *response, char json_out[][JSON_BUF_MAX],
                            int max_obs) {
-    char *heap = NULL;
-    char *body = stdat_find_prefix_body(response, "+COPS:", &heap);
-    if (!body) return 0;
+    const char *p = strstr(response, "+COPS:");
+    if (!p) return 0;
 
     int count = 0;
-    char *p = body;
     while (count < max_obs) {
-        char *open = strchr(p, '(');
+        const char *open = strchr(p, '(');
         if (!open) break;
-        char *close = strchr(open, ')');
+        const char *close = strchr(open, ')');
         if (!close) break;
 
         size_t glen = (size_t)(close - open - 1);
@@ -530,6 +615,7 @@ static int parse_cops_scan(const char *response, char json_out[][JSON_BUF_MAX],
         if (glen >= sizeof(group)) glen = sizeof(group) - 1;
         memcpy(group, open + 1, glen);
         group[glen] = '\0';
+        group[strcspn(group, "\r\n")] = '\0';   /* the ')' may be on the next line */
         p = close + 1;
 
         /* operator groups contain quoted names; capability lists do not */
@@ -562,7 +648,6 @@ static int parse_cops_scan(const char *response, char json_out[][JSON_BUF_MAX],
             count++;
     }
 
-    free(heap);
     return count;
 }
 
@@ -1000,8 +1085,8 @@ static int stdat_fallback_note(stdat_generic_t *g, int n, int obs, const char *r
  * from the first registration read that camped (C5GREG->NR, else CEREG->LTE,
  * else CGREG, else CREG), the PLMN (numeric format) or operator name and a
  * RAT fallback from COPS?, and signal merged per-field from CESQ (rsrp/rsrq,
- * and rssi from its rxlev) with CSQ filling rssi when CESQ's rxlev is
- * unknown. A record is emitted ONLY when a cell identity (TAC/CI) was
+ * sinr on NR, and rssi from its rxlev) with CSQ filling rssi when CESQ's rxlev
+ * is unknown. A record is emitted ONLY when a cell identity (TAC/CI) was
  * obtained -- without it there is no tower to place.
  *
  * reads[i] is the raw reply to STDAT_GENERIC_READ[i], or NULL / "" when that
@@ -1042,7 +1127,7 @@ static int parse_generic_serving(const char *const reads[STDAT_GENERIC_N],
     /* 3. signal: CESQ preferred (rsrp/rsrq/rssi), CSQ fills rssi. */
     stdat_signal_t sig;
     memset(&sig, 0, sizeof(sig));
-    stdat_cesq_decode(reads[STDAT_G_CESQ], &sig);
+    stdat_cesq_decode(reads[STDAT_G_CESQ], rat, &sig);
     stdat_csq_decode(reads[STDAT_G_CSQ], &sig);
 
     int r = build_cell_json(json_out[0], JSON_BUF_MAX,
@@ -1055,7 +1140,7 @@ static int parse_generic_serving(const char *const reads[STDAT_GENERIC_N],
                             0, 0,                        /* bandwidth */
                             sig.rsrp, sig.have_rsrp,     /* rsrp */
                             sig.rsrq, sig.have_rsrq,     /* rsrq */
-                            0, 0,                        /* sinr */
+                            sig.sinr, sig.have_sinr,     /* sinr */
                             sig.rssi, sig.have_rssi,     /* rssi */
                             "generic", 1, opname);
     return (r > 0) ? 1 : 0;
