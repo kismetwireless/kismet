@@ -474,6 +474,17 @@ static const char *GSTATUS_ALL_ZEROS =
     "RSRQ (dB):     0.0\t\tCell ID:     00000000 (0)\r\n"
     "\r\nOK\r\n";
 
+/* --- Early EM919x firmware, NR5G SA: "(Sub6)" in three labels, no TAC and no
+ *     cell ID. The channel is made up. --- */
+static const char *GSTATUS_NR5G_SUB6 =
+    "!GSTATUS: \r\n"
+    "System mode:   NR5G        PS state:    Not attached\r\n"
+    "NR5G(Sub6) band: n41       NR5G(Sub6) bw:    20 MHz\r\n"
+    "NR5G(Sub6) Rx chan: 100  NR5G(Sub6) Tx chan: ---\r\n"
+    "NR5G RSRP (dBm):  -99      NR5G RSRQ (dB):    -12\r\n"
+    "NR5G SINR (dB):    3.0\r\n"
+    "\r\nOK\r\n";
+
 /* --- A real cell whose channel the module does not print. --- */
 static const char *GSTATUS_CHANNEL_0 =
     "!GSTATUS: \r\n"
@@ -817,6 +828,28 @@ int main(void) {
     if (n == 1) {
         check_lacks(obs[0], "\"earfcn\"", "65535: no earfcn");
         check_has(obs[0], "\"tac\":4660", "tac still read");
+    }
+
+    printf("\n[18] early EM919x NR5G SA: \"(Sub6)\" labels\n");
+    n = parse_gstatus_reply(GSTATUS_NR5G_SUB6, "!NRPCI: 1\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"NR\"", "rat NR");
+        check_has(obs[0], "\"band\":41", "band");
+        check_has(obs[0], "\"bandwidth\":20", "bandwidth");
+        check_has(obs[0], "\"earfcn\":100", "channel");
+        check_has(obs[0], "\"pci\":1", "pci from AT!NRPCI?");
+    }
+    /* A line the modem broke off can leave another reply's digits after a label */
+    n = parse_gstatus_reply("!GSTATUS: \r\n"
+                            "System mode:   NR5G\r\n"
+                            "NR5G(Sub6) band: 1025      NR5G(Sub6) bw:    401 MHz\r\n"
+                            "NR5G(Sub6) Rx chan: 100\r\n"
+                            "\r\nOK\r\n", "!NRPCI: 1\r\n\r\nOK\r\n", obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"band\"", "no NR band above 1024");
+        check_lacks(obs[0], "\"bandwidth\"", "no bandwidth above 400 MHz");
     }
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
