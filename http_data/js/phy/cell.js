@@ -860,7 +860,7 @@ export function register(kismet) {
                     'settings as found are saved first and put back on Unlock, on close, and after a crash at the next open.'));
         }
         const ch = atField(s, 'lock_channel') || '';
-        replace(state.now, ch === 'AUTO' ? 'AUTO: the settings as found' : ch ? el('b', {}, `Locked to ${ch}`) : muted('Unknown'),
+        replace(state.now, ch === 'AUTO' ? 'AUTO: the settings as found' : ch && ch !== '?' ? el('b', {}, `Locked to ${ch}`) : muted('Unknown'),
             s[`${ds}.hopping`] ? span('muted', `, hopping ${(s[`${ds}.hop_channels`] ?? []).length} locks, ` +
                 `${Math.round(1 / (s[`${ds}.hop_rate`] || 1))} s each`) : null,
             atField(s, 'lock_error') ? el('div', { class: 'error-text' }, atField(s, 'lock_error')) : null);

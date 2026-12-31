@@ -57,12 +57,13 @@ static int is_mode(const char *s) {
     return 1;
 }
 
-int cellat_lock_parse_read(const char *resp, const char *key,
-                           char *out, size_t out_sz) {
+/* The value of `<cmd>: "<key>",<value>`: QNWPREFCFG and CSYSSEL answer alike. */
+static int parse_keyed(const char *resp, const char *cmd, const char *key,
+                       char *out, size_t out_sz) {
     if (resp == NULL || key == NULL || out == NULL || out_sz == 0)
         return 0;
     char needle[96];
-    snprintf(needle, sizeof(needle), "+QNWPREFCFG: \"%s\",", key);
+    snprintf(needle, sizeof(needle), "%s: \"%s\",", cmd, key);
     const char *p = strstr(resp, needle);
     if (p == NULL)
         return 0;
@@ -87,6 +88,16 @@ int cellat_lock_parse_read(const char *resp, const char *key,
         return 0;
     memcpy(out, val, n + 1);
     return 1;
+}
+
+int cellat_lock_parse_read(const char *resp, const char *key,
+                           char *out, size_t out_sz) {
+    return parse_keyed(resp, "+QNWPREFCFG", key, out, out_sz);
+}
+
+int cellat_lock_parse_csyssel(const char *resp, const char *key,
+                              char *out, size_t out_sz) {
+    return parse_keyed(resp, "+CSYSSEL", key, out, out_sz);
 }
 
 /* The first line of `resp` starting with `prefix` (after optional spaces),
@@ -335,6 +346,14 @@ static int add_chan(const char *band, void *vctx) {
     return 0;
 }
 
+/* Band channels: always with QNWPREF; with CNMP only when the modem gave both
+ * CSYSSEL lists and a code for each RAT the lists belong to. */
+static int has_band_channels(const cellat_lock_settings_t *s) {
+    return s->backend == CELLAT_LOCK_QNWPREF ||
+           (s->backend == CELLAT_LOCK_CNMP && s->lte_band[0] && s->nr5g_band[0] &&
+            s->rat_lte[0] && s->rat_nr[0]);
+}
+
 size_t cellat_lock_channels(const cellat_lock_settings_t *orig,
                             char out[][CELLAT_LOCK_CHAN_MAX], size_t max) {
     if (orig == NULL || out == NULL)
@@ -351,7 +370,7 @@ size_t cellat_lock_channels(const cellat_lock_settings_t *orig,
                 snprintf(out[c.n++], CELLAT_LOCK_CHAN_MAX, "LTE-B%d", b);
         return c.n;
     }
-    if (orig->backend != CELLAT_LOCK_QNWPREF) {
+    if (!has_band_channels(orig)) {
         /* RAT only: AUTO, then LTE / NR5G where the modem listed a code. */
         const char *h[3] = { "AUTO", orig->rat_lte[0] ? "LTE" : NULL,
                              orig->rat_nr[0] ? "NR5G" : NULL };
@@ -495,7 +514,7 @@ int cellat_lock_target(const cellat_lock_settings_t *orig, const char *channel,
                  "only; its channels are AUTO, LTE and LTE-B<n>[+<n>...]", channel);
         return -1;
     }
-    if (orig->backend != CELLAT_LOCK_QNWPREF) {
+    if (!has_band_channels(orig)) {
         const char *code = strcasecmp(channel, "LTE") == 0 ? orig->rat_lte :
                            strcasecmp(channel, "NR5G") == 0 ? orig->rat_nr : NULL;
         if (code != NULL && code[0]) {
@@ -509,14 +528,19 @@ int cellat_lock_target(const cellat_lock_settings_t *orig, const char *channel,
                  orig->rat_lte[0] ? ", LTE" : "", orig->rat_nr[0] ? ", NR5G" : "");
         return -1;
     }
+    const char *lte = "LTE", *nr = "NR5G";
+    if (orig->backend == CELLAT_LOCK_CNMP) {
+        lte = orig->rat_lte;
+        nr = orig->rat_nr;
+    }
     if (strcasecmp(channel, "LTE") == 0) {
-        snprintf(target->mode_pref, sizeof(target->mode_pref), "LTE");
+        snprintf(target->mode_pref, sizeof(target->mode_pref), "%s", lte);
         return 0;
     }
     if (strcasecmp(channel, "NR5G") == 0) {
         if (!have_nr)
             goto no_nr;
-        snprintf(target->mode_pref, sizeof(target->mode_pref), "NR5G");
+        snprintf(target->mode_pref, sizeof(target->mode_pref), "%s", nr);
         return 0;
     }
     if (band_set(channel, "LTE-B", set, sizeof(set))) {
@@ -525,7 +549,7 @@ int cellat_lock_target(const cellat_lock_settings_t *orig, const char *channel,
                      "modem had enabled (%s)", channel, miss, orig->lte_band);
             return -1;
         }
-        snprintf(target->mode_pref, sizeof(target->mode_pref), "LTE");
+        snprintf(target->mode_pref, sizeof(target->mode_pref), "%s", lte);
         snprintf(target->lte_band, sizeof(target->lte_band), "%s", set);
         return 0;
     }
@@ -537,7 +561,7 @@ int cellat_lock_target(const cellat_lock_settings_t *orig, const char *channel,
                      "modem had enabled (%s)", channel, miss, orig->nr5g_band);
             return -1;
         }
-        snprintf(target->mode_pref, sizeof(target->mode_pref), "NR5G");
+        snprintf(target->mode_pref, sizeof(target->mode_pref), "%s", nr);
         snprintf(target->nr5g_band, sizeof(target->nr5g_band), "%s", set);
         return 0;
     }
@@ -568,36 +592,38 @@ size_t cellat_lock_writes(const cellat_lock_settings_t *cur,
                      target->mode_pref);
         return n;
     }
-    if (target->backend != CELLAT_LOCK_QNWPREF) {
+    int cnmp = target->backend == CELLAT_LOCK_CNMP;
+    if (target->backend != CELLAT_LOCK_QNWPREF && !cnmp) {
         if (n < max && target->mode_pref[0] && strcmp(cur->mode_pref, target->mode_pref) != 0)
             snprintf(cmds[n++], CELLAT_LOCK_CMD_MAX,
-                     target->backend == CELLAT_LOCK_SELRAT ? "AT!SELRAT=%s" :
-                     target->backend == CELLAT_LOCK_CNMP ? "AT+CNMP=%s" : "AT+WS46=%s",
+                     target->backend == CELLAT_LOCK_SELRAT ? "AT!SELRAT=%s" : "AT+WS46=%s",
                      target->mode_pref);
         return n;
     }
+    const char *bands = cnmp ? "AT+CSYSSEL" : "AT+QNWPREFCFG";
     if (n < max && target->lte_band[0] && strcmp(cur->lte_band, target->lte_band) != 0)
-        snprintf(cmds[n++], CELLAT_LOCK_CMD_MAX, "AT+QNWPREFCFG=\"lte_band\",%s",
+        snprintf(cmds[n++], CELLAT_LOCK_CMD_MAX, "%s=\"lte_band\",%s", bands,
                  target->lte_band);
     if (n < max && target->nr5g_band[0] && strcmp(cur->nr5g_band, target->nr5g_band) != 0)
-        snprintf(cmds[n++], CELLAT_LOCK_CMD_MAX, "AT+QNWPREFCFG=\"nr5g_band\",%s",
+        snprintf(cmds[n++], CELLAT_LOCK_CMD_MAX, "%s=\"nr5g_band\",%s", bands,
                  target->nr5g_band);
     if (n < max && target->mode_pref[0] && strcmp(cur->mode_pref, target->mode_pref) != 0)
-        snprintf(cmds[n++], CELLAT_LOCK_CMD_MAX, "AT+QNWPREFCFG=\"mode_pref\",%s",
+        snprintf(cmds[n++], CELLAT_LOCK_CMD_MAX,
+                 cnmp ? "AT+CNMP=%s" : "AT+QNWPREFCFG=\"mode_pref\",%s",
                  target->mode_pref);
     return n;
 }
 
 void cellat_lock_note_write(cellat_lock_settings_t *cur,
                             const cellat_lock_settings_t *target, const char *cmd) {
-    if (cur == NULL || target == NULL || cmd == NULL)
+    if (cur == NULL || cmd == NULL)
         return;
     if (strstr(cmd, "\"lte_band\"") != NULL || strncmp(cmd, "AT+QCFG=\"band\"", 14) == 0)
-        snprintf(cur->lte_band, sizeof(cur->lte_band), "%s", target->lte_band);
+        snprintf(cur->lte_band, sizeof(cur->lte_band), "%s", target ? target->lte_band : "");
     else if (strstr(cmd, "\"nr5g_band\"") != NULL)
-        snprintf(cur->nr5g_band, sizeof(cur->nr5g_band), "%s", target->nr5g_band);
+        snprintf(cur->nr5g_band, sizeof(cur->nr5g_band), "%s", target ? target->nr5g_band : "");
     else
-        snprintf(cur->mode_pref, sizeof(cur->mode_pref), "%s", target->mode_pref);
+        snprintf(cur->mode_pref, sizeof(cur->mode_pref), "%s", target ? target->mode_pref : "");
 }
 
 static const char *backend_name(int b) {
@@ -732,9 +758,23 @@ int cellat_lock_state_read(const char *path, const char *imei, int backend,
                  backend == CELLAT_LOCK_QNWPREF ? ", lte_band and nr5g_band are" : " is");
         return -1;
     }
+    if (backend == CELLAT_LOCK_CNMP && (s.lte_band[0] == '\0') != (s.nr5g_band[0] == '\0')) {
+        snprintf(err, err_sz, "has only one usable band list of lte_band and nr5g_band "
+                 "-- not restoring from it");
+        return -1;
+    }
     s.backend = backend;
     *orig = s;
     return 1;
+}
+
+void cellat_lock_state_fill(cellat_lock_settings_t *orig,
+                            const cellat_lock_settings_t *now) {
+    if (orig == NULL || now == NULL || orig->backend != CELLAT_LOCK_CNMP ||
+        orig->lte_band[0] || orig->nr5g_band[0])
+        return;
+    memcpy(orig->lte_band, now->lte_band, sizeof(orig->lte_band));
+    memcpy(orig->nr5g_band, now->nr5g_band, sizeof(orig->nr5g_band));
 }
 
 void cellat_lock_default_state_path(const char *imei, char *out, size_t out_sz) {
