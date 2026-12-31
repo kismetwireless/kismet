@@ -77,6 +77,8 @@
 #define CELLQMI_TIMEOUT_MS 3000
 /* A modem that misses this many polls in a row has stopped answering */
 #define CELLQMI_MISSED_MAX 3
+/* Polls in a row with neither a cell nor "no service" before saying why */
+#define CELLQMI_EMPTY_POLLS 3
 /* Covers the client id release on close, and an MBIM close after it */
 #define CELLQMI_CLOSE_GRACE_MS 3000
 #define CELLQMI_LIST_MAX 32
@@ -717,11 +719,13 @@ static int poll_mbim(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nro
     *nrows = mbim_obs_build(have_reg ? &reg : NULL, have_bs ? &bs : NULL,
                             have_loc ? &loc : NULL, have_sig ? &sig : NULL,
                             (double) tv.tv_sec + tv.tv_usec / 1e6, rows, MBIM_OBS_MAX, st);
+    if (*nrows == 0)
+        mbim_obs_why_empty(have_bs ? &bs : NULL, have_loc ? &loc : NULL, err, errsz);
     return 1;
 }
 
 /* One poll: 1 polled (possibly with no cell), 0 the modem missed it,
- * -1 the transport failed (`err`) */
+ * -1 the transport failed (`err`).  A poll that wrote no row says why in `err`. */
 static int poll_once(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nrows,
                      qmi_obs_stats_t *st, char *err, size_t errsz) {
     static const uint16_t msgs[3] = {
@@ -768,6 +772,8 @@ static int poll_once(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nro
     *nrows = qmi_obs_build(have_si ? &si : NULL, have_cl ? &cl : NULL,
                            have_sig ? &sig : NULL,
                            (double) tv.tv_sec + tv.tv_usec / 1e6, rows, QMI_OBS_MAX, st);
+    if (*nrows == 0)
+        qmi_obs_why_empty(have_si ? &si : NULL, have_cl ? &cl : NULL, err, errsz);
     return 1;
 }
 
@@ -791,7 +797,7 @@ void capture_thread(kis_capture_handler_t *caph) {
     local_qmi_t *local = (local_qmi_t *) caph->userdata;
     static char rows[QMI_OBS_MAX][QMI_OBS_JSON_MAX];
     char err[STATUS_MAX], text[STATUS_MAX + 128];
-    int missed = 0;
+    int missed = 0, empty = 0;
 
     /* A close or shutdown during the open cancels it (open_stop) */
     if (!session_connect(local, err, sizeof(err))) {
@@ -835,6 +841,15 @@ void capture_thread(kis_capture_handler_t *caph) {
                     cf_send_message(caph, text, MSGFLAG_INFO);
                 }
                 local->no_service = st.no_service;
+            }
+
+            /* Neither a cell nor "no service": say why, once until a poll
+             * finds either, or the source looks healthy and stays empty */
+            if (nrows > 0 || st.no_service) {
+                empty = 0;
+            } else if (empty < CELLQMI_EMPTY_POLLS && ++empty == CELLQMI_EMPTY_POLLS) {
+                snprintf(text, sizeof(text), "%s: %s", local->device, err);
+                cf_send_message(caph, text, MSGFLAG_INFO);
             }
 
             for (int i = 0; i < nrows; i++) {

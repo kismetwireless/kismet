@@ -164,6 +164,10 @@ Rules:
 - System info's service status decides whether there is service. With none or
   power-save on every RAT there is no cell to report, and the source says so
   once. Out of coverage reads as power-save.
+- When three polls in a row give neither a cell nor "no service", the source says
+  why once. Old firmware (NAS 1.2, MDM9600) has none of the three requests and
+  answers error 71 to each: this source cannot read a cell from it, registered
+  or not.
 - Cell location also answers "no network found" when the network refused the
   modem's registration (no SIM, a forbidden PLMN), while system info still names
   the cell the modem camps on. That cell is real and is reported.

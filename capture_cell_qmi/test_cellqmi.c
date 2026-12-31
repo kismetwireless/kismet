@@ -701,6 +701,121 @@ static void test_obs_service(void) {
           "no replies, no verdict");
 }
 
+static void test_obs_why_empty(void) {
+    qmi_sysinfo_t si;
+    qmi_cellloc_t cl;
+    char why[256];
+
+    memset(&si, 0, sizeof(si));
+    memset(&cl, 0, sizeof(cl));
+
+    /* An MDM9600's NAS has neither request, registered or not */
+    si.error = QMI_ERR_INVALID_QMI_CMD;
+    cl.error = QMI_ERR_INVALID_QMI_CMD;
+    qmi_obs_why_empty(&si, &cl, why, sizeof(why));
+    CHECK(strstr(why, "firmware has neither") != NULL && strstr(why, "error 71") != NULL,
+          "why empty: requests the firmware does not have");
+    cl.error = QMI_ERR_NOT_SUPPORTED;
+    qmi_obs_why_empty(&si, &cl, why, sizeof(why));
+    CHECK(strstr(why, "firmware has neither") != NULL && strstr(why, "error 94") != NULL,
+          "why empty: not supported counts the same");
+
+    /* Refused for now is not a verdict on the firmware */
+    cl.error = QMI_ERR_INFO_UNAVAILABLE;
+    qmi_obs_why_empty(&si, &cl, why, sizeof(why));
+    CHECK(strstr(why, "firmware") == NULL && strstr(why, "Location Info: error 74") != NULL,
+          "why empty: one passing refusal is not \"the firmware\"");
+    qmi_obs_why_empty(NULL, &cl, why, sizeof(why));
+    CHECK(strstr(why, "System Info: no reply") != NULL && strstr(why, "refused") == NULL,
+          "why empty: a missed reply is named, and is not a refusal");
+
+    /* One of them answered: the modem works and names no cell */
+    si.error = 0;
+    qmi_obs_why_empty(&si, &cl, why, sizeof(why));
+    CHECK(strstr(why, "is camped, but names no LTE or NR cell") != NULL,
+          "why empty: answered without a cell");
+
+    /* No SIM: a limited camp, whose cell has no PLMN */
+    static char rows[QMI_OBS_MAX][QMI_OBS_JSON_MAX];
+    qmi_obs_stats_t st;
+    si.lte_status = QMI_SRV_LIMITED;
+    si.lte.have = 1;
+    si.lte.have_cell_id = 1;
+    si.lte.cell_id = 0xABCDE1;
+    cl.error = QMI_ERR_NO_NETWORK_FOUND;
+    CHECK(qmi_obs_build(&si, &cl, NULL, 1.0, rows, QMI_OBS_MAX, &st) == 0 && !st.no_service,
+          "why empty: a cell with no network writes no row");
+    qmi_obs_why_empty(&si, &cl, why, sizeof(why));
+    CHECK(strstr(why, "names a cell but not its network") != NULL,
+          "why empty: a cell with no network is not \"no cell\"");
+    memset(&si, 0, sizeof(si));
+    si.nr_status = QMI_SRV_AVAILABLE;
+    si.nr.have = 1;
+    si.have_nr_cell_id = 1;
+    si.nr_cell_id = 0xABCDE1;
+    qmi_obs_why_empty(&si, &cl, why, sizeof(why));
+    CHECK(strstr(why, "names a cell but not its network") != NULL,
+          "why empty: the same for NR");
+    memset(&si, 0, sizeof(si));
+
+    /* Only system info says there is service */
+    cl.error = 0;
+    qmi_obs_why_empty(NULL, &cl, why, sizeof(why));
+    CHECK(strstr(why, "names no LTE or NR cell") != NULL && strstr(why, "camped") == NULL,
+          "why empty: a camp is not claimed without system info");
+
+    /* Cell location named a cell whose identity cannot be used */
+    cl.have_lte = 1;
+    cl.lte_pci = 1;
+    cl.lte_earfcn = 100;
+    qmi_obs_why_empty(&si, &cl, why, sizeof(why));
+    CHECK(strstr(why, "left out") != NULL && strstr(why, "names no") == NULL,
+          "why empty: a cell that was left out is not \"no cell\"");
+}
+
+static void test_mbim_why_empty(void) {
+    mbim_base_stations_t bs;
+    mbim_atds_location_t loc = { .lac = 0x1234, .tac = MBIM_UNKNOWN_U32, .cell_id = 0xABCDE1 };
+    mbim_register_t reg = { .state = MBIM_REG_HOME, .provider = "00101" };
+    static char rows[MBIM_OBS_MAX][QMI_OBS_JSON_MAX];
+    qmi_obs_stats_t st;
+    char why[256];
+
+    memset(&bs, 0, sizeof(bs));
+    mbim_obs_why_empty(NULL, NULL, why, sizeof(why));
+    CHECK(strstr(why, "gave a usable answer") != NULL, "mbim why empty: no cell reply");
+
+    mbim_obs_why_empty(&bs, NULL, why, sizeof(why));
+    CHECK(strstr(why, "names no LTE cell") != NULL, "mbim why empty: an empty list");
+
+    /* A 2G/3G camp: a LAC and no TAC */
+    CHECK(mbim_obs_build(&reg, NULL, &loc, NULL, 1.0, rows, MBIM_OBS_MAX, &st) == 0 &&
+          !st.no_service, "mbim why empty: a LAC alone writes no row");
+    mbim_obs_why_empty(NULL, &loc, why, sizeof(why));
+    CHECK(strstr(why, "2G, 3G") != NULL, "mbim why empty: a 2G/3G camp");
+
+    /* An LTE camp whose registration names no network */
+    mbim_atds_location_t lte = loc;
+    mbim_register_t bare = reg;
+    lte.tac = 0x1234;
+    bare.provider[0] = '\0';
+    CHECK(mbim_obs_build(&bare, NULL, &lte, NULL, 1.0, rows, MBIM_OBS_MAX, &st) == 0 &&
+          !st.no_service, "mbim why empty: a cell with no network writes no row");
+    mbim_obs_why_empty(NULL, &lte, why, sizeof(why));
+    CHECK(strstr(why, "not its network") != NULL,
+          "mbim why empty: a cell with no network is not \"no cell\"");
+
+    /* Neighbours whose EARFCN may have wrapped */
+    bs.nneighbours = 1;
+    bs.neighbours[0].pci = 1;
+    bs.neighbours[0].earfcn = 100;
+    CHECK(mbim_obs_build(&reg, &bs, NULL, NULL, 1.0, rows, MBIM_OBS_MAX, &st) == 0 &&
+          !st.no_service, "mbim why empty: an unproven neighbour writes no row");
+    mbim_obs_why_empty(&bs, NULL, why, sizeof(why));
+    CHECK(strstr(why, "left out") != NULL && strstr(why, "names no") == NULL,
+          "mbim why empty: cells that were left out are not \"no cell\"");
+}
+
 static void test_obs_nr(void) {
     uint8_t f[512];
     qmux_msg_t m;
@@ -2640,6 +2755,8 @@ int main(void) {
     test_sysinfo();
     test_obs_lte();
     test_obs_service();
+    test_obs_why_empty();
+    test_mbim_why_empty();
     test_obs_nr();
     test_open_order();
     test_parse_ms();

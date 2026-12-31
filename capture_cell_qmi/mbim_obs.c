@@ -217,3 +217,20 @@ int mbim_obs_build(const mbim_register_t *reg, const mbim_base_stations_t *bs,
 
     return n;
 }
+
+void mbim_obs_why_empty(const mbim_base_stations_t *bs, const mbim_atds_location_t *loc,
+                        char *out, size_t outsz) {
+    if (bs == NULL && loc == NULL)
+        snprintf(out, outsz, "no cells: the modem is registered, but no MBIM query that "
+                 "names a cell gave a usable answer");
+    else if (bs != NULL && (bs->have_lte_serving || bs->nneighbours > 0))
+        snprintf(out, outsz, "no cells: the modem reports LTE cells over MBIM, but with "
+                 "neither a network and cell id nor a PCI and a channel number that can "
+                 "be trusted, so they are left out");
+    else if (loc != NULL && tac_ok(loc->tac) && cell_id_ok(loc->cell_id))
+        snprintf(out, outsz, "no cells: the modem names an LTE cell over MBIM but not its "
+                 "network, so it is left out");
+    else
+        snprintf(out, outsz, "no cells: the modem is registered, but names no LTE cell "
+                 "over MBIM (2G, 3G and NR cells are not read there)");
+}

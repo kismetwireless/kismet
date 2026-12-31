@@ -59,6 +59,12 @@ int qmi_obs_build(const qmi_sysinfo_t *si, const qmi_cellloc_t *cl,
                   char rows[][QMI_OBS_JSON_MAX], int max_rows,
                   qmi_obs_stats_t *stats);
 
+/* Why a poll that is not "no service" wrote no row, for the operator: the two
+ * replies this source reads cells from failed, named none, or named one that
+ * cannot be identified.  Any reply may be NULL. */
+void qmi_obs_why_empty(const qmi_sysinfo_t *si, const qmi_cellloc_t *cl,
+                       char *out, size_t outsz);
+
 #ifdef __cplusplus
 }
 #endif
