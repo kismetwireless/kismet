@@ -199,6 +199,39 @@ static void test_area_and_cgreg(void) {
     }
 }
 
+/* The read with a <rac> between the TAC and the cell id */
+static void test_reg_rac(void) {
+    static const struct { const char *line; int have_ci; uint64_t ci; const char *rat, *what; } c[] = {
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "RAC, then the cell id" },
+        { "+CEREG: 2,1,\"1234\",\"5\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "one-digit RAC" },
+        { "+CEREG: 2,1,\"1234\",\"\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "empty RAC" },
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"ABCDE1\",7,0,0", 1, 0xABCDE1, "LTE", "RAC and a reject cause" },
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"ABCDE1\"", 1, 0xABCDE1, "LTE", "RAC, no <AcT>" },
+        { "+CEREG: 2,1, 1234, 5A ,ABCDE1 ,7", 1, 0xABCDE1, "LTE", "RAC, unquoted and padded" },
+        { "+CEREG: 2,1, 1234,ABCDE1 ,7 ", 1, 0xABCDE1, "LTE", "no RAC, unquoted and padded" },
+        { "+CEREG: 2,1,\"1234\",\"ABCDE1\",7", 1, 0xABCDE1, "LTE", "no RAC" },
+        { "+CGREG: 2,1,\"1234\",\"5A\",\"ABCDE1\",2", 1, 0xABCDE1, "WCDMA", "the <AcT> after the cell id" },
+        { "+CEREG: 2,1,\"1234\",\"ABC\",\"ABCDE1\",7", 1, 0xABC, "LTE", "three digits are no RAC" },
+        { "+CEREG: 2,1,\"1234\",\"1A\",7,0,0", 1, 0x1A, "LTE", "a two-digit cell id is not a RAC" },
+        { "+CGREG: 2,1,\"1234\",\"5AB\",2,\"5A\"", 1, 0x5AB, "WCDMA", "RAC after the <AcT>" },
+        { "+CEREG: 2,1,\"1234\",\"5A\",\"XYZ\",7", 1, 0x5A, "LTE", "no hex after it: not a RAC" },
+        { "+CEREG: 2,1,\"1234\",\"ZZ\",\"ABCDE1\",7", 0, 0, "LTE", "a field that is not hex is no RAC" },
+        { "+C5GREG: 2,1,\"1234\",\"ABCDE1\",11,2,\"01\"", 1, 0xABCDE1, "NR", "+C5GREG with an S-NSSAI" },
+    };
+
+    printf("== registration read with a RAC ==\n");
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        stdat_reg_t reg;
+        char prefix[16];
+        size_t pl = strcspn(c[i].line, ":") + 1;
+
+        snprintf(prefix, sizeof(prefix), "%.*s", (int) pl, c[i].line);
+        check(stdat_reg_decode(c[i].line, prefix, "LTE", &reg) && reg.have_tac &&
+              reg.tac == 0x1234 && reg.have_ci == c[i].have_ci && reg.ci == c[i].ci &&
+              streq(reg.rat, c[i].rat), c[i].what);
+    }
+}
+
 static void test_cops_numeric(void) {
     stdat_cops_t cops;
     char obs[MAX_OBS][JSON_BUF_MAX];
@@ -1228,6 +1261,7 @@ int main(void) {
 
     test_reg_read_form();
     test_area_and_cgreg();
+    test_reg_rac();
     test_cops_numeric();
     test_merge_numeric_plmn();
     test_settings();

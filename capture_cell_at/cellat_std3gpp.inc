@@ -222,7 +222,27 @@ static int stdat_reg_body(const char *response, const char *prefix,
     return 0;
 }
 
-/* --- Registration read: +C(E|G|5G)REG: <n>,<stat>[,"<tac/lac>","<ci>"[,<AcT>...]] --- */
+/* Drop the spaces after a field: some modems pad each one, unquoted */
+static void stdat_trim_right(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == ' ')
+        s[--n] = '\0';
+}
+
+/* 1 when the cell id is the fifth field and not the fourth. Some releases of
+ * TS 27.007 have a <rac> in the +CEREG read: <tac>,<rac>,<ci>,<AcT>. A RAC is
+ * one octet, two hex digits, or empty; and an <AcT> never has three digits, so
+ * three or more hex digits after such a field are the cell id. */
+static int stdat_reg_has_rac(char *const *f, int nf) {
+    uint64_t v;
+
+    if (nf < 5 || strlen(f[3]) > 2 || strlen(f[4]) < 3)
+        return 0;
+    return (f[3][0] == '\0' || parse_u64(f[3], 16, &v)) && parse_u64(f[4], 16, &v);
+}
+
+/* --- Registration read:
+ * +C(E|G|5G)REG: <n>,<stat>[,"<tac/lac>"[,"<rac>"],"<ci>"[,<AcT>...]] --- */
 typedef struct {
     long          n;            /* -1 when absent */
     long          stat;         /* -1 when absent */
@@ -254,13 +274,16 @@ static int stdat_reg_decode(const char *response, const char *prefix,
         return 0;
 
     int nf = split_fields(line, f, 10);
+    for (int i = 0; i < nf; i++)
+        stdat_trim_right(f[i]);
+    const int ci = stdat_reg_has_rac(f, nf) ? 4 : 3;
     if (!parse_int(f[0], &out->n))
         out->n = -1;
     if (nf >= 2 && !parse_int(f[1], &out->stat))
         out->stat = -1;
     if (nf >= 3) out->have_tac = parse_hex(f[2], &out->tac);
-    if (nf >= 4) out->have_ci  = parse_u64(f[3], 16, &out->ci);
-    if (nf >= 5 && parse_int(f[4], &act)) {
+    if (nf > ci) out->have_ci  = parse_u64(f[ci], 16, &out->ci);
+    if (nf > ci + 1 && parse_int(f[ci + 1], &act)) {
         const char *m = stdat_act_to_rat(act);
         if (m) out->rat = m;
     }
