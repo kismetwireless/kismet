@@ -280,6 +280,9 @@ typedef struct {
     double lon_deg;
     double alt_m;
     diag_native_gps_decline_t decline_reason;
+    /* A DECLINE_NO_TIME position the receiver took from its store rather than
+     * computed. false for every other verdict. */
+    bool stored_position;
 } diag_native_gps_fix_t;
 
 /* ---- GNSS freshness: the staleness gate's reference ----------------------
@@ -327,12 +330,13 @@ uint64_t diag_native_gnss_tracker_unjudged(const diag_native_gnss_tracker_t *tra
  * NULL for DIAG_NATIVE_GPS_DECLINE_NONE. The strings are the diagspec leg's. */
 const char *diag_native_gps_decline_name(diag_native_gps_decline_t reason);
 
-/* 1 for the declines of an engine that is on but has no current fix: no
- * position, a placeholder, or its last fix re-served on a frozen clock. The
- * census counts these gated, not silent, so a receiver without sky view does
- * not escalate to ERROR. The others (no time, stale, altitude, jump) can hide
- * a decode problem. */
-int diag_native_gps_decline_gated(diag_native_gps_decline_t reason);
+/* 1 for a declined record that says the receiver has no current fix: no
+ * position, a placeholder, its last fix re-served on a frozen clock, or a
+ * stored position without a time, which a receiver that was never started
+ * repeats. The census counts these gated, not silent, so a receiver without sky
+ * view, or switched off, does not escalate to ERROR. The others (no time on a
+ * computed position, stale, altitude, jump) can hide a decode problem. */
+int diag_native_gps_fix_gated(const diag_native_gps_fix_t *fix);
 
 /* Decode one log-code-stripped DIAG LOG_F payload into a position fix.
  *
