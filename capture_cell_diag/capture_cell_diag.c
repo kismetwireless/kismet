@@ -4186,8 +4186,9 @@ static int diag_at_rescan(kis_capture_handler_t *caph, local_diag_t *local,
  * (the g_scan_usbdev filter; the source name wins, as in pick_modems()).
  * Without a scope, a celldiag-<IMEI> source AT-probes every unheld modem port
  * on the host until its IMEI answers, writing "AT" to modems that belong to
- * nobody in this capture. A diagport= the scan cannot place on a USB device (a
- * usb: spec, a node that is gone) keeps the host-wide scan.
+ * nobody in this capture. A diagport= that left since the bring-up checked it
+ * probes nothing. One that is there but on no USB device keeps the host-wide
+ * scan.
  * Returns 1 when the IMEI was found (at_port / fw / imei / ident filled). */
 static int diag_scan_usb_for_imei(kis_capture_handler_t *caph,
                                   local_diag_t *local, const char *imei_def,
@@ -4200,6 +4201,8 @@ static int diag_scan_usb_for_imei(kis_capture_handler_t *caph,
     cell_scan_scope_t how = cell_identify_scan_scope(local->name_kind,
                                                      local->name_val, diagport,
                                                      scope, sizeof(scope));
+    if (how == CELL_SCAN_SCOPE_GONE)
+        return 0;
     if (how == CELL_SCAN_SCOPE_NAME) {
         char buf[STATUS_MAX];
         snprintf(buf, sizeof(buf),
@@ -4353,8 +4356,16 @@ static void diag_replace_str(char **slot, const char *val) {
 static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
                             char *msg, size_t msg_sz) {
     char buf[STATUS_MAX];
-    if (local->name_kind != CELL_NAME_IMEI && local->modem_imei == NULL &&
-        !diag_resolve_name(caph, local, msg, msg_sz)) {
+    /* First, before anything is sent: with the named port gone its modem is
+     * too, so an identify scan could only reach other modems. Kismet re-opens
+     * the source, which finds the port once the modem is back. */
+    int gone = cell_diagport_gone(local->bringup.diagport_override);
+    if (gone)
+        snprintf(msg, msg_sz, "diagport=%s does not exist (is the modem "
+                 "unplugged or rebooting?)", local->bringup.diagport_override);
+    if (gone ||
+        (local->name_kind != CELL_NAME_IMEI && local->modem_imei == NULL &&
+         !diag_resolve_name(caph, local, msg, msg_sz))) {
         char *old_dir = local->bringup.profiles_dir;
         local->bringup.profiles_dir = NULL;
         free(old_dir);

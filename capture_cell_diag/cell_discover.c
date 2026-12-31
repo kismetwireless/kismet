@@ -189,13 +189,56 @@ int cell_tty_usb_location(const char *dev_path, char *usbdev, size_t usbdevsz,
 
 static int read_small(const char *path, char *buf, size_t bufsz);
 
+static int is_usb_spec(const char *port) {
+    return port != NULL && strncmp(port, "usb:", 4) == 0;
+}
+
+/* The USB device ("1-5.1") at a usb:BUS-ADDR:IF spec's bus and address. 1 when
+ * found, 0 when no device is there, -1 without a sysfs to look in. */
+static int usb_spec_location(const char *spec, char *usbdev, size_t usbdevsz) {
+    unsigned int bus, addr, ifnum;
+    char tail, id[32], path[PATH_MAX];
+    if (sscanf(spec, "usb:%u-%u:%u%c", &bus, &addr, &ifnum, &tail) != 3)
+        return 0;
+    snprintf(id, sizeof(id), "usb:%u-%u", bus, addr);
+
+    if (!rooted(path, sizeof(path), "/sys/bus/usb/devices"))
+        return -1;
+    DIR *d = opendir(path);
+    if (d == NULL)
+        return -1;
+    int found = 0;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (strlen(e->d_name) < usbdevsz && cell_usb_matches(id, e->d_name)) {
+            snprintf(usbdev, usbdevsz, "%s", e->d_name);
+            found = 1;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 int cell_diagport_scan_scope(const char *diagport, char *usbdev, size_t usbdevsz) {
     if (usbdev == NULL || usbdevsz == 0)
         return 0;
-    /* The lookup leaves usbdev untouched on a NULL or empty path, and finds no
-     * sysfs tty for a usb: libusb spec, so it refuses one. */
+    /* The lookup leaves usbdev untouched on a NULL or empty path */
     usbdev[0] = '\0';
+    if (is_usb_spec(diagport))
+        return usb_spec_location(diagport, usbdev, usbdevsz) == 1;
     return cell_tty_usb_location(diagport, usbdev, usbdevsz, NULL);
+}
+
+int cell_diagport_gone(const char *diagport) {
+    if (diagport == NULL || *diagport == '\0')
+        return 0;
+    if (is_usb_spec(diagport)) {
+        char usbdev[CELL_NAME_USB_MAX];
+        return usb_spec_location(diagport, usbdev, sizeof(usbdev)) == 0;
+    }
+    struct stat st;
+    return stat(diagport, &st) != 0 &&
+           (errno == ENOENT || errno == ENOTDIR || errno == ENODEV || errno == ENXIO);
 }
 
 cell_scan_scope_t cell_identify_scan_scope(cell_name_kind_t name_kind,
@@ -212,6 +255,8 @@ cell_scan_scope_t cell_identify_scan_scope(cell_name_kind_t name_kind,
     }
     if (cell_diagport_scan_scope(diagport, usbdev, usbdevsz))
         return CELL_SCAN_SCOPE_DIAGPORT;
+    if (cell_diagport_gone(diagport))
+        return CELL_SCAN_SCOPE_GONE;
     return CELL_SCAN_SCOPE_HOST;
 }
 
@@ -993,7 +1038,7 @@ static void test_usb_location(void) {
           strcmp(scope, "3-2") == 0, "cdc_acm diagport: scan scoped to 3-2");
     snprintf(scope, sizeof(scope), "stale");
     check(!cell_diagport_scan_scope("usb:1-9:0", scope, sizeof(scope)) &&
-          scope[0] == '\0', "libusb spec: host-wide scan");
+          scope[0] == '\0', "libusb spec without sysfs: no scope");
     snprintf(scope, sizeof(scope), "stale");
     check(!cell_diagport_scan_scope("/dev/ttyS0", scope, sizeof(scope)) &&
           scope[0] == '\0', "no USB device: host-wide scan");
@@ -1033,6 +1078,62 @@ static void test_usb_location(void) {
     check(cell_identify_scan_scope(CELL_NAME_USB, "1-5.1", "", scope, 4) ==
           CELL_SCAN_SCOPE_HOST && scope[0] == '\0',
           "short buffer: no truncated usb name");
+    cell_discover_set_root("");
+}
+
+/* A diagport= whose modem left: nothing may be probed for it */
+static void test_diagport_gone(void) {
+    char scope[32], node[PATH_MAX + 64], byid[PATH_MAX + 64], target[PATH_MAX + 64];
+    cell_discover_set_root(g_tree);
+
+    mkdir_p("/dev/serial/by-id");
+    snprintf(node, sizeof(node), "%s/dev/ttyGONE0", g_tree);
+    snprintf(byid, sizeof(byid), "%s/dev/serial/by-id/usb-modem-if00-port0", g_tree);
+    snprintf(target, sizeof(target), "%s/dev/ttyGONE0", g_tree);
+    link_rel(target, "/dev/serial/by-id/usb-modem-if00-port0");
+
+    check(cell_diagport_gone(node), "missing node is gone");
+    check(cell_diagport_gone(byid), "by-id link to a missing node is gone");
+    snprintf(scope, sizeof(scope), "stale");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "", node, scope, sizeof(scope)) ==
+          CELL_SCAN_SCOPE_GONE && scope[0] == '\0', "missing node: no scan");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "", byid, scope, sizeof(scope)) ==
+          CELL_SCAN_SCOPE_GONE && scope[0] == '\0', "dangling by-id link: no scan");
+
+    write_text("/dev/ttyGONE0", "");
+    check(!cell_diagport_gone(node) && !cell_diagport_gone(byid), "node back: not gone");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "", node, scope, sizeof(scope)) ==
+          CELL_SCAN_SCOPE_HOST, "a node on no USB device: host-wide scan");
+    snprintf(byid, sizeof(byid), "%s/dev/ttyGONE0/x", g_tree);
+    check(cell_diagport_gone(byid), "a path below a node is gone");
+    check(!cell_diagport_gone("") && !cell_diagport_gone(NULL), "no diagport= is not gone");
+
+    /* libusb specs: 1-5.1 is at bus 1, address 9 */
+    check(!cell_diagport_gone("usb:1-9:0"), "libusb spec without sysfs: not known gone");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "", "usb:1-9:0", scope, sizeof(scope)) ==
+          CELL_SCAN_SCOPE_HOST, "libusb spec without sysfs: host-wide scan");
+    mkdir_p("/sys/bus/usb/devices/usb1");
+    mkdir_p("/sys/bus/usb/devices/1-5.1:1.0");
+    mkdir_p("/sys/bus/usb/devices/1-5.1");
+    write_text("/sys/bus/usb/devices/usb1/busnum", "1\n");
+    write_text("/sys/bus/usb/devices/usb1/devnum", "1\n");
+    write_text("/sys/bus/usb/devices/1-5.1/busnum", "1\n");
+    write_text("/sys/bus/usb/devices/1-5.1/devnum", "9\n");
+    snprintf(scope, sizeof(scope), "stale");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "", "usb:1-9:0", scope, sizeof(scope)) ==
+          CELL_SCAN_SCOPE_DIAGPORT && strcmp(scope, "1-5.1") == 0,
+          "libusb diagport: scan scoped to 1-5.1");
+    check(!cell_diagport_gone("usb:1-9:0"), "libusb spec of a device: not gone");
+    check(cell_diagport_gone("usb:1-8:0") && cell_diagport_gone("usb:2-9:0"),
+          "libusb spec of no device is gone");
+    check(cell_identify_scan_scope(CELL_NAME_IMEI, "", "usb:1-8:0", scope, sizeof(scope)) ==
+          CELL_SCAN_SCOPE_GONE && scope[0] == '\0', "libusb spec of no device: no scan");
+    check(cell_identify_scan_scope(CELL_NAME_USB, "2-4.3", "usb:1-8:0", scope,
+                                   sizeof(scope)) == CELL_SCAN_SCOPE_NAME,
+          "a usb name still scopes the scan itself");
+    snprintf(scope, sizeof(scope), "stale");
+    check(!cell_diagport_scan_scope("usb:1-9:0", scope, 4) && scope[0] == '\0',
+          "libusb spec, short buffer: no truncated id");
     cell_discover_set_root("");
 }
 
@@ -1106,6 +1207,7 @@ int main(void) {
     build_tree();
     test_busy();
     test_usb_location();
+    test_diagport_gone();
     test_pick();
     test_log_once();
     cell_discover_set_root("");

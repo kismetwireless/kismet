@@ -91,22 +91,32 @@ int cell_tty_usb_location(const char *dev_path, char *usbdev, size_t usbdevsz,
 int cell_usb_matches(const char *usbdev, const char *want);
 
 /* The USB device ("1-5.1") an explicit tty diagport= sits on: the one modem
- * an IMEI scan for that source needs to walk. 1 and `usbdev` filled when the
- * node is a USB tty; 0 and `usbdev` "" when it names no such device (empty, a
- * usb: libusb spec, a non-USB node, a node sysfs cannot place), which leaves
- * the scan host-wide. */
+ * an IMEI scan for that source needs to walk; a usb:BUS-ADDR:IF libusb spec is
+ * mapped through /sys/bus/usb/devices. 1 and `usbdev` filled when it is on a
+ * USB device; 0 and `usbdev` "" when it names none (empty, a non-USB node, a
+ * node or spec sysfs cannot place). */
 int cell_diagport_scan_scope(const char *diagport, char *usbdev, size_t usbdevsz);
+
+/* 1 if an explicit diagport= names something that is not there now: a missing
+ * node, a by-id link to one, or a usb: spec with no such device. Its modem is
+ * unplugged or rebooting. 0 when it is there, is empty, or cannot be checked (a
+ * usb: spec without sysfs). */
+int cell_diagport_gone(const char *diagport);
 
 /* Where a celldiag source's DIAG-open AT identify scan may write "AT".
  * CELL_SCAN_SCOPE_NAME: the source is named celldiag-usb<port>, so only that
  * USB device (`usbdev` = name_val), whatever diagport= says -- the IMEI being
  * looked for was picked from that device. CELL_SCAN_SCOPE_DIAGPORT: no USB
- * name, but an explicit tty diagport= places the modem (`usbdev` = its device).
- * CELL_SCAN_SCOPE_HOST: neither, `usbdev` "", every unheld port on the host. */
+ * name, but an explicit diagport= places the modem (`usbdev` = its device).
+ * CELL_SCAN_SCOPE_GONE: the diagport= is not there, so neither is the modem;
+ * `usbdev` "", and nothing may be probed, as every port left is another modem's.
+ * CELL_SCAN_SCOPE_HOST: none of these, `usbdev` "", every unheld port on the
+ * host. */
 typedef enum {
     CELL_SCAN_SCOPE_HOST = 0,
     CELL_SCAN_SCOPE_NAME,
     CELL_SCAN_SCOPE_DIAGPORT,
+    CELL_SCAN_SCOPE_GONE,
 } cell_scan_scope_t;
 cell_scan_scope_t cell_identify_scan_scope(cell_name_kind_t name_kind,
                                            const char *name_val,
