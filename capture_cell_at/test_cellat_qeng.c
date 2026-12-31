@@ -174,6 +174,19 @@ static const char *NEIGHBOUR_UNKNOWN_RAT =
     "+QENG: \"neighbourcell\",\"ZZ-RAT\",654321,101,-12,-90,-,-,-,-,-\n"
     "OK\n";
 
+/* The EG800Q order, RSRP first; the short form seen from GSM, with levels a
+ * tenth of a dBm reading and with real ones; an all-zero row; LTE Cat-M. */
+static const char *NEIGHBOUR_RSRP_FIRST =
+    "+QENG: \"neighbourcell intra\",\"LTE\",100,1,-101,-14,-75,4,-,-,-,-,-\nOK\n";
+static const char *NEIGHBOUR_FROM_GSM =
+    "+QENG: \"neighbourcell\",\"LTE\",100,1,-10,-1\n"
+    "+QENG: \"neighbourcell\",\"LTE\",100,2,-101,-14\nOK\n";
+static const char *NEIGHBOUR_ZEROS =
+    "+QENG: \"neighbourcell inter\",\"LTE\",100,0,0,0,0,0,0,0,0,0\n"
+    "+QENG: \"neighbourcell inter\",\"LTE\",100,0,-14,-101,-75,-,20,6,2,0\nOK\n";
+static const char *NEIGHBOUR_EMTC =
+    "+QENG: \"neighbourcell intra\",\"eMTC\",100,3,-16,-101,-71,-20,22,6,2,0,46\nOK\n";
+
 /* Recognised by normalize_rat(), declined by parse_qeng_neighbor()'s LTE-only
  * body. Distinct from the row above: this is policy, that is a surprise. */
 static const char *NEIGHBOUR_NR_DECLINED =
@@ -220,6 +233,44 @@ static const char *SERVING_NR5G_NSA =
     "+QENG:\"NR5G-NSA\",460,01,747,-71,13,-11,627264,78,12,1\n"
     "OK\n";
 
+/* EN-DC: the state, the LTE anchor without the first two fields of the
+ * 20-field row, and the NR secondary. */
+static const char *SERVING_ENDC =
+    "+QENG: \"servingcell\",\"NOCONN\"\n"
+    "+QENG: \"LTE\",\"FDD\",001,01,ABCDE1,9,100,1,5,5,1234,-96,-11,-56,14,9,-,29\n"
+    "+QENG: \"NR5G-NSA\",001,01,5,-88,15,-11,620000,78,12,1\n"
+    "OK\n";
+
+/* A 2G or 3G row has no duplex column, so its MCC sits where an LTE row has
+ * "FDD". GSM ends in per-call columns, WCDMA in physical-channel ones. */
+#define QENG_GSM(lac, cid) \
+    "+QENG: \"servingcell\",\"LIMSRV\",\"GSM\",001,01," lac "," cid ",12,600,1," \
+    "-71,5,255,255,0,38,38,1,-,-,-,-,-,-,-,-,-,\"-\"\nOK\n"
+static const char *SERVING_WCDMA =
+    "+QENG: \"servingcell\",\"NOCONN\",\"WCDMA\",001,01,1234,ABCDE1,10562,"
+    "9,1,-81,-5,-,-,-,-,-\nOK\n";
+static const char *SERVING_CDMA =
+    "+QENG: \"servingcell\",\"NOCONN\",\"CDMA\",001,01,1234,DE1,100,-81,-5\nOK\n";
+
+/* LTE Cat-M: the 18-field LTE row. A BG95 without a cell prints blanks. */
+static const char *SERVING_EMTC =
+    "+QENG: \"servingcell\",\"NOCONN\",\"eMTC\",\"FDD\",001,01,ABCDE1,9,100,"
+    "1,5,5,1234,-96,-11,-56,110,29\nOK\n";
+static const char *SERVING_EMTC_BLANK =
+    "+QENG: \"servingcell\",\"SEARCH\",\"eMTC\",\"-\",-,-,-,-,-,-,-,-,-,-,-,-,-,-\nOK\n";
+
+/* What RM500Q firmware prints for a cell it has just lost. */
+static const char *SERVING_NR_LOST =
+    "+QENG: \"servingcell\",\"LIMSRV\",\"NR5G-SA\",\"TDD\",001,01,FFFFFFFFF,65535,"
+    "0,-1,78,0,-88,-11,15,1,-\nOK\n";
+static const char *SERVING_LTE_LOST =
+    "+QENG: \"servingcell\",\"LIMSRV\",\"LTE\",\"FDD\",001,01,FFFFFFFF,9,-1,"
+    "1,5,5,FFFF,-96,-11,-56,14,-,-,29\nOK\n";
+static const char *SERVING_NSA_LOST =
+    "+QENG: \"NR5G-NSA\",001,01,5,-32768,-3276,-32768,0,78,12,1\nOK\n";
+static const char *SERVING_NSA_NO_LEVEL =
+    "+QENG: \"NR5G-NSA\",001,01,5,-32768,-3276,-32768,620000,78,12,1\nOK\n";
+
 /* Cell id width (synthetic ids). An NR NCI is 36 bits and passes 32 on any
  * host; an LTE ECI is 28 bits. One past the width, a 20-digit value that
  * overflows 64 bits, and a negative are no cell id at all. */
@@ -265,7 +316,7 @@ int main(void) {
          * field index would corrupt these rather than the RSSI. */
         check_has(obs[0], "\"rsrp\":-96", "rsrp still fields[13]");
         check_has(obs[0], "\"rsrq\":-11", "rsrq still fields[14]");
-        check_has(obs[0], "\"sinr\":14", "sinr still fields[16]");
+        check_has(obs[0], "\"sinr\":8", "sinr is fields[16], index 14 -> 8 dB");
 
         /* Hex identity decode, verified against a live modem. */
         check_has(obs[0], "\"cell_id\":12301088", "cell_id 0xBBB320 decoded as hex");
@@ -464,8 +515,9 @@ int main(void) {
 
         /* Still a drop. If this ever becomes 12 the legacy-rat policy has been
          * violated, whatever the tally says. */
-        check(nn == 4, "the four LTE rows are the only observations");
-        check(d.emitted == 4, "tally agrees with the return value");
+        check(nn == 2, "the two LTE rows with a cell are the only observations");
+        check(d.no_cell == 2, "the two LTE rows with only a channel are counted");
+        check(d.emitted == 2, "tally agrees with the return value");
 
         /* The count the operator was missing. */
         check(d.rows == 12, "all twelve neighbour rows were seen");
@@ -494,6 +546,7 @@ int main(void) {
               "a summary is rendered when rows were dropped");
         check_has(summary, "8 out-of-scope", "summary carries the drop count");
         check_has(summary, "GSM x8", "summary attributes them to GSM");
+        check_has(summary, "; 2 with no cell)", "summary carries the channel-only rows");
     }
 
     printf("\n[6] an UNRECOGNISED token is not the same event as a declined one\n");
@@ -540,7 +593,7 @@ int main(void) {
         /* The tally is optional: the parser must still work for a caller that
          * does not want it. */
         nn = parse_qeng_neighbor(NEIGHBOUR_EG25G_MIXED, nobs, MAX_OBS, NULL);
-        check(nn == 4, "a NULL tally pointer is accepted");
+        check(nn == 2, "a NULL tally pointer is accepted");
 
         /* A too-small buffer must truncate, not overrun.
          *
@@ -674,11 +727,13 @@ int main(void) {
     check(n == 1, "21-field form parsed");
     if (n == 1)
         check_lacks(obs[0], "\"cqi\"", "21-field: an unknown layout, no CQI");
+    if (n == 1)
+        check_has(obs[0], "\"sinr\":14", "21-field: an unknown layout, sinr as printed");
     n = parse_qeng_serving(SERVING_LTE_CQI9, obs, MAX_OBS);
     check(n == 1, "20-field CQI 9 parsed");
     if (n == 1) {
         check_has(obs[0], "\"cqi\":9", "CQI 9 from fields[17]");
-        check_has(obs[0], "\"sinr\":14", "sinr unchanged beside it");
+        check_has(obs[0], "\"sinr\":8", "sinr 14 is 8 dB beside it");
     }
     n = parse_qeng_serving(SERVING_LTE_CQI_BAD, obs, MAX_OBS);
     check(n == 1, "20-field CQI 16 parsed");
@@ -688,12 +743,35 @@ int main(void) {
     check(n == 1, "18-field form parsed");
     if (n == 1) {
         check_lacks(obs[0], "\"cqi\"", "18-field: fields[17] is srxlev, not CQI");
-        check_has(obs[0], "\"sinr\":14", "18-field sinr");
+        check_has(obs[0], "\"sinr\":14", "18-field sinr is passed as printed");
     }
     n = parse_qeng_serving(SERVING_LTE_19, obs, MAX_OBS);
     check(n == 1, "19-field form parsed");
     if (n == 1)
         check_lacks(obs[0], "\"cqi\"", "19-field: no CQI column");
+    if (n == 1)
+        check_has(obs[0], "\"sinr\":8", "19-field sinr, index 14 -> 8 dB");
+    {
+        static const struct { const char *row; const char *want; const char *what; } sn[] = {
+            { "0", "\"sinr\":-20", "sinr index 0 -> -20 dB" },
+            { "25", "\"sinr\":30", "sinr index 25 -> 30 dB" },
+            { "26", NULL, "sinr index 26 is out of range: no key" },
+            { "-1", NULL, "sinr index -1 is out of range: no key" },
+        };
+        for (size_t i = 0; i < sizeof(sn) / sizeof(sn[0]); i++) {
+            char r[256];
+            snprintf(r, sizeof(r), "+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",001,01,"
+                     "ABCDE1,9,100,1,5,5,1234,-96,-11,-56,%s,0,-,29\nOK\n", sn[i].row);
+            n = parse_qeng_serving(r, obs, MAX_OBS);
+            check(n == 1, "row parsed");
+            if (n != 1)
+                continue;
+            if (sn[i].want)
+                check_has(obs[0], sn[i].want, sn[i].what);
+            else
+                check_lacks(obs[0], "\"sinr\"", sn[i].what);
+        }
+    }
     n = parse_qeng_serving(SERVING_NR5G_SA_CONNECT, obs, MAX_OBS);
     if (n >= 1)
         check_lacks(obs[0], "\"cqi\"", "NR5G-SA: no CQI column");
@@ -709,6 +787,89 @@ int main(void) {
               "add_long into an empty object");
         char x[8] = "nope";
         check(cell_json_add_long(x, sizeof x, "c", 2) == -1, "add_long refuses a non-object");
+    }
+
+    printf("\n[endc] the LTE anchor and the NR secondary are both reported\n");
+    n = parse_qeng_serving(SERVING_ENDC, obs, MAX_OBS);
+    check(n == 2, "two observations from an EN-DC reply");
+    if (n == 2) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "the anchor is LTE");
+        check_has(obs[0], "\"observation_type\":\"serving\"", "...and the serving cell");
+        check_has(obs[0], "\"duplex\":\"FDD\"", "anchor duplex");
+        check_has(obs[0], "\"mcc\":\"001\"", "anchor mcc");
+        check_has(obs[0], "\"mnc\":\"01\"", "anchor mnc");
+        check_has(obs[0], "\"cell_id\":11259361", "anchor cell id");
+        check_has(obs[0], "\"pci\":9", "anchor pci");
+        check_has(obs[0], "\"earfcn\":100", "anchor earfcn");
+        check_has(obs[0], "\"band\":1", "anchor band");
+        check_has(obs[0], "\"bandwidth\":20", "anchor bandwidth");
+        check_has(obs[0], "\"tac\":4660", "anchor tac");
+        check_has(obs[0], "\"rsrp\":-96", "anchor rsrp");
+        check_has(obs[0], "\"rsrq\":-11", "anchor rsrq");
+        check_has(obs[0], "\"rssi\":-56", "anchor rssi");
+        check_has(obs[0], "\"sinr\":8", "anchor sinr, index 14 -> 8 dB");
+        check_lacks(obs[0], "\"cqi\"", "no cqi: the anchor line does not print the state");
+        check_has(obs[1], "\"observation_type\":\"serving_secondary\"", "the NR leg is the secondary");
+        check_has(obs[1], "\"earfcn\":620000", "secondary channel");
+        check_has(obs[1], "\"bandwidth\":100", "secondary bandwidth, index 12");
+    }
+
+    printf("\n[2g/3g] identity only, and no MCC in duplex\n");
+    n = parse_qeng_serving(QENG_GSM("1234", "DE1"), obs, MAX_OBS);
+    check(n == 1, "GSM serving row parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"GSM\"", "rat GSM");
+        check_lacks(obs[0], "\"duplex\"", "GSM has no duplex");
+        check_has(obs[0], "\"mcc\":\"001\"", "GSM mcc");
+        check_has(obs[0], "\"mnc\":\"01\"", "GSM mnc");
+        check_has(obs[0], "\"tac\":4660", "GSM location area");
+        check_has(obs[0], "\"cell_id\":3553", "GSM cell id");
+        check_lacks(obs[0], "\"pci\"", "a BSIC is not a pci");
+        check_lacks(obs[0], "\"earfcn\"", "an ARFCN is not an earfcn");
+        check_lacks(obs[0], "\"band\"", "the GSM band code is not a band number");
+        check_lacks(obs[0], "\"rsrp\"", "an RxLev is not an rsrp");
+    }
+    n = parse_qeng_serving(QENG_GSM("1234", "FFFF"), obs, MAX_OBS);
+    check(n == 0, "GSM cell id FFFF is unknown: no row");
+    n = parse_qeng_serving(QENG_GSM("1234", "0"), obs, MAX_OBS);
+    check(n == 0, "GSM cell id 0 is no cell: no row");
+    n = parse_qeng_serving(SERVING_WCDMA, obs, MAX_OBS);
+    check(n == 1, "WCDMA serving row parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"WCDMA\"", "rat WCDMA");
+        check_lacks(obs[0], "\"duplex\"", "WCDMA has no duplex");
+        check_has(obs[0], "\"cell_id\":11259361", "WCDMA cell id is wider than 16 bits");
+        check_lacks(obs[0], "\"earfcn\"", "a UARFCN is not an earfcn");
+    }
+    n = parse_qeng_serving(SERVING_CDMA, obs, MAX_OBS);
+    check(n == 0, "CDMA row: not decoded, no row");
+
+    printf("\n[emtc] LTE Cat-M rows are LTE rows\n");
+    n = parse_qeng_serving(SERVING_EMTC, obs, MAX_OBS);
+    check(n == 1, "eMTC serving row parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "eMTC is LTE");
+        check_has(obs[0], "\"cell_id\":11259361", "eMTC cell id");
+        check_has(obs[0], "\"rsrp\":-96", "eMTC rsrp");
+        check_lacks(obs[0], "\"sinr\"", "eMTC sinr has no known scale");
+    }
+    n = parse_qeng_serving(SERVING_EMTC_BLANK, obs, MAX_OBS);
+    check(n == 0, "eMTC row of blanks: no row");
+
+    printf("\n[lost] placeholder rows name no cell\n");
+    n = parse_qeng_serving(SERVING_NR_LOST, obs, MAX_OBS);
+    check(n == 0, "all-ones NR cell id, no pci, no channel: no row");
+    n = parse_qeng_serving(SERVING_LTE_LOST, obs, MAX_OBS);
+    check(n == 0, "LTE pci without a cell id or a channel: no row");
+    n = parse_qeng_serving(SERVING_NSA_LOST, obs, MAX_OBS);
+    check(n == 0, "NSA pci without a channel: no row");
+    n = parse_qeng_serving(SERVING_NSA_NO_LEVEL, obs, MAX_OBS);
+    check(n == 1, "NSA cell without levels is still a cell");
+    if (n == 1) {
+        check_has(obs[0], "\"pci\":5", "its pci");
+        check_lacks(obs[0], "\"rsrp\"", "-32768 is no rsrp");
+        check_lacks(obs[0], "\"sinr\"", "-3276 is no sinr");
+        check_lacks(obs[0], "\"rsrq\"", "-32768 is no rsrq");
     }
 
     printf("\n[cell id] 64-bit cell ids, range-checked per RAT\n");
@@ -823,15 +984,73 @@ int main(void) {
     }
     n = parse_qeng_serving("+QENG:\"NR5G-NSA\",001,01,1008,-71,13,-11,627264,78,12,1\nOK\n",
                            obs, MAX_OBS);
-    check(n == 1 && !strstr(obs[0], "\"pci\"") && json_has(obs[0], "\"earfcn\":627264"),
-          "QENG NR5G-NSA pci 1008 is no pci, row kept");
+    check(n == 0, "QENG NR5G-NSA pci 1008: a channel alone is no cell");
     {
         char nobs[MAX_OBS][JSON_BUF_MAX];
         n = parse_qeng_neighbor(QENG_NEIGH_PCI("1"), nobs, MAX_OBS, NULL);
         check(n == 1 && json_has(nobs[0], "\"pci\":1"), "QENG neighbour pci 1 kept");
         n = parse_qeng_neighbor(QENG_NEIGH_PCI("504"), nobs, MAX_OBS, NULL);
-        check(n == 1 && !strstr(nobs[0], "\"pci\"") && json_has(nobs[0], "\"earfcn\":1950"),
-              "QENG neighbour pci 504 is no pci");
+        check(n == 0, "QENG neighbour pci 504 is no pci, so no cell");
+    }
+
+    printf("\n[neighbour levels] which column is RSRP, and whether it is one\n");
+    {
+        char nobs[MAX_OBS][JSON_BUF_MAX];
+        n = parse_qeng_neighbor(NEIGHBOUR_RSRP_FIRST, nobs, MAX_OBS, NULL);
+        check(n == 1, "RSRP-first row parsed");
+        if (n == 1) {
+            check_has(nobs[0], "\"rsrp\":-101", "RSRP-first: rsrp");
+            check_has(nobs[0], "\"rsrq\":-14", "RSRP-first: rsrq");
+            check_has(nobs[0], "\"rssi\":-75", "RSRP-first: rssi");
+        }
+        n = parse_qeng_neighbor(NEIGHBOUR_LTE, nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"rsrp\":-96") && json_has(nobs[0], "\"rsrq\":-10"),
+              "RSRQ-first row keeps its order");
+        n = parse_qeng_neighbor(NEIGHBOUR_FROM_GSM, nobs, MAX_OBS, NULL);
+        check(n == 2, "both short rows parsed");
+        if (n == 2) {
+            check_has(nobs[0], "\"pci\":1", "short row: the cell is kept");
+            check_has(nobs[0], "\"earfcn\":100", "short row: earfcn");
+            check_lacks(nobs[0], "\"rsrp\"", "a tenth of an rsrp is left out");
+            check_lacks(nobs[0], "\"rsrq\"", "...and so is its rsrq");
+            check_has(nobs[1], "\"rsrp\":-101", "short row in dBm: rsrp is fields[4]");
+            check_has(nobs[1], "\"rsrq\":-14", "short row in dBm: rsrq is fields[5]");
+        }
+        n = parse_qeng_neighbor(NEIGHBOUR_ZEROS, nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"pci\":0") && json_has(nobs[0], "\"rsrp\":-101"),
+              "an all-zero row is dropped, a real PCI 0 is kept");
+        n = parse_qeng_neighbor(NEIGHBOUR_EMTC, nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"rat\":\"LTE\"") && json_has(nobs[0], "\"pci\":3"),
+              "an eMTC neighbour is an LTE neighbour");
+    }
+
+    printf("\n== values no cell has ==\n");
+    {
+        char o[JSON_BUF_MAX];
+        const long big = 1010000000000L;    /* a 15-digit number, 001010000000000 */
+
+        build_cell_json(o, sizeof o, "LTE", "001010000000000", "001", "01",
+                        0xABCDE1, 1, 1, 1, 0x1010000000000UL, 1, big, 1, big, 1, big, 1,
+                        big, 1, big, 1, big, 1, big, 1, "serving", 1, "Op A001010000000000");
+        check(strcmp(o, "{\"rat\":\"LTE\",\"mcc\":\"001\",\"mnc\":\"01\",\"cell_id\":11259361,"
+                        "\"pci\":1,\"observation_type\":\"serving\",\"is_serving\":true}") == 0,
+              "a 15-digit number in the other columns is left out");
+        build_cell_json(o, sizeof o, "NR", "TDD", "0015550100", "5550100",
+                        0, 0, 1, 1, 0xFFFFFF, 1, 3279165, 1, 1024, 1, 400, 1,
+                        -156, 1, -43, 1, 40, 1, -110, 1, "serving", 1, "Op 123456");
+        check(strcmp(o, "{\"rat\":\"NR\",\"duplex\":\"TDD\",\"pci\":1,\"tac\":16777215,"
+                        "\"earfcn\":3279165,\"band\":1024,\"bandwidth\":400,\"rsrp\":-156,"
+                        "\"rsrq\":-43,\"sinr\":40,\"rssi\":-110,\"observation_type\":\"serving\","
+                        "\"is_serving\":true,\"operator_name\":\"Op 123456\"}") == 0,
+              "the highest real values are kept, a 7-digit network code is not");
+        n = parse_qeng_serving("+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",001,01,ABCDE1,1,"
+                               "100,2,5,5,001010000000000\nOK\n", obs, MAX_OBS);
+        check(n == 1 && !strstr(obs[0], "\"tac\"") && json_has(obs[0], "\"earfcn\":100"),
+              "a row cut off at the TAC and joined to a number has no TAC");
+        strcpy(o, "{\"mnc\":1}");
+        check(cell_json_add_long(o, sizeof o, "snr", 101000000000L) == -1 &&
+              cell_json_add_long(o, sizeof o, "mnc", 999) == 0 &&
+              strcmp(o, "{\"mnc\":1,\"mnc\":999}") == 0, "add_long refuses one as well");
     }
 
     printf("\n%s: %d failure(s)\n", g_fails ? "FAIL" : "PASS", g_fails);
