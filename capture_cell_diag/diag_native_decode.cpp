@@ -461,12 +461,28 @@ extern "C" const char *diag_native_gps_decline_name(diag_native_gps_decline_t re
     return diag_0x1476_gpsfix::decline_name(to_leg_decline(reason));
 }
 
-extern "C" int diag_native_gps_decline_gated(diag_native_gps_decline_t reason) {
-    switch (reason) {
+// The position source follows the version and the 32-bit record count in every
+// 0x1476 layout. 4 is the receiver's store; 1, 2 and 8 are computed fixes, and a
+// computed fix has a time. So a week read from the wrong place still shows up as
+// NO_TIME on a computed fix.
+static constexpr size_t kGpsPosSourceOffset = 5;
+static constexpr uint8_t kGpsPosSourceStored = 4;
+
+static bool gps_position_is_stored(const std::string &blob) {
+    return blob.size() > kGpsPosSourceOffset &&
+           static_cast<uint8_t>(blob[kGpsPosSourceOffset]) == kGpsPosSourceStored;
+}
+
+extern "C" int diag_native_gps_fix_gated(const diag_native_gps_fix_t *fix) {
+    if (fix == nullptr)
+        return 0;
+    switch (fix->decline_reason) {
     case DIAG_NATIVE_GPS_DECLINE_NO_POSITION:
     case DIAG_NATIVE_GPS_DECLINE_PLACEHOLDER:
     case DIAG_NATIVE_GPS_DECLINE_FROZEN:
         return 1;
+    case DIAG_NATIVE_GPS_DECLINE_NO_TIME:
+        return fix->stored_position ? 1 : 0;
     default:
         return 0;
     }
@@ -532,6 +548,7 @@ extern "C" int diag_native_decode_gps_fix_at(diag_native_gnss_tracker_t *tracker
     out_fix->lon_deg = 0.0;
     out_fix->alt_m = 0.0;
     out_fix->decline_reason = DIAG_NATIVE_GPS_DECLINE_NONE;
+    out_fix->stored_position = false;
 
     if (!diag_native_has_gps_leg(log_code))
         return -1;                       // no leg for this code
@@ -556,6 +573,9 @@ extern "C" int diag_native_decode_gps_fix_at(diag_native_gnss_tracker_t *tracker
             : diag_0x1476_gpsfix::fix_verdict(blob, &why);
         if (!f.valid) {
             out_fix->decline_reason = map_decline(why);
+            out_fix->stored_position =
+                out_fix->decline_reason == DIAG_NATIVE_GPS_DECLINE_NO_TIME &&
+                gps_position_is_stored(blob);
             return 0;
         }
         out_fix->valid = true;

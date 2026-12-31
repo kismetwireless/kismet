@@ -2904,10 +2904,11 @@ static void native_tap_cb(const diag_log_record_t *rec, void *user) {
         }
         /* An unparseable record is DROPPED in the census, not decoded. The
          * gate verdicts are a parsed record that yields no fix, and stay
-         * decoded. The benign ones (diag_native_gps_decline_gated: no
-         * position, placeholder, frozen re-serve) are GATED, so a receiver
-         * without sky view does not escalate every census line to ERROR. */
-        if (g == 0 && diag_native_gps_decline_gated(fix.decline_reason)) {
+         * decoded. The benign ones (diag_native_gps_fix_gated: no position,
+         * placeholder, frozen re-serve, a stored position without a time) are
+         * GATED, so a receiver without sky view, or one that was never
+         * started, does not escalate every census line to ERROR. */
+        if (g == 0 && diag_native_gps_fix_gated(&fix)) {
             native_census_gated(ctx, rec);
             return;
         }

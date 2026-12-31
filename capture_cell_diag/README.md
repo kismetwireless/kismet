@@ -122,6 +122,9 @@ count or kind, or a `0x512F` whose length disagrees), a truncated record, or a
 parse that threw. Declines that only mean the record isn't what the leg wants
 still count as decoded: a v6/v7 `0xB0C0` laid out without its SIB bitmap, a
 `0x512F` whose SI3 body is short, or a `0xB192`/`0xB195` with no cell array.
+A `0x1476` position report from a receiver without a fix counts as decoded and
+does not make the code `silent`. That includes a receiver that was never started,
+which repeats a stored position without a time.
 A code no leg reads gets one
 of three states:
 
