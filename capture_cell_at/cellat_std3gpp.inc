@@ -36,7 +36,11 @@
 /* --- <AcT> / COPS access-technology code -> canonical RAT string (TS 27.007
  * §7.3 <AcT>). Returns a string normalize_rat() also returns, or NULL for a
  * code we do not model. 11 (NR connected to 5GCN) is the value a real
- * RM520N-GL reports for 5G-SA. */
+ * RM520N-GL reports for 5G-SA.
+ *
+ * 8 is not modelled because it has two meanings: EC-GSM-IoT in the standard,
+ * and LTE Cat-M on the Quectel BG95. The command it comes from can still tell:
+ * a +CEREG read is always about an LTE cell. */
 static const char *stdat_act_to_rat(long act) {
     switch (act) {
         case 0:  return "GSM";    /* GSM */
@@ -47,7 +51,6 @@ static const char *stdat_act_to_rat(long act) {
         case 5:  return "WCDMA";  /* UTRAN w/HSUPA */
         case 6:  return "WCDMA";  /* UTRAN w/HSDPA and HSUPA */
         case 7:  return "LTE";    /* E-UTRAN */
-        case 8:  return "GSM";    /* EC-GSM-IoT (A/Gb mode) */
         case 9:  return "LTE";    /* E-UTRAN (NB-S1 mode) */
         case 10: return "LTE";    /* E-UTRA connected to a 5GCN */
         case 11: return "NR";     /* NR connected to a 5GCN */

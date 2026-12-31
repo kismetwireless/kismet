@@ -889,6 +889,13 @@ int main(void) {
     check(streq(stdat_act_to_rat(4), "WCDMA"), "AcT 4 (HSDPA) -> WCDMA");
     check(streq(stdat_act_to_rat(0), "GSM"),  "AcT 0 -> GSM");
     check(stdat_act_to_rat(99) == NULL,       "AcT 99 -> unmodelled (NULL)");
+    check(stdat_act_to_rat(8) == NULL,        "AcT 8 -> two meanings (NULL)");
+    {
+        stdat_reg_t reg;
+        check(stdat_reg_decode("+CEREG: 2,1,\"1234\",\"ABCDE1\",8", "+CEREG:", "LTE", &reg) &&
+              streq(reg.rat, "LTE") && reg.have_ci && reg.ci == 0xABCDE1,
+              "CEREG AcT 8 -> LTE, and the cell id fits");
+    }
 
     printf("== CSQ ==\n");
     n = parse_csq(CSQ_EG25, obs, MAX_OBS);
