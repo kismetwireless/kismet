@@ -352,6 +352,7 @@ static std::string celldiag_uuid_for_imei(const std::string& imei) {
 namespace {
     const std::vector<cell_paths::file_opt> celldiag_file_opts = {
         { "replay", false, false },
+        { "replaygps", false, false },
         { "profiles", true, false },
     };
 }

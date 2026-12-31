@@ -167,6 +167,7 @@ can never emit, and it is excluded from what `silent` escalates on).
 | `qsh=on` | full F3 surface — arm the QSH-trace `0x9001` maskset (`0x9D`/`0x92`) + `0x60` events + a `diag_id` binding request as a **gated tier** over the same DIAG fd. Off by default; for debug captures only. QSH emits no cell observations: its value is in the raw stream. Non-fatal on parts that don't implement it (SDX20 status≠0 / MDM9607 `BAD_CMD`). **Disarmed on stop**, on a REST close or a Ctrl-C: the QSH-trace latch (it survives reboots), F3, and the `0x60` event stream the arm turned on. A passive `celldiag_probe --no-mask` tap after the stop confirms it |
 | `profiles=<dir>` | `capture_cell_at` profile JSONs supplying per-modem defaults for `mask=` (`diag.mask_default`), `f3=` (`diag.f3_default`) and `spc=` (`diag.spc`), matched on firmware. An explicit option always wins. Default `$CELLDIAG_PROFILES`, else compiled-in (empty: not consulted) |
 | `replay=<file>` | decode a saved raw-HDLC capture instead of a live port (no modem opened, no mask sent) |
+| `replaygps=<file>` | with `replay=`, the positions recorded beside the capture: a rayhunter `<id>-gps.ndjson`. See [below](#replaying-a-rayhunter-recording-replaygps) |
 | `rawpackets=off` | stop sending the raw DIAG stream into Kismet as DLT 147 packets (default **on**; see [below](#raw-diag-in-the-kismetdb-rawpackets)) |
 | `gsmtap=on` | live GSMTAP out: every LTE RRC (`0xB0C0`) and LTE NAS (`0xB0Ex`) record is also sent as a UDP datagram to `127.0.0.1:4729`, for a Wireshark beside Kismet. `gsmtap=<ipv4>[:<port>]` sends elsewhere; default **off**. See [below](#live-sibs-in-wireshark-gsmtap) |
 | `stats_interval=<s>` | seconds between [health lines](#health-helper_alive-means-the-decoder-is-alive) (default 30; `0` disables) |
@@ -573,6 +574,26 @@ finishes (it waits for the next writer), so the driver refuses one with exit
 or did not exit cleanly after the close, `3` on `--timeout` (a replay already
 closing is given its close grace). The probe resolves `--spc` from the same
 `capture_cell_at` profile (`diag.spc`, matched on `--firmware`) as the helper.
+
+## Replaying a rayhunter recording (`replaygps=`)
+
+A rayhunter `.qmdl` is a raw HDLC stream, so `replay=` reads it as it is
+(decompress a `.gz` first). rayhunter keeps the device's positions in a second
+file, `<id>-gps.ndjson`; name it too, and the rows land where they were seen:
+
+```
+source=celldiag-<IMEI>:replay=<id>.qmdl,replaygps=<id>-gps.ndjson
+```
+
+Both files are on the modem's clock, so they join by time even when the modem
+never got the network's time. A row between two fixes gets a position between
+them. When only one fix is within 30 s of the row, it gets that position, and with
+none it falls back to the modem's own GNSS fix (`0x1476`), if the capture has one.
+The file has no altitude, so its positions are 2D. At the end of the replay a
+message counts the rows that were placed.
+
+As for `replay=`, a source of the local server names a file in Kismet's log
+directory, without a path.
 
 ## Troubleshooting
 
