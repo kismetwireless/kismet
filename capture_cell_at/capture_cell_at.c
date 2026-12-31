@@ -112,6 +112,7 @@
 #include "cellat_lock.h"
 #include "cellat_gnss.h"
 #include "cellat_generic.h"
+#include "cellat_unsafe.h"
 /* Shared with celldiag: one classifier owns both non-USB naming conventions, so
  * the DIAG source and the AT source can never disagree about a node. */
 /* The non-USB AT-node admission decision. cellat_portscan.c is what
@@ -491,7 +492,10 @@ static void cellat_log_entry(local_cell_t *local, const char *dir,
 
 /* The exchange seam for the capture thread and open callback, where
  * local_cell_t is available; each exchange becomes a RawAT row.
- * `info_idle_ms` > 0 selects at_serial.inc's info form. */
+ * `info_idle_ms` > 0 selects at_serial.inc's info form.
+ *
+ * A command this modem cannot survive (cellat_unsafe.h) is not sent and has no
+ * RawAT row; the caller gets what it gets for no answer. */
 static int at_command_t_ex(local_cell_t *local, const char *cmd, char *resp_buf,
                            size_t resp_max, int timeout_ms, int info_idle_ms) {
     uint64_t t0 = 0;
@@ -500,6 +504,14 @@ static int at_command_t_ex(local_cell_t *local, const char *cmd, char *resp_buf,
     at_timing_t tm;
 
     memset(&tm, 0, sizeof(tm));
+
+    if (cellat_unsafe(&local->ident, cmd)) {
+        if (resp_max > 0)
+            resp_buf[0] = '\0';
+        local->last_x_ts_mono_ns = local->last_x_tx_done_ns = 0;
+        local->last_x_first_rx_ns = local->last_x_rx_done_ns = 0;
+        return 0;
+    }
 
     /* The RawAT record is built only while a capture is open.  Stamp the
      * start on both clocks before the (possibly multi-second) command so
@@ -628,7 +640,8 @@ static int cellat_no_vendor_cmd(const local_cell_t *local) {
  *
  * Best-effort and non-fatal: a modem that ERRORs on +CCLK, or returns no quoted
  * value, still leaves the raw exchange in the dataset and simply emits no anchor
- * row. The host clock is stamped as near the CCLK round-trip as possible (the
+ * row. A modem that +CCLK resets is not asked (cellat_unsafe.h): no raw row, no
+ * anchor. The host clock is stamped as near the CCLK round-trip as possible (the
  * anchor's value is the host<->modem pair; +CCLK resolution is whole seconds on
  * every firmware seen, so the host stamp carries the fine cadence). */
 /* Graceful-close grace, advertised to the server: see main(). The capture
@@ -3501,6 +3514,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     snprintf(buf, STATUS_MAX, "Cell modem %s opened on %s (strategy: %s)",
              local->modem_model, device_path, local->strategy->name);
     cf_send_message(caph, buf, MSGFLAG_INFO);
+
+    if (cellat_unsafe(&local->ident, "AT+CCLK?")) {
+        snprintf(buf, STATUS_MAX,
+                 "%s: AT+CCLK? resets this modem, so it is not sent and the "
+                 "source records no clock anchors", local->name);
+        cf_send_message(caph, buf, MSGFLAG_INFO);
+    }
 
     /* A profile can ask for a scan this modem has no command for. The capture
      * loop already skips it (it gates on the capability, not just the
