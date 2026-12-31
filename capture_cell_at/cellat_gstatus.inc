@@ -51,6 +51,17 @@
  * at the start of its line. Both spellings are read. RSRQ may carry a decimal
  * ("-8.0" on the MDM9x30).
  *
+ * Netgear firmware on Sierra modules (AirCard 791L "NTG9X35C", Nighthawk
+ * MR1100 "NTG9X50C") prints TAC and cell ID in decimal, with no hex form, and
+ * SINR as "RSSNR". The MR1100 writes the serving cell under a "PCC:" header
+ * line and each aggregated carrier under "SCC1:", "SCC2:", ..., which repeat
+ * the band, channel and signal labels; the reply is cut at the first SCC
+ * header, so only the serving cell is read. The PCC block is left out when no
+ * cell is camped. The 791L appends "(cell 1)" to its serving-cell labels
+ * ("LTE band (cell 1):", "RSRP (cell 1) (dBm):"). Both name the PCI
+ * ("Physical Cell ID:", "Phy Cell ID (cell 1):"), and neither answers
+ * AT!LTEINFO?. "RSSNR (" marks the Netgear layout.
+ *
  * "System mode:" names the RAT the modem is on. Only LTE (also as the EN-DC
  * anchor) and NR5G carry the fields below; in GSM or WCDMA the reply still has
  * a "Cell ID:", so an LTE observation built from it would be a 2G/3G cell
@@ -81,15 +92,50 @@ static const char *extract_gstatus_field(const char *response, const char *label
  * NR5G one ("RSRP (dBm):" in "NR5G RSRP (dBm):", "TAC:" in "NR5G TAC:"):
  * skip the occurrences that belong to the NR5G label.
  */
-static const char *extract_gstatus_lte_field(const char *response, const char *label) {
+static const char *extract_gstatus_field_skip(const char *response, const char *label,
+                                              const char *skip) {
     const char *p = response;
-    size_t label_len = strlen(label);
+    size_t label_len = strlen(label), skip_len = strlen(skip);
     while ((p = strstr(p, label)) != NULL) {
-        if (p - response >= 5 && strncmp(p - 5, "NR5G ", 5) == 0) {
+        if ((size_t)(p - response) >= skip_len && strncmp(p - skip_len, skip, skip_len) == 0) {
             p += label_len;
             continue;
         }
         return extract_gstatus_field(p, label);
+    }
+    return NULL;
+}
+
+static const char *extract_gstatus_lte_field(const char *response, const char *label) {
+    return extract_gstatus_field_skip(response, label, "NR5G ");
+}
+
+/* Netgear firmware: TAC and cell ID in decimal, SINR as "RSSNR". */
+static int gstatus_is_ntg(const char *response) {
+    return strstr(response, "RSSNR (") != NULL;
+}
+
+/*
+ * The first secondary-carrier header of a Netgear reply: a line that is only
+ * "SCC<n>:". Everything from there on belongs to an aggregated carrier, not
+ * to the serving cell. NULL if there is none.
+ */
+static const char *gstatus_scc_header(const char *response) {
+    const char *p = response;
+    while ((p = strstr(p, "SCC")) != NULL) {
+        if (p == response || p[-1] == '\n') {
+            const char *q = p + 3;
+            if (*q >= '0' && *q <= '9') {
+                while (*q >= '0' && *q <= '9') q++;
+                if (*q == ':') {
+                    q++;
+                    while (*q == ' ' || *q == '\t') q++;
+                    if (*q == '\r' || *q == '\n' || *q == '\0')
+                        return p;
+                }
+            }
+        }
+        p += 3;
     }
     return NULL;
 }
@@ -182,6 +228,31 @@ static int gstatus_cell_id(const char *response, int is_nr, uint64_t *out) {
 }
 
 /*
+ * Does the reply print a value for any serving-cell field? A module with no
+ * service writes "---" (or "No band") after each label, and a Netgear module
+ * with no camped cell leaves the labels out. A value that is printed but not
+ * usable still counts: there is a cell, and its field is dropped on its own.
+ */
+static int gstatus_has_cell(const char *response) {
+    static const char *const labels[] = { "Cell ID", "TAC", "Rx chan", "band", "RSRP" };
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        const char *p = response;
+        while ((p = strstr(p, labels[i])) != NULL) {
+            p += strlen(labels[i]);
+            p += strcspn(p, ":\r\n");
+            if (*p != ':')
+                continue;
+            p++;
+            p += strspn(p, " \t");
+            size_t len = strcspn(p, " \t\r\n");
+            if (strcspn(p, "0123456789") < len)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/*
  * The RAT of a !GSTATUS reply: "NR" for NR5G, "LTE" for LTE or an EN-DC
  * anchor, NULL for any other mode (GSM, WCDMA, no service, ...). A reply
  * without a "System mode:" line is taken as LTE, as before.
@@ -200,11 +271,15 @@ static const char *gstatus_rat(const char *response) {
 /*
  * Decode a !GSTATUS reply into one serving-cell observation. `follow` is the
  * reply to AT!NRPCI? (NR) or AT!LTEINFO? (LTE), or NULL; it supplies the PCI
- * and, for LTE, the MCC/MNC when !GSTATUS has none. Returns the number of
- * observations written (0 or 1).
+ * and, for LTE, the MCC/MNC when !GSTATUS has none. A reply that names no cell
+ * at all (no service, or a Netgear reply without its PCC block) yields
+ * nothing. Returns the number of observations written (0 or 1).
+ *
+ * parse_gstatus_reply() below cuts a Netgear reply at its first SCC header
+ * and hands the rest to this function.
  */
-static int parse_gstatus_reply(const char *response, const char *follow,
-                               char json_out[][JSON_BUF_MAX], int max_obs) {
+static int parse_gstatus_serving(const char *response, const char *follow,
+                                 char json_out[][JSON_BUF_MAX], int max_obs) {
     if (max_obs < 1) return 0;
 
     const char *rat = gstatus_rat(response);
@@ -223,6 +298,7 @@ static int parse_gstatus_reply(const char *response, const char *follow,
     int h_bandwidth = 0, h_sinr = 0;
     long sinr = 0;
     const char *f;
+    int ntg = !is_nr && gstatus_is_ntg(response);
 
     /* Parse MCC-MNC (format: "001-001") */
     f = is_nr ? extract_gstatus_field(response, "NR5G MCC-MNC:")
@@ -239,16 +315,33 @@ static int parse_gstatus_reply(const char *response, const char *follow,
         }
     }
 
-    /* Cell ID: "... Cell ID:    1A2B9D138 (7025054008)" — use decimal in parens */
-    h_cell_id = gstatus_cell_id(response, is_nr, &cell_id);
+    /* Netgear: the cell ID is a bare decimal, "LTE Cell ID:" or
+     * "Cell ID (cell 1):" (not the "Phy Cell ID (cell 1):" PCI line). */
+    if (ntg) {
+        f = extract_gstatus_field(response, "LTE Cell ID:");
+        if (!f) f = extract_gstatus_field_skip(response, "Cell ID (cell 1):", "Phy ");
+        if (f) h_cell_id = parse_u64(f, 10, &cell_id);
+    } else {
+        /* Cell ID: hex, then the decimal in parens, which is the one read */
+        h_cell_id = gstatus_cell_id(response, is_nr, &cell_id);
+    }
 
-    /* TAC (hex) */
+    /* TAC: hex ("1234 (4660)"); decimal on Netgear */
     f = is_nr ? extract_gstatus_field(response, "NR5G TAC:")
               : extract_gstatus_lte_field(response, "TAC:");
-    if (f) h_tac = parse_hex(f, &tac);
+    if (f && ntg) {
+        long v;
+        if (parse_int(f, &v) && v >= 0) {
+            tac = (unsigned long)v;
+            h_tac = 1;
+        }
+    } else if (f) {
+        h_tac = parse_hex(f, &tac);
+    }
 
     /* Band: "n41" or "B66" */
     f = extract_gstatus_field(response, is_nr ? "NR5G band:" : "LTE band:");
+    if (!f && !is_nr) f = extract_gstatus_field(response, "LTE band (cell 1):");
     if (f) {
         const char *bp = f;
         if (*bp == 'n' || *bp == 'N' || *bp == 'B' || *bp == 'b') bp++;
@@ -261,11 +354,13 @@ static int parse_gstatus_reply(const char *response, const char *follow,
     } else {
         f = extract_gstatus_field(response, "LTE dl bw:");
         if (!f) f = extract_gstatus_field(response, "LTE bw:");
+        if (!f) f = extract_gstatus_field(response, "LTE bw (cell 1):");
     }
     if (f) h_bandwidth = parse_int(f, &bandwidth);
 
     /* Rx channel (EARFCN / NR-ARFCN) */
     f = extract_gstatus_field(response, is_nr ? "NR5G Rx chan:" : "LTE Rx chan:");
+    if (!f && !is_nr) f = extract_gstatus_field(response, "LTE Rx chan (cell 1):");
     if (f) h_earfcn = parse_int(f, &earfcn);
 
     /* RSRP: "NR5G RSRP (dBm):" for NR; "PCC Rx0 RSRP:" on EM919x, else the
@@ -279,16 +374,24 @@ static int parse_gstatus_reply(const char *response, const char *follow,
             h_rsrp = gstatus_parse_num(f, &rsrp);
         else
             h_rsrp = gstatus_lte_branch_rsrp(response, &rsrp);
+        if (!h_rsrp) {
+            f = extract_gstatus_field(response, "RSRP (cell 1) (dBm):");
+            if (f) h_rsrp = gstatus_parse_num(f, &rsrp);
+        }
     }
 
     /* RSRQ — may be fractional (e.g. "-8.0"), truncate to integer */
     f = is_nr ? extract_gstatus_field(response, "NR5G RSRQ (dB):")
               : extract_gstatus_lte_field(response, "RSRQ (dB):");
+    if (!f && !is_nr) f = extract_gstatus_field(response, "RSRQ (cell 1) (dB):");
     if (f) h_rsrq = gstatus_parse_num(f, &rsrq);
 
-    /* SINR — may be fractional (e.g. "0.5"), truncate to integer */
+    /* SINR — may be fractional (e.g. "0.5"), truncate to integer; "RSSNR"
+     * on Netgear */
     f = is_nr ? extract_gstatus_field(response, "NR5G SINR (dB):")
               : extract_gstatus_lte_field(response, "SINR (dB):");
+    if (!f && ntg) f = extract_gstatus_field(response, "RSSNR (dB):");
+    if (!f && ntg) f = extract_gstatus_field(response, "RSSNR (cell 1) (dB):");
     if (f) h_sinr = gstatus_parse_num(f, &sinr);
 
     /* PCI — from AT!NRPCI? (NR) or AT!LTEINFO? serving line (LTE) */
@@ -354,6 +457,16 @@ static int parse_gstatus_reply(const char *response, const char *follow,
         }
     }
 
+    /* Netgear names the serving PCI in the reply itself */
+    if (ntg && !h_pci) {
+        f = extract_gstatus_field(response, "Physical Cell ID:");
+        if (!f) f = extract_gstatus_field(response, "Phy Cell ID (cell 1):");
+        if (f) h_pci = parse_int(f, &pci);
+    }
+
+    if (!h_pci && !gstatus_has_cell(response))
+        return 0;
+
     build_cell_json(json_out[0], JSON_BUF_MAX,
                     rat, NULL,
                     mcc, mnc,
@@ -364,4 +477,27 @@ static int parse_gstatus_reply(const char *response, const char *follow,
                     sinr, h_sinr, 0, 0,
                     "serving", 1, NULL);
     return 1;
+}
+
+/*
+ * Decode a !GSTATUS reply; see parse_gstatus_serving(). A Netgear reply in
+ * carrier aggregation repeats the band, channel and signal labels for each
+ * secondary carrier after an "SCC<n>:" header, so it is cut there first:
+ * otherwise the strongest-branch RSRP could be a secondary carrier's.
+ */
+static int parse_gstatus_reply(const char *response, const char *follow,
+                               char json_out[][JSON_BUF_MAX], int max_obs) {
+    const char *scc = gstatus_scc_header(response);
+    if (scc == NULL)
+        return parse_gstatus_serving(response, follow, json_out, max_obs);
+
+    size_t len = (size_t)(scc - response);
+    char *pcc = malloc(len + 1);
+    if (pcc == NULL)
+        return 0;
+    memcpy(pcc, response, len);
+    pcc[len] = '\0';
+    int n = parse_gstatus_serving(pcc, follow, json_out, max_obs);
+    free(pcc);
+    return n;
 }

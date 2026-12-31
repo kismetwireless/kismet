@@ -301,6 +301,117 @@ static const char *GSTATUS_NO_MODE =
     "PCC RxM RSSI:  -65\t\tRSRP (dBm):  -95\r\n"
     "\r\nOK\r\n";
 
+/* --- Netgear Nighthawk MR1100 (NTG9X50C_12.06.39.00), LTE, three-carrier
+ *     aggregation. The module's layout and signal values; the cell ID, TAC,
+ *     PCIs and channels are synthetic. Netgear firmware prints TAC and cell
+ *     ID in decimal with no hex form, and SINR as "RSSNR (dB):". Each carrier
+ *     gets its own block: the serving cell under "PCC:", the secondary cells
+ *     under "SCC1:", "SCC2:", ..., which repeat the band, channel and signal
+ *     labels. Here SCC2 has the strongest RSRP of the three. --- */
+static const char *GSTATUS_NTG_MR1100_CA =
+    "\r\n!GSTATUS: \r\n"
+    "Current Time:  1854\t\tMode:        ONLINE         \r\n"
+    "System mode:   LTE        \tPS state:    Attached     \r\n"
+    "EMM state:     Registered     \tNormal Service \r\n"
+    "RRC state:     RRC Connected  \r\n"
+    "IMS reg state: No Srv  \t\t\r\n"
+    "\r\n"
+    "PCC:              \r\n"
+    "LTE band:         B66    \r\n"
+    "LTE bw:           20 MHz  \r\n"
+    "LTE Rx chan:      100\r\n"
+    "RSSI (dBm):       -72.4\r\n"
+    "RSRP (dBm):       -105.7\r\n"
+    "RSRQ (dB):        -16.2\r\n"
+    "RSSNR (dB):       -6\r\n"
+    "Tx Power (dBm):   21.0\r\n"
+    "LTE Cell ID:      11259361\r\n"
+    "Physical Cell ID: 1\r\n"
+    "TAC:              4660\r\n"
+    "\r\n"
+    "SCC1:             \r\n"
+    "LTE band:         B2     \r\n"
+    "LTE bw:           10 MHz  \r\n"
+    "LTE Rx chan:      200\r\n"
+    "RSSI (dBm):       -87.6\r\n"
+    "RSRP (dBm):       -111.5\r\n"
+    "RSRQ (dB):        -11.3\r\n"
+    "Physical Cell ID: 2\r\n"
+    "\r\n"
+    "SCC2:             \r\n"
+    "LTE band:         B12    \r\n"
+    "LTE bw:           5 MHz  \r\n"
+    "LTE Rx chan:      300\r\n"
+    "RSSI (dBm):       -70.1\r\n"
+    "RSRP (dBm):       -99.0\r\n"
+    "RSRQ (dB):        -9.8\r\n"
+    "Physical Cell ID: 3\r\n"
+    "\r\n\r\nOK\r\n";
+
+/* --- MR1100, LTE, not camped on a cell (reselecting, or "No Cell"): the
+ *     whole PCC block is left out and the reply ends after the state lines.
+ *     There is no cell to report. --- */
+static const char *GSTATUS_NTG_MR1100_NO_CELL =
+    "\r\n!GSTATUS: \r\n"
+    "Current Time:  453\t\tMode:        ONLINE         \r\n"
+    "System mode:   LTE        \tPS state:    Not attached \r\n"
+    "EMM state:     Deregistered   \tAttach Needed  \r\n"
+    "RRC state:     RRC Idle       \r\n"
+    "IMS reg state: No Srv  \t\t\r\n"
+    "\r\n\r\nOK\r\n";
+
+/* --- Netgear AirCard 791L (NTG9X35C_02.08.59.00), LTE, limited service.
+ *     The module's layout and signal values; the cell ID, TAC, PCI and
+ *     channel are synthetic. Every serving-cell label carries "(cell 1)",
+ *     TAC and cell ID are decimal, SINR is RSSNR, and Tx Power is empty
+ *     while the module isn't transmitting. --- */
+static const char *GSTATUS_NTG_AC791L =
+    "\r\n!GSTATUS: \r\n"
+    "Current Time:  26602\t\tMode:        ONLINE\r\n"
+    "System mode:   LTE        \tPS state:    Not attached\r\n"
+    "EMM state:     Deregistered   \tLimited Service\r\n"
+    "RRC state:     RRC Idle\r\n"
+    "IMS reg state: No Srv  \t\tIMS mode:    Normal\r\n"
+    "LTE band (cell 1):      B4\r\n"
+    "LTE bw (cell 1):      20 MHz\r\n"
+    "LTE Rx chan (cell 1):   100\r\n"
+    "LTE Tx chan (cell 1): 4294967295\r\n"
+    "RSSI (cell 1) (dBm):    -69.3\r\n"
+    "RSRP (cell 1) (dBm):    -99.4\r\n"
+    "RSRQ (cell 1) (dB):     -10.0\r\n"
+    "RSSNR (cell 1) (dB):     3\r\n"
+    "Tx Power (dBm):\r\n"
+    "Cell ID (cell 1):     11259361\r\n"
+    "Phy Cell ID (cell 1):     1\r\n"
+    "TAC:         4660\r\n"
+    "\r\nOK\r\n";
+
+/* --- The 791L layout with a cell ID (2^28) and a PCI (504) that LTE can't
+ *     have. --- */
+static const char *GSTATUS_NTG_OVER =
+    "\r\n!GSTATUS: \r\n"
+    "System mode:   LTE        \tPS state:    Not attached\r\n"
+    "LTE Rx chan (cell 1):   100\r\n"
+    "RSRP (cell 1) (dBm):    -99.4\r\n"
+    "RSSNR (cell 1) (dB):     3\r\n"
+    "Cell ID (cell 1):     268435456\r\n"
+    "Phy Cell ID (cell 1):     504\r\n"
+    "TAC:         4660\r\n"
+    "\r\nOK\r\n";
+
+/* --- A Sierra module with no service: every field is there, none has a
+ *     value. --- */
+static const char *GSTATUS_NO_VALUES =
+    "\r\n!GSTATUS: \r\n"
+    "Current Time:  453\t\tTemperature: 36\r\n"
+    "System mode:   LTE        \tPS state:    Not attached\r\n"
+    "LTE band:      ---    \t\tLTE bw:      ---\r\n"
+    "LTE Rx chan:   ---\t\tLTE Tx chan: ---\r\n"
+    "PCC Rx0 RSRP:  ---\t\tPCC Rx1 RSRP: ---\r\n"
+    "RSRQ (dB):     ---\t\tTAC:         ---\r\n"
+    "SINR (dB):     0\t\tCell ID:     --- (---)\r\n"
+    "\r\nOK\r\n";
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
@@ -475,6 +586,57 @@ int main(void) {
         check_lacks(obs[0], "\"pci\"", "LTE pci 504: no pci");
         check_has(obs[0], "\"mcc\":\"001\"", "rest of the LTE serving line still decoded");
     }
+
+    printf("\n[10] Netgear MR1100, carrier aggregation: the PCC block only, decimal ids\n");
+    n = parse_gstatus_reply(GSTATUS_NTG_MR1100_CA, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "rat LTE");
+        check_has(obs[0], "\"band\":66", "band of the PCC");
+        check_has(obs[0], "\"bandwidth\":20", "bandwidth of the PCC");
+        check_has(obs[0], "\"earfcn\":100", "earfcn of the PCC");
+        check_has(obs[0], "\"rsrp\":-105", "rsrp of the PCC");
+        check_lacks(obs[0], "\"rsrp\":-99", "not the stronger SCC2 rsrp");
+        check_has(obs[0], "\"rsrq\":-16", "rsrq of the PCC");
+        check_has(obs[0], "\"sinr\":-6", "sinr from RSSNR");
+        check_has(obs[0], "\"tac\":4660", "tac, decimal");
+        check_has(obs[0], "\"cell_id\":11259361", "cell id, decimal");
+        check_has(obs[0], "\"pci\":1", "pci of the PCC from !GSTATUS");
+    }
+
+    printf("\n[11] Netgear MR1100, no PCC block: no cell\n");
+    check(parse_gstatus_reply(GSTATUS_NTG_MR1100_NO_CELL, NULL, obs, MAX_OBS) == 0,
+          "no PCC block -> none");
+
+    printf("\n[12] Netgear AC791L, \"(cell 1)\" labels, decimal ids\n");
+    n = parse_gstatus_reply(GSTATUS_NTG_AC791L, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_has(obs[0], "\"rat\":\"LTE\"", "rat LTE");
+        check_has(obs[0], "\"band\":4", "band");
+        check_has(obs[0], "\"bandwidth\":20", "bandwidth");
+        check_has(obs[0], "\"earfcn\":100", "earfcn");
+        check_has(obs[0], "\"rsrp\":-99", "rsrp");
+        check_has(obs[0], "\"rsrq\":-10", "rsrq");
+        check_has(obs[0], "\"sinr\":3", "sinr from RSSNR");
+        check_has(obs[0], "\"tac\":4660", "tac, decimal");
+        check_has(obs[0], "\"cell_id\":11259361", "cell id, decimal");
+        check_has(obs[0], "\"pci\":1", "pci from Phy Cell ID");
+    }
+
+    printf("\n[13] Netgear, ids out of range are dropped, the rest is kept\n");
+    n = parse_gstatus_reply(GSTATUS_NTG_OVER, NULL, obs, MAX_OBS);
+    check(n == 1, "one observation parsed");
+    if (n == 1) {
+        check_lacks(obs[0], "\"cell_id\"", "LTE decimal 2^28: no cell id");
+        check_lacks(obs[0], "\"pci\"", "LTE pci 504: no pci");
+        check_has(obs[0], "\"tac\":4660", "tac still read");
+        check_has(obs[0], "\"earfcn\":100", "earfcn still read");
+    }
+
+    printf("\n[14] no service, \"---\" in every field: no cell\n");
+    check(parse_gstatus_reply(GSTATUS_NO_VALUES, NULL, obs, MAX_OBS) == 0,
+          "no value in any cell field -> none");
 
     printf("\n%s (%d failures)\n", g_fails ? "FAILED" : "PASSED", g_fails);
     return g_fails ? 1 : 0;
