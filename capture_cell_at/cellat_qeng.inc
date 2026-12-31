@@ -812,13 +812,13 @@ static void inject_prov_x(char *json, size_t json_sz, const char *imei,
 
 /*
  * Whether an LTE or NR row names a cell. A modem that has lost its cell fills
- * the columns with -1, 65535 and all-ones, and an all-ones NR cell id is still
- * in range, so a cell id counts only beside a usable PCI or channel.
+ * the columns with -1, 65535 and all-ones, so a cell id counts only beside a
+ * usable PCI or channel, and an all-ones one, still in range, not even then.
  */
 static int qeng_have_cell(const char *rat, uint64_t cell_id, int h_cell_id,
                           long pci, int h_pci, int h_earfcn) {
     int pci_ok = h_pci && cell_pci_ok(rat, pci);
-    int cid_ok = h_cell_id && cell_id > 0 && cell_id <= cell_id_max(rat);
+    int cid_ok = h_cell_id && cell_id > 0 && cell_id < cell_id_max(rat);
     return cid_ok ? (pci_ok || h_earfcn) : (pci_ok && h_earfcn);
 }
 
@@ -975,7 +975,9 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
                  * above); 0 is a real CQI, and 0..15 is the whole range. */
                 if (n == 18 && state && strcmp(state, "CONNECT") == 0)
                     h_cqi = parse_int(f[15], &cqi) && cqi >= 0 && cqi <= 15;
-                have_cell = qeng_have_cell(rat, cell_id, h_cell_id, pci, h_pci, h_earfcn);
+                /* All zeros is an empty row, not PCI 0 at 0 dBm */
+                have_cell = qeng_have_cell(rat, cell_id, h_cell_id, pci, h_pci, h_earfcn) &&
+                            !(cell_id == 0 && pci == 0 && h_rsrp && rsrp == 0);
             } else if (strcmp(rat, "NR") == 0) {
                 /* "NR5G-SA","FDD/TDD",MCC,MNC,cellID,PCID,TAC,ARFCN,band,
                  *   NR_DL_BW,RSRP,RSRQ,SINR,scs,srxlev */
@@ -985,7 +987,8 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
                 if (n > 4)  h_cell_id = parse_u64(f[4], 16, &cell_id);
                 if (n > 5)  h_pci = parse_int(f[5], &pci);
                 if (n > 6)  h_tac = parse_hex(f[6], &tac);
-                if (n > 7)  h_earfcn = parse_int(f[7], &earfcn) && earfcn > 0;
+                /* 3279165 is the highest NR-ARFCN (TS 38.104 5.4.2.1) */
+                if (n > 7)  h_earfcn = parse_int(f[7], &earfcn) && earfcn > 0 && earfcn <= 3279165;
                 if (n > 8)  h_band = parse_int(f[8], &band);
                 /* NR_DL_BW is an ENUM index, and the manuals define
                  * it ONLY in RRC-connected state -- an idle reading is not a
@@ -1005,7 +1008,8 @@ static int parse_qeng_serving(const char *response, char json_out[][JSON_BUF_MAX
                  * the identity is reported. */
                 if (n > 1) mcc = plmn_field(f[1]);
                 if (n > 2) mnc = plmn_field(f[2]);
-                if (n > 3) h_tac = parse_hex(f[3], &tac);
+                /* TS 23.003 reserves LAC 0000 and FFFE */
+                if (n > 3) h_tac = parse_hex(f[3], &tac) && tac > 0 && tac < 0xFFFE;
                 if (n > 4) h_cell_id = parse_u64(f[4], 16, &cell_id);
                 have_cell = mcc && mnc && h_cell_id && cell_id > 0 &&
                             cell_id < cell_id_max(rat);
@@ -1195,6 +1199,8 @@ static int parse_qeng_neighbor(const char *response, char json_out[][JSON_BUF_MA
                     rsrq = rsrp;
                     rsrp = v;
                 }
+                /* All zeros is an empty row, not PCI 0 at 0 dBm */
+                const int empty = pci == 0 && h_rsrp && rsrp == 0;
                 if (strcmp(header, "neighbourcell") == 0) {
                     /* -44 dBm is the top of the RSRP range (TS 36.133) */
                     if (!h_rsrp || rsrp > -44)
@@ -1203,9 +1209,7 @@ static int parse_qeng_neighbor(const char *response, char json_out[][JSON_BUF_MA
                     h_rssi = parse_int(fields[6], &rssi);
                 }
 
-                /* All zeros is an empty row, not PCI 0 at 0 dBm */
-                if (!h_pci || !cell_pci_ok(rat, pci) || !h_earfcn ||
-                    (pci == 0 && h_rsrp && rsrp == 0)) {
+                if (!h_pci || !cell_pci_ok(rat, pci) || !h_earfcn || empty) {
                     if (drops) drops->no_cell++;
                     line = strtok_r(NULL, "\n", &saveptr);
                     continue;

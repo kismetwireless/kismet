@@ -494,6 +494,15 @@ static void test_wigle_cell_row() {
     CHECK(wigle_cell_row(c).find("11259361,,LTE;00101,") != std::string::npos);
     c.operator_name = "=1";
     CHECK(wigle_cell_row(c).find(",\\0751,") != std::string::npos);
+
+    /* ARFCN 0 is a real channel, so either value is enough */
+    CHECK(wigle_cell_measured(c));
+    c.arfcn = 0;
+    CHECK(wigle_cell_measured(c));
+    c.rssi = 0;
+    CHECK(!wigle_cell_measured(c));
+    c.arfcn = 100;
+    CHECK(wigle_cell_measured(c));
 }
 
 static void test_fold_signal() {

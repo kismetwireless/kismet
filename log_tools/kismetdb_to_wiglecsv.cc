@@ -1331,6 +1331,11 @@ int main(int argc, char *argv[]) {
                 out.lon = lon;
                 out.alt = alt;
 
+                if (!cell_decisions::wigle_cell_measured(out)) {
+                    n_cell_skipped_fields++;
+                    continue;
+                }
+
                 fmt::print(ofile, "{}\n", cell_decisions::wigle_cell_row(out));
 
                 n_cell_saved++;

@@ -184,6 +184,9 @@ static const char *NEIGHBOUR_FROM_GSM =
 static const char *NEIGHBOUR_ZEROS =
     "+QENG: \"neighbourcell inter\",\"LTE\",100,0,0,0,0,0,0,0,0,0\n"
     "+QENG: \"neighbourcell inter\",\"LTE\",100,0,-14,-101,-75,-,20,6,2,0\nOK\n";
+static const char *NEIGHBOUR_SHORT_ZEROS =
+    "+QENG: \"neighbourcell\",\"LTE\",0,0,0,0\n"
+    "+QENG: \"neighbourcell\",\"LTE\",100,0,-10,-1\nOK\n";
 static const char *NEIGHBOUR_EMTC =
     "+QENG: \"neighbourcell intra\",\"eMTC\",100,3,-16,-101,-71,-20,22,6,2,0,46\nOK\n";
 
@@ -266,6 +269,21 @@ static const char *SERVING_NR_LOST =
 static const char *SERVING_LTE_LOST =
     "+QENG: \"servingcell\",\"LIMSRV\",\"LTE\",\"FDD\",001,01,FFFFFFFF,9,-1,"
     "1,5,5,FFFF,-96,-11,-56,14,-,-,29\nOK\n";
+static const char *SERVING_NR_LOST_ONES =
+    "+QENG: \"servingcell\",\"LIMSRV\",\"NR5G-SA\",\"TDD\",001,01,FFFFFFFFF,65535,"
+    "0,4294967295,78,0,-88,-11,15,1,-\nOK\n";
+static const char *SERVING_NR_BAD_CHANNEL =
+    "+QENG: \"servingcell\",\"LIMSRV\",\"NR5G-SA\",\"TDD\",001,01,ABCDE1,65535,"
+    "0,4294967295,78,0,-88,-11,15,1,-\nOK\n";
+static const char *SERVING_LTE_LOST_ONES =
+    "+QENG: \"servingcell\",\"LIMSRV\",\"LTE\",\"FDD\",001,01,FFFFFFF,65535,65535,"
+    "1,5,5,FFFF,-96,-11,-56,14,-,-,29\nOK\n";
+static const char *SERVING_LTE_ZEROS =
+    "+QENG: \"servingcell\",\"SEARCH\",\"LTE\",\"FDD\",0,0,0,0,0,"
+    "0,0,0,0,0,0,0,0,0,0,0\nOK\n";
+static const char *SERVING_LTE_PCI0 =
+    "+QENG: \"servingcell\",\"LIMSRV\",\"LTE\",\"FDD\",-,-,-,0,0,"
+    "1,5,5,-,-96,-11,-56,14,-,-,29\nOK\n";
 static const char *SERVING_NSA_LOST =
     "+QENG: \"NR5G-NSA\",001,01,5,-32768,-3276,-32768,0,78,12,1\nOK\n";
 static const char *SERVING_NSA_NO_LEVEL =
@@ -833,6 +851,10 @@ int main(void) {
     check(n == 0, "GSM cell id FFFF is unknown: no row");
     n = parse_qeng_serving(QENG_GSM("1234", "0"), obs, MAX_OBS);
     check(n == 0, "GSM cell id 0 is no cell: no row");
+    n = parse_qeng_serving(QENG_GSM("FFFE", "DE1"), obs, MAX_OBS);
+    check(n == 1 && !strstr(obs[0], "\"tac\""), "location area FFFE is reserved: left out");
+    n = parse_qeng_serving(QENG_GSM("0", "DE1"), obs, MAX_OBS);
+    check(n == 1 && !strstr(obs[0], "\"tac\""), "location area 0 is reserved: left out");
     n = parse_qeng_serving(SERVING_WCDMA, obs, MAX_OBS);
     check(n == 1, "WCDMA serving row parsed");
     if (n == 1) {
@@ -861,6 +883,17 @@ int main(void) {
     check(n == 0, "all-ones NR cell id, no pci, no channel: no row");
     n = parse_qeng_serving(SERVING_LTE_LOST, obs, MAX_OBS);
     check(n == 0, "LTE pci without a cell id or a channel: no row");
+    n = parse_qeng_serving(SERVING_NR_LOST_ONES, obs, MAX_OBS);
+    check(n == 0, "all-ones NR cell id and channel: no row");
+    n = parse_qeng_serving(SERVING_NR_BAD_CHANNEL, obs, MAX_OBS);
+    check(n == 0, "NR cell id beside no pci and an impossible channel: no row");
+    n = parse_qeng_serving(SERVING_LTE_LOST_ONES, obs, MAX_OBS);
+    check(n == 0, "all-ones LTE cell id, pci and channel 65535: no row");
+    n = parse_qeng_serving(SERVING_LTE_ZEROS, obs, MAX_OBS);
+    check(n == 0, "all-zero LTE row: no row");
+    n = parse_qeng_serving(SERVING_LTE_PCI0, obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":0") && json_has(obs[0], "\"earfcn\":0"),
+          "a real PCI 0 on EARFCN 0 is kept");
     n = parse_qeng_serving(SERVING_NSA_LOST, obs, MAX_OBS);
     check(n == 0, "NSA pci without a channel: no row");
     n = parse_qeng_serving(SERVING_NSA_NO_LEVEL, obs, MAX_OBS);
@@ -1019,6 +1052,9 @@ int main(void) {
         n = parse_qeng_neighbor(NEIGHBOUR_ZEROS, nobs, MAX_OBS, NULL);
         check(n == 1 && json_has(nobs[0], "\"pci\":0") && json_has(nobs[0], "\"rsrp\":-101"),
               "an all-zero row is dropped, a real PCI 0 is kept");
+        n = parse_qeng_neighbor(NEIGHBOUR_SHORT_ZEROS, nobs, MAX_OBS, NULL);
+        check(n == 1 && json_has(nobs[0], "\"pci\":0") && json_has(nobs[0], "\"earfcn\":100"),
+              "short row: all zeros is dropped, a real PCI 0 is kept");
         n = parse_qeng_neighbor(NEIGHBOUR_EMTC, nobs, MAX_OBS, NULL);
         check(n == 1 && json_has(nobs[0], "\"rat\":\"LTE\"") && json_has(nobs[0], "\"pci\":3"),
               "an eMTC neighbour is an LTE neighbour");

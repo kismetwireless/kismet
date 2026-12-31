@@ -196,6 +196,10 @@ struct wigle_cell {
     double lat = 0, lon = 0, alt = 0;
 };
 
+/* False for a cell with neither a channel nor a signal, such as a GSM or WCDMA
+ * serving cell a modem only names: its row would claim ARFCN 0 at 0 dBm. */
+bool wigle_cell_measured(const wigle_cell& c);
+
 /* The WiGLE v1.6 CSV row of a cell, without the line end. The wiglecsv log and
  * kismetdb_to_wiglecsv both write this one, so a cell looks the same in either:
  * AuthMode is RAT;MCCMNC with the MNC as broadcast (WiGLE's importer keys on
