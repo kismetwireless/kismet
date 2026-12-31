@@ -298,3 +298,54 @@ int qmi_obs_build(const qmi_sysinfo_t *si, const qmi_cellloc_t *cl,
     st->neighbours = n - st->serving;
     return n;
 }
+
+static int unsupported(int error) {
+    return error == QMI_ERR_INVALID_QMI_CMD || error == QMI_ERR_NOT_SUPPORTED;
+}
+
+static void request_result(int replied, int error, char *out, size_t outsz) {
+    if (!replied)
+        snprintf(out, outsz, "no reply");
+    else if (error == 0)
+        snprintf(out, outsz, "answered");
+    else
+        snprintf(out, outsz, "error %d", error);
+}
+
+/* System info named a cell on this camp, but no network for it */
+static int named_no_plmn(int status, const qmi_sysinfo_rat_t *r, int have_id) {
+    return status_camped(status) && r->have && have_id && r->mcc[0] == '\0';
+}
+
+void qmi_obs_why_empty(const qmi_sysinfo_t *si, const qmi_cellloc_t *cl,
+                       char *out, size_t outsz) {
+    const int si_ok = si != NULL && si->error == 0;
+    const int cl_ok = cl != NULL && cl->error == 0;
+    char a[32], b[32];
+
+    request_result(si != NULL, si != NULL ? si->error : 0, a, sizeof(a));
+    request_result(cl != NULL, cl != NULL ? cl->error : 0, b, sizeof(b));
+
+    if (si != NULL && cl != NULL && unsupported(si->error) && unsupported(cl->error)) {
+        snprintf(out, outsz, "this modem's firmware has neither QMI request this source "
+                 "reads cells from (NAS Get System Info: %s, Get Cell Location Info: "
+                 "%s); use an AT or DIAG source", a, b);
+    } else if (!si_ok && !cl_ok) {
+        snprintf(out, outsz, "no cells: neither QMI request this source reads cells "
+                 "from succeeded (NAS Get System Info: %s, Get Cell Location Info: %s)",
+                 a, b);
+    } else if (cl_ok && (cl->have_lte || cl->have_nr)) {
+        snprintf(out, outsz, "no cells: the modem reports a cell, but with neither a "
+                 "network and cell id nor a PCI and a confirmed channel number, so it is "
+                 "left out");
+    } else if (si_ok && (named_no_plmn(si->lte_status, &si->lte, si->lte.have_cell_id) ||
+                         named_no_plmn(si->nr_status, &si->nr, si->have_nr_cell_id))) {
+        snprintf(out, outsz, "no cells: the modem names a cell but not its network, so "
+                 "it is left out; a modem with no SIM does this (NAS Get System Info: "
+                 "%s, Get Cell Location Info: %s)", a, b);
+    } else {
+        snprintf(out, outsz, "no cells: the modem %snames no LTE or NR cell with a "
+                 "usable cell id (NAS Get System Info: %s, Get Cell Location Info: %s)",
+                 si_ok ? "is camped, but " : "", a, b);
+    }
+}

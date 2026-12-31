@@ -110,7 +110,7 @@ diag_probeclose_how_t diag_probe_close_with(const diag_probeclose_ops_t *ops,
  *     second open() while a first fd with 4 unsent bytes is closing   30,107 ms
  *     the same open with nothing unsent (control, before and after)       1 ms
  *
- * and in Kismet it shows up as `cellat AT rescan slow ports: ttyUSB18:29828ms`,
+ * and in Kismet it shows up as `cellat AT scan slow ports: ttyUSB18:29828ms`,
  * which costs a cellat source Kismet's whole 30 s command deadline.
  *
  * diag_probe_open() runs the open() on a worker thread and waits at most

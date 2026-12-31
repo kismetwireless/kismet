@@ -77,6 +77,8 @@
 #define CELLQMI_TIMEOUT_MS 3000
 /* A modem that misses this many polls in a row has stopped answering */
 #define CELLQMI_MISSED_MAX 3
+/* Polls in a row with neither a cell nor "no service" before saying why */
+#define CELLQMI_EMPTY_POLLS 3
 /* Covers the client id release on close, and an MBIM close after it */
 #define CELLQMI_CLOSE_GRACE_MS 3000
 #define CELLQMI_LIST_MAX 32
@@ -685,18 +687,18 @@ static int poll_mbim(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nro
     r = mbim_read(local, mbim_uuid_basic_connect, MBIM_CID_REGISTER_STATE, NULL, 0,
                   buf[0], QMI_MSG_MAX, &len[0], err, errsz);
     got[0] = r == 1;
-    if (r >= 0 && c.have_base_stations) {
+    if (r >= 0 && c.have_base_stations && !stopping(local->caph)) {
         const size_t rl = mbim_base_stations_req(req, sizeof(req), CELLQMI_MBIM_CELLS_MAX);
         r = mbim_read(local, mbim_uuid_ms_basic_connect_ext, MBIM_CID_BASE_STATIONS,
                       req, rl, buf[1], QMI_MSG_MAX, &len[1], err, errsz);
         got[1] = r == 1;
     }
-    if (r >= 0 && c.have_atds_location) {
+    if (r >= 0 && c.have_atds_location && !stopping(local->caph)) {
         r = mbim_read(local, mbim_uuid_atds, MBIM_CID_ATDS_LOCATION, NULL, 0, buf[2],
                       QMI_MSG_MAX, &len[2], err, errsz);
         got[2] = r == 1;
     }
-    if (r >= 0 && c.have_atds_signal) {
+    if (r >= 0 && c.have_atds_signal && !stopping(local->caph)) {
         r = mbim_read(local, mbim_uuid_atds, MBIM_CID_ATDS_SIGNAL, NULL, 0, buf[3],
                       QMI_MSG_MAX, &len[3], err, errsz);
         got[3] = r == 1;
@@ -717,11 +719,15 @@ static int poll_mbim(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nro
     *nrows = mbim_obs_build(have_reg ? &reg : NULL, have_bs ? &bs : NULL,
                             have_loc ? &loc : NULL, have_sig ? &sig : NULL,
                             (double) tv.tv_sec + tv.tv_usec / 1e6, rows, MBIM_OBS_MAX, st);
+    if (*nrows == 0)
+        mbim_obs_why_empty(have_bs ? &bs : NULL, have_loc ? &loc : NULL, err, errsz);
     return 1;
 }
 
 /* One poll: 1 polled (possibly with no cell), 0 the modem missed it,
- * -1 the transport failed (`err`) */
+ * -1 the transport failed (`err`).  A poll that wrote no row says why in `err`.
+ * Once the source is stopping it sends no further request: main() may be
+ * waiting for the session. */
 static int poll_once(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nrows,
                      qmi_obs_stats_t *st, char *err, size_t errsz) {
     static const uint16_t msgs[3] = {
@@ -746,7 +752,7 @@ static int poll_once(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nro
         snprintf(err, errsz, "session closed");
         return -1;
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3 && (i == 0 || !stopping(local->caph)); i++) {
         const int r = qmi_session_nas(&local->session, msgs[i], buf[i], QMI_MSG_MAX,
                                       &m[i], CELLQMI_TIMEOUT_MS, err, errsz);
         if (r < 0) {
@@ -768,6 +774,8 @@ static int poll_once(local_qmi_t *local, char rows[][QMI_OBS_JSON_MAX], int *nro
     *nrows = qmi_obs_build(have_si ? &si : NULL, have_cl ? &cl : NULL,
                            have_sig ? &sig : NULL,
                            (double) tv.tv_sec + tv.tv_usec / 1e6, rows, QMI_OBS_MAX, st);
+    if (*nrows == 0)
+        qmi_obs_why_empty(have_si ? &si : NULL, have_cl ? &cl : NULL, err, errsz);
     return 1;
 }
 
@@ -791,7 +799,13 @@ void capture_thread(kis_capture_handler_t *caph) {
     local_qmi_t *local = (local_qmi_t *) caph->userdata;
     static char rows[QMI_OBS_MAX][QMI_OBS_JSON_MAX];
     char err[STATUS_MAX], text[STATUS_MAX + 128];
-    int missed = 0;
+    int missed = 0, empty = 0;
+
+    /* The server going away cancels this thread wherever it is: holding the
+     * session's lock, which main() then waits for without end, or in an open,
+     * whose client id nothing would release.  So it takes no cancel, and ends
+     * once the source is stopping; every wait for the modem has a timeout. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
 
     /* A close or shutdown during the open cancels it (open_stop) */
     if (!session_connect(local, err, sizeof(err))) {
@@ -835,6 +849,15 @@ void capture_thread(kis_capture_handler_t *caph) {
                     cf_send_message(caph, text, MSGFLAG_INFO);
                 }
                 local->no_service = st.no_service;
+            }
+
+            /* Neither a cell nor "no service": say why, once until a poll
+             * finds either, or the source looks healthy and stays empty */
+            if (nrows > 0 || st.no_service) {
+                empty = 0;
+            } else if (empty < CELLQMI_EMPTY_POLLS && ++empty == CELLQMI_EMPTY_POLLS) {
+                snprintf(text, sizeof(text), "%s: %s", local->device, err);
+                cf_send_message(caph, text, MSGFLAG_INFO);
             }
 
             for (int i = 0; i < nrows; i++) {
@@ -906,7 +929,9 @@ int main(int argc, char *argv[]) {
     cf_handler_loop(caph);
 
     /* The loop can end (the server gone) with the capture thread still
-     * holding the session */
+     * holding the session.  Stopping first: the thread then lets go of it
+     * after the request it is in, and takes it for no other poll. */
+    cf_handler_spindown(caph);
     close_session(&local);
 
     cf_handler_shutdown(caph);

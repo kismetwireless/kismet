@@ -65,8 +65,9 @@ Rules that follow from sharing a modem:
 - The source never sends QMI CTL Sync. Through a proxy it would reset every
   other client's client IDs.
 - It releases its NAS client ID when it closes, and on SIGTERM, SIGINT and
-  SIGHUP. Neither the modem nor the proxies reclaim a dead client's IDs, and
-  each service has only a few.
+  SIGHUP. Losing the server closes it too, once the request under way is
+  answered or times out (3 s). Neither the modem nor the proxies reclaim a dead
+  client's IDs, and each service has only a few.
 - No handler runs on SIGKILL, so a direct open also records its client ID in
   `~/.kismet/cellqmi-<node>.cid`, written at the caller's own ids under a
   suid install. The next direct open of the same node releases a recorded ID
@@ -164,6 +165,10 @@ Rules:
 - System info's service status decides whether there is service. With none or
   power-save on every RAT there is no cell to report, and the source says so
   once. Out of coverage reads as power-save.
+- When three polls in a row give neither a cell nor "no service", the source says
+  why once. Old firmware (NAS 1.2, MDM9600) has none of the three requests and
+  answers error 71 to each: this source cannot read a cell from it, registered
+  or not.
 - Cell location also answers "no network found" when the network refused the
   modem's registration (no SIM, a forbidden PLMN), while system info still names
   the cell the modem camps on. That cell is real and is reported.
@@ -172,4 +177,6 @@ Rules:
 
 `./configure --enable-cell-selftest` builds `test_cellqmi`: the framing, the NAS
 decoders, the observation records and the open order, on synthetic frames, with
-no modem and no server. It exits non-zero on a failure.
+no modem and no server. `test_cellqmi_server` runs the whole helper against a
+fake modem and ends its server during the open and during a poll: the helper has
+to end too, with its client ID released. Each exits non-zero on a failure.

@@ -106,6 +106,9 @@ typedef struct usbport_bridge {
     char spec[CELL_USBPORT_SPEC_MAX];
     int bus, addr, ifnum;
     int closing;
+    /* QMI: the modem's data is whole frames, and a reader behind loses whole
+     * frames, never part of one, so the stream stays split on frame lengths */
+    int whole;
 
     int bfd;
     int wake[2];
@@ -146,6 +149,18 @@ cell_usb_mode_t cell_usbport_mode(void) {
     return m;
 }
 
+/* g_lock held; aux is the scan's cell_usbport_want_t */
+static int probe_cb(uint8_t bus, uint8_t addr, void *aux) {
+    cell_usbport_want_t want = *(cell_usbport_want_t *)aux;
+    char dev[CELL_USBPORT_SPEC_MAX];
+
+    if (want == NULL || g_mode == CELL_USB_OFF)
+        return 0;
+
+    snprintf(dev, sizeof(dev), "usb:%u-%u", bus, addr);
+    return want(dev);
+}
+
 static void enum_cb(const usbserial_portinfo_t *pi, void *aux) {
     cell_usbport_info_t *c;
     (void)aux;
@@ -164,12 +179,15 @@ static void enum_cb(const usbserial_portinfo_t *pi, void *aux) {
     c->sub = pi->sub;
     c->prot = pi->prot;
     c->driver = pi->driver;
+    c->busy = pi->busy;
+    c->late = pi->late;
+    c->maybe_diag = pi->maybe_diag;
 }
 
 /* g_lock held */
-static void enumerate_locked(void) {
+static void enumerate_locked(cell_usbport_want_t want) {
     g_ncache = 0;
-    if (usbserial_enum(enum_cb, NULL) < 0)
+    if (usbserial_enum(probe_cb, enum_cb, &want) < 0)
         g_ncache = 0;
     g_cached = 1;
 }
@@ -183,7 +201,7 @@ static int admitted_locked(const cell_usbport_info_t *c) {
     return c->driver == 0;
 }
 
-int cell_usbport_scan(cell_usbport_info_t *out, int max) {
+int cell_usbport_scan(cell_usbport_info_t *out, int max, cell_usbport_want_t want) {
     int n = 0;
 
     pthread_mutex_lock(&g_lock);
@@ -191,7 +209,7 @@ int cell_usbport_scan(cell_usbport_info_t *out, int max) {
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
-    enumerate_locked();
+    enumerate_locked(want);
     for (int i = 0; i < g_ncache && n < max; i++) {
         if (admitted_locked(&g_cache[i]))
             out[n++] = g_cache[i];
@@ -207,7 +225,7 @@ int cell_usbport_info(const char *spec, cell_usbport_info_t *out) {
     pthread_mutex_lock(&g_lock);
     for (int pass = 0; pass < 2 && !found; pass++) {
         if (pass == 1 || !g_cached)
-            enumerate_locked();
+            enumerate_locked(NULL);
         for (int i = 0; i < g_ncache; i++) {
             if (strcmp(g_cache[i].spec, spec) == 0) {
                 if (out)
@@ -222,12 +240,28 @@ int cell_usbport_info(const char *spec, cell_usbport_info_t *out) {
     return found;
 }
 
+/* g_lock held; the modem cell_usbport_siblings() is asked about */
+static const char *g_sibling_dev;
+
+static int want_sibling(const char *dev) {
+    return strcmp(dev, g_sibling_dev) == 0;
+}
+
 int cell_usbport_siblings(const char *dev, cell_usbport_info_t *out, int max) {
     int n = 0;
+    int settled;
 
     pthread_mutex_lock(&g_lock);
-    if (!g_cached)
-        enumerate_locked();
+    settled = g_cached;
+    for (int i = 0; i < g_ncache; i++) {
+        if (g_cache[i].role[0] == '\0' && g_cache[i].driver != 1 &&
+            strcmp(g_cache[i].dev, dev) == 0)
+            settled = 0;
+    }
+    if (!settled) {
+        g_sibling_dev = dev;
+        enumerate_locked(want_sibling);
+    }
     for (int i = 0; i < g_ncache && n < max; i++) {
         if (strcmp(g_cache[i].dev, dev) == 0)
             out[n++] = g_cache[i];
@@ -235,6 +269,51 @@ int cell_usbport_siblings(const char *dev, cell_usbport_info_t *out, int max) {
     pthread_mutex_unlock(&g_lock);
 
     return n;
+}
+
+/* Whether a role is of the kind wanted; `role` is never "" on an open port */
+static int role_fits(const char *role, cell_usbport_kind_t kind) {
+    if (kind == CELL_USBPORT_DIAG)
+        return strcmp(role, "diag") == 0;
+    if (kind == CELL_USBPORT_AT)
+        return strcmp(role, "at") == 0 || strcmp(role, "modem") == 0;
+    return 1;
+}
+
+int cell_usbport_may_be_at(const cell_usbport_info_t *p) {
+    return role_fits(p->role, CELL_USBPORT_AT) ||
+           (p->role[0] == '\0' && (p->busy || p->late));
+}
+
+int cell_usbport_pick_diag(const cell_usbport_info_t *sib, int n) {
+    for (int i = 0; i < n; i++) {
+        if (strcmp(sib[i].role, "diag") == 0)
+            return i;
+    }
+
+    for (int i = 0; i < n; i++) {
+        if (sib[i].maybe_diag && (sib[i].busy || sib[i].late))
+            return i;
+    }
+
+    return -1;
+}
+
+const char *cell_usbport_strerror(int err, cell_usbport_kind_t kind) {
+    switch (err) {
+        case EBUSY:
+            return cell_usbport_mode() == CELL_USB_FORCE ?
+                "a host driver has this interface" :
+                "a host driver has this interface (usb=force takes it from the driver)";
+        case ENOTSUP:
+            return "a host driver has this interface, and it must be unbound first: "
+                "what the port is can only be found without it";
+        case EPROTOTYPE:
+            return kind == CELL_USBPORT_DIAG ? "this interface is not a DIAG port" :
+                "this interface is not an AT port";
+        default:
+            return strerror(err);
+    }
 }
 
 static uint64_t mono_ms(void) {
@@ -260,6 +339,12 @@ static void bridge_rx(usbserial_port_t *port, const uint8_t *data, size_t len,
     pthread_mutex_lock(&b->lock);
     space = USBPORT_RING - b->len;
     if (len > space) {
+        if (b->whole) {
+            b->dropped += len;
+            pthread_mutex_unlock(&b->lock);
+            bridge_wake(b);
+            return;
+        }
         b->dropped += len - space;
         len = space;
     }
@@ -478,7 +563,7 @@ static void set_cloexec(int fd) {
         fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
-int cell_usbport_open(const char *spec) {
+int cell_usbport_open(const char *spec, cell_usbport_kind_t kind) {
     int bus, addr, ifnum;
     int sv[2] = { -1, -1 };
     usbport_bridge_t *b, *held;
@@ -559,6 +644,17 @@ int cell_usbport_open(const char *spec) {
         e = ENODEV;
         goto fail;
     }
+    b->whole = strcmp(usbserial_port_role(b->port), "qmi") == 0;
+
+    /* The scan may have listed it before its role was known, and opening it has
+     * found that out; the bridge writes nothing until it's started */
+    if (!role_fits(usbserial_port_role(b->port), kind)) {
+        snprintf(err, sizeof(err), "this is the modem's %s port, not %s",
+                 usbserial_port_role(b->port),
+                 kind == CELL_USBPORT_DIAG ? "its DIAG port" : "an AT port");
+        e = EPROTOTYPE;
+        goto fail;
+    }
 
     if ((b->ring = (uint8_t *)malloc(USBPORT_RING)) == NULL) {
         e = ENOMEM;
@@ -621,5 +717,262 @@ fail:
     errno = e;
     return -1;
 }
+
+#if defined(CELL_SELFTEST) && defined(CELL_USBPORT_SELFTEST)
+/* A stand-in for ../usbserial: two modems on bus 1, whose roles are found as
+ * the real one finds them, and what it was asked to probe. */
+static struct {
+    uint8_t addr, ifnum;
+    const char *role;       /* what a probe finds, or the descriptors give */
+    int probed;             /* the role is known */
+    int driver, busy;
+    int sub;
+    int late;               /* this many enumerations have no time for it */
+} fake[] = {
+    { 5, 2, "diag", 0, 0, 0, 0xff, 0 },
+    { 5, 3, "at", 0, 0, 0, 0x00, 0 },
+    { 5, 4, "at", 0, 1, 0, 0x00, 0 },
+    { 6, 0, "diag", 1, 0, 0, 0xff, 0 },
+    { 6, 2, "at", 0, 0, 0, 0xff, 0 },
+};
+#define NFAKE ((int)(sizeof(fake) / sizeof(fake[0])))
+
+static int fake_enums, fake_probed[8];
+static int fail;
+
+int usbserial_enum(usbserial_probe_cb_t probe, usbserial_enum_cb_t cb, void *aux) {
+    fake_enums++;
+    for (int i = 0; i < NFAKE; i++) {
+        usbserial_portinfo_t pi;
+        int late = fake[i].late > 0 && fake[i].late--;
+        if (!fake[i].probed && !fake[i].busy && !late && fake[i].driver != 1 &&
+            probe != NULL && probe(1, fake[i].addr, aux)) {
+            fake[i].probed = 1;
+            fake_probed[fake[i].addr]++;
+        }
+        memset(&pi, 0, sizeof(pi));
+        pi.bus = 1;
+        pi.addr = fake[i].addr;
+        pi.model = "Test modem";
+        pi.ifnum = fake[i].ifnum;
+        pi.role = fake[i].probed ? fake[i].role : NULL;
+        pi.cls = 0xff;
+        pi.sub = pi.prot = fake[i].sub;
+        pi.driver = fake[i].driver;
+        pi.busy = fake[i].busy && !fake[i].probed;
+        pi.late = late;
+        pi.maybe_diag = !fake[i].probed && fake[i].sub == 0xff;
+        cb(&pi, aux);
+    }
+    return NFAKE;
+}
+
+/* An interface to open: its role, NULL for one that another program has */
+static const char *fake_role;
+static int fake_started, fake_written, fake_closed;
+
+usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int addr,
+        uint32_t ifmask, int flags, char *err, size_t errlen) {
+    (void)vid; (void)pid; (void)bus; (void)addr; (void)ifmask; (void)flags;
+    (void)err; (void)errlen;
+    errno = EAGAIN;
+    return fake_role ? (usbserial_dev_t *)&fake_role : NULL;
+}
+int usbserial_start(usbserial_dev_t *dev, usbserial_rx_cb_t rx_cb,
+        usbserial_err_cb_t err_cb, void *aux, char *err, size_t errlen) {
+    (void)dev; (void)rx_cb; (void)err_cb; (void)aux; (void)err; (void)errlen;
+    fake_started++;
+    return 0;
+}
+void usbserial_close(usbserial_dev_t *dev) {
+    (void)dev;
+    __atomic_add_fetch(&fake_closed, 1, __ATOMIC_SEQ_CST);
+}
+size_t usbserial_num_ports(usbserial_dev_t *dev) { (void)dev; return 1; }
+usbserial_port_t *usbserial_get_port(usbserial_dev_t *dev, size_t n) {
+    (void)n;
+    return (usbserial_port_t *)dev;
+}
+const char *usbserial_port_role(usbserial_port_t *port) { (void)port; return fake_role; }
+ssize_t usbserial_write(usbserial_port_t *port, const uint8_t *data, size_t len) {
+    (void)port; (void)data;
+    __atomic_add_fetch(&fake_written, (int)len, __ATOMIC_SEQ_CST);
+    return (ssize_t)len;
+}
+size_t usbserial_tx_space(usbserial_port_t *port) { (void)port; return USBSERIAL_TXQ_SIZE; }
+
+static void check(int cond, const char *what) {
+    if (cond) {
+        printf("ok: %s\n", what);
+    } else {
+        fprintf(stderr, "FAIL: %s\n", what);
+        fail = 1;
+    }
+}
+
+/* Open an interface whose role turns out to be `role`, write to it if that works, and
+ * close it: 0 when it opened and took the write, else errno */
+static int try_open(const char *role, cell_usbport_kind_t kind) {
+    int fd, e;
+
+    fake_role = role;
+    fake_started = fake_written = fake_closed = 0;
+    if ((fd = cell_usbport_open("usb:1-5:2", kind)) < 0)
+        return errno;
+    e = write(fd, "AT\r", 3) == 3 ? 0 : -1;
+    close(fd);
+    for (int i = 0; i < 300 && !__atomic_load_n(&fake_closed, __ATOMIC_SEQ_CST); i++)
+        usleep(10 * 1000);
+    return e == 0 && __atomic_load_n(&fake_written, __ATOMIC_SEQ_CST) == 3 ? 0 : -1;
+}
+
+static void check_open(void) {
+    static const struct {
+        const char *role;
+        int diag, at;       /* whether it opens as that */
+    } t[] = { { "diag", 1, 0 }, { "at", 0, 1 }, { "modem", 0, 1 }, { "nmea", 0, 0 } };
+    char what[80];
+
+    for (int i = 0; i < 4; i++) {
+        for (int k = CELL_USBPORT_DIAG; k <= CELL_USBPORT_AT; k++) {
+            int ok = k == CELL_USBPORT_DIAG ? t[i].diag : t[i].at;
+            int e = try_open(t[i].role, (cell_usbport_kind_t)k);
+            snprintf(what, sizeof(what), "a %s port %s as %s", t[i].role,
+                     ok ? "opens" : "is refused, let go and not written",
+                     k == CELL_USBPORT_DIAG ? "DIAG" : "AT");
+            check(ok ? e == 0 : e == EPROTOTYPE && fake_started == 0 &&
+                  fake_written == 0 && fake_closed == 1, what);
+        }
+        check(try_open(t[i].role, CELL_USBPORT_ANY) == 0, "and opens when any will do");
+    }
+    check(try_open(NULL, CELL_USBPORT_AT) == EWOULDBLOCK, "one that's held is held");
+
+    cell_usbport_set_mode(CELL_USB_AUTO);
+    check(strstr(cell_usbport_strerror(EBUSY, CELL_USBPORT_AT), "usb=force") != NULL,
+          "a host driver that usb=force would take: the message says so");
+    check(strstr(cell_usbport_strerror(ENOTSUP, CELL_USBPORT_AT), "usb=force") == NULL &&
+          strstr(cell_usbport_strerror(ENOTSUP, CELL_USBPORT_AT), "driver") != NULL,
+          "but not where it wouldn't help");
+    cell_usbport_set_mode(CELL_USB_FORCE);
+    check(strstr(cell_usbport_strerror(EBUSY, CELL_USBPORT_AT), "usb=force") == NULL,
+          "nor when it's already set");
+    cell_usbport_set_mode(CELL_USB_AUTO);
+    check(strstr(cell_usbport_strerror(EPROTOTYPE, CELL_USBPORT_DIAG), "not a DIAG") != NULL &&
+          strstr(cell_usbport_strerror(EPROTOTYPE, CELL_USBPORT_AT), "not an AT") != NULL,
+          "a port of another kind is named as that");
+    check(strcmp(cell_usbport_strerror(EACCES, CELL_USBPORT_AT), strerror(EACCES)) == 0,
+          "any other error keeps its own text");
+}
+
+static int want_all(const char *dev) { (void)dev; return 1; }
+static int want_5(const char *dev) { return strcmp(dev, "usb:1-5") == 0; }
+
+static const cell_usbport_info_t *find(const cell_usbport_info_t *p, int n, const char *spec) {
+    for (int i = 0; i < n; i++)
+        if (strcmp(p[i].spec, spec) == 0)
+            return &p[i];
+    return NULL;
+}
+
+int main(void) {
+    cell_usbport_info_t p[CELL_USBPORT_MAX], one;
+    const cell_usbport_info_t *e;
+    int n, before;
+
+    n = cell_usbport_scan(p, CELL_USBPORT_MAX, NULL);
+    e = find(p, n, "usb:1-5:3");
+    check(fake_probed[5] == 0 && fake_probed[6] == 0 && e != NULL && e->role[0] == '\0' &&
+          !e->busy, "a scan with no modem to probe probes none");
+    e = find(p, n, "usb:1-6:0");
+    check(e != NULL && strcmp(e->role, "diag") == 0, "and still lists a known role");
+
+    check(cell_usbport_info("usb:1-5:2", &one) && one.sub == 0xff &&
+          !cell_usbport_info("usb:1-5:9", &one) && fake_probed[5] == 0,
+          "an interface's descriptors are read without a probe");
+
+    cell_usbport_set_mode(CELL_USB_OFF);
+    cell_usbport_siblings("usb:1-5", p, CELL_USBPORT_MAX);
+    check(fake_probed[5] == 0 && cell_usbport_scan(p, CELL_USBPORT_MAX, want_all) == 0,
+          "usb=off probes nothing");
+    cell_usbport_set_mode(CELL_USB_AUTO);
+
+    /* A sibling helper is probing the DIAG interface as this one scans */
+    fake[0].busy = 1;
+    n = cell_usbport_scan(p, CELL_USBPORT_MAX, want_5);
+    e = find(p, n, "usb:1-5:3");
+    check(e != NULL && strcmp(e->role, "at") == 0 && fake_probed[6] == 0,
+          "only the modem the scan wants is probed");
+    e = find(p, n, "usb:1-5:2");
+    check(e != NULL && e->role[0] == '\0' && e->busy,
+          "a busy interface is listed as busy, with no role");
+    check(find(p, n, "usb:1-5:4") == NULL, "one with a host driver isn't listed");
+
+    n = cell_usbport_siblings("usb:1-5", p, CELL_USBPORT_MAX);
+    check(n == 3 && cell_usbport_pick_diag(p, n) == 0,
+          "while the DIAG interface is held it is still the one to open");
+    fake[0].busy = 0;
+    n = cell_usbport_siblings("usb:1-5", p, CELL_USBPORT_MAX);
+    check(n == 3 && strcmp(p[0].role, "diag") == 0 && cell_usbport_pick_diag(p, n) == 0,
+          "once it's free, looking for siblings finds its role");
+    check(fake_probed[6] == 0, "and no other modem is probed for that");
+
+    before = fake_enums;
+    cell_usbport_siblings("usb:1-5", p, CELL_USBPORT_MAX);
+    check(fake_enums == before, "a settled modem isn't enumerated again, though one of its "
+          "interfaces has a host driver");
+
+    n = cell_usbport_siblings("usb:1-6", p, CELL_USBPORT_MAX);
+    check(n == 2 && fake_probed[6] == 1 && strcmp(p[1].role, "at") == 0,
+          "siblings a scan left alone are probed when asked about");
+
+    /* An interface the scan had no time for */
+    fake[4].probed = 0;
+    fake[4].late = 1;
+    n = cell_usbport_scan(p, CELL_USBPORT_MAX, want_all);
+    e = find(p, n, "usb:1-6:2");
+    check(e != NULL && e->role[0] == '\0' && !e->busy && e->late && e->maybe_diag &&
+          cell_usbport_may_be_at(e), "an interface not reached is listed as late, and tried");
+    n = cell_usbport_siblings("usb:1-6", p, CELL_USBPORT_MAX);
+    check(n == 2 && strcmp(p[1].role, "at") == 0 && !p[1].late,
+          "and the next enumeration reaches it");
+
+    memset(&one, 0, sizeof(one));
+    check(!cell_usbport_may_be_at(&one), "one nobody asked for isn't tried for AT");
+    one.busy = 1;
+    check(cell_usbport_may_be_at(&one), "one that another program has is");
+    snprintf(one.role, sizeof(one.role), "diag");
+    check(!cell_usbport_may_be_at(&one), "but never a DIAG port");
+    snprintf(one.role, sizeof(one.role), "nmea");
+    check(!cell_usbport_may_be_at(&one), "or an NMEA one");
+    one.busy = 0;
+    snprintf(one.role, sizeof(one.role), "modem");
+    check(cell_usbport_may_be_at(&one), "a modem port is, as AT ones are");
+
+    /* AT, DIAG, AT, all ff/ff/ff */
+    memset(p, 0, sizeof(p));
+    for (int i = 0; i < 3; i++) {
+        p[i].cls = p[i].sub = p[i].prot = 0xff;
+        snprintf(p[i].role, sizeof(p[i].role), "%s", i == 1 ? "diag" : "at");
+    }
+    check(cell_usbport_pick_diag(p, 3) == 1, "DIAG is picked by role, not as the first ff/ff/ff");
+    p[0].role[0] = '\0';
+    p[0].busy = p[0].maybe_diag = 1;
+    check(cell_usbport_pick_diag(p, 3) == 1, "ahead of a busy one");
+    p[1].role[0] = '\0';
+    p[0].maybe_diag = 0;
+    p[1].maybe_diag = 1;
+    check(cell_usbport_pick_diag(p, 3) == -1, "a busy ff/ff/ff that can only be AT, or one "
+          "just not probed, isn't it");
+    p[1].busy = 1;
+    check(cell_usbport_pick_diag(p, 3) == 1, "a busy one that may be DIAG is");
+    p[1].busy = 0;
+    p[1].late = 1;
+    check(cell_usbport_pick_diag(p, 3) == 1, "and so is one not reached");
+
+    check_open();
+
+    return fail;
+}
+#endif
 
 #endif

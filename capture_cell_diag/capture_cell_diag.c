@@ -714,7 +714,7 @@ static int serial_open(const char *path, int baudrate) {
      * not. A port that has not opened by the deadline fails with ETIMEDOUT and
      * is skipped; it is never the target (an AT port reads what it is sent). */
     if (cell_usbport_is_spec(path)) {
-        fd = cell_usbport_open(path);
+        fd = cell_usbport_open(path, CELL_USBPORT_AT);
         if (fd >= 0)
             diag_probe_termios_forget(fd);
         return fd;
@@ -824,7 +824,7 @@ static int diag_port_open_retry(const char *port, int attempts, int delay_ms) {
         return diag_capture_open_retry(port, attempts, delay_ms);
 
     for (int i = 0; i < attempts; i++) {
-        int fd = cell_usbport_open(port);
+        int fd = cell_usbport_open(port, CELL_USBPORT_DIAG);
         if (fd >= 0) {
             static const uint8_t flag = 0x7E;
             ssize_t w = write(fd, &flag, 1);
@@ -1083,6 +1083,13 @@ static void probe_release(int fd, const char *path) {
  * long each source holds each shared tty, which otherwise causes EBUSY storms
  * with many sources. want_imei==NULL keeps the list/enumerate behavior
  * (firmware required, IMEI best-effort). */
+/* The first "AT" of an identify. A scan tries many ports, most of them silent,
+ * so it waits briefly. A port the operator named is the only one tried, and some
+ * modems (SIM8202G-M2 on Linux) take 280-430 ms to answer after an open. */
+#define FIRST_AT_SCAN_MS   150
+#define FIRST_AT_NAMED_MS 1000
+static int g_first_at_ms = FIRST_AT_SCAN_MS;
+
 /* want_imei "" (a simple name's scan) takes any well-formed IMEI. */
 static int imei_wanted(const char *want_imei, const char *imei) {
     if (want_imei[0] == '\0')
@@ -1141,7 +1148,7 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
         return 0;
     }
 
-    int n = at_command(fd, "AT", resp, sizeof(resp), 150);
+    int n = at_command(fd, "AT", resp, sizeof(resp), g_first_at_ms);
     if (n < 0 || strstr(resp, "OK") == NULL) {
         probe_release(fd, path);
         return 0;
@@ -1255,6 +1262,18 @@ static int identify_modem(const char *path, char *fw_buf, size_t fw_sz,
 
     probe_release(fd, path);
     return 1;
+}
+
+/* identify_modem() for a port the operator named: wait longer for the first OK */
+static int identify_named_port(const char *path, char *fw_buf, size_t fw_sz,
+                               char *imei_buf, size_t imei_sz,
+                               const char *want_imei, int *imei_mismatch,
+                               modemident_t *id) {
+    g_first_at_ms = FIRST_AT_NAMED_MS;
+    int ok = identify_modem(path, fw_buf, fw_sz, imei_buf, imei_sz, want_imei,
+                            imei_mismatch, id);
+    g_first_at_ms = FIRST_AT_SCAN_MS;
+    return ok;
 }
 
 /* -----------------------------------------------------------------------
@@ -1410,6 +1429,15 @@ static int add_suspected_modem_ports(const char *pattern, char ports[][256],
     return count;
 }
 
+/* A celldiag-usb<port> source's scan probes only that USB device's ports,
+ * so naming one modem never writes to another. "" = every modem. */
+static char g_scan_usbdev[CELL_NAME_USB_MAX];
+
+/* The same for finding a libusb modem's ports' roles */
+static int scan_wants_usb(const char *dev) {
+    return !g_scan_usbdev[0] || cell_usb_matches(dev, g_scan_usbdev);
+}
+
 static int find_modem_ports(char ports[][256], int max_ports, scan_scope_t scope) {
     int count = 0;
 
@@ -1451,11 +1479,13 @@ static int find_modem_ports(char ports[][256], int max_ports, scan_scope_t scope
     count = add_suspected_modem_ports("/dev/ttyACM*", ports, count, max_ports);
 
     /* Modems with no host driver, over libusb (usb= option): their AT-speaking
-     * interfaces, for the IMEI probe. The DIAG one is found from them. */
+     * interfaces, for the IMEI probe. The DIAG one is found from them. One
+     * whose role the scan couldn't find is tried too: its holder may vouch for
+     * it, and serial_open() refuses it if it turns out not to be AT. */
     cell_usbport_info_t usb[CELL_USBPORT_MAX];
-    int n_usb = cell_usbport_scan(usb, CELL_USBPORT_MAX);
+    int n_usb = cell_usbport_scan(usb, CELL_USBPORT_MAX, scan_wants_usb);
     for (int u = 0; u < n_usb && count < max_ports; u++) {
-        if (strcmp(usb[u].role, "at") != 0 && strcmp(usb[u].role, "modem") != 0)
+        if (!cell_usbport_may_be_at(&usb[u]))
             continue;
         snprintf(ports[count], 256, "%s", usb[u].spec);
         count++;
@@ -1681,10 +1711,6 @@ static void scan_slow_note(const char *port, long ms) {
              off ? "," : "", base, ms);
 }
 
-/* A celldiag-usb<port> source's scan probes only that USB device's ports,
- * so naming one modem never writes to another. "" = every modem. */
-static char g_scan_usbdev[CELL_NAME_USB_MAX];
-
 static int scan_modems(modem_scan_cb cb, void *ctx, const char *want_imei,
                        scan_scope_t scope) {
     char all_ports[64][256];
@@ -1718,9 +1744,12 @@ static int scan_modems(modem_scan_cb cb, void *ctx, const char *want_imei,
      * lowest DIAG-class interface on that device), not every DIAG-class
      * interface: on 2c7c:0700 if00/if01/if02 are all ff/ff/ff and if02 is what
      * actually answers AT+CGSN, so a blanket skip would make that modem
-     * unidentifiable. */
+     * unidentifiable. A libusb port is here because its role isn't DIAG, and
+     * one that answered AT may well be ff/ff/ff. */
     for (int i = 0; i < n_all; i++) {
         int cls, sub, prot;
+        if (cell_usbport_is_spec(all_ports[i]))
+            continue;
         get_usb_interface_desc(all_ports[i], &cls, &sub, &prot);
         if (!diag_ifclass_is_diag(cls, sub, prot))
             continue;
@@ -2078,9 +2107,10 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
         return 0;
     }
 
-    /* A libusb sibling: the DIAG interface is one of the same modem's, chosen
-     * the way the tty path below chooses -- an exact profile pin, else the
-     * descriptor, else the interface the model table calls diag. */
+    /* A libusb sibling: the DIAG interface is one of the same modem's -- an
+     * exact profile pin, else the interface with that role. The descriptor
+     * the tty path below goes by can't be asked: usbserial has already used
+     * it, and an ff/ff/ff port that answered its probe may be AT. */
     if (cell_usbport_is_spec(sibling_port)) {
         char udev[CELL_USBPORT_SPEC_MAX];
         cell_usbport_info_t sib[CELL_USBPORT_MAX];
@@ -2107,10 +2137,7 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
                 if (ucands[i].if_num == pin_if)
                     upick = i;
         } else {
-            upick = diag_ifclass_pick(ucands, n_uc);
-            for (int i = 0; upick < 0 && i < n_sib; i++)
-                if (strcmp(sib[i].role, "diag") == 0)
-                    upick = i;
+            upick = cell_usbport_pick_diag(sib, n_sib);
         }
 
         if (upick < 0) {
@@ -2193,6 +2220,7 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
     /* Descriptor-based selection. Precedence:
      *   diagport=            (handled by the caller, never reaches here)
      *   profile match=interface  -- an explicit operator/profile pin wins
+     *   measured port table      -- diag_portadmit's DIAG entry for this model
      *   USB descriptor class     -- this: deterministic, zero device I/O
      *   lowest interface number  -- the conventional if00, fallback
      *
@@ -2203,7 +2231,16 @@ static int find_diag_port(const char *sibling_port, char *out, size_t outsz,
      * reads. Declining (-1) leaves `best` exactly as the lowest-interface
      * heuristic computed it, so an unrecognised composition degrades to that
      * rather than to a wrong answer. */
-    if (want_if < 0) {
+    char measured[sizeof(best)];
+    if (want_if < 0 && diag_portadmit_find_role("/sys", sibling_port, "DIAG",
+                                                measured, sizeof(measured))) {
+        if (strcmp(measured, best) != 0 && diag && diagsz)
+            snprintf(diag, diagsz,
+                     "DIAG port %s is this modem's measured one on %s "
+                     "(lowest-interface would have picked %s)",
+                     measured, target_dev, best[0] ? best : "nothing");
+        snprintf(best, sizeof(best), "%s", measured);
+    } else if (want_if < 0) {
         int pick = diag_ifclass_pick(cands, n_cands);
         if (pick >= 0 && strcmp(cands[pick].path, best) != 0) {
             /* The descriptor disagrees with lowest-interface: trust it, and say
@@ -4085,8 +4122,10 @@ static void bringup_phase_format(const struct diag_bringup_phases *p,
  * 250-775 ms -- jittered by pid so siblings that collided do not collide again
  * -- and scan once more. Once bounds the cost: the bring-up is off Kismet's
  * open deadline by default, and even inline (defer=false) it adds under
- * a second. Mirrors cellat's open_callback rescan, same pause. Returns
- * 1 when the rescan found the IMEI (at_port / fw / imei filled), else 0. */
+ * a second. cellat waits longer for a held port (CELL_OPEN_BUSY_WAIT_MS):
+ * without its AT port it cannot open, while DIAG capture on an explicit
+ * diagport= can start without one. Returns 1 when the rescan found the IMEI
+ * (at_port / fw / imei filled), else 0. */
 static int diag_at_rescan(kis_capture_handler_t *caph, local_diag_t *local,
                           const char *imei_def,
                           char *at_port, size_t at_port_sz,
@@ -4217,8 +4256,8 @@ static int diag_resolve_name(kis_capture_handler_t *caph, local_diag_t *local,
     if (atport[0]) {
         char fw[256];
         modemident_t id;
-        if (!identify_modem(atport, fw, sizeof(fw), imei, sizeof(imei), "",
-                            NULL, &id)) {
+        if (!identify_named_port(atport, fw, sizeof(fw), imei, sizeof(imei), "",
+                                 NULL, &id)) {
             snprintf(msg, msg_sz, "atport=%s did not AT-identify with an IMEI, "
                      "which %s needs to name the modem", atport, local->src_name);
             return 0;
@@ -4335,9 +4374,9 @@ static int diag_bringup_run(kis_capture_handler_t *caph, local_diag_t *local,
          * exercises serial_open()'s non-tty path for /dev/mhi_DUN. Use it for a
          * celldiag-only MHI capture, where mhi_DUN is free to be AT-probed. */
         int mismatch = 0;
-        if (!identify_modem(atport_override, fw_buf, sizeof(fw_buf),
-                            imei_buf, sizeof(imei_buf), imei_def, &mismatch,
-                            &ident)) {
+        if (!identify_named_port(atport_override, fw_buf, sizeof(fw_buf),
+                                 imei_buf, sizeof(imei_buf), imei_def, &mismatch,
+                                 &ident)) {
             if (local->name_kind == CELL_NAME_IMEI)
                 snprintf(msg, msg_sz, mismatch ?
                          "atport=%s answered AT but reported a different IMEI than %s" :
@@ -4658,13 +4697,9 @@ f3_default_done:
     }
     local->diag_fd = diag_port_open_retry(diag_port, 5, 200);
     if (local->diag_fd < 0) {
-        if (errno == EBUSY && cell_usbport_is_spec(diag_port))
-            snprintf(msg, msg_sz, "Failed to open DIAG port %s: a host driver "
-                     "has this interface (usb=force takes it from the driver)",
-                     diag_port);
-        else
-            snprintf(msg, msg_sz, "Failed to open DIAG port %s: %s",
-                     diag_port, strerror(errno));
+        snprintf(msg, msg_sz, "Failed to open DIAG port %s: %s", diag_port,
+                 cell_usbport_is_spec(diag_port) ?
+                 cell_usbport_strerror(errno, CELL_USBPORT_DIAG) : strerror(errno));
         goto fail;
     }
     diag_replace_str(&local->diag_path, diag_port);

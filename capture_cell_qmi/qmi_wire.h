@@ -61,6 +61,10 @@ extern "C" {
 #define QMI_ERR_NO_NETWORK_FOUND       13
 #define QMI_ERR_INFO_UNAVAILABLE       74
 
+/* The firmware does not have the request at all, whatever its state */
+#define QMI_ERR_INVALID_QMI_CMD        71
+#define QMI_ERR_NOT_SUPPORTED          94
+
 /* The largest message either framing carries here: MBIM's usual
  * MaxControlTransfer, far above any NAS reply. */
 #define QMI_MSG_MAX 4096

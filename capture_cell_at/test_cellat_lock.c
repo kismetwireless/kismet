@@ -436,6 +436,205 @@ static void test_cnmp(void) {
           o2.rat_nr[0] == '\0', "109 taken as NR only: nr '%s'", o2.rat_nr);
 }
 
+/* ── CNMP with band lists: SIMCom AT+CSYSSEL ────────────────────────────
+ * The two reads as a SIM8202G-M2 (LE13B04SIM8202M44A-M2) answers them. */
+static const char *CSYSSEL_LTE =
+    "\r\n+CSYSSEL: \"lte_band\",1:2:3:4:5:7:8:12:13:14:17:18:19:20:25:26:28:29:30:"
+    "32:34:38:39:40:41:42:43:46:48:66:67:71\r\n\r\nOK\r\n";
+static const char *CSYSSEL_NR =
+    "\r\n+CSYSSEL: \"nr5g_band\",1:2:3:5:7:8:12:20:28:38:40:41:48:66:71:77:78:79"
+    "\r\n\r\nOK\r\n";
+
+static void cnmp_bands_orig(cellat_lock_settings_t *o) {
+    memset(o, 0, sizeof(*o));
+    o->backend = CELLAT_LOCK_CNMP;
+    snprintf(o->mode_pref, sizeof(o->mode_pref), "2");
+    cellat_lock_parse_cnmp_list(CNMP_LIST, o);
+    cellat_lock_parse_csyssel(CSYSSEL_LTE, "lte_band", o->lte_band, sizeof(o->lte_band));
+    cellat_lock_parse_csyssel(CSYSSEL_NR, "nr5g_band", o->nr5g_band, sizeof(o->nr5g_band));
+}
+
+static void test_csyssel(void) {
+    char v[CELLAT_LOCK_BANDS_MAX] = "";
+    cellat_lock_settings_t o, t, x;
+    char err[256];
+    char ch[CELLAT_LOCK_CHANNELS_MAX][CELLAT_LOCK_CHAN_MAX];
+    char cmds[4][CELLAT_LOCK_CMD_MAX];
+
+    CHECK(cellat_lock_parse_csyssel(CSYSSEL_NR, "nr5g_band", v, sizeof(v)) == 1 &&
+          strcmp(v, "1:2:3:5:7:8:12:20:28:38:40:41:48:66:71:77:78:79") == 0,
+          "nr5g_band: '%s'", v);
+    /* the NSA list is another key, not the SA one */
+    CHECK(cellat_lock_parse_csyssel("+CSYSSEL: \"nsa_nr5g_band\",41:71\r\nOK", "nr5g_band",
+                                    v, sizeof(v)) == 0, "the NSA list read as the SA one");
+    CHECK(cellat_lock_parse_csyssel("\r\nERROR\r\n", "lte_band", v, sizeof(v)) == 0,
+          "ERROR parsed");
+    CHECK(cellat_lock_parse_csyssel("+CSYSSEL: \"lte_band\",0\r\nOK", "lte_band",
+                                    v, sizeof(v)) == 0, "a 0 band list was accepted");
+    CHECK(cellat_lock_parse_csyssel("+CSYSSEL: \"lte_band\",1:3:\r\nOK", "lte_band",
+                                    v, sizeof(v)) == 0, "a cut-off band list was accepted");
+    /* each family's read is its own */
+    CHECK(cellat_lock_parse_csyssel(RM520_LTE, "lte_band", v, sizeof(v)) == 0,
+          "a QNWPREFCFG reply read as CSYSSEL");
+    CHECK(cellat_lock_parse_read(CSYSSEL_LTE, "lte_band", v, sizeof(v)) == 0,
+          "a CSYSSEL reply read as QNWPREFCFG");
+
+    /* the channels, named and ordered as on a Quectel */
+    cnmp_bands_orig(&o);
+    size_t n = cellat_lock_channels(&o, ch, CELLAT_LOCK_CHANNELS_MAX);
+    CHECK(n == 3 + 32 + 18, "channel count %zu", n);
+    CHECK(n == 3 + 32 + 18 && strcmp(ch[0], "AUTO") == 0 && strcmp(ch[1], "LTE") == 0 &&
+          strcmp(ch[2], "NR5G") == 0 && strcmp(ch[3], "LTE-B1") == 0 &&
+          strcmp(ch[34], "LTE-B71") == 0 && strcmp(ch[35], "NR-n1") == 0 &&
+          strcmp(ch[52], "NR-n79") == 0, "channel names");
+
+    /* a channel sets the RAT by its CNMP code, and only its own band list */
+    CHECK(cellat_lock_target(&o, "LTE", &t, err, sizeof(err)) == 0 &&
+          strcmp(t.mode_pref, "38") == 0 && strcmp(t.lte_band, o.lte_band) == 0 &&
+          strcmp(t.nr5g_band, o.nr5g_band) == 0, "LTE -> %s", t.mode_pref);
+    CHECK(cellat_lock_target(&o, "NR5G", &t, err, sizeof(err)) == 0 &&
+          strcmp(t.mode_pref, "71") == 0 && strcmp(t.nr5g_band, o.nr5g_band) == 0,
+          "NR5G -> %s", t.mode_pref);
+    CHECK(cellat_lock_target(&o, "LTE-B48+66", &t, err, sizeof(err)) == 0 &&
+          strcmp(t.mode_pref, "38") == 0 && strcmp(t.lte_band, "48:66") == 0 &&
+          strcmp(t.nr5g_band, o.nr5g_band) == 0, "B48+66 -> %s %s", t.mode_pref, t.lte_band);
+    CHECK(cellat_lock_target(&o, "NR-n41+77", &t, err, sizeof(err)) == 0 &&
+          strcmp(t.mode_pref, "71") == 0 && strcmp(t.nr5g_band, "41:77") == 0 &&
+          strcmp(t.lte_band, o.lte_band) == 0, "n41+77 -> %s %s", t.mode_pref, t.nr5g_band);
+    /* the modem refuses a set holding a band it lacks: so does this */
+    err[0] = '\0';
+    CHECK(cellat_lock_target(&o, "LTE-B48+6", &t, err, sizeof(err)) == -1 &&
+          strstr(err, "band 6 ") != NULL, "B48+6: %s", err);
+    err[0] = '\0';
+    CHECK(cellat_lock_target(&o, "NR-n25", &t, err, sizeof(err)) == -1 &&
+          strstr(err, "n25") != NULL, "n25: %s", err);
+    CHECK(cellat_lock_target(&o, "AUTO", &t, err, sizeof(err)) == 0 &&
+          memcmp(&t, &o, sizeof(t)) == 0, "AUTO is not the settings as found");
+
+    /* bands first, then the RAT; the NSA list is never written */
+    cellat_lock_target(&o, "LTE-B48", &t, err, sizeof(err));
+    n = cellat_lock_writes(&o, &t, cmds, 4);
+    CHECK(n == 2 && strcmp(cmds[0], "AT+CSYSSEL=\"lte_band\",48") == 0 &&
+          strcmp(cmds[1], "AT+CNMP=38") == 0, "B48 writes %zu", n);
+    n = cellat_lock_writes(&t, &o, cmds, 4);
+    CHECK(n == 2 && strncmp(cmds[0], "AT+CSYSSEL=\"lte_band\",1:2:3:4:", 30) == 0 &&
+          strcmp(cmds[1], "AT+CNMP=2") == 0, "restore writes %zu", n);
+    cellat_lock_target(&o, "NR-n41", &x, err, sizeof(err));
+    n = cellat_lock_writes(&t, &x, cmds, 4);
+    CHECK(n == 3 && strncmp(cmds[0], "AT+CSYSSEL=\"lte_band\",1:2:3:4:", 30) == 0 &&
+          strcmp(cmds[1], "AT+CSYSSEL=\"nr5g_band\",41") == 0 &&
+          strcmp(cmds[2], "AT+CNMP=71") == 0, "B48 -> n41 writes %zu", n);
+    /* each accepted write is booked on its own lever */
+    x = o;
+    cellat_lock_note_write(&x, &t, "AT+CSYSSEL=\"lte_band\",48");
+    CHECK(strcmp(x.lte_band, "48") == 0 && strcmp(x.mode_pref, "2") == 0 &&
+          strcmp(x.nr5g_band, o.nr5g_band) == 0, "the band write moved another lever");
+    cellat_lock_note_write(&x, &t, "AT+CNMP=38");
+    CHECK(memcmp(&x, &t, sizeof(x)) == 0, "cur did not reach the lock");
+    /* one with no answer leaves its own lever unknown: it is written again
+     * whichever way the next change goes */
+    cellat_lock_note_write(&x, NULL, "AT+CSYSSEL=\"lte_band\",48");
+    CHECK(x.lte_band[0] == '\0' && strcmp(x.mode_pref, "38") == 0 &&
+          strcmp(x.nr5g_band, o.nr5g_band) == 0, "an unanswered band write moved another lever");
+    CHECK(cellat_lock_writes(&x, &t, cmds, 4) == 1 && cellat_lock_writes(&x, &o, cmds, 4) == 2,
+          "an unanswered band write is not sent again");
+    x = o;
+    cellat_lock_note_write(&x, NULL, "AT+CSYSSEL=\"nr5g_band\",41");
+    cellat_lock_note_write(&x, NULL, "AT+CNMP=71");
+    CHECK(x.nr5g_band[0] == '\0' && x.mode_pref[0] == '\0' &&
+          strcmp(x.lte_band, o.lte_band) == 0 && cellat_lock_writes(&x, &o, cmds, 4) == 2,
+          "unanswered NR and RAT writes are not sent again");
+
+    /* an empty list is never written */
+    x = o;
+    x.lte_band[0] = x.nr5g_band[0] = '\0';
+    n = cellat_lock_writes(&t, &x, cmds, 4);
+    CHECK(n == 1 && strcmp(cmds[0], "AT+CNMP=2") == 0, "empty lists: writes %zu", n);
+
+    /* with one list missing, or no AT+CNMP code for one of the RATs, the
+     * channels and the refusal are the RAT-only ones */
+    for (int i = 0; i < 4; i++) {
+        cnmp_bands_orig(&x);
+        char *gone = i == 0 ? x.lte_band : i == 1 ? x.nr5g_band : i == 2 ? x.rat_lte : x.rat_nr;
+        gone[0] = '\0';
+        n = cellat_lock_channels(&x, ch, CELLAT_LOCK_CHANNELS_MAX);
+        CHECK(n == (i < 2 ? 3 : 2), "case %d: channels %zu", i, n);
+        err[0] = '\0';
+        CHECK(cellat_lock_target(&x, "LTE-B48", &t, err, sizeof(err)) == -1 &&
+              strstr(err, "locks the RAT only (AT+CNMP)") != NULL, "case %d: %s", i, err);
+        CHECK(cellat_lock_target(&x, i == 2 ? "LTE" : "NR5G", &t, err, sizeof(err)) ==
+              (i < 2 ? 0 : -1), "case %d: a RAT with no code", i);
+    }
+
+    /* the state file keeps the lists */
+    char path[] = "/tmp/test_cellat_lock_c_XXXXXX";
+    int fd = mkstemp(path);
+    close(fd);
+    CHECK(cellat_lock_state_write(path, "001010000000001", &o) == 0, "csyssel write");
+    memset(&x, 0, sizeof(x));
+    CHECK(cellat_lock_state_read(path, "001010000000001", CELLAT_LOCK_CNMP, &x,
+                                 err, sizeof(err)) == 1 &&
+          memcmp(&x, &o, sizeof(x)) == 0, "csyssel round trip: %s", err);
+    /* and wins over what a still locked modem reads now */
+    cnmp_bands_orig(&t);
+    snprintf(t.lte_band, sizeof(t.lte_band), "48");
+    cellat_lock_state_fill(&x, &t);
+    CHECK(memcmp(&x, &o, sizeof(x)) == 0, "the locked list replaced the saved one");
+    x.lte_band[0] = '\0';
+    cellat_lock_state_fill(&x, &t);
+    CHECK(x.lte_band[0] == '\0' && strcmp(x.nr5g_band, o.nr5g_band) == 0,
+          "an LTE list filled in beside a saved NR one");
+    x = o;
+    x.nr5g_band[0] = '\0';
+    cellat_lock_state_fill(&x, &t);
+    CHECK(x.nr5g_band[0] == '\0' && strcmp(x.lte_band, o.lte_band) == 0,
+          "an NR list filled in beside a saved LTE one");
+
+    /* A file written before the lists: that session locked the RAT alone, so
+     * the lists as they read now are still the ones as found. */
+    static const char *old[] = {
+        "imei=001010000000001\nbackend=cnmp\nmode_pref=2\nlte_band=\nnr5g_band=\n"
+        "rat_lte=38\nrat_nr=71\n",
+        "imei=001010000000001\nbackend=cnmp\nmode_pref=2\nrat_lte=38\nrat_nr=71\n",
+    };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(path, "w");
+        fputs(old[i], f);
+        fclose(f);
+        CHECK(cellat_lock_state_read(path, "001010000000001", CELLAT_LOCK_CNMP, &x,
+                                     err, sizeof(err)) == 1 && strcmp(x.mode_pref, "2") == 0 &&
+              x.lte_band[0] == '\0' && x.nr5g_band[0] == '\0', "old file %d: %s", i, err);
+        cnmp_bands_orig(&t);
+        snprintf(t.mode_pref, sizeof(t.mode_pref), "38");
+        cellat_lock_state_fill(&x, &t);
+        CHECK(memcmp(&x, &o, sizeof(x)) == 0, "old file %d: the lists read now not kept", i);
+        n = cellat_lock_writes(&t, &x, cmds, 4);
+        CHECK(n == 1 && strcmp(cmds[0], "AT+CNMP=2") == 0, "old file %d restores %zu", i, n);
+    }
+
+    /* half the lists, or one that is not a list, is never half-restored */
+    static const char *bad[] = {
+        "lte_band=1:48\nnr5g_band=\n", "lte_band=\nnr5g_band=41\n",
+        "lte_band=1:48\nnr5g_band=junk\n", "lte_band=junk\nnr5g_band=41\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        FILE *f = fopen(path, "w");
+        fprintf(f, "imei=001010000000001\nbackend=cnmp\nmode_pref=2\n%s", bad[i]);
+        fclose(f);
+        err[0] = '\0';
+        CHECK(cellat_lock_state_read(path, "001010000000001", CELLAT_LOCK_CNMP, &x,
+                                     err, sizeof(err)) == -1 && err[0], "bad file %zu read", i);
+    }
+    unlink(path);
+
+    /* only this family's lists are ever filled in */
+    selrat_orig(&x, SELRAT_0317);
+    t = x;
+    cnmp_bands_orig(&o);
+    cellat_lock_state_fill(&x, &o);
+    CHECK(memcmp(&x, &t, sizeof(x)) == 0, "band lists filled in for another family");
+}
+
 static void test_state_file_backends(void) {
     char path[] = "/tmp/test_cellat_lock_b_XXXXXX";
     int fd = mkstemp(path);
@@ -628,6 +827,7 @@ int main(void) {
     test_selrat();
     test_ws46();
     test_cnmp();
+    test_csyssel();
     test_state_file_backends();
     test_qcfg();
     test_band_sets();

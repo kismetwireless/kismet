@@ -78,7 +78,8 @@ static int at_late_ok_take(int fd) {
  * Serial I/O via POSIX termios
  * ----------------------------------------------------------------------- */
 
-static int serial_open(const char *path, int baudrate) {
+/* `kind` is what a libusb port must be; a tty isn't checked for it */
+static int serial_open_kind(const char *path, int baudrate, cell_usbport_kind_t kind) {
     int fd;
     struct termios tty;
     speed_t speed;
@@ -91,7 +92,7 @@ static int serial_open(const char *path, int baudrate) {
     /* A libusb port: the interface claim is the exclusive lock, and the fd is
      * a raw non-tty pipe (cell_usbport.h). */
     if (cell_usbport_is_spec(path)) {
-        fd = cell_usbport_open(path);
+        fd = cell_usbport_open(path, kind);
         if (fd < 0)
             return -1;
         at_late_ok_take(fd);
@@ -247,6 +248,10 @@ static int serial_open(const char *path, int baudrate) {
     return fd;
 }
 
+static int serial_open(const char *path, int baudrate) {
+    return serial_open_kind(path, baudrate, CELL_USBPORT_AT);
+}
+
 /* serial_open(), waiting out a port another process holds the claim to.
  *
  * A claim refused with EWOULDBLOCK is retried every SERIAL_CLAIM_STEP_MS until
@@ -256,7 +261,7 @@ static int serial_open(const char *path, int baudrate) {
  * the budget, the result is -1 with errno EWOULDBLOCK.
  *
  * For an open the caller has already decided on -- the port a scan found. A
- * SCAN must not use it: a scan skips a busy port and rescans, and
+ * SCAN must not use it: a scan skips a busy port and asks it again later, and
  * waiting on each busy port in turn would stack the waits. */
 #define SERIAL_CLAIM_WAIT_MS 3000
 #define SERIAL_CLAIM_STEP_MS 100

@@ -35,10 +35,13 @@
     Lock = Kismet's set_channel; Hop = Kismet's channel hop over a chosen list.
     Nothing is written to the modem until a channel other than AUTO is set.
 
-    Every lever here is written to the modem's NV. A lock survives a reboot,
-    so a modem must never be left locked:
+    Every lever here is written to the modem's NV, and a lock survives a reboot
+    (not measured for the SIMCom band lists, which are treated the same), so a
+    modem must never be left locked:
       * the settings AS FOUND are saved to a host state file BEFORE the first
         write, and removed only after a restore succeeds;
+      * a write with no answer may have landed, so its lever is unknown until a
+        later write to it is answered OK, or the next open reads it;
       * the capture's teardown restores them;
       * the next open finds a state file a crashed session left and restores
         from it first, and then treats the FILE, not the modem, as the
@@ -62,18 +65,26 @@
                AT+WS46=? (the LM960 offers 22,28,31): 28 = E-UTRAN only, 35 =
                NG-RAN only; AUTO is whatever was read.
       CNMP     SIMCom AT+CNMP=<mode> (SIM8202G-M2 and the SIM82xx/SIM7600
-               lines): RAT only. 38 = LTE only, 71 = NR5G, read from
+               lines): the RAT. 38 = LTE only, 71 = NR5G, read from
                AT+CNMP=? by whole number. On a SIM8202G-M2
                (LE13B04SIM8202M44A-M2) each write applies at once
                (LTE camp ~2.6 s, NR SA ~2 s), and 2 restores the as-found
                every-RAT mask byte for byte. A read of 100 ("UNKNOW": the mask
                matches no table row) is listed by =? but ERRORs on write, so a
                modem found at 100 is offered NO lock -- it could not be undone.
+               Bands by AT+CSYSSEL="lte_band" / "nr5g_band" (NR SA), colon
+               lists like QNWPREFCFG's: every channel above, but only when both
+               read as valid lists, else RAT only. On that SIM8202G-M2 a list
+               applies at once, leaves the other lists alone, and is refused
+               whole when it holds a band the modem lacks; writing the list
+               read back restores it. The NSA list ("nsa_nr5g_band") is never
+               written: a band channel also sets the RAT to LTE or NR5G only.
+               Whether a list survives a reboot is not measured; it is restored
+               as if it does. AT+CNBP and AT+CBANDCFG are not used.
 
     A RAT-only backend offers AUTO, LTE and (when the modem lists it) NR5G --
     no band channels. Other vendors' band commands are not wired up yet:
-    Telit AT#BND needs a CFUN cycle and a 30 s read; SIMCom bands
-    (AT+CNBP / AT+CBANDCFG) are not wired up.
+    Telit AT#BND needs a CFUN cycle and a 30 s read.
 
     Pure libc, so test_cellat_lock runs with no modem and no framework.
 */
@@ -102,7 +113,7 @@ typedef enum {
     CELLAT_LOCK_SELRAT  = 1,   /* Sierra AT!SELRAT=<index>: RAT only */
     CELLAT_LOCK_WS46    = 2,   /* 3GPP AT+WS46=<n>: RAT only */
     CELLAT_LOCK_QCFG    = 3,   /* Quectel AT+QCFG "nwscanmode" + "band" (EG25-G) */
-    CELLAT_LOCK_CNMP    = 4,   /* SIMCom AT+CNMP=<mode>: RAT only */
+    CELLAT_LOCK_CNMP    = 4,   /* SIMCom AT+CNMP=<mode>, + AT+CSYSSEL band lists */
 } cellat_lock_backend_t;
 
 /* One set of the levers, verbatim as the modem spells them, plus the
@@ -113,9 +124,9 @@ typedef struct {
     int  backend;                           /* cellat_lock_backend_t */
     char mode_pref[CELLAT_LOCK_MODE_MAX];   /* QNWPREF "AUTO"/"LTE"/"NR5G"/"LTE:NR5G";
                                              * SELRAT "06"; WS46 "31"; CNMP "2" */
-    char lte_band[CELLAT_LOCK_BANDS_MAX];   /* QNWPREF: "1:2:3:66:71";
+    char lte_band[CELLAT_LOCK_BANDS_MAX];   /* QNWPREF/CNMP: "1:2:3:66:71";
                                              * QCFG: the LTE mask, bare hex "1e00b0e18df" */
-    char nr5g_band[CELLAT_LOCK_BANDS_MAX];  /* QNWPREF only: SA bands, "41:71:77" */
+    char nr5g_band[CELLAT_LOCK_BANDS_MAX];  /* QNWPREF/CNMP: SA bands, "41:71:77" */
     char rat_lte[8];                        /* SELRAT/WS46/CNMP: the code for LTE only; "" = none */
     char rat_nr[8];                         /* SELRAT/WS46/CNMP: the code for NR only; "" = none */
 } cellat_lock_settings_t;
@@ -150,6 +161,11 @@ int cellat_lock_parse_ws46_list(const char *resp, cellat_lock_settings_t *s);
 int cellat_lock_parse_cnmp_read(const char *resp, char *out, size_t out_sz);
 int cellat_lock_parse_cnmp_list(const char *resp, cellat_lock_settings_t *s);
 
+/* The CNMP backend's band lists: the value of `+CSYSSEL: "<key>",<list>`, for
+ * the keys "lte_band" and "nr5g_band", by cellat_lock_parse_read's rules. */
+int cellat_lock_parse_csyssel(const char *resp, const char *key,
+                              char *out, size_t out_sz);
+
 /* QCFG reads: +QCFG: "nwscanmode",<n> -> "<n>"; +QCFG: "band",<gw>,<lte>,<tds>
  * -> the LTE mask as bare lowercase hex. A zero mask is refused: 0 means "no
  * change" on the write side and would restore nothing. */
@@ -181,7 +197,9 @@ size_t cellat_lock_writes(const cellat_lock_settings_t *cur,
  * `target` -- was accepted by the modem. The lever is decided HERE, from the
  * command family, not by the caller: a helper that matched only the
  * QNWPREFCFG spellings would book an AT+QCFG="band" write as a RAT write, and
- * the close would then restore the RAT but leave the band mask locked. */
+ * the close would then restore the RAT but leave the band mask locked.
+ * `target` NULL: `cmd` got no answer, so it may have landed or not. Its lever
+ * is emptied, which matches no target, so the next change writes it again. */
 void cellat_lock_note_write(cellat_lock_settings_t *cur,
                             const cellat_lock_settings_t *target, const char *cmd);
 
@@ -198,6 +216,13 @@ int cellat_lock_state_write(const char *path, const char *imei,
                             const cellat_lock_settings_t *orig);
 int cellat_lock_state_read(const char *path, const char *imei, int backend,
                            cellat_lock_settings_t *orig, char *err, size_t err_sz);
+
+/* A CNMP state file without band lists is from a session that locked the RAT
+ * alone (every file from before AT+CSYSSEL was used is), so the lists the modem
+ * reads `now` are still as found: copy them into `orig`, as read from the file.
+ * Any other `orig` is left as it is. */
+void cellat_lock_state_fill(cellat_lock_settings_t *orig,
+                            const cellat_lock_settings_t *now);
 
 /* The default state-file path for `imei`: <home>/.kismet/cellat-lock-<imei>.state
  * (Kismet's own per-user directory; <home> is $HOME, or the password database's

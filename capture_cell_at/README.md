@@ -601,6 +601,9 @@ runtime setter (`POST /datasource/by-uuid/<uuid>/set_channel.cmd` with
 | `strategy=<profile>` | switch the scan profile at the next poll; the last-run stamps are cleared, so a switch to `stationary` scans at once |
 | `clock_anchor_sec=<n>` | change the ClockAnchor cadence (`0` = periodic off) |
 
+A Pantech UML290 records no clock anchors: `AT+CCLK?` resets that modem, so the
+helper never sends it one (`cellat_unsafe.h`).
+
 `atport=`, `enabled=`, `debug=` and `uuid=` are open-time only.
 Sent at runtime they are refused *with that reason*, not as unknown options.
 Change them by closing the source, updating its definition
@@ -643,9 +646,10 @@ on its vendor and never assumed from the vendor alone:
 | `AT+QCFG` `"nwscanmode"` + `"band"` | Quectel EG25-G / EC2x (where QNWPREFCFG answers ERROR) | `AUTO`, `LTE`, `LTE-B<n>` for each band in the mask as found. Only the LTE mask is written: GSM/WCDMA and TD-SCDMA go as `0`, which the QCFG manual defines as "no change" |
 | `AT!SELRAT` | Sierra EM9190 / EM9291 | `AUTO`, `LTE`, `NR5G`. The index is read **by name** from `AT!SELRAT=?` ("LTE Only" is 04 on 01.07.19 and 06 on 03.17.04). An EM9291 on SWIX65C_02.17.08.00 reports the 03.17.04 table (06 / 20); an LTE lock reaches normal service by the first 2 s poll, and a restore to the as-found index takes 2–4 s |
 | `AT+WS46` | Telit LM960 and other 3GPP-WS46 modems | `AUTO`, `LTE` (28), `NR5G` (35) where `AT+WS46=?` lists them. The LM960 offers `(22,28,31)` |
-| `AT+CNMP` | SIMCom SIM8202G-M2 and other SIMCom parts | `AUTO`, `LTE` (38), `NR5G` (71) where `AT+CNMP=?` lists them. On a SIM8202G-M2 (LE13B04SIM8202M44A-M2) each write applies at once (LTE camp in about 2.6 s, NR SA in about 2 s), and `2` restores the as-found every-RAT mask exactly. A modem that **reads `100`** ("UNKNOW", a RAT mix with no CNMP mode) is offered **no** lock: it lists `100` in `=?` but answers ERROR to `AT+CNMP=100`, so the lock could not be undone. The reason is on the bus |
+| `AT+CNMP`, with `AT+CSYSSEL` for the bands | SIMCom SIM8202G-M2 and other SIMCom parts | `AUTO`, `LTE` (38), `NR5G` (71) where `AT+CNMP=?` lists them, and the band channels of the table below when both `AT+CSYSSEL="lte_band"` and `AT+CSYSSEL="nr5g_band"` read as band lists (see **SIMCom bands** below). On a SIM8202G-M2 (LE13B04SIM8202M44A-M2) each write applies at once (LTE camp in about 2.6 s, NR SA in about 2 s), and `2` restores the as-found every-RAT mask exactly. A modem that **reads `100`** ("UNKNOW", a RAT mix with no CNMP mode) is offered **no** lock: it lists `100` in `=?` but answers ERROR to `AT+CNMP=100`, so the lock could not be undone. The reason is on the bus |
 
-On a Quectel the open reports these **channels**:
+On a Quectel with `AT+QNWPREFCFG`, or a SIMCom with `AT+CSYSSEL`, the open
+reports these **channels**:
 
 | Channel | Means |
 |---|---|
@@ -656,14 +660,28 @@ On a Quectel the open reports these **channels**:
 | `NR-n<n>` | NR SA only, band *n* only |
 | `LTE-B<n>+<m>…` / `NR-n<n>+<m>…` | exactly that **set** of bands, e.g. `LTE-B2+4+12+66`. One channel, so a Lock target and a Hop element like any preset; every band must be one the modem had enabled as found; malformed sets (`B2++4`, `B2+2`, `B02`) are refused. Not advertised as a preset (the sets are combinatorial): set it by `channel=` or `set_channel`. At most 63 characters — a longer set is refused whole, never truncated. On an EG25-G (`AT+QCFG`) the set's bits are OR'd into the one LTE mask |
 
+- **SIMCom bands**: measured on a SIM8202G-M2 (LE13B04SIM8202M44A-M2) only.
+  `AT+CSYSSEL="lte_band",48:66` answers in 10–25 ms and applies at once, with no
+  CFUN cycle; writing back the list as read restores it, with service back in
+  under 1 s. That restores every band the modem supports, but the modem's QMI
+  band preference may lose bits for bands it does not support, which AT never
+  lists. The LTE, NR SA and NSA lists are separate, and a list holding a
+  band the modem lacks is refused whole. cellat writes the LTE and NR SA lists
+  only and leaves the NSA list (`"nsa_nr5g_band"`) alone: a band channel also
+  sets the RAT to LTE only or NR5G only. A modem that does not answer both reads
+  with a band list keeps the RAT channels. Whether a list survives a reboot has
+  not been measured; cellat restores it as if it does.
 - **Lock**: `POST /datasource/by-uuid/<uuid>/set_channel.cmd` with
   `{"channel": "LTE-B66"}`, the panel's **Band / RAT lock** row, or
   `channel=LTE-B66` in the definition. The lock is written band list first,
   then the RAT, and is the source's `kismet.datasource.channel`.
 - **After a reopen**: Kismet's automatic
   re-open after a helper **error** re-applies the lock in force, as a Wi-Fi
-  source keeps its locked channel. An **explicit** Capture or whole-modem
-  off/on comes back `AUTO`, the modem as found — an operator's off means off.
+  source keeps its locked channel. When `lock_channel` last read `?` no lock is
+  known to be in force, and the change that failed may have been `AUTO`, so none
+  is re-applied: the open restores the modem as found and the source stays
+  `AUTO`. An **explicit** Capture or whole-modem off/on comes back `AUTO`, the
+  modem as found — an operator's off means off.
   Kismet's own error-retry replay of `get_source_channel()` does not do this
   for cellat, although it looks as if it should: the new helper's open report
   resets the channel to `AUTO` before that callback runs, so a killed helper
@@ -685,20 +703,28 @@ On a Quectel the open reports these **channels**:
   continuously.
 - `stats`: `lock_channel` is the lock **in force**, as written — not what was
   asked for. A write the modem refused, or that failed, is in `lock_error`
-  and on the bus. A request refused *before* any write (a band the modem had
+  and on the bus. A lock stops at the first write that fails; if an earlier one
+  had landed, `lock_channel` is `?` until the next lock or `AUTO`. It is `?` too
+  when a write gets no answer: the modem may have taken it, so the next lock,
+  `AUTO` or close writes that setting again. A restore
+  goes on past a write the modem refuses, so the RAT goes back even when a band
+  list does not, and the state file is kept for another try.
+  A request refused *before* any write (a band the modem had
   not enabled, a malformed or over-long set, a modem with no lock support) is
   on the bus only: nothing was written, so the lock in force and `lock_error`
   are unchanged (for example `LTE-B2+66+71` on an RM500Q whose as-found list
   lacks B2).
 
-**Every lock is written to the modem's NV and survives a reboot.** So:
+**Every lock is written to the modem's NV and survives a reboot** (not measured
+for the SIMCom band lists, which cellat treats the same). So:
 
 1. Nothing is written at open. `AUTO` writes nothing until something else has.
 2. Before the first write, the settings as found go to
    `$HOME/.kismet/cellat-lock-<imei>.state`. If that file cannot be written
    (or there is no home directory), the lock is refused.
 3. `AUTO`, and every close (a graceful Kismet close, and the error exit),
-   restore the settings as found and remove the file.
+   restore the settings as found, and remove the file once the modem has
+   answered OK to every one of those writes.
 4. A helper that was killed (Kismet's hard stop sends SIGTERM, which runs no
    teardown) leaves the file behind. The **next open restores from the file**,
    before anything else, because the modem's own reading is the locked one.
@@ -707,10 +733,11 @@ On a Quectel the open reports these **channels**:
    bus.
 
 The state file records the family (`backend=`) as well as the IMEI; a file
-from another family is never restored through this one. Other vendors and
-levers report no channels yet. Telit `AT#BND` band locks need a
-CFUN cycle and a 30 s read; SIMCom band locks (`AT+CNBP` / `AT+CBANDCFG`)
-are not wired up.
+from another family is never restored through this one. A SIMCom file written
+before the band lists were locked has none: it restores the RAT, and the lists
+stay as the modem reads them. Other vendors and levers report no channels yet.
+Telit `AT#BND` band locks need a CFUN cycle and a 30 s read. SIMCom's `AT+CNBP`
+and `AT+CBANDCFG` are not used.
 
 ### 4e. Modems with no host driver (`usb=`)
 
@@ -731,6 +758,20 @@ The address in the name changes when the modem re-enumerates, so a pinned
 `atport=usb:...` is for one session; the IMEI is the stable name. The supported
 models are listed in `usbserial/usbserial.c`. `kismet_usbserial` serves the same
 interfaces as pseudo-terminals for other serial tools.
+
+A model that is not listed, from a modem vendor that is, is served by its
+interface descriptors. Where those do not say what a port is (`ff/ff/ff` is
+DIAG, QMI or AT; `ff/00/00` is AT or some other port), the scan asks the port:
+a DIAG version request, then `AT`. A silent port costs at most 1.2 s, a modem
+3 s and a scan 5 s, and the answer is kept until the helper exits or the modem
+re-enumerates. A listed model is never asked, nor is a port that a host driver
+(even with `usb=force`) or another program has, a QMI port, a device with a
+single interface (a modem in its boot loader), or one with a Bluetooth
+interface. The Dell and Foxconn vendor ids are on other devices too, so there
+something else has to say it is a modem: an interface whose class names a
+role, a CDC, MBIM or QMI function, or a port with CDC descriptors. A port that
+answers neither is not used, and one that turns out not to be the kind a source
+needs (AT for `cellat`, DIAG for `celldiag`) is not opened.
 
 ```bash
 kismet -c cellat-<imei>                      # found over libusb when no driver has it
@@ -914,7 +955,7 @@ Three lines report it:
 
 | line | meaning |
 |---|---|
-| `cellat AT scan: IMEI … not found while N port(s) were held by another process; rescanned: …` | the scan came back empty with busy ports; one rescan followed after 250–775 ms |
+| `cellat AT scan: IMEI … not found while N port(s) were held by another process; waited N ms: …` | the scan came back empty with busy ports, so it kept asking those ports, and asked once more, as far as the time allowed, each port that had not answered `AT`. It starts no probe after 5 s, but one already started runs to its end: about 6 s more on a port that answers `AT` and then stays silent. N ms includes that probe. A port whose holder vouches for another modem is not waited for |
 | `cellat: /dev/ttyUSB5 was held by another process when the capture opened it (a sibling source's probe); took it after N ms` | the scan found the port, then a sibling's probe took its claim before the capture's own open; the open waited it out |
 | `Failed to open …: Resource temporarily unavailable (held by another process for the whole N ms wait)` | the claim was held past the 3 s wait: a real conflict, such as a second source on the same modem |
 
@@ -961,6 +1002,7 @@ never. The table holds only measured interfaces:
 | Quectel RM500Q-AE | `2c7c:0800` | if00 DIAG `ff/ff/30`, if01 NMEA `ff/00/00` | if02, if03 |
 | Quectel RM520N-GL (USB) | `2c7c:0801` | if00 DIAG `ff/ff/30`, if01 NMEA `ff/00/40` | if02, if03 |
 | Telit LM960A18 | `1bc7:1040` | if00 DIAG `ff/ff/ff`, if03 NMEA `ff/00/00` | if04, if05, if06 |
+| BandLuxe C505 | `1a8d:100d` | if01 DIAG `ff/ff/ff` | if00, if02 (`ff/ff/ff` too) |
 
 It is keyed by the exact VID:PID, never by vendor: on `2c7c:0700`, if00–if02 are
 all `ff/ff/ff` and if02 answers AT. The descriptor has to match as well, so a

@@ -1754,7 +1754,7 @@ export const cellat_render_rows = (source, sdiv, set_row, now_s) => {
         } else {
             const ch = cell_unsanitize(g('lock_channel') || '');
             lk.append($('<span>').text(ch === 'AUTO' ? 'AUTO — the settings as found' :
-                                       ch ? 'locked to ' + ch : 'unknown'));
+                                       ch && ch !== '?' ? 'locked to ' + ch : 'unknown'));
             if (source['kismet.datasource.hopping'])
                 lk.append($('<span>', { style: 'color: var(--ds-muted-color);' }).text(
                     ' — hopping ' + (source['kismet.datasource.hop_channels'] || []).length +

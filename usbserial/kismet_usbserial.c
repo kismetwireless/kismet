@@ -195,10 +195,18 @@ static int open_pty(bridge_port_t *bp) {
 /* Replace only a symlink that's already there; never a file */
 static int make_link(bridge_port_t *bp, const char *dir, const char *prefix) {
     struct stat st;
+    bridge_port_t *o;
+    char ifnum[8] = "";
     int n;
 
-    n = snprintf(bp->link, sizeof(bp->link), "%s/%s-%s", dir, prefix,
-            usbserial_port_role(bp->port));
+    /* A second port with the same role is named by its interface too */
+    for (o = bports; o < bp; o++) {
+        if (strcmp(usbserial_port_role(o->port), usbserial_port_role(bp->port)) == 0)
+            snprintf(ifnum, sizeof(ifnum), "-%u", usbserial_port_ifnum(bp->port));
+    }
+
+    n = snprintf(bp->link, sizeof(bp->link), "%s/%s-%s%s", dir, prefix,
+            usbserial_port_role(bp->port), ifnum);
 
     if (n < 0 || (size_t) n >= sizeof(bp->link)) {
         bp->link[0] = 0;
@@ -273,11 +281,14 @@ static int parse_u8(const char *s, int *out) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "Usage: %s [options]\n"
-            "Serve a USB modem's serial ports as pseudo-terminals.\n\n"
+            "Serve a USB modem's serial ports as pseudo-terminals.\n"
+            "On a model it doesn't list, ports that can't be told apart are asked for\n"
+            "DIAG and AT when the device is opened; --list never writes to a device.\n\n"
             " --list                 list supported devices that are attached\n"
             " --device VID:PID       the device to open (default: first supported one)\n"
             " --usb BUS:ADDR         pick a device by USB bus and address\n"
             " --link-dir DIR         make links DIR/PREFIX-ROLE to each port's tty\n"
+            "                        (PREFIX-ROLE-INTERFACE for a role's later ports)\n"
             " --link-prefix PREFIX   link name prefix (default: modem)\n"
             " --verbose              report traffic counts\n",
             argv0);
