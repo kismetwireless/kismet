@@ -1740,6 +1740,12 @@ static void add_named_ports(const char *list, char ports[][CELLAT_PORT_PATH_MAX]
     free(copy);
 }
 
+/* A libusb modem this scan may probe for its ports' roles: a cellat-usb<port>
+ * source writes to no other modem. */
+static int scan_wants_usb(const char *dev) {
+    return !g_scan_usbdev[0] || cell_usb_matches(dev, g_scan_usbdev);
+}
+
 static int find_modem_ports(char ports[][CELLAT_PORT_PATH_MAX], int max_ports) {
     glob_t g;
     int count = 0;
@@ -1788,11 +1794,13 @@ static int find_modem_ports(char ports[][CELLAT_PORT_PATH_MAX], int max_ports) {
     const char *extra = cell_getenv("CELLAT_EXTRA_PORTS");
 
     /* Modems with no host driver, reached over libusb (usb= option). Only their
-     * AT-speaking interfaces: the DIAG and NMEA ones are never AT-probed. */
+     * AT-speaking interfaces: the DIAG and NMEA ones are never AT-probed. One
+     * whose role the scan couldn't find, as another program has it or time ran
+     * out, is tried too; serial_open() refuses it if it turns out not to be AT. */
     cell_usbport_info_t usb[CELL_USBPORT_MAX];
-    int n_usb = cell_usbport_scan(usb, CELL_USBPORT_MAX);
+    int n_usb = cell_usbport_scan(usb, CELL_USBPORT_MAX, scan_wants_usb);
     for (int u = 0; u < n_usb && count < max_ports; u++) {
-        if (strcmp(usb[u].role, "at") != 0 && strcmp(usb[u].role, "modem") != 0)
+        if (!cell_usbport_may_be_at(&usb[u]))
             continue;
         cellat_scan_add(ports, &count, max_ports, CELLAT_SCAN_UNFILTERED,
                         usb[u].spec);
@@ -3091,10 +3099,9 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             snprintf(msg, STATUS_MAX, "Failed to open %s: %s (held by another "
                      "process for the whole %ld ms wait)", device_path,
                      strerror(open_errno), claim_waited_ms);
-        else if (open_errno == EBUSY && cell_usbport_is_spec(device_path))
-            snprintf(msg, STATUS_MAX, "Failed to open %s: a host driver has "
-                     "this interface (usb=force takes it from the driver)",
-                     device_path);
+        else if (cell_usbport_is_spec(device_path))
+            snprintf(msg, STATUS_MAX, "Failed to open %s: %s", device_path,
+                     cell_usbport_strerror(open_errno, CELL_USBPORT_AT));
         else
             snprintf(msg, STATUS_MAX, "Failed to open %s: %s",
                      device_path, strerror(open_errno));
@@ -4222,7 +4229,8 @@ static void cellat_gnss_start(local_cell_t *local, kis_capture_handler_t *caph) 
         return;
     }
 
-    local->gnss_fd = serial_open(local->gnss_port, 115200);
+    /* Only read, so a modem port that NMEA is routed to will do as well */
+    local->gnss_fd = serial_open_kind(local->gnss_port, 115200, CELL_USBPORT_ANY);
     if (local->gnss_fd < 0) {
         snprintf(msg, sizeof(msg), "%s: gps=: cannot open the NMEA port %s: %s%s", who,
                  local->gnss_port, strerror(errno),

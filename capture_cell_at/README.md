@@ -759,6 +759,20 @@ The address in the name changes when the modem re-enumerates, so a pinned
 models are listed in `usbserial/usbserial.c`. `kismet_usbserial` serves the same
 interfaces as pseudo-terminals for other serial tools.
 
+A model that is not listed, from a modem vendor that is, is served by its
+interface descriptors. Where those do not say what a port is (`ff/ff/ff` is
+DIAG, QMI or AT; `ff/00/00` is AT or some other port), the scan asks the port:
+a DIAG version request, then `AT`. A silent port costs at most 1.2 s, a modem
+3 s and a scan 5 s, and the answer is kept until the helper exits or the modem
+re-enumerates. A listed model is never asked, nor is a port that a host driver
+(even with `usb=force`) or another program has, a QMI port, a device with a
+single interface (a modem in its boot loader), or one with a Bluetooth
+interface. The Dell and Foxconn vendor ids are on other devices too, so there
+something else has to say it is a modem: an interface whose class names a
+role, a CDC, MBIM or QMI function, or a port with CDC descriptors. A port that
+answers neither is not used, and one that turns out not to be the kind a source
+needs (AT for `cellat`, DIAG for `celldiag`) is not opened.
+
 ```bash
 kismet -c cellat-<imei>                      # found over libusb when no driver has it
 kismet -c cellat-<imei>:usb=force            # take it from option / qcserial

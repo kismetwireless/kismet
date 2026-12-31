@@ -36,6 +36,22 @@
 #define USBSERIAL_TX_XFER_SIZE  16384
 #define USBSERIAL_TXQ_SIZE      (256 * 1024)
 
+/* The probe that settles an interface whose descriptors name no role
+ * (usbserial_probe_cb_t).  Each question's time covers its write and its reply;
+ * DIAG and AT are each asked twice, so a silent interface costs at most 1 s, or
+ * 0.6 s when only AT is asked, and 0.2 s more when it takes the line state
+ * request.  An interface is only started when that still fits in its device's
+ * time, and in the enumeration's; one that doesn't is passed as late.  An open gives
+ * its device that time again for as long as each round settles more interfaces. */
+#define USBSERIAL_PROBE_DIAG_MS 200
+#define USBSERIAL_PROBE_AT_MS   300
+#define USBSERIAL_PROBE_LINE_MS 200
+#define USBSERIAL_PROBE_DEV_MS  3000
+#define USBSERIAL_PROBE_ENUM_MS 5000
+/* How long an enumeration, once it has asked every device, may go on trying the
+ * interfaces another program has: longer than another helper's probe of one takes */
+#define USBSERIAL_PROBE_BUSY_MS 1500
+
 /* usbserial_open_ports flags: take interfaces from the host driver that owns
  * them, and give them back on close */
 #define USBSERIAL_DETACH        0x01
@@ -50,7 +66,7 @@ typedef struct {
     uint16_t pid;
     const char *name;
     /* Terminated by a NULL role.  NULL for a vendor's unlisted model: its roles come
-     * from the interface descriptors (usbserial_iface_role) */
+     * from the interface descriptors (usbserial_iface_role), or from a probe */
     const usbserial_role_t *roles;
 } usbserial_model_t;
 
@@ -62,6 +78,7 @@ typedef struct {
     uint8_t addr;
     const char *model;
     uint8_t ifnum;
+    /* NULL when only a probe can tell, and none has yet */
     const char *role;
     int cls;
     int sub;
@@ -69,9 +86,19 @@ typedef struct {
     /* 1 when a host driver has the interface, 0 when none does, -1 when it
      * can't be told */
     int driver;
+    /* 1 when another program had the interface, so it couldn't be probed */
+    int busy;
+    /* 1 when there was no time left to probe it; opening it does, and so does the
+     * next enumeration.  Neither is set when the device wasn't to be probed. */
+    int late;
+    /* 1 when role is NULL and the interface may be DIAG; 0 when it's AT if anything */
+    int maybe_diag;
 } usbserial_portinfo_t;
 
 typedef void (*usbserial_enum_cb_t)(const usbserial_portinfo_t *info, void *aux);
+
+/* Whether usbserial_enum may write to a device to settle its interfaces' roles */
+typedef int (*usbserial_probe_cb_t)(uint8_t bus, uint8_t addr, void *aux);
 
 typedef struct usbserial_dev usbserial_dev_t;
 typedef struct usbserial_port usbserial_port_t;
@@ -93,12 +120,22 @@ const usbserial_model_t *usbserial_find_model(uint16_t vid, uint16_t pid);
 const char *usbserial_iface_role(const usbserial_model_t *model, uint8_t ifnum,
         uint8_t cls, uint8_t sub, uint8_t prot);
 
-/* Print the known devices that are attached, one per line */
+/* Print the known devices that are attached, one per line.  Never probes: a device
+ * whose serial interfaces only a probe can tell apart is listed as such. */
 int usbserial_list(FILE *out);
 
 /* Call cb for each serial interface of each known device attached; returns the
- * number of interfaces, or -1 when USB can't be read */
-int usbserial_enum(usbserial_enum_cb_t cb, void *aux);
+ * number of interfaces, or -1 when USB can't be read.
+ *
+ * On an unlisted model, an interface with a bulk pair whose descriptors name no role
+ * is asked for DIAG and AT when probe (NULL: for no device) returns nonzero for the
+ * device.  Never probed: a listed model, an interface with a host driver or in use by
+ * another program, a QMI interface, a device with a single interface, which is a modem
+ * in its boot loader, one with a Bluetooth interface, and a Dell or Foxconn device that
+ * nothing else says is a modem.  The answer, silence included, is kept for the life of the
+ * process; a silent interface is left out.  One that is still to be settled is passed
+ * with a NULL role, and the next enumeration tries it again. */
+int usbserial_enum(usbserial_probe_cb_t probe, usbserial_enum_cb_t cb, void *aux);
 
 /* Open a device and claim its serial interfaces.  vid/pid 0 picks the first known
  * model attached; a bus or addr of -1 matches any.  Returns NULL with err filled in. */
@@ -106,10 +143,13 @@ usbserial_dev_t *usbserial_open(uint16_t vid, uint16_t pid, int bus, int addr,
         char *err, size_t errlen);
 
 /* As usbserial_open, claiming only the interfaces set in ifmask (bit n for
- * interface n; 0 for all of them).  Without USBSERIAL_DETACH an interface a
- * host driver owns isn't taken.  On failure errno is ENODEV when there's no such
- * device, EBUSY when a host driver has an interface, EAGAIN when another program
- * has claimed one, and EACCES without permission. */
+ * interface n; 0 for all of them).  Of those, an unlisted model's interfaces with no
+ * known role are probed first, as in usbserial_enum, and left out when that finds none.
+ * Without USBSERIAL_DETACH an interface a host driver owns isn't taken; with it, one
+ * that would need a probe still isn't.  On failure errno is ENODEV when there's no such
+ * device, EBUSY when a host driver has an interface that USBSERIAL_DETACH would take,
+ * ENOTSUP when one has an interface that needs a probe, EAGAIN when another program has
+ * claimed one, and EACCES without permission. */
 usbserial_dev_t *usbserial_open_ports(uint16_t vid, uint16_t pid, int bus, int addr,
         uint32_t ifmask, int flags, char *err, size_t errlen);
 
