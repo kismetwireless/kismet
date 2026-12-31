@@ -757,6 +757,45 @@ static const stdat_survey_probe_t STDAT_UNKNOWN_VENDOR_SURVEY[] = {
 #define STDAT_UNKNOWN_VENDOR_SURVEY_N \
     (sizeof(STDAT_UNKNOWN_VENDOR_SURVEY) / sizeof(STDAT_UNKNOWN_VENDOR_SURVEY[0]))
 
+/* A modem of unknown vendor that is known to have one of those commands and to
+ * refuse the rest, by what it answers AT+CGMI and AT+CGMM. The open sends it
+ * that command only, and the generic poll leaves out `no_generic`, a mask of
+ * STDAT_G_ bits. */
+typedef struct {
+    const char *make;
+    const char *model;
+    const char *survey;
+    unsigned no_generic;
+} stdat_known_modem_t;
+
+static const stdat_known_modem_t STDAT_KNOWN_MODEMS[] = {
+    /* Qualcomm's reference identity, which some modems keep: the TCL MW513U, the
+     * Wistron LV55 and the Foxconn FSNO21VA. All three have been seen to refuse
+     * AT+CESQ */
+    { "QUALCOMM INCORPORATED", "334", "AT$QCRSRP?", 1u << STDAT_G_CESQ },
+};
+
+/* How long the open waits for the model before it tries every command: once, as
+ * those already take most of the time the server gives it */
+#define STDAT_KNOWN_MODEL_MS 1000
+
+/* The entry for `make` and `model`; with a NULL model, any entry for the make,
+ * which says the model is worth asking for. NULL when there is none. */
+static const stdat_known_modem_t *stdat_known_modem(const char *make, const char *model) {
+    for (size_t i = 0; i < sizeof(STDAT_KNOWN_MODEMS) / sizeof(STDAT_KNOWN_MODEMS[0]); i++) {
+        const stdat_known_modem_t *k = &STDAT_KNOWN_MODEMS[i];
+        if (strcmp(k->make, make) == 0 && (model == NULL || strcmp(k->model, model) == 0))
+            return k;
+    }
+    return NULL;
+}
+
+/* 1 when the open should try survey command `cmd` on `known` (NULL: a modem
+ * nothing is known of, so yes) */
+static int stdat_known_tries(const stdat_known_modem_t *known, const char *cmd) {
+    return known == NULL || strcmp(known->survey, cmd) == 0;
+}
+
 /* 1 when the reply to `probe` (n is at_command's return) means the open
  * would not take the modem on it: an answer without the marker, whether
  * ERROR, a bare OK (an unknown modem's OK proves nothing about the verb) or

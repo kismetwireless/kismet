@@ -3050,6 +3050,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     snprintf(local->ident.firmware, sizeof(local->ident.firmware), "%s", fw_buf);
     local->vendor = detect_vendor(local->serial_fd, local->ident.make,
                                   sizeof(local->ident.make), &cgmi_ms);
+    const stdat_known_modem_t *known = NULL;
 
     if (local->vendor == VENDOR_QUECTEL) {
         /* Probed, not asserted from the vendor, like every other branch.
@@ -3278,15 +3279,29 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
          * the reply each needs are STDAT_UNKNOWN_VENDOR_SURVEY's, which
          * --list judges by; keep the two in step. */
         snprintf(model, sizeof(model), "%s", fw_buf);
+        int n;
 
-        int n = at_command_t(local,"AT+QENG=\"servingcell\"",
-                           resp, sizeof(resp), 5000);
-        if (n > 0 && strstr(resp, "+QENG:")) {
-            local->has_qeng = 1;
-            local->vendor = VENDOR_QUECTEL;
+        if (stdat_known_modem(local->ident.make, NULL) != NULL &&
+            at_info_command_t(local, "AT+CGMM", resp, sizeof(resp),
+                              STDAT_KNOWN_MODEL_MS) > 0) {
+            modemident_value(resp, local->ident.model, sizeof(local->ident.model));
+            known = stdat_known_modem(local->ident.make, local->ident.model);
+        }
+        if (known != NULL) {
+            local->generic.settled |= known->no_generic;
+            local->generic.skip |= known->no_generic;
         }
 
-        if (!local->has_qeng) {
+        if (stdat_known_tries(known, "AT+QENG=\"servingcell\"")) {
+            n = at_command_t(local,"AT+QENG=\"servingcell\"",
+                           resp, sizeof(resp), 5000);
+            if (n > 0 && strstr(resp, "+QENG:")) {
+                local->has_qeng = 1;
+                local->vendor = VENDOR_QUECTEL;
+            }
+        }
+
+        if (!local->has_qeng && stdat_known_tries(known, "AT#RFSTS")) {
             n = at_command_t(local,"AT#RFSTS",
                            resp, sizeof(resp), 5000);
             if (n > 0 && strstr(resp, "#RFSTS:")) {
@@ -3295,7 +3310,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             }
         }
 
-        if (!local->has_qeng && !local->has_rfsts) {
+        if (!local->has_qeng && !local->has_rfsts &&
+            stdat_known_tries(known, "AT!GSTATUS?")) {
             /* Try Sierra as last resort */
             n = at_command_t(local,"AT!GSTATUS?",
                            resp, sizeof(resp), 5000);
@@ -3310,7 +3326,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
          * fallback as well as behind VENDOR_SIMCOM because the two failures
          * are independent: a new SIMCom-derived ODM can miss the vendor match
          * and still speak +CPSI?. */
-        if (!local->has_qeng && !local->has_rfsts && !local->has_gstatus) {
+        if (!local->has_qeng && !local->has_rfsts && !local->has_gstatus &&
+            stdat_known_tries(known, "AT+CPSI?")) {
             n = at_command_t(local, "AT+CPSI?", resp, sizeof(resp), 5000);
             if (n > 0 && strstr(resp, "+CPSI:")) {
                 local->has_cpsi = 1;
@@ -3321,25 +3338,30 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         /* Try Orbic/Qualcomm MDM9607 commands */
         if (!local->has_qeng && !local->has_rfsts && !local->has_gstatus &&
             !local->has_cpsi) {
-            n = at_command_t(local,"AT^SCELLINFO",
-                           resp, sizeof(resp), 5000);
-            if (n > 0 && strstr(resp, "^SCELLINFO")) {
-                local->has_scellinfo = 1;
-                local->vendor = VENDOR_ORBIC;
-            }
-            n = at_command_t(local,"AT$QCRSRP?",
-                           resp, sizeof(resp), 5000);
-            if (n > 0 && strstr(resp, "$QCRSRP")) {
-                local->has_qcrsrp = 1;
-                if (local->vendor == VENDOR_UNKNOWN)
+            if (stdat_known_tries(known, "AT^SCELLINFO")) {
+                n = at_command_t(local,"AT^SCELLINFO",
+                               resp, sizeof(resp), 5000);
+                if (n > 0 && strstr(resp, "^SCELLINFO")) {
+                    local->has_scellinfo = 1;
                     local->vendor = VENDOR_ORBIC;
+                }
+            }
+            if (stdat_known_tries(known, "AT$QCRSRP?")) {
+                n = at_command_t(local,"AT$QCRSRP?",
+                               resp, sizeof(resp), 5000);
+                if (n > 0 && strstr(resp, "$QCRSRP")) {
+                    local->has_qcrsrp = 1;
+                    if (local->vendor == VENDOR_UNKNOWN)
+                        local->vendor = VENDOR_ORBIC;
+                }
             }
         }
 
         /* Fibocom AT+GTCCINFO?, for a rebadged unit whose AT+CGMI names
          * someone else. */
         if (!local->has_qeng && !local->has_rfsts && !local->has_gstatus &&
-            !local->has_cpsi && !local->has_scellinfo && !local->has_qcrsrp) {
+            !local->has_cpsi && !local->has_scellinfo && !local->has_qcrsrp &&
+            stdat_known_tries(known, "AT+GTCCINFO?")) {
             n = at_command_t(local, "AT+GTCCINFO?", resp, sizeof(resp), 5000);
             if (n > 0 && strstr(resp, "+GTCCINFO:")) {
                 local->has_gtccinfo = 1;
@@ -3353,7 +3375,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
          * verb is Intel's, not Fibocom's. */
         if (!local->has_qeng && !local->has_rfsts && !local->has_gstatus &&
             !local->has_cpsi && !local->has_scellinfo && !local->has_qcrsrp &&
-            !local->has_gtccinfo) {
+            !local->has_gtccinfo && stdat_known_tries(known, "AT+XMCI=1")) {
             n = at_command_t(local, "AT+XMCI=1", resp, sizeof(resp), 5000);
             if (n > 0 && strstr(resp, "+XMCI:"))
                 local->has_xmci = 1;
@@ -3369,6 +3391,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
          * probes' replies of the moment: an unregistered or NR-SA-only modem
          * whose AT$QCRSRP? answers only while it sees LTE cells was refused,
          * re-opened every 5 s, and re-sent every vendor probe each time. */
+        const char *probed = known != NULL ? known->survey :
+                                             vendor_probed_cmds(local->vendor);
         int generic_reg = 0, answering = 0;
         for (int i = 0; i < STDAT_GENERIC_REG_N && !generic_reg; i++) {
             int n = at_command_t(local, STDAT_GENERIC_TEST[i], resp,
@@ -3386,9 +3410,9 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
              * ModemIdentity record, so the make and model go in the message;
              * the IMEI stays out of it. A port that answered none of the
              * registration verbs is not asked, and has refused nothing: with
-             * an unknown vendor the probes can take 52 s to time out, and the
+             * an unknown vendor the probes can take 53 s to time out, and the
              * server gives up on an open after 60 s. */
-            if (answering &&
+            if (answering && !local->ident.model[0] &&
                 at_info_command_t_reask(local, "AT+CGMM", resp, sizeof(resp), 3000) > 0)
                 modemident_value(resp, local->ident.model, sizeof(local->ident.model));
             snprintf(msg, STATUS_MAX,
@@ -3398,8 +3422,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                      device_path,
                      local->ident.make[0] ? local->ident.make : "make not reported",
                      local->ident.model[0] ? local->ident.model : "model not reported",
-                     vendor_name(local->vendor),
-                     vendor_probed_cmds(local->vendor), GENERIC_REG_TESTS,
+                     vendor_name(local->vendor), probed, GENERIC_REG_TESTS,
                      answering ? "all refused; some modems refuse them all until a SIM "
                                  "is fitted"
                                : "the modem stopped answering", fw_buf);
@@ -3412,8 +3435,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                  "surveying it with the generic 3GPP poll "
                  "(AT+C5GREG?/AT+CEREG?/AT+CGREG?/AT+CREG?, AT+COPS?, AT+CESQ/AT+CSQ). "
                  "A cell is placed only while the modem is registered.",
-                 device_path, vendor_probed_cmds(local->vendor),
-                 vendor_name(local->vendor));
+                 device_path, probed, vendor_name(local->vendor));
         cf_send_message(caph, buf, MSGFLAG_INFO);
     }
 
@@ -3435,8 +3457,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     /* The model, read on the port this source holds (the make came
      * from detect_vendor above). Through at_command_t, so the exchange is also
-     * a RawAT row: the container keeps the raw answer beside the record. */
-    if (at_info_command_t_reask(local, "AT+CGMM", resp, sizeof(resp),
+     * a RawAT row: the container keeps the raw answer beside the record.
+     * The survey probes above may have read it already. */
+    if (!local->ident.model[0] &&
+        at_info_command_t_reask(local, "AT+CGMM", resp, sizeof(resp),
                                 (int)modemident_followup_ms(cgmi_ms, local->ident.make[0] != '\0')) > 0)
         modemident_value(resp, local->ident.model, sizeof(local->ident.model));
 
