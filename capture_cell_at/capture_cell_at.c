@@ -3532,28 +3532,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         /* Registration status */
         n = at_command_t(local, "AT+CEREG?", status_resp, sizeof(status_resp), 3000);
         if (n > 0) {
-            char *cereg = strstr(status_resp, "+CEREG:");
-            if (cereg) {
-                /* +CEREG: <n>,<stat>[,<tac>,<ci>,...] */
-                char *body = cereg + 7;
-                while (*body == ' ') body++;
-                long stat = 0;
-                char *comma = strchr(body, ',');
-                if (comma) {
-                    parse_int(comma + 1, &stat);
-                }
-                const char *stat_str;
-                switch (stat) {
-                    case 0: stat_str = "not registered, not searching"; break;
-                    case 1: stat_str = "registered, home"; break;
-                    case 2: stat_str = "not registered, searching"; break;
-                    case 3: stat_str = "registration denied"; break;
-                    case 4: stat_str = "unknown"; break;
-                    case 5: stat_str = "registered, roaming"; break;
-                    default: stat_str = "unknown"; break;
-                }
-                snprintf(buf, STATUS_MAX, "%s EPS registration: %s (%ld)",
-                         local->name, stat_str, stat);
+            char stat_text[64];
+            if (stdat_eps_reg_text(status_resp, stat_text, sizeof(stat_text))) {
+                snprintf(buf, STATUS_MAX, "%s EPS registration: %s",
+                         local->name, stat_text);
                 cf_send_message(caph, buf, MSGFLAG_INFO);
             }
         }

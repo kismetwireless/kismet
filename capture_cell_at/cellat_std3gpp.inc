@@ -275,6 +275,28 @@ static int stdat_reg_decode(const char *response, const char *prefix,
     return 1;
 }
 
+/* The status in a +CEREG? reply for a message, as "registered, home (1)".
+ * Returns 0, with out empty, when the reply holds no status. */
+static int stdat_eps_reg_text(const char *response, char *out, size_t out_sz) {
+    stdat_reg_t reg;
+    const char *text;
+
+    out[0] = '\0';
+    if (!stdat_reg_decode(response, "+CEREG:", "LTE", &reg))
+        return 0;
+
+    switch (reg.stat) {
+        case 0: text = "not registered, not searching"; break;
+        case 1: text = "registered, home"; break;
+        case 2: text = "not registered, searching"; break;
+        case 3: text = "registration denied"; break;
+        case 5: text = "registered, roaming"; break;
+        default: text = "unknown"; break;
+    }
+    snprintf(out, out_sz, "%s (%ld)", text, reg.stat);
+    return 1;
+}
+
 /* --- COPS? current operator: +COPS: <mode>[,<format>,"<oper>"[,<AcT>]] --- */
 typedef struct {
     long        mode;           /* -1 when absent */
