@@ -939,6 +939,138 @@ static void test_reask_gives_up_after_two_silent_tries(void) {
     check(reask_modem_reads(pid) == 2, "reask: a silent port is asked twice, not more");
 }
 
+/* ---- an exchange something else can end (at_left_fn) ---- */
+
+static int g_left_unsent, g_left_ms;    /* what the hook says before and after the write */
+static struct timeval g_left_from;      /* the time g_left_ms runs from */
+
+static int left_hook(void *arg, int timeout_ms, int sent) {
+    struct timeval now;
+    (void)arg;
+    (void)timeout_ms;
+    if (!sent)
+        return g_left_unsent;
+    if (g_left_ms < 0)
+        return -1;
+    gettimeofday(&now, NULL);
+    long left = g_left_ms - elapsed_ms(g_left_from, now);
+    return left > 0 ? (int)left : 0;
+}
+
+static void test_an_exchange_can_be_given_up(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); fail = 1; return; }
+
+    char resp[256], got[64];
+    struct timeval b;
+
+    /* The modem sends part of a reply and no final line */
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        (void)!read(sv[1], got, sizeof(got));
+        (void)!write(sv[1], "\r\n+PART: 1\r\n", 12);
+        usleep(1500000);
+        _exit(0);
+    }
+    at_finals_clear(sv[0]);     /* the number may be an earlier test's */
+    at_left_fn = left_hook;
+    g_left_unsent = -1;
+    g_left_ms = 400;
+    gettimeofday(&g_left_from, NULL);
+    int n = at_command(sv[0], "AT+X?", resp, sizeof(resp), 5000);
+    gettimeofday(&b, NULL);
+    check(elapsed_ms(g_left_from, b) >= 350 && elapsed_ms(g_left_from, b) < 900,
+          "given up: at the hook's limit, not the 5 s timeout");
+    check(n == 0 && resp[0] == '\0', "given up: part of a reply is not returned");
+    check(at_unanswered_get(sv[0]) && at_finals_owed(sv[0]) == 1,
+          "given up: the final line is still owed");
+    waitpid(pid, NULL, 0);
+
+    /* No time left before the write: the command does not go out */
+    g_left_unsent = 0;
+    snprintf(resp, sizeof(resp), "old");
+    n = at_command(sv[0], "AT+Y?", resp, sizeof(resp), 5000);
+    struct pollfd p = { .fd = sv[1], .events = POLLIN };
+    check(n == 0 && resp[0] == '\0', "no time left: reads as no reply");
+    check(poll(&p, 1, 0) == 0, "no time left: nothing is sent");
+
+    /* No limit: an ordinary exchange, whose final line clears the mark */
+    g_left_unsent = g_left_ms = -1;
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        (void)!read(sv[1], got, sizeof(got));
+        (void)!write(sv[1], "\r\nOK\r\n", 6);
+        _exit(0);
+    }
+    n = at_command(sv[0], "AT", resp, sizeof(resp), 3000);
+    check(n == 2 && strcmp(resp, "OK") == 0, "no limit: the reply comes through");
+    check(!at_unanswered_get(sv[0]), "no limit: this one was answered");
+    check(at_finals_owed(sv[0]) == 1, "no limit: the one given up on is still owed");
+    waitpid(pid, NULL, 0);
+
+    /* An OK held as a possible late one is this reply when nothing follows */
+    at_finals_clear(sv[0]);
+    at_late_ok_owe(sv[0], 100);
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        (void)!read(sv[1], got, sizeof(got));
+        (void)!write(sv[1], "\r\nOK\r\n", 6);
+        usleep(400000);
+        _exit(0);
+    }
+    n = at_command(sv[0], "ATE0", resp, sizeof(resp), 3000);
+    check(n == 2 && !at_unanswered_get(sv[0]) && at_finals_owed(sv[0]) == 0,
+          "a held OK leaves nothing owed");
+    waitpid(pid, NULL, 0);
+
+    at_left_fn = NULL;
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_owed_final_lines_are_counted(void) {
+    const int fd = 5;
+
+    at_finals_clear(fd);
+    at_finals_sent(fd);
+    at_finals_sent(fd);
+    at_finals_sent(fd);
+    check(at_finals_owed(fd) == 3, "owed: one for each command with no reply");
+    at_finals_got(fd);
+    check(at_finals_owed(fd) == 2 && !at_unanswered_get(fd), "owed: a final line pays off one");
+
+    for (int i = 0; i < 8; i++) {
+        at_finals_sent(fd);
+        at_finals_got(fd);
+    }
+    check(at_finals_owed(fd) == 2, "owed: nine answered in a row leave the rest owed");
+    at_finals_sent(fd);
+    at_finals_got(fd);
+    check(at_finals_owed(fd) == 0, "owed: ten in a row, and nothing is");
+
+    at_finals_sent(fd);
+    for (int i = 0; i < 9; i++) {
+        at_finals_sent(fd);
+        at_finals_got(fd);
+    }
+    at_finals_sent(fd);
+    at_finals_sent(fd);
+    at_finals_got(fd);
+    check(at_finals_owed(fd) == 2, "owed: one with no reply starts the row again");
+
+    for (int i = 0; i < 300; i++)
+        at_finals_sent(fd);
+    check(at_finals_owed(fd) == AT_FINALS_MAX, "owed: a silent port does not run it up");
+    at_finals_clear(fd);
+    check(at_finals_owed(fd) == 0 && !at_unanswered_get(fd), "owed: a new port owes nothing");
+    at_finals_sent(-1);
+    at_finals_got(AT_LATE_OK_FDS);
+    check(at_finals_owed(-1) == 0, "owed: no fd, nothing owed");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);   /* writing to a closed peer must not kill us */
 
@@ -967,6 +1099,8 @@ int main(void) {
     test_reask_a_lost_command_is_asked_again();
     test_reask_any_reply_is_final();
     test_reask_gives_up_after_two_silent_tries();
+    test_an_exchange_can_be_given_up();
+    test_owed_final_lines_are_counted();
 
     if (fail) {
         fprintf(stderr, "test_at_serial: FAILURES\n");

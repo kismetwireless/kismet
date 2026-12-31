@@ -329,6 +329,7 @@ typedef struct {
     char          gnss_port_opt[512];     /* gpsport=; "" = find it; "at" = AT+QGPSLOC */
     char          gnss_port[512];
     int           gnss_fd;
+    int           moni_changed;           /* AT#MONI is off mode 0: set back at close */
     int           gnss_we_enabled;        /* AT+QGPS=1 was ours: AT+QGPSEND at close */
     int           gnss_atpoll;            /* no NMEA port: poll AT+QGPSLOC in the AT loop */
     unsigned long gnss_atpoll_last_ms;
@@ -339,6 +340,12 @@ typedef struct {
     int           gnss_thread_live;
     int           gnss_stop;              /* __atomic: set by the capture thread */
     stdat_generic_t generic;              /* the generic poll's test-form probe state */
+
+    /* The end of a capture, all the capture thread's own but `capturing` */
+    int           capturing;              /* __atomic: the thread may use this struct */
+    int           teardown;               /* the loop has ended, the modem is being put back */
+    uint64_t      stop_ns;                /* when the stop was first seen; 0 = not yet */
+    int           stale_finals;           /* final lines earlier commands may still owe */
 } local_cell_t;
 
 /* -----------------------------------------------------------------------
@@ -490,28 +497,66 @@ static void cellat_log_entry(local_cell_t *local, const char *dir,
  * symbol-collision risk against the Kismet framework library. */
 #include "at_serial.inc"
 
-/* The exchange seam for the capture thread and open callback, where
- * local_cell_t is available; each exchange becomes a RawAT row.
- * `info_idle_ms` > 0 selects at_serial.inc's info form.
- *
- * A command this modem cannot survive (cellat_unsafe.h) is not sent and has no
- * RawAT row; the caller gets what it gets for no answer. */
-static int at_command_t_ex(local_cell_t *local, const char *cmd, char *resp_buf,
-                           size_t resp_max, int timeout_ms, int info_idle_ms) {
+/* The end of a capture.  Kismet waits CELLAT_CLOSE_GRACE_MS for the capture
+ * thread (see main()), from its close request or from when it went away.  From
+ * when the thread sees that:
+ *  - a command in flight has CELLAT_CLOSE_INFLIGHT_MS to finish, since Kismet
+ *    still takes its rows, or CELLAT_GONE_INFLIGHT_MS once nobody does.  One
+ *    given CELLAT_SCAN_MS or more is a network scan, and is given up at once.
+ *  - no other is sent until the teardown, whose last is given up at
+ *    CELLAT_CLOSE_END_MS.  Each limit is seen within 250 ms. */
+#define CELLAT_CLOSE_GRACE_MS 8000
+#define CELLAT_CLOSE_END_MS 7000
+#define CELLAT_CLOSE_INFLIGHT_MS 2500
+#define CELLAT_GONE_INFLIGHT_MS 500
+#define CELLAT_SCAN_MS 60000
+/* Too little time left for a command to be worth sending */
+#define CELLAT_CLOSE_LEAST_MS 100
+/* How long the teardown waits on a command behind an unanswered one before it
+ * sends it again */
+#define CELLAT_CLOSE_RESEND_MS 2500
+
+/* Kismet has gone away, and nothing sent to it arrives */
+static int cellat_server_gone(const kis_capture_handler_t *caph) {
+    return caph->shutdown || caph->spindown;
+}
+
+/* The capture has to end: Kismet has gone away or has asked for a close */
+static int cellat_stopping(local_cell_t *local) {
+    if (!cellat_server_gone(local->caph) && !cf_handler_close_requested(local->caph))
+        return 0;
+    if (local->stop_ns == 0)
+        local->stop_ns = now_mono_ns();
+    return 1;
+}
+
+/* at_left_fn while a capture runs */
+static int cellat_at_left(void *arg, int timeout_ms, int sent) {
+    local_cell_t *local = (local_cell_t *)arg;
+    int limit_ms = CELLAT_CLOSE_END_MS;
+
+    if (!local->teardown) {
+        if (!cellat_stopping(local))
+            return -1;
+        if (!sent || timeout_ms >= CELLAT_SCAN_MS)
+            return 0;
+        limit_ms = cellat_server_gone(local->caph) ? CELLAT_GONE_INFLIGHT_MS :
+                                                     CELLAT_CLOSE_INFLIGHT_MS;
+    }
+
+    int64_t left_ms = limit_ms - (int64_t)((now_mono_ns() - local->stop_ns) / 1000000);
+    return left_ms < (sent ? 1 : CELLAT_CLOSE_LEAST_MS) ? 0 : (int)left_ms;
+}
+
+/* One exchange, as a RawAT row */
+static int at_exchange_t(local_cell_t *local, const char *cmd, char *resp_buf,
+                         size_t resp_max, int timeout_ms, int info_idle_ms) {
     uint64_t t0 = 0;
     char ts_utc[40];
     struct timeval tv0;
     at_timing_t tm;
 
     memset(&tm, 0, sizeof(tm));
-
-    if (cellat_unsafe(&local->ident, cmd)) {
-        if (resp_max > 0)
-            resp_buf[0] = '\0';
-        local->last_x_ts_mono_ns = local->last_x_tx_done_ns = 0;
-        local->last_x_first_rx_ns = local->last_x_rx_done_ns = 0;
-        return 0;
-    }
 
     /* The RawAT record is built only while a capture is open.  Stamp the
      * start on both clocks before the (possibly multi-second) command so
@@ -563,6 +608,54 @@ static int at_command_t_ex(local_cell_t *local, const char *cmd, char *resp_buf,
     }
 
     return rc;
+}
+
+/* The exchange seam for the capture thread and open callback, where
+ * local_cell_t is available; each exchange becomes a RawAT row.
+ * `info_idle_ms` > 0 selects at_serial.inc's info form.
+ *
+ * A command this modem cannot survive (cellat_unsafe.h), or one a stopping
+ * capture has no time for, is not sent and has no RawAT row; the caller gets
+ * what it gets for no answer.
+ *
+ * In the teardown a command can follow one that was given up on: a scan can
+ * still hold the port, and the modem may drop what it gets meanwhile, or keep it
+ * for later.  The scan's OK must not pass for this command's, so the command is
+ * sent again until every final line earlier commands may owe has come, and the
+ * one after those is its reply.  They come in order, so that one is from one of
+ * its own copies. */
+static int at_command_t_ex(local_cell_t *local, const char *cmd, char *resp_buf,
+                           size_t resp_max, int timeout_ms, int info_idle_ms) {
+    int copies = 0;
+
+    while (!cellat_unsafe(&local->ident, cmd) && at_left_ms(timeout_ms, 0) != 0) {
+        const int stale = local->teardown ? local->stale_finals : 0;
+        const int wait_ms = stale > 0 && timeout_ms > CELLAT_CLOSE_RESEND_MS ?
+                            CELLAT_CLOSE_RESEND_MS : timeout_ms;
+        const uint64_t t0 = now_mono_ns();
+        int rc = at_exchange_t(local, cmd, resp_buf, resp_max, wait_ms, info_idle_ms);
+
+        if (!local->teardown || rc < 0)
+            return rc;
+        copies++;
+        const int answered = !at_unanswered_get(local->serial_fd);
+        if (stale == 0) {
+            /* Copies of this one can still answer */
+            local->stale_finals = copies - answered;
+            return rc;
+        }
+        if (answered)
+            local->stale_finals--;
+        else if (now_mono_ns() - t0 < CELLAT_CLOSE_LEAST_MS * 1000000ULL)
+            break;      /* no wait at all: the port has gone */
+    }
+
+    /* Not sent, or nothing more can be */
+    if (resp_max > 0)
+        resp_buf[0] = '\0';
+    local->last_x_ts_mono_ns = local->last_x_tx_done_ns = 0;
+    local->last_x_first_rx_ns = local->last_x_rx_done_ns = 0;
+    return 0;
 }
 
 static int at_command_t(local_cell_t *local, const char *cmd, char *resp_buf,
@@ -644,12 +737,6 @@ static int cellat_no_vendor_cmd(const local_cell_t *local) {
  * anchor. The host clock is stamped as near the CCLK round-trip as possible (the
  * anchor's value is the host<->modem pair; +CCLK resolution is whole seconds on
  * every firmware seen, so the host stamp carries the fine cadence). */
-/* Graceful-close grace, advertised to the server: see main(). The capture
- * loop ends at most CELLAT_CLOSE_INFLIGHT_MS after the close arrives (the
- * AT command in flight); what is left is the teardown's budget. */
-#define CELLAT_CLOSE_GRACE_MS 8000
-#define CELLAT_CLOSE_INFLIGHT_MS 5000
-
 static void clock_anchor_emit(local_cell_t *local, const char *edge) {
     char resp[512];
     char cclk[64];
@@ -4118,14 +4205,17 @@ static void cellat_gnss_start(local_cell_t *local, kis_capture_handler_t *caph) 
             strcmp(port, "none") == 0) {
             n = at_command_t(local, "AT+QGPSCFG=\"outport\",\"usbnmea\"", resp,
                              sizeof(resp), 2000);
-            if (n > 0 && strstr(resp, "OK") != NULL)
+            /* With no answer it may have been taken as well */
+            if (n == 0 || (n > 0 && strstr(resp, "OK") != NULL))
                 snprintf(local->gnss_outport_orig, sizeof(local->gnss_outport_orig),
                          "%s", port);
         }
 
         n = at_command_t(local, "AT+QGPS=1", resp, sizeof(resp), 3000);
-        if (n > 0 && strstr(resp, "OK") != NULL) {
+        if (n == 0 || (n > 0 && strstr(resp, "OK") != NULL))
             local->gnss_we_enabled = 1;
+        if (n > 0 && local->gnss_we_enabled) {
+            ;
         } else if (!(n > 0 && strstr(resp, "+CME ERROR: 504") != NULL)) {
             snprintf(msg, sizeof(msg), "%s: gps=: the modem refused AT+QGPS=1 (%.80s); "
                      "its GNSS is not used", who, n > 0 ? resp : "no answer");
@@ -4306,8 +4396,10 @@ static void generic_poll_probe(kis_capture_handler_t *caph, local_cell_t *local)
 }
 
 /* The generic poll's AT exchange (stdat_at_fn) on the source's own port.
- * With stop_on_close, a close that has been asked for ends the poll before
- * the next command, since a poll can hold the thread for many round trips.
+ * With stop_on_close, a stop ends the poll before the next command, since a poll
+ * can hold the thread for many round trips.  A restore the stop cut off counts
+ * as not sent, so the teardown sends it again; a setting cut off counts as
+ * unanswered, so the teardown puts it back.
  * With a deadline (CLOCK_MONOTONIC ns, 0 = none), no exchange runs past it:
  * each timeout is cut to the time left, and none starts once it has passed. */
 typedef struct {
@@ -4315,18 +4407,21 @@ typedef struct {
     local_cell_t *local;
     int stop_on_close;
     uint64_t deadline_ns;
+    int restoring;
 } generic_at_ctx_t;
 
 static int generic_at(void *ctx, const char *cmd, char *resp, size_t resp_sz,
                       int timeout_ms) {
     generic_at_ctx_t *c = (generic_at_ctx_t *) ctx;
 
-    if (c->stop_on_close && cf_handler_close_requested(c->caph))
+    if (c->stop_on_close && cellat_stopping(c->local))
         return STDAT_AT_STOP;
     timeout_ms = stdat_deadline_timeout(now_mono_ns(), c->deadline_ns, timeout_ms);
     if (timeout_ms < 0)
         return STDAT_AT_STOP;
     int n = at_command_t(c->local, cmd, resp, resp_sz, timeout_ms);
+    if (n == 0 && c->restoring && c->stop_on_close && cellat_stopping(c->local))
+        return STDAT_AT_STOP;
     return n < 0 ? -1 : n;
 }
 
@@ -4349,12 +4444,12 @@ static void generic_setting_list(const local_cell_t *local, unsigned bits, long 
 }
 
 /* Put back every setting the generic poll changed, none of it past
- * deadline_ns (CLOCK_MONOTONIC, 0 = no deadline). With stop_on_close, a close
- * that has been asked for stops it before the next command and the settings
- * not yet sent are left for the teardown, whose restore fits the close grace. */
+ * deadline_ns (CLOCK_MONOTONIC, 0 = no deadline). With stop_on_close, a stop
+ * ends it and the settings not yet restored are left for the teardown, whose
+ * restore fits the close grace. */
 static void generic_restore_settings(kis_capture_handler_t *caph, local_cell_t *local,
                                      uint64_t deadline_ns, int stop_on_close) {
-    generic_at_ctx_t ctx = { caph, local, stop_on_close, deadline_ns };
+    generic_at_ctx_t ctx = { caph, local, stop_on_close, deadline_ns, 1 };
     char failed[160];
 
     unsigned bits = stdat_generic_restore_ex(&local->generic, generic_at, &ctx, stop_on_close);
@@ -4378,7 +4473,7 @@ static void generic_restore_settings(kis_capture_handler_t *caph, local_cell_t *
 static int generic_serving_poll(kis_capture_handler_t *caph, local_cell_t *local,
                                 char json_obs[][JSON_BUF_MAX], int *n_out) {
     static char replies[STDAT_GENERIC_N][STDAT_GENERIC_REPLY_MAX];
-    generic_at_ctx_t ctx = { caph, local, 1, 0 };
+    generic_at_ctx_t ctx = { caph, local, 1, 0, 0 };
     stdat_poll_events_t ev;
     char m[STATUS_MAX], cmds[160];
 
@@ -4439,7 +4534,7 @@ void capture_thread(kis_capture_handler_t *caph) {
     char resp[AT_RESP_MAX];
     char errstr[ERRBUF_MAX];
     struct timeval tv;
-    uint64_t teardown_t0_ns = 0;    /* the capture loop ended; the close grace runs */
+    int wedged = 1;                 /* left by `goto done`, not by a stop */
 
     /* Static array for JSON observations */
     static char json_obs[MAX_OBS_PER_RESP][JSON_BUF_MAX];
@@ -4462,6 +4557,16 @@ void capture_thread(kis_capture_handler_t *caph) {
         return;
     }
 
+    /* A cancel would leave the modem as the capture set it.  The thread ends by
+     * itself instead, and no AT command outlasts the stop (cellat_at_left). */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+    local->teardown = 0;
+    local->stop_ns = 0;
+    local->stale_finals = 0;
+    __atomic_store_n(&local->capturing, 1, __ATOMIC_RELEASE);
+    at_left_arg = local;
+    at_left_fn = cellat_at_left;
+
     /* Mandatory capture start clock anchor. Fires before the poll
      * loop so an AT-only drive carries a host<->modem-RTC pair from t0. Seed the
      * periodic timer from here so the first periodic tick is a full interval
@@ -4483,7 +4588,7 @@ void capture_thread(kis_capture_handler_t *caph) {
     /* A graceful close ends the loop the same way a clean shutdown
      * would, but with the pipe still open -- so the end anchor below reaches
      * the kismetdb instead of dying with the thread. */
-    while (!caph->shutdown && !cf_handler_close_requested(caph)) {
+    while (!cellat_stopping(local)) {
         unsigned long now = now_ms();
         int did_work = 0;
 
@@ -4640,6 +4745,8 @@ void capture_thread(kis_capture_handler_t *caph) {
                     goto done;
                 }
                 if (r == 0) {
+                    if (cellat_stopping(local))
+                        break;      /* the wait for room would use up the stop's time */
                     cf_handler_wait_ringbuffer(caph);
                 } else {
                     local->obs_total++;
@@ -4657,10 +4764,9 @@ void capture_thread(kis_capture_handler_t *caph) {
             did_work = 1;
         }
 
-        /* A close that arrived during the serving poll is served now, not after
-         * the neighbour and full scans: each block can hold this thread for
-         * several AT round trips, and the close has a grace to meet. */
-        if (cf_handler_close_requested(caph))
+        /* A stop during the serving poll is served now, not after the neighbour
+         * and full scans */
+        if (cellat_stopping(local))
             break;
 
         /* --- Neighbor cell scan (Quectel QENG, Telit MONI, Sierra LTEINFO, or Orbic QCRSRP) --- */
@@ -4689,6 +4795,7 @@ void capture_thread(kis_capture_handler_t *caph) {
 
             } else if (local->has_moni) {
                 /* AT#MONI=1 (intra-freq) + AT#MONI=2 (inter-freq) */
+                local->moni_changed = 1;
                 for (int mode = 1; mode <= 2; mode++) {
                     char moni_cmd[16];
                     snprintf(moni_cmd, sizeof(moni_cmd), "AT#MONI=%d", mode);
@@ -4705,7 +4812,8 @@ void capture_thread(kis_capture_handler_t *caph) {
                     }
                 }
                 /* Reset to mode 0 for next serving cell query */
-                at_command_t(local,"AT#MONI=0", resp, sizeof(resp), 2000);
+                if (at_command_t(local,"AT#MONI=0", resp, sizeof(resp), 2000) > 0)
+                    local->moni_changed = 0;
 
             } else if (local->has_gstatus) {
                 /* Sierra AT!LTEINFO? — includes serving + intra/inter neighbors.
@@ -4797,6 +4905,8 @@ void capture_thread(kis_capture_handler_t *caph) {
                     goto done;
                 }
                 if (r == 0) {
+                    if (cellat_stopping(local))
+                        break;      /* the wait for room would use up the stop's time */
                     cf_handler_wait_ringbuffer(caph);
                 } else {
                     local->obs_total++;
@@ -4807,7 +4917,7 @@ void capture_thread(kis_capture_handler_t *caph) {
             did_work = 1;
         }
 
-        if (cf_handler_close_requested(caph))
+        if (cellat_stopping(local))
             break;
 
         /* --- Full band scan (AT+QSCAN, AT#CSURVC, or generic AT+COPS=?) --- */
@@ -4925,6 +5035,8 @@ void capture_thread(kis_capture_handler_t *caph) {
                     goto done;
                 }
                 if (r == 0) {
+                    if (cellat_stopping(local))
+                        break;      /* the wait for room would use up the stop's time */
                     cf_handler_wait_ringbuffer(caph);
                 } else {
                     local->obs_total++;
@@ -4959,29 +5071,19 @@ void capture_thread(kis_capture_handler_t *caph) {
         }
     }
 
-    /* Mandatory capture end clock anchor, emitted in the teardown
-     * before the port closes so a clean stop still yields the closing
-     * host<->modem-RTC pair -- the second of the >=2 anchors a single-transport
-     * drive needs to compute offset+drift. Reached only on the normal shutdown
-     * fall-through; the `goto done` error path (a ringbuffer-wedged capture)
-     * skips it, since a wedged capture is in no state to issue another AT.
-     *
-     * A Kismet-driven stop reaches it through the graceful close: the
-     * server's CLOSEREQ ends the loop above and waits for us to exit, so this
-     * row still has a pipe to travel. */
-    teardown_t0_ns = now_mono_ns();
-    clock_anchor_emit(local, "end");
+    wedged = 0;
 
 done:
-    if (teardown_t0_ns == 0)
-        teardown_t0_ns = now_mono_ns();
-    cellat_gnss_stop(local);
+    if (local->stop_ns == 0)
+        local->stop_ns = now_mono_ns();
+    local->stale_finals = at_finals_owed(local->serial_fd);
+    local->teardown = 1;
 
     /* Never leave a modem locked. Both exits come here -- the
      * normal teardown and the `goto done` error path -- because a wedged
      * Kismet ring buffer says nothing about the serial port, and a modem left
      * locked is the one failure here that outlives the process. First, so
-     * the setting restores below can't eat its time. */
+     * nothing below can eat its time. */
     if (local->lock_capable && local->serial_fd >= 0 &&
         (local->lock_state_written ||
          memcmp(&local->lock_cur, &local->lock_orig, sizeof(local->lock_cur)) != 0))
@@ -4991,14 +5093,33 @@ done:
      * go back as the modem had them, on both exits, within what is left of
      * the close grace; a restore that would run past it is not sent */
     if (local->serial_fd >= 0)
-        generic_restore_settings(caph, local, teardown_t0_ns +
-                                 (uint64_t)(CELLAT_CLOSE_GRACE_MS - CELLAT_CLOSE_INFLIGHT_MS) * 1000000ULL,
-                                 0);
+        generic_restore_settings(caph, local, local->stop_ns +
+                                 (uint64_t)CELLAT_CLOSE_END_MS * 1000000ULL, 0);
+
+    cellat_gnss_stop(local);
+
+    if (local->moni_changed && local->serial_fd >= 0)
+        at_command_t(local, "AT#MONI=0", resp, sizeof(resp), 2000);
+
+    /* Mandatory capture end clock anchor, emitted in the teardown
+     * before the port closes so a clean stop still yields the closing
+     * host<->modem-RTC pair -- the second of the >=2 anchors a single-transport
+     * drive needs to compute offset+drift. The `goto done` error path (a
+     * ringbuffer-wedged capture) skips it, since a wedged capture is in no state
+     * to issue another AT.
+     *
+     * A Kismet-driven stop reaches it through the graceful close: the
+     * server's CLOSEREQ ends the loop above and waits for us to exit, so this
+     * row still has a pipe to travel. With the server gone it has none. */
+    if (!wedged && !cellat_server_gone(caph))
+        clock_anchor_emit(local, "end");
 
     if (local->device_path && local->device_path[0])
         identvouch_withdraw(local->device_path);
     serial_close(&local->serial_fd);
+    at_left_fn = NULL;
     cf_handler_spindown(caph);
+    __atomic_store_n(&local->capturing, 0, __ATOMIC_RELEASE);
 }
 
 /* -----------------------------------------------------------------------
@@ -5066,10 +5187,11 @@ int main(int argc, char *argv[]) {
     cf_handler_set_chancontrol_cb(caph, cellat_chancontrol);
     /* Stop on the server's CLOSEREQ with the pipe still open, so the end
      * anchor lands. The grace covers the AT command in flight when the close
-     * arrives (<= 5 s, AT+CPSI?) plus the teardown: the END AT+CCLK? (3 s
-     * timeout), the band-lock reset, and the generic poll's setting restores,
-     * which are cut short when they would run past the grace; a responsive
-     * modem finishes in well under a second. */
+     * arrives plus the teardown: the band-lock reset, the generic poll's setting
+     * restores and the END AT+CCLK?, the last of which is given up at
+     * CELLAT_CLOSE_END_MS. A responsive modem finishes in well under a second.
+     * The framework waits as long for the capture thread when the server has
+     * gone away. */
     cf_handler_set_close_grace(caph, CELLAT_CLOSE_GRACE_MS);
 
     int r = cf_handler_parse_opts(caph, argc, argv);
@@ -5108,13 +5230,16 @@ int main(int argc, char *argv[]) {
     cf_handler_shutdown(caph);
 
     /* Withdraw the vouch here as well as at the capture thread's
-     * teardown: on pipe EOF (a remote capture's server going away,
-     * a graceful close) the loop returns and main exits 0
-     * without that thread ever reaching `done:`, so its withdraw alone would
-     * leave the record behind. SIGTERM/SIGKILL still skip both; the
-     * reader refuses a dead writer's record for exactly that case. */
+     * teardown, which a disabled source and a source that was opened but never
+     * launched don't reach, nor a thread stuck in its port. SIGTERM/SIGKILL still
+     * skip both; the reader refuses a dead writer's record for exactly that case. */
     if (local.device_path && local.device_path[0])
         identvouch_withdraw(local.device_path);
+
+    /* Stuck in its port past the framework's wait, the thread still uses all of
+     * what is freed below */
+    if (__atomic_load_n(&local.capturing, __ATOMIC_ACQUIRE))
+        _exit(0);
 
     /* Cleanup */
     if (local.serial_fd >= 0)
