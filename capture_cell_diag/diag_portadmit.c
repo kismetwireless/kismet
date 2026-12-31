@@ -106,7 +106,11 @@ static const char *const kCellAcmVendors[] = {
  *   C505      1a8d:100d  (BandLuxe, MDM9200) if00-if02 are all ff/ff/ff. if01
  *                        answers DIAG_VERNO and LOG_CONFIG and ignored "AT";
  *                        if00 and if02 answer AT and ignored DIAG. So DIAG is
- *                        not the lowest interface here. */
+ *                        not the lowest interface here.
+ *   90f0      05c6:90f0  (a Qualcomm composition, measured on a Wistron
+ *                        81UMV91M21) if04 answers DIAG_VERNO. if03 is the IPC
+ *                        router: ff/ff/30 like DIAG on other modems, and it
+ *                        didn't answer. */
 typedef struct {
     const char *vidpid;
     int ifnum, cls, sub, prot;
@@ -125,6 +129,7 @@ static const portadmit_nonat_t kKnownNonAt[] = {
     { "0e8d:7127", 2, 0xff, 0x00, 0x00, "LOG" },    /* Fibocom FM350-GL */
     { "0e8d:7127", 4, 0xff, 0x00, 0x00, "META" },
     { "1a8d:100d", 1, 0xff, 0xff, 0xff, "DIAG" },   /* BandLuxe C505 */
+    { "05c6:90f0", 4, 0xff, 0xff, 0xff, "DIAG" },   /* Wistron 81UMV91M21 */
 };
 
 /* How many parent directories above the tty's `device` to search for the USB
@@ -670,6 +675,10 @@ static void build_tree(void) {
     fake_modem_port("ttyUSB67", "1-26", 0, 0xff, 0xff, 0xff);   /* AT */
     fake_modem_port("ttyUSB68", "1-26", 1, 0xff, 0xff, 0xff);   /* DIAG */
     fake_modem_port("ttyUSB69", "1-26", 2, 0xff, 0xff, 0xff);   /* AT */
+    fake_usb_device("1-27", "05c6\n", "90f0\n");       /* Qualcomm 90f0 */
+    fake_modem_port("ttyUSB70", "1-27", 3, 0xff, 0xff, 0x30);   /* IPC router */
+    fake_modem_port("ttyUSB71", "1-27", 4, 0xff, 0xff, 0xff);   /* DIAG */
+    fake_modem_port("ttyUSB72", "1-27", 5, 0xff, 0x00, 0x00);   /* AT */
     /* 2c7c:0700 -- why the table is per VID:PID, never per vendor: if00-if02
      * are ALL ff/ff/ff and if02 answers AT+CGSN (diag_ifclass.c). */
     fake_usb_device("1-22", "2c7c\n", "0700\n");
@@ -837,6 +846,9 @@ static void test_known_nonat_refused(void) {
               strcmp(nmea, "/dev/ttyUSB68") == 0, "C505 AT if00 -> its DIAG if01");
         check(diag_portadmit_find_role(g_root, "/dev/ttyUSB69", "DIAG", nmea, sizeof(nmea)) &&
               strcmp(nmea, "/dev/ttyUSB68") == 0, "C505 AT if02 -> its DIAG if01");
+        check(diag_portadmit_find_role(g_root, "/dev/ttyUSB72", "DIAG", nmea, sizeof(nmea)) &&
+              strcmp(nmea, "/dev/ttyUSB71") == 0,
+              "90f0 AT if05 -> its DIAG if04, not the IPC router on if03");
         check(!diag_portadmit_find_role(g_root, "/dev/ttyUSB57", "DIAG", nmea, sizeof(nmea)),
               "an unmeasured modem names no DIAG port");
         check(!diag_portadmit_find_role(g_root, "/dev/ttyUSB42", "NMEA", nmea, 8) &&
