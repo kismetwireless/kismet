@@ -134,6 +134,7 @@ namespace config_names_detail {
         {"dot11_infer_clients", "dot11.infer_clients.enabled", single},
         {"dot11_infer_min_frames", "dot11.infer_clients.min_frames", single},
         {"dot11_infer_min_seconds", "dot11.infer_clients.min_seconds", single},
+        {"dot11_its_alert_unsigned", "dot11.its.alert_unsigned", single},
         {"dot11_its_decode", "dot11.its.decode", single},
         {"dot11_its_hazards_max", "dot11.its.hazards_max", single},
         {"dot11_its_reported_location", "dot11.its.reported_location", single},
