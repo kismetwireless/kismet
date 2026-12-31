@@ -82,9 +82,22 @@ static const usbserial_role_t bandluxe_c505_roles[] = {
     { 0, NULL },
 };
 
+/* Qualcomm's 05c6:90f0 composition, measured on a Wistron 81UMV91M21 (MDM9150): if00
+ * and if01 are RNDIS, if02 is QMI / RmNet, and if03 is the IPC router, which has the
+ * class DIAG has on other modems (ff/ff/30) and never answers DIAG. if04 is DIAG
+ * (ff/ff/ff), if05 answers AT, if06 is a second serial port, left alone, and if07 is
+ * ADB. Other makers' firmware with this composition has its functions in the same
+ * order. */
+static const usbserial_role_t qc_90f0_roles[] = {
+    { 4, "diag" },
+    { 5, "at" },
+    { 0, NULL },
+};
+
 static const usbserial_model_t models[] = {
     { 0x1bc7, 0x1040, "Telit LM960A18", telit_lm960_roles },
     { 0x05c6, 0xf622, "Orbic RC400L", orbic_rc400l_roles },
+    { 0x05c6, 0x90f0, "Qualcomm modem (90f0)", qc_90f0_roles },
     { 0x0e8d, 0x7127, "Fibocom FM350-GL", fibocom_fm350_roles },
     { 0x1a8d, 0x100d, "BandLuxe C505", bandluxe_c505_roles },
     { 0x2c7c, 0x0121, "Quectel EC21", quectel_roles },
@@ -2286,6 +2299,19 @@ static const fake_if_t c505_ifs[] = {
     { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_DIAG_AT },
 };
 
+/* Qualcomm's 90f0: RNDIS, RmNet, the IPC router with the class DIAG has elsewhere, DIAG,
+ * two serial ports and ADB */
+static const fake_if_t qc_90f0_ifs[] = {
+    { 0x02, 0x02, 0xff, 0, 8, 0, PROBE_NONE },
+    { 0x0a, 0x00, 0x00, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 8, 0, PROBE_NONE },
+    { 0xff, 0xff, 0x30, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0xff, 0xff, 1, 0, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_NONE },
+    { 0xff, 0x00, 0x00, 1, 10, 0, PROBE_NONE },
+    { 0xff, 0x42, 0x01, 1, 0, 0, PROBE_NONE },
+};
+
 /* What the rules leave alone, and one they don't */
 static const fake_if_t odd_ifs[] = {
     { 0xff, 0xff, 0x30, 1, 0, 0, PROBE_NONE },      /* diag from its class */
@@ -2883,6 +2909,21 @@ static void check_settle(void) {
         d.slow_ms = 0;
     }
 
+    /* 90f0 from its map: nothing for the IPC router, and QMI from its endpoints */
+    {
+        const usbserial_model_t *m = usbserial_find_model(0x05c6, 0x90f0);
+        static const char *const want[] = { NULL, NULL, "qmi", NULL, "diag", "at", NULL, NULL };
+        int qmi_if, ok = 1;
+
+        fake_cfg(&c, qc_90f0_ifs, NIFS(qc_90f0_ifs));
+        qmi_if = qmi_ifnum(m, &c.cd);
+        for (k = 0; k < NIFS(qc_90f0_ifs); k++) {
+            const char *r = port_role(m, &c.alt[k], qmi_if);
+            ok = ok && (want[k] == NULL ? r == NULL : r != NULL && strcmp(r, want[k]) == 0);
+        }
+        check(ok, "a 90f0 modem's DIAG is if04, not the IPC router on if03");
+    }
+
     /* C505, in a vendor's unlisted model since its own vendor isn't admitted */
     key.addr = 34;
     fake_cfg(&c, c505_ifs, NIFS(c505_ifs));
@@ -3041,6 +3082,8 @@ static void check_probe(void) {
             NIFS(odd_ifs), 0);
     check_kinds("a vendor that isn't admitted is never probed",
             usbserial_find_model(0x1a8d, 0x100d), c505_ifs, NIFS(c505_ifs), 1);
+    check_kinds("a 90f0 modem is never probed", usbserial_find_model(0x05c6, 0x90f0),
+            qc_90f0_ifs, NIFS(qc_90f0_ifs), 1);
     check_kinds("a single interface (a boot loader) is never probed", qc, &c505_ifs[1], 1, 1);
     for (i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
         char what[128];
