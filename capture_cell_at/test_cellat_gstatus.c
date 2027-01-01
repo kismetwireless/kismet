@@ -521,6 +521,21 @@ static const char *GSTATUS_CHANNEL_FFFF =
     "              100 001  01  4660 " cid "  1 5 5   9   1 -11.0  -97.0  -68.0 25\r\n" \
     "\r\nOK\r\n"
 
+/* --- AT!LTEINFO? with no serving cell, as an EM9291 prints it: an all-ones
+ *     channel and cell ID, and a PCI of 0. --- */
+#define LTEINFO_NO_CELL(chan) \
+    "!LTEINFO: \r\n" \
+    "Serving:   EARFCN MCC MNC   TAC      CID Bd D U SNR PCI  RSRQ   RSRP   RSSI RXLV\r\n" \
+    "            " chan " 151515  1515 65535 FFFFFFFF  1 5 5   0   0 -20.0 -140.0 -120.0   0\r\n" \
+    "\r\nOK\r\n"
+
+/* --- A camped cell on PCI 0, its cell ID not read yet. --- */
+static const char *LTEINFO_PCI_0 =
+    "!LTEINFO: \r\n"
+    "Serving:   EARFCN MCC MNC   TAC      CID Bd D U SNR PCI  RSRQ   RSRP   RSSI RXLV\r\n"
+    "              100 001  01 65535 FFFFFFFF  1 5 5   9   0 -11.0  -97.0  -68.0 25\r\n"
+    "\r\nOK\r\n";
+
 int main(void) {
     char obs[MAX_OBS][JSON_BUF_MAX];
     int n;
@@ -829,6 +844,21 @@ int main(void) {
         check_lacks(obs[0], "\"earfcn\"", "65535: no earfcn");
         check_has(obs[0], "\"tac\":4660", "tac still read");
     }
+
+    printf("\n[17b] AT!LTEINFO? without a serving cell: its PCI 0 is a filler\n");
+    check(parse_gstatus_reply(GSTATUS_ALL_ONES, LTEINFO_NO_CELL("4294967295"), obs, MAX_OBS) == 0,
+          "no cell in either reply -> none");
+    check(parse_gstatus_reply(GSTATUS_ALL_ONES, LTEINFO_NO_CELL("65535"), obs, MAX_OBS) == 0,
+          "the same with a 16-bit channel -> none");
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_200, LTEINFO_NO_CELL("4294967295"), obs, MAX_OBS);
+    check(n == 1, "the cell was lost between the two commands: one observation");
+    if (n == 1) {
+        check_lacks(obs[0], "\"pci\"", "no pci");
+        check_has(obs[0], "\"cell_id\":11259361", "cell id still read");
+        check_has(obs[0], "\"earfcn\":200", "channel still read");
+    }
+    n = parse_gstatus_reply(GSTATUS_CHANNEL_200, LTEINFO_PCI_0, obs, MAX_OBS);
+    check(n == 1 && json_has(obs[0], "\"pci\":0"), "a real PCI 0 is kept");
 
     printf("\n[18] early EM919x NR5G SA: \"(Sub6)\" labels\n");
     n = parse_gstatus_reply(GSTATUS_NR5G_SUB6, "!NRPCI: 1\r\n\r\nOK\r\n", obs, MAX_OBS);
