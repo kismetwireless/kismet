@@ -843,16 +843,19 @@ kis_802154_phy::kis_802154_phy(int in_phyid) :
         return s;
     };
 
+    // Errors give the place of a bad key, never its text: a mistyped line can have the key anywhere
+    size_t key_n = 0;
     for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("zigbee.key")) {
+        key_n++;
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid zigbee.key '{}', expected name,key", k);
+            _MSG_ERROR("Invalid zigbee.key #{}, expected name,key", key_n);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0) {
-            _MSG_ERROR("Invalid zigbee.key '{}', the name is empty", k);
+            _MSG_ERROR("Invalid zigbee.key #{}, the name is empty", key_n);
             continue;
         }
 
@@ -873,7 +876,7 @@ kis_802154_phy::kis_802154_phy(int in_phyid) :
         kis_aes::secure_zero(hex.data(), hex.size());
 
         if (!ok) {
-            _MSG_ERROR("Invalid zigbee.key for '{}', the key must be 16 octets in hex", name);
+            _MSG_ERROR("Invalid zigbee.key #{}, the key must be 16 octets in hex", key_n);
             continue;
         }
 

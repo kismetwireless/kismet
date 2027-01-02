@@ -1771,7 +1771,7 @@ int kis_80211_phy::load_wepkeys() {
         int len = hex_to_uchar((unsigned char *) rawkey.c_str(), key);
 
         if (len != 5 && len != 13 && len != 16) {
-            _MSG_FATAL("Invalid key '{}' length {} in a dot11.wepkey= config file entry", rawkey, len);
+            _MSG_FATAL("Invalid key length {} in a dot11.wepkey= config file entry for BSSID '{}'", len, bssid_mac);
             Globalreg::globalreg->fatal_condition = 1;
             return -1;
         }
@@ -1788,7 +1788,7 @@ int kis_80211_phy::load_wepkeys() {
             continue;
         }
 
-        _MSG_INFO("Using key '{}' for BSSID '{}'", rawkey, bssid_mac);
+        _MSG_INFO("Using a {} byte WEP key for BSSID '{}'", len, bssid_mac);
     }
 
     return 1;
