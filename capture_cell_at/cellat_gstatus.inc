@@ -445,7 +445,12 @@ static int parse_gstatus_serving(const char *response, const char *follow,
                 }
                 /* EARFCN MCC MNC TAC CID Bd D U SNR PCI RSRQ RSRP RSSI RXLV */
                 /*   0     1   2   3   4  5  6 7  8   9   10   11   12   13  */
-                if (nf >= 10) {
+                /* With no serving cell the line is still printed: an all-ones
+                 * channel, and a PCI of 0 that is not a PCI */
+                uint64_t srv_chan;
+                const int no_cell = nf > 0 && parse_u64(fields[0], 10, &srv_chan) &&
+                                    (srv_chan == 0xFFFFFFFFUL || srv_chan == 0xFFFF);
+                if (nf >= 10 && !no_cell) {
                     /* fall back to the QSCAN-style columns, copying into
                      * the function-scope buffers so the pointer outlives
                      * this local field split */
