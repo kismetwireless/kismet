@@ -1623,7 +1623,7 @@ static int parse_lteinfo_neighbors(const char *response, long serving_earfcn,
                             "LTE", NULL,
                             NULL, NULL,   /* neighbour: PLMN not in this line */
                             0, 0, pci, h_pci,
-                            0, 0, serving_earfcn, (serving_earfcn > 0),
+                            0, 0, serving_earfcn, gstatus_chan_ok(serving_earfcn),
                             0, 0, 0, 0,
                             rsrp, (nf > 2), rsrq, (nf > 1),
                             0, 0, 0, 0,

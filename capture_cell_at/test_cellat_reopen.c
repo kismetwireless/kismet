@@ -377,6 +377,33 @@ int main(int argc, char **argv) {
               local.fullscan_last_ms == 0 && local.fullscan_started == 0, "poll stamps reset");
     }
 
+    printf("\n[neighbor] AT!LTEINFO? neighbours on the serving channel, when it is one\n");
+    {
+        static const struct {
+            long chan;
+            const char *frag;
+            const char *what;
+        } cases[] = {
+            { 100, "\"earfcn\":100", "a real channel is kept" },
+            { 65535, NULL, "no channel from 65535" },
+            { 3279166, NULL, "nor from one past the last" },
+            { 0, NULL, "nor from 0" },
+            { -1, NULL, "nor from -1" },
+        };
+        static const char *reply =
+            "IntraFreq: PCI  RSRQ   RSRP   RSSI RXLV\r\n"
+            "             1 -11.0  -97.0  -68.0 25\r\n"
+            "\r\nOK\r\n";
+
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char obs[2][JSON_BUF_MAX];
+            int n = parse_lteinfo_neighbors(reply, cases[i].chan, obs, 2);
+            check(n == 1 && strstr(obs[0], "\"pci\":1") != NULL &&
+                  (cases[i].frag ? strstr(obs[0], cases[i].frag) != NULL :
+                                   strstr(obs[0], "\"earfcn\"") == NULL), cases[i].what);
+        }
+    }
+
 #ifdef REOPEN_HEAP_CHECK
     printf("\n[reopen] heap use stays flat across opens\n");
     {
