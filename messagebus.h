@@ -196,7 +196,12 @@ private:
 
         timer_id = timetracker->register_timer(
             std::chrono::seconds(1), true, [this](int) -> int {
-                n_info_sec = 0; 
+                const auto n = n_info_sec.exchange(0);
+
+                if (throttle_info != 0 && n > throttle_info)
+                    inject_message(fmt::format("Skipped {} informational messages, more than {} in a second",
+                                n - throttle_info, throttle_info), MSGFLAG_INFO);
+
                 return 1;
             });
     }
@@ -230,7 +235,7 @@ public:
         }
 
         // Throttle info messages if we're getting obliterated
-        if ((flags & MSGFLAG_INFO) && throttle_info != 0 && n_info_sec > throttle_info)
+        if ((flags & MSGFLAG_INFO) && throttle_info != 0 && ++n_info_sec > throttle_info)
             return;
 
         auto tracked_msg = std::make_shared<tracked_message>(msg_proto.get(), msg, flags, Globalreg::globalreg->last_tv_sec);
