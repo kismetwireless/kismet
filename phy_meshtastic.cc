@@ -169,35 +169,38 @@ kis_meshtastic_phy::kis_meshtastic_phy(int in_phyid) :
         channels.emplace(std::string{name}, meshtastic_channel{name, default_psk, max_live_messages});
     }
 
+    // Errors give the place of a bad key, never its text: a mistyped line can have the key anywhere
+    size_t key_n = 0;
     for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshtastic.key")) {
+        key_n++;
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid meshtastic.key '{}', expected channelname,base64key", k);
+            _MSG_ERROR("Invalid meshtastic.key #{}, expected channelname,base64key", key_n);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0 || name.length() > meshtastic_crypto::max_channel_name_len) {
-            _MSG_ERROR("Invalid meshtastic.key channel name '{}', expected 1 to {} characters",
-                    name, meshtastic_crypto::max_channel_name_len);
+            _MSG_ERROR("Invalid meshtastic.key #{}, expected a channel name of 1 to {} characters",
+                    key_n, meshtastic_crypto::max_channel_name_len);
             continue;
         }
 
         // An empty PSK means no encryption; require AA== for that, not a missing key
         if (sv_trim(toks[1]).length() == 0) {
-            _MSG_ERROR("Invalid meshtastic.key for channel '{}', missing key", name);
+            _MSG_ERROR("Invalid meshtastic.key #{}, missing key", key_n);
             continue;
         }
 
         auto b64 = normalize_b64(sv_trim(toks[1]));
         if (!b64) {
-            _MSG_ERROR("Invalid meshtastic.key for channel '{}', key is not valid base64", name);
+            _MSG_ERROR("Invalid meshtastic.key #{}, key is not valid base64", key_n);
             continue;
         }
 
         auto psk = meshtastic_crypto::expand_psk(base64::decode(*b64));
         if (!psk) {
-            _MSG_ERROR("Invalid meshtastic.key for channel '{}', keys may be at most 32 bytes", name);
+            _MSG_ERROR("Invalid meshtastic.key #{}, keys may be at most 32 bytes", key_n);
             continue;
         }
 

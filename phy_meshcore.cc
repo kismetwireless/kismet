@@ -272,28 +272,31 @@ kis_meshcore_phy::kis_meshcore_phy(int in_phyid) :
             std::string(reinterpret_cast<const char *>(meshcore::public_psk.data()),
                 meshcore::public_psk.size()));
 
+    // Errors give the place of a bad key, never its text: a mistyped line can have the key anywhere
+    size_t key_n = 0;
     for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore.key")) {
+        key_n++;
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid meshcore.key '{}', expected channelname,base64key", k);
+            _MSG_ERROR("Invalid meshcore.key #{}, expected channelname,base64key", key_n);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0) {
-            _MSG_ERROR("Invalid meshcore.key '{}', missing channel name", k);
+            _MSG_ERROR("Invalid meshcore.key #{}, missing channel name", key_n);
             continue;
         }
 
         auto b64 = normalize_b64(sv_trim(toks[1]));
         if (!b64) {
-            _MSG_ERROR("Invalid meshcore.key for channel '{}', key is not valid base64", name);
+            _MSG_ERROR("Invalid meshcore.key #{}, key is not valid base64", key_n);
             continue;
         }
 
         auto secret = base64::decode(*b64);
         if (secret.size() != 16 && secret.size() != 32) {
-            _MSG_ERROR("Invalid meshcore.key for channel '{}', keys must be 16 or 32 bytes", name);
+            _MSG_ERROR("Invalid meshcore.key #{}, keys must be 16 or 32 bytes", key_n);
             continue;
         }
 
